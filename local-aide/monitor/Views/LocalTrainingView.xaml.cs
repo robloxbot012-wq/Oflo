@@ -2065,6 +2065,14 @@ public partial class LocalTrainingView : UserControl
         return parts.Count > 0 ? string.Join(" • ", parts) : "—";
     }
 
+    public void ShowActionError(string message)
+    {
+        if (!IsInitialized || string.IsNullOrWhiteSpace(message)) return;
+        TrainStageDetailText.Text = message;
+        if (TryFindResource("SignalError") is Brush errBrush)
+            TrainStageDetailText.Foreground = errBrush;
+    }
+
     private static string FormatLearningRate(double? lr)
     {
         if (!lr.HasValue || lr.Value <= 0) return "—";

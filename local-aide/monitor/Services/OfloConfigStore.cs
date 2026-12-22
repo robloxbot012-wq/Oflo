@@ -87,12 +87,61 @@ public sealed class OfloConfigStore
 
     public string ResolveTrainingDir(OfloConfig? cfg = null)
     {
-        if (!string.IsNullOrWhiteSpace(cfg?.TrainingDir))
-            return cfg.TrainingDir;
+        string? configured = cfg?.TrainingDir;
+        if (string.IsNullOrWhiteSpace(configured) && cfg == null)
+            configured = TryReadConfiguredTrainingDirNoBootstrap();
+        if (!string.IsNullOrWhiteSpace(configured))
+            return configured;
+
         string? env = Environment.GetEnvironmentVariable("OFLO_TRAINING_DIR")
                    ?? Environment.GetEnvironmentVariable("LOCAL_AIDE_TRAINING_DIR");
         if (!string.IsNullOrWhiteSpace(env)) return env;
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "oflo", "training");
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string defaultDir = Path.Combine(userProfile, "oflo", "training");
+        if (File.Exists(Path.Combine(defaultDir, "run-training.ps1")))
+            return defaultDir;
+
+        var candidates = new List<string>
+        {
+            Path.Combine(userProfile, "Offload", "local-aide", "training-staging"),
+            Path.Combine(ResolveRepoRoot(), "local-aide", "training-staging"),
+        };
+
+        try
+        {
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                if (!drive.IsReady || drive.DriveType != DriveType.Fixed) continue;
+                candidates.Add(Path.Combine(drive.RootDirectory.FullName, "qwen4-lora"));
+            }
+        }
+        catch { }
+
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(Path.Combine(candidate, "run-training.ps1")))
+                    return candidate;
+            }
+            catch { }
+        }
+
+        return defaultDir;
+    }
+
+    private string? TryReadConfiguredTrainingDirNoBootstrap()
+    {
+        try
+        {
+            if (!File.Exists(_configPath)) return null;
+            using var doc = JsonDocument.Parse(File.ReadAllText(_configPath));
+            if (doc.RootElement.TryGetProperty("trainingDir", out var prop) && prop.ValueKind == JsonValueKind.String)
+                return prop.GetString();
+        }
+        catch { }
+        return null;
     }
 
     public string ResolveEngineDir()

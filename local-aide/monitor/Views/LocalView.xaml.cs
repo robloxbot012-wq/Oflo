@@ -376,7 +376,14 @@ public partial class LocalView : UserControl
             _persistedContinuous = nextPersisted;
             StatsPoller.SavePersistedContinuousMode(nextPersisted);
 
-            var hosts = ResolveTargetHosts();
+            var cfgStore = _ofloConfigStore ?? new OfloConfigStore(System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state"));
+            var cfg = cfgStore.Load();
+            var secrets = cfgStore.LoadSecrets();
+            int monitorPort = cfg.LanHost != null && cfg.LanHost.MonitorPort is >= 1 and <= 65535
+                ? cfg.LanHost.MonitorPort
+                : 11435;
+            var hosts = ResolveTargetHosts(cfg);
             string? lastError = null;
             bool anyOk = false;
 
@@ -391,7 +398,15 @@ public partial class LocalView : UserControl
                 {
                     try
                     {
-                        using var req = new HttpRequestMessage(HttpMethod.Post, $"http://{host}:11435{endpoint}");
+                        bool isLoopback = host == "127.0.0.1" || host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+                        int port = isLoopback ? 11435 : monitorPort;
+                        using var req = new HttpRequestMessage(HttpMethod.Post, $"http://{host}:{port}{endpoint}");
+                        string? token = isLoopback ? secrets.HostAuthToken : secrets.PairedHostToken;
+                        if (!string.IsNullOrWhiteSpace(token))
+                        {
+                            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token.Trim());
+                            req.Headers.TryAddWithoutValidation("X-Local-Aide-Token", token.Trim());
+                        }
                         using var resp = await _trainHttp.SendAsync(req);
                         if (resp.IsSuccessStatusCode || (int)resp.StatusCode == 409)
                         {
@@ -399,9 +414,21 @@ public partial class LocalView : UserControl
                             anyOk = true;
                             break;
                         }
-                        lastError = $"HTTP {(int)resp.StatusCode}";
+                        string detail = $"HTTP {(int)resp.StatusCode}";
+                        try
+                        {
+                            var body = await resp.Content.ReadAsStringAsync();
+                            if (!string.IsNullOrWhiteSpace(body))
+                            {
+                                using var doc = System.Text.Json.JsonDocument.Parse(body);
+                                if (doc.RootElement.TryGetProperty("error", out var errProp) && errProp.ValueKind == System.Text.Json.JsonValueKind.String)
+                                    detail = $"{detail}: {errProp.GetString()}";
+                            }
+                        }
+                        catch { }
+                        lastError = $"{host}:{port} -> {detail}";
                     }
-                    catch (Exception ex) { lastError = ex.Message; }
+                    catch (Exception ex) { lastError = $"{host} -> {ex.Message}"; }
                 }
             }
 
@@ -409,6 +436,8 @@ public partial class LocalView : UserControl
             {
                 if (startingNew) { _persistedContinuous = false; StatsPoller.SavePersistedContinuousMode(false); }
                 TrainNowButton.ToolTip = $"Request failed: {lastError}";
+                SetSubView(LocalSubView.Training);
+                TrainingPanel.ShowActionError($"Train Now failed ({lastError})");
             }
             else if (startingNew && anyOk)
             {
@@ -424,28 +453,38 @@ public partial class LocalView : UserControl
         }
     }
 
-    private List<string> ResolveTargetHosts()
+    private List<string> ResolveTargetHosts(OfloConfig? cfg = null)
     {
         if (_poller != null && _poller.IsServerHostMode) return new List<string> { "127.0.0.1" };
 
         var hosts = new List<string>();
+        var cfgStore = _ofloConfigStore ?? new OfloConfigStore(System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state"));
+        cfg ??= cfgStore.Load();
+
+        if (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            hosts.Add(cfg.LanHost.Ip);
+
         var src = _lastSnap.Source ?? "";
         int openParen = src.IndexOf('(');
         int closeParen = src.IndexOf(')', openParen + 1);
         if (openParen >= 0 && closeParen > openParen + 1)
         {
             var parsed = src.Substring(openParen + 1, closeParen - openParen - 1).Trim();
-            if (!string.IsNullOrWhiteSpace(parsed) && Domain.LanAddressPolicy.TryValidateManualLanIp(parsed, out var norm, out _))
+            if (!string.IsNullOrWhiteSpace(parsed)
+                && Domain.LanAddressPolicy.TryValidateManualLanIp(parsed, out var norm, out _)
+                && !hosts.Contains(norm))
                 hosts.Add(norm);
         }
 
-        var cfgStore = _ofloConfigStore ?? new OfloConfigStore(System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state"));
-        var cfg = cfgStore.Load();
         if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip) && !hosts.Contains(cfg.LanHost.Ip))
             hosts.Add(cfg.LanHost.Ip);
 
-        if (!hosts.Contains("127.0.0.1")) hosts.Add("127.0.0.1");
+        // Only fall back to local loopback when not explicitly paired to a remote GPU server
+        if (hosts.Count == 0 || cfg.Role != OfloRole.Client)
+        {
+            if (!hosts.Contains("127.0.0.1")) hosts.Add("127.0.0.1");
+        }
         return hosts;
     }
 
