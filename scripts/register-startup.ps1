@@ -1,4 +1,4 @@
-﻿# Register Hybrid WPF Oflo.exe as native Windows app ("Offload") & login auto-start (no admin required)
+# Register Hybrid WPF Oflo.exe as native Windows app ("Offload") & login auto-start (no admin required)
 $ErrorActionPreference = 'Stop'
 $RepoRoot       = Split-Path -Parent $PSScriptRoot
 $DistExe        = Join-Path $RepoRoot 'dist\Oflo.exe'
@@ -13,7 +13,7 @@ $InstallDir  = Split-Path -Parent $ExePath
 $BundledIcon = Join-Path $InstallDir 'app.ico'
 $AssetIcon   = Join-Path $RepoRoot 'local-aide\monitor\Assets\app.ico'
 $IconPath    = if (Test-Path -LiteralPath $BundledIcon) { $BundledIcon } elseif (Test-Path -LiteralPath $AssetIcon) { $AssetIcon } else { $ExePath }
-$AppUserModelId = 'Offload.Desktop'
+$AppUserModelId = 'Oflo.Desktop'
 $DisplayVersion = '2.1.0'
 
 function Set-ShortcutAppUserModelId {
@@ -107,12 +107,12 @@ foreach ($staleName in @('Oflo.lnk', 'LocalAideMonitor.lnk')) {
         Remove-Item -LiteralPath $staleLnk -Force -ErrorAction SilentlyContinue
     }
 }
-$shortcutPath = Join-Path $programsDir 'Offload.lnk'
+$shortcutPath = Join-Path $programsDir 'Oflo.lnk'
 $wsh = New-Object -ComObject WScript.Shell
 $lnk = $wsh.CreateShortcut($shortcutPath)
 $lnk.TargetPath = $ExePath
 $lnk.WorkingDirectory = $InstallDir
-$lnk.Description = 'Offload — Local GPU AI Offloading & Training'
+$lnk.Description = 'Oflo — Local GPU AI Offloading & Training'
 $lnk.IconLocation = "$IconPath,0"
 $lnk.Save()
 try {
@@ -138,18 +138,18 @@ $staleUninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Loc
 if (Test-Path -LiteralPath $staleUninstall) {
     Remove-Item -LiteralPath $staleUninstall -Recurse -Force -ErrorAction SilentlyContinue
 }
-$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Offload'
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Oflo'
 if (-not (Test-Path -LiteralPath $uninstallKey)) {
     New-Item -Path $uninstallKey -Force | Out-Null
 }
-Set-ItemProperty -Path $uninstallKey -Name 'DisplayName' -Value 'Offload'
+Set-ItemProperty -Path $uninstallKey -Name 'DisplayName' -Value 'Oflo'
 Set-ItemProperty -Path $uninstallKey -Name 'DisplayIcon' -Value "$ExePath,0"
-Set-ItemProperty -Path $uninstallKey -Name 'Publisher' -Value 'Offload'
+Set-ItemProperty -Path $uninstallKey -Name 'Publisher' -Value 'Oflo'
 Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value $DisplayVersion
 Set-ItemProperty -Path $uninstallKey -Name 'InstallLocation' -Value $InstallDir
 New-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
-Write-Host "Registered Windows Apps entry: Offload v$DisplayVersion ($uninstallKey)"
+Write-Host "Registered Windows Apps entry: Oflo v$DisplayVersion ($uninstallKey)"
 
 # 5. Add LAN inbound firewall rules when elevated (used in GPU SERVER mode)
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)

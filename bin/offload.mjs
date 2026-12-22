@@ -395,10 +395,10 @@ function stopRunningOfloProcesses() {
   );
 }
 
-const APP_DISPLAY_NAME = "Offload";
+const APP_DISPLAY_NAME = "Oflo";
 const APP_DISPLAY_VERSION = "2.1.0";
-const APP_USER_MODEL_ID = "Offload.Desktop";
-const APP_DESCRIPTION = "Offload — Local GPU AI Offloading & Training";
+const APP_USER_MODEL_ID = "Oflo.Desktop";
+const APP_DESCRIPTION = "Oflo — Local GPU AI Offloading & Training";
 
 function buildWindowsRegistrationSpec(ofloExePath, iconPath = null) {
   const exePath = resolve(String(ofloExePath));
@@ -429,13 +429,13 @@ function buildWindowsRegistrationSpec(ofloExePath, iconPath = null) {
     iconLocation: `${resolvedIconPath},0`,
     startupRunKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Oflo",
     startupRunValue: `"${exePath}" --minimized`,
-    startMenuShortcut: join(programsDir, "Offload.lnk"),
+    startMenuShortcut: join(programsDir, "Oflo.lnk"),
     staleShortcuts: [join(programsDir, "Oflo.lnk"), join(programsDir, "LocalAideMonitor.lnk")],
     appPaths: [
       "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Offload.exe",
       "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Oflo.exe",
     ],
-    uninstallKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Offload",
+    uninstallKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Oflo",
     uninstallValues: {
       DisplayName: APP_DISPLAY_NAME,
       DisplayIcon: `${exePath},0`,
@@ -467,7 +467,7 @@ function registerWindowsStartup(ofloExePath, iconPath = null) {
         "$programsDir = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'; " +
         "if (-not (Test-Path -LiteralPath $programsDir)) { New-Item -ItemType Directory -Path $programsDir -Force | Out-Null }; " +
         "foreach ($s in @('Oflo.lnk','LocalAideMonitor.lnk')) { $p = Join-Path $programsDir $s; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }; " +
-        "$lnkPath = Join-Path $programsDir 'Offload.lnk'; " +
+        "$lnkPath = Join-Path $programsDir 'Oflo.lnk'; " +
         "$wsh = New-Object -ComObject WScript.Shell; " +
         "$lnk = $wsh.CreateShortcut($lnkPath); " +
         "$lnk.TargetPath = $exe; $lnk.WorkingDirectory = $dir; " +
@@ -479,11 +479,11 @@ function registerWindowsStartup(ofloExePath, iconPath = null) {
         "Set-ItemProperty -Path $ap -Name 'Path' -Value $dir }; " +
         "$staleU = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LocalAideMonitor'; " +
         "if (Test-Path -LiteralPath $staleU) { Remove-Item -LiteralPath $staleU -Recurse -Force -ErrorAction SilentlyContinue }; " +
-        "$uk = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Offload'; " +
+        "$uk = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Oflo'; " +
         "if (-not (Test-Path -LiteralPath $uk)) { New-Item -Path $uk -Force | Out-Null }; " +
-        "Set-ItemProperty -Path $uk -Name 'DisplayName' -Value 'Offload'; " +
+        "Set-ItemProperty -Path $uk -Name 'DisplayName' -Value 'Oflo'; " +
         "Set-ItemProperty -Path $uk -Name 'DisplayIcon' -Value ($exe + ',0'); " +
-        "Set-ItemProperty -Path $uk -Name 'Publisher' -Value 'Offload'; " +
+        "Set-ItemProperty -Path $uk -Name 'Publisher' -Value 'Oflo'; " +
         "Set-ItemProperty -Path $uk -Name 'DisplayVersion' -Value $env:OFLO_APP_VERSION; " +
         "Set-ItemProperty -Path $uk -Name 'InstallLocation' -Value $dir; " +
         "New-ItemProperty -Path $uk -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null; " +

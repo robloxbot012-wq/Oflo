@@ -342,14 +342,14 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
     writeFileSync(bundledIcon, "ico-placeholder", "utf8");
 
     const spec = buildWindowsRegistrationSpec(exePath);
-    assert.equal(spec.displayName, "Offload");
+    assert.equal(spec.displayName, "Oflo");
     assert.equal(spec.displayVersion, "2.1.0");
-    assert.equal(spec.publisher, "Offload");
-    assert.equal(spec.appUserModelId, "Offload.Desktop");
-    assert.equal(spec.description, "Offload — Local GPU AI Offloading & Training");
+    assert.equal(spec.publisher, "Oflo");
+    assert.equal(spec.appUserModelId, "Oflo.Desktop");
+    assert.equal(spec.description, "Oflo — Local GPU AI Offloading & Training");
     assert.equal(spec.iconPath, bundledIcon);
     assert.equal(spec.iconLocation, `${bundledIcon},0`);
-    assert.match(spec.startMenuShortcut, /Microsoft[\\/]Windows[\\/]Start Menu[\\/]Programs[\\/]Offload\.lnk$/i);
+    assert.match(spec.startMenuShortcut, /Microsoft[\\/]Windows[\\/]Start Menu[\\/]Programs[\\/]Oflo\.lnk$/i);
     assert.ok(spec.staleShortcuts.some((p) => /Oflo\.lnk$/i.test(p)));
     assert.deepEqual(spec.appPaths, [
       "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Offload.exe",
@@ -357,12 +357,12 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
     ]);
     assert.equal(
       spec.uninstallKey,
-      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Offload"
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Oflo"
     );
     assert.deepEqual(spec.uninstallValues, {
-      DisplayName: "Offload",
+      DisplayName: "Oflo",
       DisplayIcon: `${exePath},0`,
-      Publisher: "Offload",
+      Publisher: "Oflo",
       DisplayVersion: "2.1.0",
       InstallLocation: distDir,
       NoModify: 1,
@@ -377,18 +377,18 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
     const plan = buildInstallPlan({ dir: tmp, role: "server", route: "medium" }, "install");
     const step4 = plan.steps.find((s) => s.id === "startup-and-launch");
     assert.ok(step4?.windowsRegistration);
-    assert.equal(step4.windowsRegistration.displayName, "Offload");
+    assert.equal(step4.windowsRegistration.displayName, "Oflo");
     assert.equal(step4.windowsRegistration.displayVersion, "2.1.0");
-    assert.equal(step4.windowsRegistration.appUserModelId, "Offload.Desktop");
+    assert.equal(step4.windowsRegistration.appUserModelId, "Oflo.Desktop");
   });
 });
 
 test("register-startup.ps1 and build-oflo.ps1 contain Offload Start Menu, App Paths, Uninstall, and icon bundling", () => {
   const regPs = readFileSync(join(REPO_ROOT, "scripts", "register-startup.ps1"), "utf8");
-  assert.match(regPs, /Offload\.lnk/);
-  assert.match(regPs, /Offload\.Desktop/);
+  assert.match(regPs, /Oflo\.lnk/);
+  assert.match(regPs, /Oflo\.Desktop/);
   assert.match(regPs, /App Paths\\\$aliasExe/);
-  assert.match(regPs, /Uninstall\\Offload/);
+  assert.match(regPs, /Uninstall\\Oflo/);
   assert.match(regPs, /DisplayVersion.*2\.1\.0|DisplayVersion = '2\.1\.0'/);
   assert.match(regPs, /NoModify/);
   assert.match(regPs, /NoRepair/);

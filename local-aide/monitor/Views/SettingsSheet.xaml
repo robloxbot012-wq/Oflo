@@ -37,7 +37,7 @@
                     <Button DockPanel.Dock="Right" Content="[ CANCEL ]" Style="{DynamicResource AppleSecondaryButton}"
                             Margin="0,0,8,0" motion:FluidBehaviors.PressScaleEnabled="True" Click="Cancel_Click"/>
                     <StackPanel Margin="0,0,14,0">
-                        <TextBlock Text="[ OFFLOAD SETTINGS ]" Style="{DynamicResource TypeLargeTitle}"/>
+                        <TextBlock Text="[ OFLO SETTINGS ]" Style="{DynamicResource TypeLargeTitle}"/>
                         <TextBlock Text="LAN pairing, harnesses, Ollama models &amp; slots, training schedule, server mode &amp; preferences"
                                    Style="{DynamicResource TypeCallout}"/>
                     </StackPanel>
