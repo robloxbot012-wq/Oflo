@@ -1,14 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Reversible allowlist-guarded Windows & vendor service tuner for Server Mode.
-    Captures raw registry Start DWORD + DelayedAutostart + Running state once in baseline.
+    Reboot-safe, runtime-only allowlist-guarded Windows & vendor service tuner for Server Mode.
+    NEVER modifies service startup types (runtime Stop-Service / Start-Service only).
+    Records every stopped service in baseline['stoppedServices'] so Restore restarts all of them.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$Apply,
     [switch]$Restore,
-    [ValidateSet('Safe', 'DedicatedAI')][string]$Profile = 'Safe',
+    [ValidateSet('Low', 'Medium', 'Aggressive')][string]$Level,
+    [ValidateSet('Safe', 'DedicatedAI')][string]$Profile,
     [switch]$DryRun,
     [string]$ConfigPath,
     [string]$StateDir
@@ -23,46 +25,65 @@ Import-Module (Join-Path $scriptRoot 'lib\ServerMode.Core.psm1') -Force -Disable
 $defaults = Get-ServerModeDefaultPaths -ScriptRoot $scriptRoot
 if (-not $StateDir) { $StateDir = $defaults.StateDir }
 $cfg = Import-ServerModeConfig -ConfigPath $ConfigPath -ScriptRoot $scriptRoot
+$resolvedLevel = Resolve-ServerModeLevel -Level $Level -Profile $Profile -Config $cfg
+$plan = Get-ServerModeLevelPlan -Level $resolvedLevel -Config $cfg
 $isAdmin = Test-ServerModeAdmin
 $simOnly = [bool]($DryRun -or $WhatIfPreference)
 
 if (-not $Apply -and -not $Restore) {
-    return [ordered]@{ status = 'NoOp'; changes = 0; warnings = @(); errors = @() }
+    return [ordered]@{
+        status              = 'NoOp'
+        level               = $resolvedLevel
+        changes             = 0
+        stoppedServiceCount = 0
+        stoppedServices     = @()
+        warnings            = @()
+        errors              = @()
+    }
 }
 if (-not $isAdmin -and -not $simOnly) {
-    return [ordered]@{ status = 'Failed'; changes = 0; warnings = @(); errors = @('Administrator privileges required for service-tuner.ps1.') }
+    return [ordered]@{
+        status              = 'Failed'
+        level               = $resolvedLevel
+        changes             = 0
+        stoppedServiceCount = 0
+        stoppedServices     = @()
+        warnings            = @()
+        errors              = @('Administrator privileges required for service-tuner.ps1.')
+    }
 }
 
 $baseline = Read-BaselineSnapshot -StateDir $StateDir
+if (-not $baseline.Contains('stoppedServices') -or $null -eq $baseline['stoppedServices']) {
+    $baseline['stoppedServices'] = @()
+}
 $baselineDirty = $false
 $changes = 0
+$stoppedList = New-Object System.Collections.ArrayList
+foreach ($prevSvc in @($baseline['stoppedServices'])) {
+    if ($prevSvc -and ($stoppedList -notcontains [string]$prevSvc)) {
+        [void]$stoppedList.Add([string]$prevSvc)
+    }
+}
+$newlyStopped = New-Object System.Collections.ArrayList
 $warnings = @()
 $errors = @()
 
-function Get-ServiceRegInfo {
-    param([string]$SvcName)
-    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$SvcName"
-    if (-not (Test-Path -LiteralPath $regPath)) { return $null }
-    $props = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
-    if ($null -eq $props) { return $null }
-    $startVal = if ($props.PSObject.Properties.Name -contains 'Start') { [int]$props.Start } else { 3 }
-    $delayed = if ($props.PSObject.Properties.Name -contains 'DelayedAutostart') { [int]$props.DelayedAutostart } else { 0 }
-    return [ordered]@{
-        regPath          = $regPath
-        startDword       = $startVal
-        delayedAutoStart = $delayed
-    }
-}
-
 if ($Apply) {
-    $targets = New-Object System.Collections.ArrayList
-    foreach ($s in @($cfg['safeDisableServices'])) { [void]$targets.Add([string]$s) }
-    if ($Profile -eq 'DedicatedAI') {
-        foreach ($s in @($cfg['dedicatedAIDisableServices'])) { [void]$targets.Add([string]$s) }
+    # Low tier stops zero services.
+    if ($resolvedLevel -eq 'Low') {
+        return [ordered]@{
+            status              = 'Unchanged'
+            level               = $resolvedLevel
+            changes             = 0
+            stoppedServiceCount = 0
+            stoppedServices     = @()
+            warnings            = @()
+            errors              = @()
+        }
     }
-    foreach ($s in @($cfg['extraDisableServices'])) { [void]$targets.Add([string]$s) }
-    $uniqueTargets = Merge-UniqueStringArray @() $targets.ToArray()
 
+    $uniqueTargets = @($plan['stopServices'])
     $allServices = @(Get-Service -ErrorAction SilentlyContinue)
     foreach ($pattern in $uniqueTargets) {
         $matched = @($allServices | Where-Object { $_.Name -like $pattern })
@@ -71,67 +92,81 @@ if ($Apply) {
                 $warnings += "Skipped protected service: $($svc.Name)"
                 continue
             }
-            $regInfo = Get-ServiceRegInfo -SvcName $svc.Name
-            if ($null -eq $regInfo) { continue }
-
             $wasRunning = ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
-            $alreadyDisabled = ($regInfo.startDword -eq 4 -and -not $wasRunning)
-            if ($alreadyDisabled) { continue }
+            if (-not $wasRunning) { continue }
 
             $entry = [ordered]@{
-                startDword       = $regInfo.startDword
-                delayedAutoStart = $regInfo.delayedAutoStart
-                wasRunning       = $wasRunning
+                wasRunning  = $true
+                runtimeOnly = $true
             }
             if (Save-BaselineKeyOnce -Baseline $baseline -PathSegments @('services', $svc.Name) -Value $entry) {
                 $baselineDirty = $true
             }
 
             if ($simOnly) {
-                Write-Host "[DryRun] Would stop & disable service '$($svc.Name)' (orig Start=$($regInfo.startDword), Running=$wasRunning)" -ForegroundColor Cyan
+                Write-Host "[DryRun] Would runtime-stop service '$($svc.Name)' (startup type untouched)" -ForegroundColor Cyan
+                [void]$newlyStopped.Add([string]$svc.Name)
                 $changes++
                 continue
             }
 
             try {
-                if ($wasRunning) {
-                    Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+                Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+                if ($stoppedList -notcontains [string]$svc.Name) {
+                    [void]$stoppedList.Add([string]$svc.Name)
+                    $baselineDirty = $true
                 }
-                Set-ItemProperty -LiteralPath $regInfo.regPath -Name 'Start' -Value 4 -Type DWord -Force
+                [void]$newlyStopped.Add([string]$svc.Name)
                 $changes++
             } catch {
-                $warnings += "Could not disable service '$($svc.Name)': $_"
+                $warnings += "Could not runtime-stop service '$($svc.Name)': $_"
             }
         }
+    }
+    if (-not $simOnly) {
+        $baseline['stoppedServices'] = @($stoppedList.ToArray())
     }
 }
 
 if ($Restore) {
+    $toRestore = New-Object System.Collections.ArrayList
+    foreach ($sn in @($baseline['stoppedServices'])) {
+        if ($sn -and ($toRestore -notcontains [string]$sn)) { [void]$toRestore.Add([string]$sn) }
+    }
     if ($baseline['services'] -is [System.Collections.IDictionary]) {
-        foreach ($svcName in @($baseline['services'].Keys)) {
-            $orig = $baseline['services'][$svcName]
-            $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$svcName"
-            if (-not (Test-Path -LiteralPath $regPath)) { continue }
-
-            if ($simOnly) {
-                Write-Host "[DryRun] Would restore service '$svcName' (Start=$($orig['startDword']), Delayed=$($orig['delayedAutoStart']), Restart=$($orig['wasRunning']))" -ForegroundColor Cyan
-                $changes++
-                continue
-            }
-
-            try {
-                Set-ItemProperty -LiteralPath $regPath -Name 'Start' -Value ([int]$orig['startDword']) -Type DWord -Force
-                if ([int]$orig['delayedAutoStart'] -gt 0) {
-                    Set-ItemProperty -LiteralPath $regPath -Name 'DelayedAutostart' -Value ([int]$orig['delayedAutoStart']) -Type DWord -Force
-                }
-                if ([bool]$orig['wasRunning']) {
-                    Start-Service -Name $svcName -ErrorAction SilentlyContinue
-                }
-                $changes++
-            } catch {
-                $warnings += "Could not restore service '$svcName': $_"
+        foreach ($sn in @($baseline['services'].Keys)) {
+            $orig = $baseline['services'][$sn]
+            if ($orig -is [System.Collections.IDictionary] -and $orig.Contains('wasRunning') -and [bool]$orig['wasRunning']) {
+                if ($toRestore -notcontains [string]$sn) { [void]$toRestore.Add([string]$sn) }
             }
         }
+    }
+
+    $stillStopped = New-Object System.Collections.ArrayList
+    foreach ($svcName in $toRestore) {
+        $svcObj = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if ($null -eq $svcObj) { continue }
+
+        if ($simOnly) {
+            Write-Host "[DryRun] Would runtime-start service '$svcName'" -ForegroundColor Cyan
+            $changes++
+            continue
+        }
+
+        try {
+            if ($svcObj.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                Start-Service -Name $svcName -ErrorAction Stop
+            }
+            $changes++
+            $baselineDirty = $true
+        } catch {
+            $warnings += "Could not restart service '$svcName': $_"
+            [void]$stillStopped.Add([string]$svcName)
+        }
+    }
+    if (-not $simOnly) {
+        $baseline['stoppedServices'] = @($stillStopped.ToArray())
+        $baselineDirty = $true
     }
 }
 
@@ -139,10 +174,14 @@ if ($baselineDirty -and -not $simOnly) {
     Write-BaselineSnapshot -StateDir $StateDir -Baseline $baseline
 }
 
+$reportedStopped = if ($Restore) { @() } else { @($newlyStopped.ToArray()) }
 $status = if ($errors.Count -gt 0) { 'Failed' } elseif ($changes -gt 0) { 'Applied' } else { 'Unchanged' }
 return [ordered]@{
-    status   = $status
-    changes  = $changes
-    warnings = $warnings
-    errors   = $errors
+    status              = $status
+    level               = $resolvedLevel
+    changes             = $changes
+    stoppedServiceCount = $reportedStopped.Count
+    stoppedServices     = $reportedStopped
+    warnings            = $warnings
+    errors              = $errors
 }

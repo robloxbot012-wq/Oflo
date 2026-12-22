@@ -545,7 +545,7 @@ public sealed class StatsPoller : IDisposable
             var activeTag = _ofloStore.Load().ActiveModel.Tag;
             string modelTag = !string.IsNullOrWhiteSpace(activeTag)
                 ? activeTag
-                : (!string.IsNullOrWhiteSpace(ts.BaseModelTag) ? ts.BaseModelTag : "qwen4-35b-a3b:iq4xs");
+                : (!string.IsNullOrWhiteSpace(ts.BaseModelTag) ? ts.BaseModelTag : "");
 
             var dir = Path.GetDirectoryName(ClientActiveModelPath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);

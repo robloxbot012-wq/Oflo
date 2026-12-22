@@ -7,7 +7,7 @@ Verifies:
      - zero overfitting/underfitting false positives on noisy alternating curves
      - zero actionable false positives before change point
      - memorizing detection latency <= 4 valid rounds at sigma <= 0.005
-  2. Real ~/local-aide/state/loss-history.json sessions:
+  2. Real ~\\local-aide\\state\\loss-history.json sessions:
      - v3 healthy, v4 03:47 plateau/noisy, v5 healthy, 15:13 warming_up (1-step Stop partial),
        and inconsistent v7 skipped.
 """
@@ -251,7 +251,7 @@ def replay_real_history(history_path: Path, cfg: fc.FitConfig) -> Tuple[bool, Li
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Offline replay harness for fit_control.py")
-    ap.add_argument("--history", default=str(Path.home() / "local-aide" / "state" / "loss-history.json"))
+    ap.add_argument("--history", default=r"~\\local-aide\state\loss-history.json")
     ap.add_argument("--report", default=None, help="Optional path to write markdown report")
     args = ap.parse_args()
 

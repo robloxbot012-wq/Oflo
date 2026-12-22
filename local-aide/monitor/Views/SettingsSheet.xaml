@@ -37,16 +37,68 @@
                     <Button DockPanel.Dock="Right" Content="[ CANCEL ]" Style="{DynamicResource AppleSecondaryButton}"
                             Margin="0,0,8,0" motion:FluidBehaviors.PressScaleEnabled="True" Click="Cancel_Click"/>
                     <StackPanel Margin="0,0,14,0">
-                        <TextBlock Text="[ OFLO SETTINGS ]" Style="{DynamicResource TypeLargeTitle}"/>
-                        <TextBlock Text="LAN pairing, 14 harnesses, Ollama models &amp; slots, training schedule &amp; preferences"
+                        <TextBlock Text="[ OFFLOAD SETTINGS ]" Style="{DynamicResource TypeLargeTitle}"/>
+                        <TextBlock Text="LAN pairing, harnesses, Ollama models &amp; slots, training schedule, server mode &amp; preferences"
                                    Style="{DynamicResource TypeCallout}"/>
                     </StackPanel>
                 </DockPanel>
 
-                <!-- 5-Tab Monochrome Navigation Strip -->
-                <controls:SegmentedControl x:Name="SettingsTabs"
-                                           Grid.Row="1"
-                                           Margin="0,0,0,14"/>
+                <!-- Dynamic Scrollbar-Free Animated Wheel-Scrollable Tab Strip + Overflow Indicators -->
+                <Border Grid.Row="1"
+                        Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="2"
+                        Margin="0,0,0,14">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Button x:Name="TabOverflowLeftBtn"
+                                Grid.Column="0"
+                                Content="◂"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                BorderThickness="0,0,1,0"
+                                BorderBrush="{DynamicResource BorderHairline}"
+                                Padding="8,4"
+                                MinWidth="28"
+                                MinHeight="30"
+                                FontSize="11"
+                                Visibility="Collapsed"
+                                ToolTip="Scroll tabs left"
+                                Click="TabOverflowLeft_Click"/>
+
+                        <ScrollViewer x:Name="SettingsTabsScroller"
+                                      Grid.Column="1"
+                                      HorizontalScrollBarVisibility="Hidden"
+                                      VerticalScrollBarVisibility="Disabled"
+                                      CanContentScroll="False"
+                                      PreviewMouseWheel="SettingsTabsScroller_PreviewMouseWheel"
+                                      ScrollChanged="SettingsTabsScroller_ScrollChanged"
+                                      SizeChanged="SettingsTabsScroller_SizeChanged">
+                            <StackPanel x:Name="SettingsTabsStack"
+                                        Orientation="Horizontal"
+                                        VerticalAlignment="Center"/>
+                        </ScrollViewer>
+
+                        <Button x:Name="TabOverflowRightBtn"
+                                Grid.Column="2"
+                                Content="MORE ▸"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                BorderThickness="1,0,0,0"
+                                BorderBrush="{DynamicResource BorderHairline}"
+                                Padding="9,4"
+                                MinHeight="30"
+                                FontSize="10"
+                                Visibility="Collapsed"
+                                ToolTip="Scroll to see more settings tabs (or scroll mouse wheel)"
+                                Click="TabOverflowRight_Click"/>
+                    </Grid>
+                </Border>
 
                 <!-- Scrollable Tab Body -->
                 <ScrollViewer x:Name="SheetScrollViewer"
@@ -67,7 +119,10 @@
                         <!-- Tab 3: TRAINING -->
                         <settings:TrainingSettingsPanel x:Name="TrainingTabPanel" Visibility="Collapsed"/>
 
-                        <!-- Tab 4: GENERAL -->
+                        <!-- Tab 4: SERVER (visible for GPU Server or paired Client PC) -->
+                        <settings:ServerSettingsPanel x:Name="ServerTabPanel" Visibility="Collapsed"/>
+
+                        <!-- Tab 5: GENERAL -->
                         <StackPanel x:Name="GeneralTabPanel" Visibility="Collapsed">
                             <!-- Appearance & Workflow Layout -->
                             <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">

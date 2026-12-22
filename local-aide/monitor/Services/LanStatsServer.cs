@@ -24,7 +24,6 @@ public sealed class LanStatsServer : IDisposable
     public const int DefaultPort = 11435;
     internal const int MaxRequestBytes = 512 * 1024;
     internal const int MaxSampleBodyBytes = 64 * 1024;
-    private const string DefaultPrewarmModel = "qwen4-35b-a3b:iq4xs";
 
     private readonly TelemetryStore _store;
     private readonly int _port;
@@ -2023,14 +2022,40 @@ public sealed class LanStatsServer : IDisposable
             }
         }
         catch { }
-        return DefaultPrewarmModel;
+        return "";
+    }
+
+    private string ResolveActivePrewarmModelName()
+    {
+        var cfgTag = OfloConfigStore?.Load().ActiveModel.Tag;
+        if (!string.IsNullOrWhiteSpace(cfgTag)) return cfgTag.Trim();
+
+        string fromLocalCfg = ResolvePrewarmModelName();
+        if (!string.IsNullOrWhiteSpace(fromLocalCfg)) return fromLocalCfg;
+
+        try
+        {
+            var catalog = OllamaCatalog ?? (OfloConfigStore != null ? new OllamaCatalogService(OfloConfigStore) : null);
+            if (catalog != null)
+            {
+                var firstNonEmbed = catalog.ScanInstalledModels(_latestGpu.VramTotalMb)
+                    .FirstOrDefault(m => !m.Tag.Contains("embed", StringComparison.OrdinalIgnoreCase)
+                                         && !m.Family.Contains("bert", StringComparison.OrdinalIgnoreCase));
+                if (firstNonEmbed != null && !string.IsNullOrWhiteSpace(firstNonEmbed.Tag))
+                    return firstNonEmbed.Tag;
+            }
+        }
+        catch { }
+        return "";
     }
 
     private bool IsTrainingLocked() => EvaluateTrainingLockState().ActiveLocked;
 
-    private async Task PrewarmQwen4Async(CancellationToken ct)
+    private async Task PrewarmActiveModelAsync(CancellationToken ct)
     {
         if (ct.IsCancellationRequested || IsTrainingLocked()) return;
+        string modelName = ResolveActivePrewarmModelName();
+        if (string.IsNullOrWhiteSpace(modelName)) return;
         if ((DateTime.UtcNow - _lastPrewarmAttemptUtc).TotalSeconds < 90) return;
         if (Interlocked.CompareExchange(ref _prewarmInFlight, 1, 0) != 0) return;
         _lastPrewarmAttemptUtc = DateTime.UtcNow;
@@ -2038,7 +2063,7 @@ public sealed class LanStatsServer : IDisposable
         {
             var bodyJson = JsonSerializer.Serialize(new
             {
-                model = ResolvePrewarmModelName(),
+                model = modelName,
                 prompt = "",
                 keep_alive = "60m"
             });
@@ -2532,7 +2557,7 @@ public sealed class LanStatsServer : IDisposable
 
         if (alreadyUp && !ct.IsCancellationRequested && !IsTrainingLocked())
         {
-            _ = Task.Run(() => PrewarmQwen4Async(ct), ct);
+            _ = Task.Run(() => PrewarmActiveModelAsync(ct), ct);
         }
         return alreadyUp;
     }
@@ -2705,7 +2730,7 @@ public sealed class LanStatsServer : IDisposable
                                 if (engineMode == "ollama" && _latestModels.Count == 0 && _latestGpu.Available && _latestGpu.VramTotalMb >= 20000 &&
                                     (DateTime.UtcNow - _lastPrewarmAttemptUtc).TotalSeconds >= 90)
                                 {
-                                    _ = Task.Run(() => PrewarmQwen4Async(ct), ct);
+                                    _ = Task.Run(() => PrewarmActiveModelAsync(ct), ct);
                                 }
                                 else if (_latestModels.Count > 0 && _latestGpu.UtilizationPct < 5 &&
                                     (DateTime.UtcNow - _lastLivenessProbeUtc).TotalSeconds >= 60 &&
@@ -3051,11 +3076,12 @@ public sealed class LanStatsServer : IDisposable
         return (claim.HttpStatusText, errJson, extra);
     }
 
-    private async Task<(string HttpStatus, string JsonBody)> HandleStrictOfloRouteAsync(
+    internal async Task<(string HttpStatus, string JsonBody)> HandleStrictOfloRouteAsync(
         string method,
         string cleanPath,
         string bodyPart,
-        CancellationToken ct)
+        CancellationToken ct,
+        string rawQuery = "")
     {
         if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/config")
         {
@@ -3069,8 +3095,10 @@ public sealed class LanStatsServer : IDisposable
             var catalog = OllamaCatalog ?? (OfloConfigStore != null ? new OllamaCatalogService(OfloConfigStore) : null);
             if (catalog == null)
                 return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"ollama_catalog_unavailable\"}");
+            bool forceRefresh = rawQuery.Contains("refresh=1", StringComparison.OrdinalIgnoreCase)
+                || rawQuery.Contains("refresh=true", StringComparison.OrdinalIgnoreCase);
             long vramMb = _latestGpu.VramTotalMb > 0 ? _latestGpu.VramTotalMb : 0;
-            var models = catalog.ScanInstalledModels(vramMb).ToList();
+            var models = catalog.ScanInstalledModels(vramMb, modelsDirOverride: null, forceRefresh: forceRefresh).ToList();
             string activeTag = OfloConfigStore?.Load().ActiveModel.Tag ?? "";
             return ("200 OK", JsonSerializer.Serialize(new OfloModelsResponse(models, activeTag, vramMb)));
         }
@@ -3397,9 +3425,35 @@ public sealed class LanStatsServer : IDisposable
         return (status, JsonSerializer.Serialize(result));
     }
 
+    internal ServerModeSnapshot ReadServerModeStatusWithMetrics()
+    {
+        var snap = _serverModeController.ReadStatus();
+        if (_latestGpu.VramTotalMb > 0)
+        {
+            snap.GpuVramTotalMb = _latestGpu.VramTotalMb;
+            snap.GpuVramUsedMb = _latestGpu.VramUsedMb;
+            snap.GpuVramFreeMb = Math.Max(0, _latestGpu.VramTotalMb - _latestGpu.VramUsedMb);
+            snap.GpuTempC = _latestGpu.TempC;
+            snap.GpuUtilPct = _latestGpu.UtilizationPct;
+        }
+        if (PairingManager != null)
+        {
+            try { snap.PairedClientCount = PairingManager.GetPairedClients().Count; }
+            catch { }
+        }
+        if (string.IsNullOrWhiteSpace(snap.ActiveLevel))
+        {
+            snap.ActiveLevel = snap.Enabled
+                ? (OfloConfigStore?.Load().ServerMode.Level ?? "medium")
+                : "desktop";
+        }
+        return snap;
+    }
+
     internal async Task<(string HttpStatus, string JsonBody)> HandleServerModeApplyBodyAsync(string body, CancellationToken ct)
     {
-        var actionKind = ServerModeActionKind.ApplySafe;
+        var actionKind = ServerModeActionKind.ApplyMedium;
+        ServerModeLevel? explicitLevel = null;
         if (!string.IsNullOrWhiteSpace(body))
         {
             try
@@ -3407,16 +3461,41 @@ public sealed class LanStatsServer : IDisposable
                 var reqObj = JsonSerializer.Deserialize<ServerModeActionRequest>(body, _jsonOpts);
                 if (reqObj != null)
                 {
-                    if (!string.IsNullOrWhiteSpace(reqObj.Action)
+                    if (!string.IsNullOrWhiteSpace(reqObj.Level))
+                    {
+                        if (!ServerModeConfig.TryParseLevel(reqObj.Level, out var parsedLevel))
+                            return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid server-mode level (expected low, medium, or aggressive)\"}");
+                        explicitLevel = parsedLevel;
+                        actionKind = ServerModeController.ToLevelAction(parsedLevel);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(reqObj.Action)
                         && ServerModeController.TryParseAction(reqObj.Action, out var parsedAct)
-                        && (parsedAct == ServerModeActionKind.ApplySafe || parsedAct == ServerModeActionKind.ApplyDedicatedAI))
+                        && parsedAct is ServerModeActionKind.ApplyLow
+                            or ServerModeActionKind.ApplyMedium
+                            or ServerModeActionKind.ApplyAggressive
+                            or ServerModeActionKind.ApplySafe
+                            or ServerModeActionKind.ApplyDedicatedAI)
                     {
                         actionKind = parsedAct;
+                        explicitLevel = ServerModeController.TryMapActionToLevel(parsedAct);
                     }
-                    else if (!string.IsNullOrWhiteSpace(reqObj.Profile)
-                        && reqObj.Profile.Trim().Equals("DedicatedAI", StringComparison.OrdinalIgnoreCase))
+                    else if (!string.IsNullOrWhiteSpace(reqObj.Profile))
                     {
-                        actionKind = ServerModeActionKind.ApplyDedicatedAI;
+                        if (reqObj.Profile.Trim().Equals("DedicatedAI", StringComparison.OrdinalIgnoreCase))
+                        {
+                            explicitLevel = ServerModeLevel.Aggressive;
+                            actionKind = ServerModeActionKind.ApplyDedicatedAI;
+                        }
+                        else if (reqObj.Profile.Trim().Equals("Safe", StringComparison.OrdinalIgnoreCase))
+                        {
+                            explicitLevel = ServerModeLevel.Medium;
+                            actionKind = ServerModeActionKind.ApplySafe;
+                        }
+                        else if (ServerModeConfig.TryParseLevel(reqObj.Profile, out var pLvl))
+                        {
+                            explicitLevel = pLvl;
+                            actionKind = ServerModeController.ToLevelAction(pLvl);
+                        }
                     }
                 }
             }
@@ -3424,6 +3503,21 @@ public sealed class LanStatsServer : IDisposable
         }
 
         var result = await _serverModeController.ExecuteActionAsync(actionKind, ct);
+        if (result.Ok && explicitLevel.HasValue && OfloConfigStore != null)
+        {
+            try
+            {
+                var cfg = OfloConfigStore.Load();
+                OfloConfigStore.Save(cfg with
+                {
+                    ServerMode = (cfg.ServerMode ?? ServerModeConfig.Default) with
+                    {
+                        Level = ServerModeConfig.ToLevelString(explicitLevel.Value)
+                    }
+                }, projectCompatFiles: false);
+            }
+            catch { }
+        }
         string status = result.ExitCode == 409 ? "409 Conflict" : (result.Ok ? "200 OK" : "500 Internal Server Error");
         return (status, JsonSerializer.Serialize(result));
     }
@@ -3588,7 +3682,9 @@ public sealed class LanStatsServer : IDisposable
                     {
                         PairingManager?.TouchClientLastSeen(remoteIp);
                     }
-                    var (ofloStatus, ofloJson) = await HandleStrictOfloRouteAsync(method, cleanPath, bodyPart, _cts.Token);
+                    int qIdx = path.IndexOf('?');
+                    string rawQuery = qIdx >= 0 ? path[(qIdx + 1)..] : "";
+                    var (ofloStatus, ofloJson) = await HandleStrictOfloRouteAsync(method, cleanPath, bodyPart, _cts.Token, rawQuery);
                     await WriteResponseAsync(stream, ofloStatus, ofloJson);
                     return;
                 }
@@ -3679,7 +3775,7 @@ public sealed class LanStatsServer : IDisposable
                 }
                 else if (method == "GET" && path == "/server-mode/status")
                 {
-                    var json = JsonSerializer.Serialize(_serverModeController.ReadStatus());
+                    var json = JsonSerializer.Serialize(ReadServerModeStatusWithMetrics());
                     await WriteResponseAsync(stream, "200 OK", json);
                 }
                 else if (method == "POST" && path == "/server-mode/apply")

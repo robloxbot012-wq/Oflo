@@ -130,13 +130,31 @@ public sealed class HarnessRegistryService
         return null;
     }
 
+    public HashSet<string> GetOptedOutHarnessIds()
+    {
+        try
+        {
+            var cfg = _configStore.Load();
+            return new HashSet<string>(
+                (cfg.OptedOutHarnesses ?? new List<string>())
+                    .Where(h => !string.IsNullOrWhiteSpace(h))
+                    .Select(h => h.Trim().ToLowerInvariant()),
+                StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
     public IReadOnlyList<HarnessStatus> ScanHarnesses()
     {
         var doc = LoadRegistry();
+        var optedOut = GetOptedOutHarnessIds();
         var results = new List<HarnessStatus>(doc.Harnesses.Count);
         foreach (var h in doc.Harnesses)
         {
-            results.Add(EvaluateHarnessStatus(h));
+            results.Add(EvaluateHarnessStatus(h, optedOut));
         }
         return results;
     }
@@ -159,7 +177,7 @@ public sealed class HarnessRegistryService
         }
 
         if (result.Ok)
-            SyncConnectedHarnessFlag(harness.Id, connected: true);
+            SyncHarnessMembership(harness.Id, connected: true, optedOut: false);
         return result;
     }
 
@@ -170,19 +188,65 @@ public sealed class HarnessRegistryService
         if (harness == null)
             return new HarnessActionResult(false, harnessId, "disconnect", $"Unknown harness '{harnessId}'.");
 
-        HarnessActionResult result;
+        HarnessActionResult result = await DisconnectAllTargetsAsync(harness, "disconnect", ct);
+
+        // Persist opt-out permanently across restarts, scans, and LAN syncs
+        if (result.Ok)
+            SyncHarnessMembership(harness.Id, connected: false, optedOut: true);
+        return result;
+    }
+
+    public async Task<HarnessActionResult> OptOutHarnessAsync(string harnessId, CancellationToken ct = default)
+    {
+        var doc = LoadRegistry();
+        var harness = FindHarness(doc, harnessId);
+        if (harness == null)
+            return new HarnessActionResult(false, harnessId, "opt-out", $"Unknown harness '{harnessId}'.");
+
+        var result = await DisconnectAllTargetsAsync(harness, "opt-out", ct);
+        SyncHarnessMembership(harness.Id, connected: false, optedOut: true);
+        return new HarnessActionResult(
+            Ok: result.Ok,
+            HarnessId: harness.Id,
+            Action: "opt-out",
+            Message: result.Ok
+                ? $"Opted out {harness.DisplayName} (removed managed entries across all config targets)."
+                : $"Opted out {harness.DisplayName} with warning: {result.Message}",
+            BackupPath: result.BackupPath);
+    }
+
+    private async Task<HarnessActionResult> DisconnectAllTargetsAsync(
+        HarnessDescriptor harness,
+        string actionName,
+        CancellationToken ct)
+    {
+        HarnessActionResult? primaryResult = null;
         if (IsJstackFull(harness) && ShouldDelegateToInstallMjs())
         {
-            result = await RunJstackInstallerAsync(harness.Id, "disconnect", new[] { "--disconnect", harness.Id, "--json" }, ct);
-        }
-        else
-        {
-            result = DisconnectDeclarativeHarness(harness);
+            primaryResult = await RunJstackInstallerAsync(harness.Id, actionName, new[] { "--disconnect", harness.Id, "--json" }, ct);
         }
 
-        if (result.Ok)
-            SyncConnectedHarnessFlag(harness.Id, connected: false);
-        return result;
+        string? lastBackup = primaryResult?.BackupPath;
+        var errors = new List<string>();
+        if (primaryResult != null && !primaryResult.Ok)
+            errors.Add(primaryResult.Message);
+
+        foreach (var target in harness.AllConfigTargets)
+        {
+            var r = DisconnectTarget(harness, target);
+            if (!string.IsNullOrWhiteSpace(r.BackupPath))
+                lastBackup = r.BackupPath;
+            if (!r.Ok)
+                errors.Add(r.Message);
+        }
+
+        if (primaryResult != null && errors.Count == 0)
+            return primaryResult;
+
+        if (errors.Count > 0)
+            return new HarnessActionResult(false, harness.Id, actionName, string.Join(" | ", errors), lastBackup);
+
+        return new HarnessActionResult(true, harness.Id, actionName, $"Disconnected {harness.DisplayName}.", lastBackup);
     }
 
     public async Task<HarnessActionResult> VerifyHarnessAsync(string harnessId, CancellationToken ct = default)
@@ -209,11 +273,13 @@ public sealed class HarnessRegistryService
 
     public async Task<IReadOnlyList<HarnessActionResult>> ConnectAllInstalledAsync(CancellationToken ct = default)
     {
+        var optedOut = GetOptedOutHarnessIds();
         var scanned = ScanHarnesses();
         var results = new List<HarnessActionResult>();
         foreach (var item in scanned)
         {
             if (!item.Installed) continue;
+            if (item.IsOptedOut || optedOut.Contains(item.Id)) continue;
             ct.ThrowIfCancellationRequested();
             results.Add(await ConnectHarnessAsync(item.Id, ct));
         }
@@ -225,28 +291,56 @@ public sealed class HarnessRegistryService
     {
         try
         {
+            var cfg = _configStore.Load();
+            var optedOut = new HashSet<string>(
+                (cfg.OptedOutHarnesses ?? new List<string>())
+                    .Where(x => !string.IsNullOrWhiteSpace(x))
+                    .Select(x => x.Trim().ToLowerInvariant()),
+                StringComparer.OrdinalIgnoreCase);
+
             var connectedIds = ScanHarnesses()
-                .Where(h => h.Connected)
-                .Select(h => h.Id)
+                .Where(h => h.Connected && !optedOut.Contains(h.Id))
+                .Select(h => h.Id.Trim().ToLowerInvariant())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
                 .ToList();
-            var cfg = _configStore.Load();
-            _configStore.SaveConfig(cfg with { ConnectedHarnesses = connectedIds }, projectCompatFiles: false);
+            _configStore.SaveConfig(cfg with
+            {
+                ConnectedHarnesses = connectedIds,
+                OptedOutHarnesses = optedOut.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList()
+            }, projectCompatFiles: false);
         }
         catch { }
     }
 
-    private void SyncConnectedHarnessFlag(string harnessId, bool connected)
+    private void SyncHarnessMembership(string harnessId, bool connected, bool optedOut)
     {
         try
         {
+            string norm = harnessId.Trim().ToLowerInvariant();
             var cfg = _configStore.Load();
-            var list = new HashSet<string>(cfg.ConnectedHarnesses ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
-            if (connected) list.Add(harnessId.Trim().ToLowerInvariant());
-            else list.Remove(harnessId.Trim().ToLowerInvariant());
+            var connSet = new HashSet<string>(cfg.ConnectedHarnesses ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+            var outSet = new HashSet<string>(cfg.OptedOutHarnesses ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+
+            if (optedOut)
+            {
+                outSet.Add(norm);
+                connSet.Remove(norm);
+            }
+            else if (connected)
+            {
+                outSet.Remove(norm);
+                connSet.Add(norm);
+            }
+            else
+            {
+                connSet.Remove(norm);
+            }
+
             _configStore.SaveConfig(cfg with
             {
-                ConnectedHarnesses = list.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList()
+                ConnectedHarnesses = connSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                OptedOutHarnesses = outSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList()
             }, projectCompatFiles: false);
         }
         catch { }
@@ -483,8 +577,10 @@ public sealed class HarnessRegistryService
         return s.Replace('/', Path.DirectorySeparatorChar);
     }
 
-    private HarnessStatus EvaluateHarnessStatus(HarnessDescriptor h)
+    private HarnessStatus EvaluateHarnessStatus(HarnessDescriptor h, HashSet<string>? optedOutOverride = null)
     {
+        var optedOut = optedOutOverride ?? GetOptedOutHarnessIds();
+        bool isOptedOut = optedOut.Contains(h.Id);
         string detectedPath = "";
         bool installed = false;
 
@@ -522,10 +618,14 @@ public sealed class HarnessRegistryService
 
         var target = h.PrimaryConfigTarget;
         string configPath = ExpandPathTemplate(target.Path, targetDetectedDir);
-        bool connected = CheckIsConnected(h, target, configPath);
+        bool connected = !isOptedOut && CheckIsConnected(h, target, configPath);
 
         string note;
-        if (connected && installed)
+        if (isOptedOut)
+        {
+            note = "Opted out — hidden from discovery & auto-connect";
+        }
+        else if (connected && installed)
         {
             note = IsJstackFull(h)
                 ? "Connected (Full J-Stack MCP + hooks + skills)"
@@ -563,7 +663,8 @@ public sealed class HarnessRegistryService
             AccentColorDark: string.IsNullOrWhiteSpace(h.AccentColorDark) ? "#60A5FA" : h.AccentColorDark,
             AccentColorLight: string.IsNullOrWhiteSpace(h.AccentColorLight) ? "#1D4ED8" : h.AccentColorLight,
             OpenaiCompatible: h.OpenaiCompatible,
-            CloudUsageProvider: string.IsNullOrWhiteSpace(h.CloudUsageProvider) ? "multi" : h.CloudUsageProvider);
+            CloudUsageProvider: string.IsNullOrWhiteSpace(h.CloudUsageProvider) ? "multi" : h.CloudUsageProvider,
+            IsOptedOut: isOptedOut);
     }
 
     private bool CheckIsConnected(HarnessDescriptor h, HarnessConfigTarget target, string configPath)
@@ -579,15 +680,16 @@ public sealed class HarnessRegistryService
             if (fmt == "toml" || shape == "codex-toml")
             {
                 string toml = File.ReadAllText(configPath, Encoding.UTF8);
-                return CodexMcpHeaderRx.IsMatch(toml) || toml.Contains(OfloTomlBeginMarker, StringComparison.Ordinal);
+                if (toml.Contains(OfloTomlBeginMarker, StringComparison.Ordinal))
+                    return true;
+                string key = Regex.Escape(target.EntryKey);
+                return Regex.IsMatch(toml, $@"^\s*\[mcp_servers\.(?:""{key}""|{key})\]\s*$", RegexOptions.Multiline);
             }
 
             if (fmt == "yaml" || fmt == "yml" || shape == "continue-yaml" || shape == "aider-yaml")
             {
                 string yaml = File.ReadAllText(configPath, Encoding.UTF8);
-                return yaml.Contains(OfloYamlBeginMarker, StringComparison.Ordinal)
-                    || (shape == "continue-yaml" && yaml.Contains("Oflo Local", StringComparison.OrdinalIgnoreCase))
-                    || (shape == "aider-yaml" && yaml.Contains("openai-api-base:", StringComparison.OrdinalIgnoreCase) && yaml.Contains(":11434", StringComparison.OrdinalIgnoreCase));
+                return yaml.Contains(OfloYamlBeginMarker, StringComparison.Ordinal);
             }
 
             string raw = File.ReadAllText(configPath, Encoding.UTF8);
@@ -597,7 +699,7 @@ public sealed class HarnessRegistryService
 
             var container = TryGetJsonObjectAtPointer(root, target.Pointer);
             if (container == null) return false;
-            return container.ContainsKey(target.EntryKey) || container.ContainsKey("oflo-local-aide");
+            return container.ContainsKey(target.EntryKey);
         }
         catch
         {
@@ -619,9 +721,8 @@ public sealed class HarnessRegistryService
         return ConnectMcpJsonHarness(doc, harness, target);
     }
 
-    private HarnessActionResult DisconnectDeclarativeHarness(HarnessDescriptor harness)
+    private HarnessActionResult DisconnectTarget(HarnessDescriptor harness, HarnessConfigTarget target)
     {
-        var target = harness.PrimaryConfigTarget;
         string fmt = (target.Format ?? "json").Trim().ToLowerInvariant();
         string shape = (target.EntryShape ?? "").Trim().ToLowerInvariant();
 
@@ -715,10 +816,26 @@ public sealed class HarnessRegistryService
         return new HarnessActionResult(true, harness.Id, "connect", $"Connected {harness.DisplayName} ({configPath}).", backupPath);
     }
 
+    private string ResolveTargetConfigPath(HarnessDescriptor harness, HarnessConfigTarget target)
+    {
+        string detectedDir = "";
+        foreach (string rawPath in harness.DetectPaths ?? Array.Empty<string>())
+        {
+            string expanded = ExpandPathTemplate(rawPath, "");
+            if (Directory.Exists(expanded))
+            {
+                detectedDir = expanded;
+                break;
+            }
+        }
+        if (string.IsNullOrEmpty(detectedDir) && harness.DetectPaths != null && harness.DetectPaths.Length > 0)
+            detectedDir = ExpandPathTemplate(harness.DetectPaths[0], "");
+        return ExpandPathTemplate(target.Path, detectedDir);
+    }
+
     private HarnessActionResult DisconnectMcpJsonHarness(HarnessDescriptor harness, HarnessConfigTarget target)
     {
-        var status = EvaluateHarnessStatus(harness);
-        string configPath = status.ResolvedConfigPath;
+        string configPath = ResolveTargetConfigPath(harness, target);
         if (string.IsNullOrWhiteSpace(configPath) || !File.Exists(configPath))
             return new HarnessActionResult(true, harness.Id, "disconnect", $"{harness.DisplayName} is already disconnected.", null);
 
@@ -744,7 +861,11 @@ public sealed class HarnessRegistryService
         if (container != null)
         {
             if (container.Remove(target.EntryKey)) changed = true;
-            if (container.Remove("oflo-local-aide")) changed = true;
+            if (string.Equals(target.EntryKey, "oflo-local-aide", StringComparison.OrdinalIgnoreCase)
+                && container.Remove("oflo-local-aide"))
+            {
+                changed = true;
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(target.OpenaiProviderPointer))
@@ -799,8 +920,7 @@ public sealed class HarnessRegistryService
 
     private HarnessActionResult DisconnectTomlHarness(HarnessDescriptor harness, HarnessConfigTarget target)
     {
-        var status = EvaluateHarnessStatus(harness);
-        string configPath = status.ResolvedConfigPath;
+        string configPath = ResolveTargetConfigPath(harness, target);
         if (string.IsNullOrWhiteSpace(configPath) || !File.Exists(configPath))
             return new HarnessActionResult(true, harness.Id, "disconnect", $"{harness.DisplayName} is already disconnected.", null);
 
@@ -830,7 +950,7 @@ public sealed class HarnessRegistryService
             .Replace("{hostIp}", hostIp, StringComparison.OrdinalIgnoreCase)
             .Replace("{routerPort}", routerPort.ToString(), StringComparison.OrdinalIgnoreCase);
         string apiKey = string.IsNullOrWhiteSpace(doc.Universal.ApiKeyPlaceholder) ? "oflo-local" : doc.Universal.ApiKeyPlaceholder;
-        string activeModel = string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag) ? "qwen4-35b-a3b:iq4xs" : cfg.ActiveModel.Tag;
+        string activeModel = string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag) ? "local-model" : cfg.ActiveModel.Tag;
 
         string existing = File.Exists(configPath) ? File.ReadAllText(configPath, Encoding.UTF8) : "";
         string stripped = StripManagedBlock(existing, OfloYamlBeginMarker, OfloYamlEndMarker);
@@ -893,8 +1013,7 @@ public sealed class HarnessRegistryService
 
     private HarnessActionResult DisconnectYamlHarness(HarnessDescriptor harness, HarnessConfigTarget target)
     {
-        var status = EvaluateHarnessStatus(harness);
-        string configPath = status.ResolvedConfigPath;
+        string configPath = ResolveTargetConfigPath(harness, target);
         if (string.IsNullOrWhiteSpace(configPath) || !File.Exists(configPath))
             return new HarnessActionResult(true, harness.Id, "disconnect", $"{harness.DisplayName} is already disconnected.", null);
 

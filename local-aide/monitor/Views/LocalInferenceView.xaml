@@ -5,10 +5,9 @@
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="0.42*" MinHeight="170"/>
+            <RowDefinition Height="0.44*" MinHeight="170"/>
             <RowDefinition Height="0.22*" MinHeight="108" MaxHeight="180"/>
-            <RowDefinition Height="0.36*" MinHeight="150"/>
+            <RowDefinition Height="0.34*" MinHeight="150"/>
         </Grid.RowDefinitions>
 
         <!-- 4 KPI Hero Cards -->
@@ -30,7 +29,7 @@
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" Margin="0,6,0,2">
                         <TextBox x:Name="KpiSlots" Style="{DynamicResource SelectableReadOnlyText}" Text="0 / 5" FontFamily="{StaticResource DisplayFontFamily}" FontSize="28" FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimary}"/>
                     </StackPanel>
-                    <TextBox x:Name="KpiModelSub" Style="{DynamicResource SelectableReadOnlyText}" Text="qwen4-35b-a3b:iq4xs" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
+                    <TextBox x:Name="KpiModelSub" Style="{DynamicResource SelectableReadOnlyText}" Text="no model active" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
                 </StackPanel>
             </Border>
 
@@ -54,51 +53,8 @@
             </Border>
         </UniformGrid>
 
-        <!-- Row 1: Reversible GPU Server Mode Status Block -->
-        <Border x:Name="ServerModeStatusCard" Grid.Row="1" Style="{DynamicResource AppleCardStyle}" Padding="12,7" Margin="0,0,0,10">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0">
-                    <TextBlock Text="[ REVERSIBLE GPU SERVER MODE ]" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                    <Border x:Name="ServerModeStatusPill" Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" Padding="7,2" VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Rectangle x:Name="ServerModeStatusDot" Width="6" Height="6" Fill="{DynamicResource TextTertiary}" Margin="0,0,5,0" VerticalAlignment="Center"/>
-                            <TextBox x:Name="ServerModeStatusText" Style="{DynamicResource SelectableReadOnlyText}" Text="DESKTOP" FontSize="10.5" FontWeight="Bold" Foreground="{DynamicResource TextSecondary}"/>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-
-                <UniformGrid Grid.Column="1" Columns="5" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                        <TextBlock Text="RAM " Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
-                        <TextBox x:Name="ServerModeRamText" Style="{DynamicResource SelectableReadOnlyText}" Text="0 MB" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                        <TextBlock Text="CPU Δ " Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
-                        <TextBox x:Name="ServerModeCpuText" Style="{DynamicResource SelectableReadOnlyText}" Text="0.0%" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                        <TextBlock Text="VRAM " Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
-                        <TextBox x:Name="ServerModeVramText" Style="{DynamicResource SelectableReadOnlyText}" Text="0 MB" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                        <TextBlock Text="TRIM " Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
-                        <TextBox x:Name="ServerModeProcsText" Style="{DynamicResource SelectableReadOnlyText}" Text="0 procs · 0 svcs" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
-                        <TextBlock Text="PLAN " Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
-                        <TextBox x:Name="ServerModePowerText" Style="{DynamicResource SelectableReadOnlyText}" Text="—" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
-                    </StackPanel>
-                </UniformGrid>
-            </Grid>
-        </Border>
-
         <!-- Real-Time High-Fidelity Charts Row (Tok/s + GPU/VRAM) -->
-        <Grid Grid.Row="2" Margin="0,0,0,12">
+        <Grid Grid.Row="1" Margin="0,0,0,12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="12"/>
@@ -135,7 +91,7 @@
         </Grid>
 
         <!-- Current Tasks -->
-        <Border Grid.Row="3" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
+        <Border Grid.Row="2" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -166,7 +122,7 @@
         </Border>
 
         <!-- Bottom Row: Tool Breakdown + Recent Completed Tasks -->
-        <Grid Grid.Row="4">
+        <Grid Grid.Row="3">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="0.72*"/>
                 <ColumnDefinition Width="12"/>

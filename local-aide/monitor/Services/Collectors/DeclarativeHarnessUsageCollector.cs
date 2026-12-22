@@ -79,9 +79,12 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
         var warnings = new List<string>();
 
         var doc = _registry.LoadRegistry();
+        var optedOut = _registry.GetOptedOutHarnessIds();
         foreach (var harness in doc.Harnesses)
         {
             ct.ThrowIfCancellationRequested();
+            if (optedOut.Contains(harness.Id))
+                continue;
             if (harness.UsageSources == null || harness.UsageSources.Count == 0)
                 continue;
 

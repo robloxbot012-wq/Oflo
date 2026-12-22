@@ -10,6 +10,8 @@ param(
     [switch]$Restore,
     [switch]$StatusOnly,
     [switch]$BoostInferencePriority,
+    [ValidateSet('Low', 'Medium', 'Aggressive')][string]$Level,
+    [ValidateSet('Safe', 'DedicatedAI')][string]$Profile,
     [switch]$DryRun,
     [string]$ConfigPath,
     [string]$StateDir
@@ -24,6 +26,7 @@ Import-Module (Join-Path $scriptRoot 'lib\ServerMode.Core.psm1') -Force -Disable
 $defaults = Get-ServerModeDefaultPaths -ScriptRoot $scriptRoot
 if (-not $StateDir) { $StateDir = $defaults.StateDir }
 $cfg = Import-ServerModeConfig -ConfigPath $ConfigPath -ScriptRoot $scriptRoot
+$resolvedLevel = Resolve-ServerModeLevel -Level $Level -Profile $Profile -Config $cfg
 $isAdmin = Test-ServerModeAdmin
 $simOnly = [bool]($DryRun -or $WhatIfPreference)
 
@@ -151,14 +154,18 @@ if ($Apply) {
         @{ Sub = 'SUB_SLEEP';      Set = 'HYBRIDSLEEP';   Val = '0';                                Label = 'AC Hybrid Sleep' },
         @{ Sub = 'SUB_DISK';       Set = 'DISKIDLE';      Val = '0';                                Label = 'AC Disk Spindown' },
         @{ Sub = 'SUB_VIDEO';      Set = 'VIDEOIDLE';     Val = [string]$cfg['videoIdleSecAc'];     Label = 'AC Monitor Timeout' },
-        @{ Sub = 'SUB_PCIEXPRESS'; Set = 'ASPM';          Val = '0';                                Label = 'PCIe ASPM' },
-        @{ Sub = '2a737441-1930-4402-8d77-b2bebba308a3'; Set = '48e6b7a6-50f5-4782-a5d4-53f8827e2261'; Val = '0'; Label = 'USB Selective Suspend' },
-        @{ Sub = 'SUB_PROCESSOR';  Set = 'CPMINCORES';    Val = '100';                              Label = 'CPU Core Parking Min Cores' },
-        @{ Sub = 'SUB_PROCESSOR';  Set = 'CPMAXCORES';    Val = '100';                              Label = 'CPU Core Parking Max Cores' },
-        @{ Sub = 'SUB_PROCESSOR';  Set = 'PERFBOOSTMODE'; Val = '2';                                Label = 'CPU Perf Boost Mode' },
-        @{ Sub = 'SUB_PROCESSOR';  Set = 'PROCTHROTTLEMIN'; Val = [string]$cfg['cpuMinStateAcPct']; Label = 'CPU Min Processor State' },
-        @{ Sub = 'SUB_PROCESSOR';  Set = 'PROCTHROTTLEMAX'; Val = '100';                            Label = 'CPU Max Processor State' }
+        @{ Sub = 'SUB_PCIEXPRESS'; Set = 'ASPM';          Val = '0';                                Label = 'PCIe ASPM' }
     )
+    if ($resolvedLevel -in @('Medium', 'Aggressive')) {
+        $acSettings += @(
+            @{ Sub = '2a737441-1930-4402-8d77-b2bebba308a3'; Set = '48e6b7a6-50f5-4782-a5d4-53f8827e2261'; Val = '0'; Label = 'USB Selective Suspend' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = 'CPMINCORES';    Val = '100';                              Label = 'CPU Core Parking Min Cores' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = 'CPMAXCORES';    Val = '100';                              Label = 'CPU Core Parking Max Cores' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = 'PERFBOOSTMODE'; Val = '2';                                Label = 'CPU Perf Boost Mode' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = 'PROCTHROTTLEMIN'; Val = [string]$cfg['cpuMinStateAcPct']; Label = 'CPU Min Processor State' },
+            @{ Sub = 'SUB_PROCESSOR';  Set = 'PROCTHROTTLEMAX'; Val = '100';                            Label = 'CPU Max Processor State' }
+        )
+    }
 
     foreach ($s in $acSettings) {
         if ($simOnly) {
@@ -186,21 +193,23 @@ if ($Apply) {
         }
     }
 
-    # Win32PrioritySeparation = 0x18 (Long, Fixed quantum, No foreground boost — optimal for background inference)
-    $targetPrioInt = [Convert]::ToInt32([string]$cfg['win32PrioritySeparationHex'], 16)
-    $existingProp = Get-ItemProperty -Path $priorityRegPath -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue
-    $origPrioObj = [ordered]@{
-        existed = ($null -ne $existingProp)
-        value   = if ($null -ne $existingProp) { [int]$existingProp.Win32PrioritySeparation } else { $null }
-    }
-    if (Save-BaselineKeyOnce -Baseline $baseline -PathSegments @('win32PrioritySeparation') -Value $origPrioObj) { $baselineDirty = $true }
+    # Win32PrioritySeparation = 0x18 (Long, Fixed quantum, No foreground boost — Medium/Aggressive only)
+    if ($resolvedLevel -in @('Medium', 'Aggressive')) {
+        $targetPrioInt = [Convert]::ToInt32([string]$cfg['win32PrioritySeparationHex'], 16)
+        $existingProp = Get-ItemProperty -Path $priorityRegPath -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue
+        $origPrioObj = [ordered]@{
+            existed = ($null -ne $existingProp)
+            value   = if ($null -ne $existingProp) { [int]$existingProp.Win32PrioritySeparation } else { $null }
+        }
+        if (Save-BaselineKeyOnce -Baseline $baseline -PathSegments @('win32PrioritySeparation') -Value $origPrioObj) { $baselineDirty = $true }
 
-    if ($simOnly) {
-        Write-Host "[DryRun] Would set Win32PrioritySeparation = $($cfg['win32PrioritySeparationHex']) ($targetPrioInt)" -ForegroundColor Cyan
-        $changes++
-    } else {
-        Set-ItemProperty -Path $priorityRegPath -Name 'Win32PrioritySeparation' -Value $targetPrioInt -Type DWord -Force
-        $changes++
+        if ($simOnly) {
+            Write-Host "[DryRun] Would set Win32PrioritySeparation = $($cfg['win32PrioritySeparationHex']) ($targetPrioInt)" -ForegroundColor Cyan
+            $changes++
+        } else {
+            Set-ItemProperty -Path $priorityRegPath -Name 'Win32PrioritySeparation' -Value $targetPrioInt -Type DWord -Force
+            $changes++
+        }
     }
 }
 

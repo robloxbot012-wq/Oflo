@@ -1,8 +1,42 @@
-# Generates a crisp multi-resolution monochrome pixel-terminal Windows .ico (16, 32, 48, 64, 128, 256) for JStack Monitor
+# Generates a crisp multi-resolution monochrome pixel-art Windows .ico (16, 32, 48, 64, 128, 256)
+# Brand emblem: Cloud-to-GPU Offload Conduit (zero letters, pure geometric pixel art).
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
 $outIco = Join-Path $PSScriptRoot 'app.ico'
+
+# Exact 16x16 pixel-art grid:
+#   . = #080809 (deep monochrome tile background)
+#   W = #F4F4F2 (crisp monochrome foreground & 1-unit border)
+#   D = #8A8A94 (pixel GPU pins & silicon die detail)
+#   G = #3FE070 (glowing emerald live offload transfer core)
+$sprite = @(
+    'WWWWWWWWWWWWWWWW', # Row  0: crisp 1-unit pixel border
+    'W..............W', # Row  1
+    'W..............W', # Row  2
+    'W.....WWWW.....W', # Row  3: stepped pixel cloud (top hump)
+    'W...WWWWWWWW...W', # Row  4: stepped pixel cloud (mid)
+    'W..WWWWWWWWWW..W', # Row  5: stepped pixel cloud (base)
+    'W......WW......W', # Row  6: offload conduit shaft
+    'W....WWGGWW....W', # Row  7: downward arrow shoulders + live emerald transfer core
+    'W.....WGGW.....W', # Row  8: downward arrow taper + emerald flow
+    'W......WW......W', # Row  9: arrow tip feeding GPU silicon die
+    'W..DWWWWWWWWD..W', # Row 10: GPU silicon die top + side pins
+    'W...W.WWWW.W...W', # Row 11: GPU die walls + inner silicon chip
+    'W..DWWWWWWWWD..W', # Row 12: GPU silicon die bottom + side pins
+    'W...D..DD..D...W', # Row 13: 3 pixel pins along bottom edge
+    'W..............W', # Row 14
+    'WWWWWWWWWWWWWWWW'  # Row 15: crisp 1-unit pixel border
+)
+
+if ($sprite.Count -ne 16) {
+    throw "Expected 16 sprite rows, got $($sprite.Count)."
+}
+for ($ry = 0; $ry -lt 16; $ry++) {
+    if ($sprite[$ry].Length -ne 16) {
+        throw "Sprite row $ry has length $($sprite[$ry].Length), expected 16."
+    }
+}
 
 function Render-IconPng([int]$size) {
     $bmp = New-Object System.Drawing.Bitmap($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -12,48 +46,43 @@ function Render-IconPng([int]$size) {
     $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
     $g.Clear([System.Drawing.Color]::Transparent)
 
-    # 16x16 pixel-grid unit scaled crisply to $size
-    $u = [float]($size / 16.0)
-    $bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 8, 8, 9))
-    $fgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 244, 244, 242))
-    $dimBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 74, 74, 80))
-    $liveBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 63, 224, 112))
+    $brushes = @{
+        '.' = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 8, 8, 9))
+        'W' = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 244, 244, 242))
+        'D' = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 138, 138, 148))
+        'G' = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 63, 224, 112))
+    }
 
-    # 1. Sharp monochrome terminal tile fill
-    $g.FillRectangle($bgBrush, 0, 0, $size, $size)
+    try {
+        for ($y = 0; $y -lt 16; $y++) {
+            $row = $sprite[$y]
+            $y0 = [int][Math]::Floor($y * $size / 16.0)
+            $y1 = [int][Math]::Floor(($y + 1) * $size / 16.0)
+            $h = [Math]::Max(1, $y1 - $y0)
+            for ($x = 0; $x -lt 16; $x++) {
+                $ch = [string]$row[$x]
+                if (-not $brushes.ContainsKey($ch)) {
+                    throw "Unknown pixel token '$ch' at ($x, $y)."
+                }
+                $x0 = [int][Math]::Floor($x * $size / 16.0)
+                $x1 = [int][Math]::Floor(($x + 1) * $size / 16.0)
+                $w = [Math]::Max(1, $x1 - $x0)
+                $g.FillRectangle($brushes[$ch], $x0, $y0, $w, $h)
+            }
+        }
 
-    # 2. Outer crisp pixel frame (1 grid unit thick)
-    $b = [int][Math]::Max(1, [Math]::Round($u))
-    $g.FillRectangle($fgBrush, 0, 0, $size, $b)
-    $g.FillRectangle($fgBrush, 0, $size - $b, $size, $b)
-    $g.FillRectangle($fgBrush, 0, 0, $b, $size)
-    $g.FillRectangle($fgBrush, $size - $b, 0, $b, $size)
-
-    # 3. Inner terminal header bar separator at row 4
-    $g.FillRectangle($dimBrush, $b, [int][Math]::Round(3.5 * $u), $size - 2 * $b, $b)
-
-    # 4. Top-right live pixel indicator (emerald square)
-    $dotSize = [int][Math]::Max(2, [Math]::Round(1.6 * $u))
-    $g.FillRectangle($liveBrush, [int][Math]::Round(12.2 * $u), [int][Math]::Round(1.3 * $u), $dotSize, $dotSize)
-
-    # 5. Pixelated 3-tier JStack tree glyph inside terminal body (rows 5..14)
-    # Cloud lead node (top-center)
-    $g.FillRectangle($fgBrush, [int][Math]::Round(6.0 * $u), [int][Math]::Round(5.5 * $u), [int][Math]::Round(4.0 * $u), [int][Math]::Round(2.0 * $u))
-    # Trunk stem down to translation bar
-    $g.FillRectangle($fgBrush, [int][Math]::Round(7.5 * $u), [int][Math]::Round(7.5 * $u), [int][Math]::Max(1, [Math]::Round(1.0 * $u)), [int][Math]::Round(2.0 * $u))
-    # Horizontal bus bar across 3 sub-agent columns
-    $g.FillRectangle($fgBrush, [int][Math]::Round(3.0 * $u), [int][Math]::Round(9.5 * $u), [int][Math]::Round(10.0 * $u), [int][Math]::Max(1, [Math]::Round(1.0 * $u)))
-    # 3 local-aide sub-agent pixel nodes
-    $g.FillRectangle($fgBrush, [int][Math]::Round(2.5 * $u), [int][Math]::Round(11.0 * $u), [int][Math]::Round(2.5 * $u), [int][Math]::Round(2.5 * $u))
-    $g.FillRectangle($liveBrush, [int][Math]::Round(6.75 * $u), [int][Math]::Round(11.0 * $u), [int][Math]::Round(2.5 * $u), [int][Math]::Round(2.5 * $u))
-    $g.FillRectangle($fgBrush, [int][Math]::Round(11.0 * $u), [int][Math]::Round(11.0 * $u), [int][Math]::Round(2.5 * $u), [int][Math]::Round(2.5 * $u))
-
-    $ms = New-Object System.IO.MemoryStream
-    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-    $bytes = $ms.ToArray()
-    $ms.Dispose(); $bgBrush.Dispose(); $fgBrush.Dispose(); $dimBrush.Dispose(); $liveBrush.Dispose()
-    $g.Dispose(); $bmp.Dispose()
-    return ,$bytes
+        $ms = New-Object System.IO.MemoryStream
+        try {
+            $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            return ,$ms.ToArray()
+        } finally {
+            $ms.Dispose()
+        }
+    } finally {
+        foreach ($b in $brushes.Values) { $b.Dispose() }
+        $g.Dispose()
+        $bmp.Dispose()
+    }
 }
 
 $sizes = @(16, 32, 48, 64, 128, 256)
@@ -84,5 +113,6 @@ for ($i = 0; $i -lt $sizes.Count; $i++) {
 for ($i = 0; $i -lt $sizes.Count; $i++) {
     $bw.Write([byte[]]$pngs[$i])
 }
-$bw.Close(); $fs.Close()
-Write-Host "Generated $outIco ($((Get-Item $outIco).Length) bytes)"
+$bw.Close()
+$fs.Close()
+Write-Host "Generated $outIco ($((Get-Item -LiteralPath $outIco).Length) bytes, sizes: $($sizes -join ', '))"

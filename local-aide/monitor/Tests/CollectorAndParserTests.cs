@@ -21,7 +21,7 @@ public sealed class CollectorAndParserTests
         try
         {
             File.WriteAllText(tmp,
-                "{\"type\":\"USER_INPUT\",\"content\":\"Active Workspaces:\\n- c:\\\\Users\\\\dev\\\\Token monitor\"}\n" +
+                "{\"type\":\"USER_INPUT\",\"content\":\"Active Workspaces:\\n- c:\\\\Users\\\\Dev\\\\Token monitor\"}\n" +
                 "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-16T10:00:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":2185,\"cache_read_tokens\":49142,\"output_tokens\":800}\n");
 
             var buckets = AntigravityCollector.ParseTranscriptFile(tmp, null, CancellationToken.None);
@@ -161,7 +161,7 @@ public sealed class CollectorAndParserTests
             {
                 conn.Open();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "PRAGMA journal_mode=WAL; CREATE TABLE ai_code_hashes (hash TEXT, source TEXT, fileName TEXT, requestId TEXT, conversationId TEXT, model TEXT, timestamp INTEGER, createdAt INTEGER); INSERT INTO ai_code_hashes VALUES ('h1','composer','C:/Users/dev/Token monitor/a.cs','req1','conv1','grok-4.7',1797000000000,1797000000000);";
+                cmd.CommandText = "PRAGMA journal_mode=WAL; CREATE TABLE ai_code_hashes (hash TEXT, source TEXT, fileName TEXT, requestId TEXT, conversationId TEXT, model TEXT, timestamp INTEGER, createdAt INTEGER); INSERT INTO ai_code_hashes VALUES ('h1','composer','C:/Users/Dev/Token monitor/a.cs','req1','conv1','grok-4.7',1797000000000,1797000000000);";
                 cmd.ExecuteNonQuery();
             }
 

@@ -14,7 +14,6 @@ namespace LocalAideMonitor.Views;
 public partial class LocalInferenceView : UserControl
 {
     private StatsSnapshot _lastSnap = new();
-    private ServerModeSnapshot? _lastServerMode;
     private string _lastActiveTasksFingerprint = "";
     private string _lastRecentJobsFingerprint = "";
 
@@ -58,102 +57,10 @@ public partial class LocalInferenceView : UserControl
         TpsChartLabel.Text = $"Now {s.CurrentTps:0.0} • Peak {s.PeakTps:0.0} tok/s";
         GpuChartLabel.Text = $"GPU {(s.Gpu.Available ? s.Gpu.UtilizationPct : 0)}% • VRAM {vramPct:0.0}%";
 
-        if (s.ServerMode != null)
-            _lastServerMode = s.ServerMode;
-        UpdateServerModeSnapshot(_lastServerMode);
-
         DrawCharts(s);
         RenderActiveTasks(s);
         RenderModeBreakdown(s.ModeBreakdown);
         RenderRecentJobs(s.RecentJobs);
-    }
-
-    public void UpdateServerModeSnapshot(ServerModeSnapshot? sm)
-    {
-        _lastServerMode = sm;
-        if (ServerModeStatusText == null) return;
-
-        var green = (Brush)FindResource("SignalLocal");
-        var amber = (Brush)FindResource("SignalWarning");
-        var secondary = (Brush)FindResource("TextSecondary");
-        var tertiary = (Brush)FindResource("TextTertiary");
-
-        if (sm == null || sm.ParsedPhase == ServerModePhase.NotInstalled)
-        {
-            ServerModeStatusPill.Background = (Brush)FindResource("SurfaceControl");
-            ServerModeStatusPill.BorderBrush = (Brush)FindResource("BorderHairline");
-            ServerModeStatusDot.Fill = tertiary;
-            ServerModeStatusText.Foreground = tertiary;
-            SetText(ServerModeStatusText, sm?.ParsedPhase == ServerModePhase.NotInstalled ? "NOT INSTALLED" : "DESKTOP");
-            SetText(ServerModeRamText, "0 MB");
-            ServerModeRamText.Foreground = secondary;
-            SetText(ServerModeCpuText, "0.0%");
-            ServerModeCpuText.Foreground = secondary;
-            SetText(ServerModeVramText, "0 MB");
-            ServerModeVramText.Foreground = secondary;
-            SetText(ServerModeProcsText, "0 procs · 0 svcs");
-            ServerModeProcsText.Foreground = secondary;
-            SetText(ServerModePowerText, "—");
-            ServerModePowerText.Foreground = secondary;
-            return;
-        }
-
-        double ramReclaimed = sm.RamReclaimedMb > 0 ? sm.RamReclaimedMb : (sm.Metrics?.RamReclaimedMb ?? sm.Summary?.RamReclaimedMb ?? sm.Summary?.RamFreedMb ?? 0);
-        double beforeRam = sm.BeforeRamUsedMb > 0 ? sm.BeforeRamUsedMb : (sm.Metrics?.BeforeRamUsedMb ?? sm.Summary?.BeforeRamUsedMb ?? 0);
-        double afterRam = sm.AfterRamUsedMb > 0 ? sm.AfterRamUsedMb : (sm.Metrics?.AfterRamUsedMb ?? sm.Summary?.AfterRamUsedMb ?? 0);
-        double cpuDelta = Math.Abs(sm.CpuDeltaPct) > 0.001 ? sm.CpuDeltaPct : (sm.Metrics?.CpuDeltaPct ?? sm.Summary?.CpuDeltaPct ?? 0);
-        double vramFreed = sm.GpuVramFreedMb > 0 ? sm.GpuVramFreedMb : (sm.Metrics?.GpuVramFreedMb ?? sm.Summary?.GpuVramFreedMb ?? 0);
-        int procsTrimmed = sm.ProcessesTrimmedCount > 0 ? sm.ProcessesTrimmedCount : (sm.Metrics?.ProcessesTrimmedCount ?? sm.Summary?.ProcessesTrimmedCount ?? 0);
-        int svcsSuspended = sm.ServicesSuspendedCount > 0 ? sm.ServicesSuspendedCount : (sm.Metrics?.ServicesSuspendedCount ?? sm.Summary?.ServicesSuspendedCount ?? sm.Summary?.ServicesModified ?? 0);
-        string powerPlan = !string.IsNullOrWhiteSpace(sm.ActivePowerPlan) ? sm.ActivePowerPlan : (!string.IsNullOrWhiteSpace(sm.Metrics?.ActivePowerPlan) ? sm.Metrics!.ActivePowerPlan : (sm.Summary?.ActivePowerPlan ?? ""));
-
-        if (sm.Enabled)
-        {
-            string prof = string.IsNullOrWhiteSpace(sm.ActiveProfile) ? "ACTIVE" : sm.ActiveProfile!.ToUpperInvariant();
-            string label = sm.RebootPending ? $"ACTIVE · {prof} (REBOOT)" : $"ACTIVE · {prof}";
-            ServerModeStatusPill.Background = (Brush)FindResource(sm.RebootPending ? "TintWarningBg" : "TintLocalBg");
-            ServerModeStatusPill.BorderBrush = sm.RebootPending ? amber : green;
-            ServerModeStatusDot.Fill = sm.RebootPending ? amber : green;
-            ServerModeStatusText.Foreground = sm.RebootPending ? amber : green;
-            SetText(ServerModeStatusText, label);
-        }
-        else if (sm.ParsedPhase == ServerModePhase.Applying || sm.ParsedPhase == ServerModePhase.Restoring)
-        {
-            ServerModeStatusPill.Background = (Brush)FindResource("TintWarningBg");
-            ServerModeStatusPill.BorderBrush = amber;
-            ServerModeStatusDot.Fill = amber;
-            ServerModeStatusText.Foreground = amber;
-            SetText(ServerModeStatusText, sm.Phase.ToUpperInvariant());
-        }
-        else
-        {
-            ServerModeStatusPill.Background = (Brush)FindResource("SurfaceControl");
-            ServerModeStatusPill.BorderBrush = (Brush)FindResource("BorderHairline");
-            ServerModeStatusDot.Fill = tertiary;
-            ServerModeStatusText.Foreground = secondary;
-            SetText(ServerModeStatusText, sm.RebootPending ? "DESKTOP (REBOOT)" : "DESKTOP");
-        }
-
-        SetText(ServerModeRamText, ramReclaimed > 0.5 ? $"-{Math.Round(ramReclaimed):N0} MB" : "0 MB");
-        ServerModeRamText.Foreground = ramReclaimed > 0.5 ? green : secondary;
-        ServerModeRamText.ToolTip = (beforeRam > 0 && afterRam > 0)
-            ? $"RAM Used: {Math.Round(beforeRam):N0} MB -> {Math.Round(afterRam):N0} MB (reclaimed {Math.Round(ramReclaimed):N0} MB)"
-            : $"RAM Reclaimed: {Math.Round(ramReclaimed):N0} MB";
-
-        string cpuStr = Math.Abs(cpuDelta) > 0.05
-            ? string.Format(CultureInfo.InvariantCulture, "{0:+0.0;-0.0;0.0}%", cpuDelta)
-            : "0.0%";
-        SetText(ServerModeCpuText, cpuStr);
-        ServerModeCpuText.Foreground = cpuDelta < -0.5 ? green : (cpuDelta > 2.0 ? amber : secondary);
-
-        SetText(ServerModeVramText, vramFreed > 0.5 ? $"+{Math.Round(vramFreed):N0} MB" : "0 MB");
-        ServerModeVramText.Foreground = vramFreed > 0.5 ? green : secondary;
-
-        SetText(ServerModeProcsText, $"{procsTrimmed} procs · {svcsSuspended} svcs");
-        ServerModeProcsText.Foreground = (procsTrimmed > 0 || svcsSuspended > 0) ? (Brush)FindResource("TextPrimary") : secondary;
-
-        SetText(ServerModePowerText, string.IsNullOrWhiteSpace(powerPlan) ? "—" : powerPlan);
-        ServerModePowerText.Foreground = string.IsNullOrWhiteSpace(powerPlan) ? secondary : (Brush)FindResource("TextPrimary");
     }
 
     public void DrawCharts(StatsSnapshot s)

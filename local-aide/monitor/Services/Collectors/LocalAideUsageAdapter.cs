@@ -62,7 +62,7 @@ public sealed class LocalAideUsageAdapter : IUsageCollector
                     if (!DateTimeOffset.TryParse(ev.Ts, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var ts))
                         continue;
 
-                    string model = string.IsNullOrWhiteSpace(ev.Model) ? "qwen4-35b-a3b:iq4xs" : ev.Model;
+                    string model = string.IsNullOrWhiteSpace(ev.Model) ? "local-model" : ev.Model;
                     bool cacheHit = ev.CacheHit;
 
                     long hour = IncrementalCacheStore.ToHourBucketUnixSec(ts);

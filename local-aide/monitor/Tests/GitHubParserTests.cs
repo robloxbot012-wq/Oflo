@@ -14,16 +14,16 @@ public sealed class GitHubParserTests
     {
         var now = new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
         const string gql =
-            "{\"data\":{\"viewer\":{\"login\":\"oflo-dev\",\"contributionsCollection\":{\"totalCommitContributions\":14,\"totalPullRequestContributions\":2," +
+            "{\"data\":{\"viewer\":{\"login\":\"robloxbot012-wq\",\"contributionsCollection\":{\"totalCommitContributions\":14,\"totalPullRequestContributions\":2," +
             "\"contributionCalendar\":{\"weeks\":[{\"contributionDays\":[{\"date\":\"2026-12-16\",\"contributionCount\":5},{\"date\":\"2026-12-14\",\"contributionCount\":4}]}]}," +
-            "\"commitContributionsByRepository\":[{\"repository\":{\"nameWithOwner\":\"oflo-dev/local-aide\",\"pushedAt\":\"2026-12-16T11:00:00Z\"},\"contributions\":{\"nodes\":[{\"commitCount\":5,\"occurredAt\":\"2026-12-16T10:00:00Z\"}]}}]}," +
-            "\"pullRequests\":{\"nodes\":[{\"number\":12,\"title\":\"Add unified AI dashboard\",\"state\":\"MERGED\",\"createdAt\":\"2026-12-15T10:00:00Z\",\"mergedAt\":\"2026-12-16T09:00:00Z\",\"url\":\"https://github.com/oflo-dev/local-aide/pull/12\",\"repository\":{\"nameWithOwner\":\"oflo-dev/local-aide\"}}]}}}}";
+            "\"commitContributionsByRepository\":[{\"repository\":{\"nameWithOwner\":\"robloxbot012-wq/local-aide\",\"pushedAt\":\"2026-12-16T11:00:00Z\"},\"contributions\":{\"nodes\":[{\"commitCount\":5,\"occurredAt\":\"2026-12-16T10:00:00Z\"}]}}]}," +
+            "\"pullRequests\":{\"nodes\":[{\"number\":12,\"title\":\"Add unified AI dashboard\",\"state\":\"MERGED\",\"createdAt\":\"2026-12-15T10:00:00Z\",\"mergedAt\":\"2026-12-16T09:00:00Z\",\"url\":\"https://github.com/robloxbot012-wq/local-aide/pull/12\",\"repository\":{\"nameWithOwner\":\"robloxbot012-wq/local-aide\"}}]}}}}";
 
         const string events =
-            "[{\"type\":\"PushEvent\",\"created_at\":\"2026-12-16T11:00:00Z\",\"repo\":{\"name\":\"oflo-dev/local-aide\"},\"payload\":{\"ref\":\"refs/heads/main\",\"size\":3,\"commits\":[{\"message\":\"feat: dashboard\"}]}}]";
+            "[{\"type\":\"PushEvent\",\"created_at\":\"2026-12-16T11:00:00Z\",\"repo\":{\"name\":\"robloxbot012-wq/local-aide\"},\"payload\":{\"ref\":\"refs/heads/main\",\"size\":3,\"commits\":[{\"message\":\"feat: dashboard\"}]}}]";
 
         var snap = GitHubCollector.ParsePayloads(gql, events, now);
-        Assert.Equal("oflo-dev", snap.AccountLogin);
+        Assert.Equal("robloxbot012-wq", snap.AccountLogin);
         Assert.False(snap.IsFromCache);
 
         var today = snap.ByWindow[TimeWindow.Today];
@@ -35,7 +35,7 @@ public sealed class GitHubParserTests
         Assert.Equal(1, d7.PrsOpened);
         Assert.Equal(1, d7.PrsMerged);
         Assert.Single(d7.TopRepos);
-        Assert.Equal("oflo-dev/local-aide", d7.TopRepos[0].NameWithOwner);
+        Assert.Equal("robloxbot012-wq/local-aide", d7.TopRepos[0].NameWithOwner);
     }
 
     [Fact]
@@ -47,12 +47,12 @@ public sealed class GitHubParserTests
         {
             var now = new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
             const string gql =
-                "{\"data\":{\"viewer\":{\"login\":\"oflo-dev\",\"contributionsCollection\":{\"totalCommitContributions\":14,\"totalPullRequestContributions\":2," +
+                "{\"data\":{\"viewer\":{\"login\":\"robloxbot012-wq\",\"contributionsCollection\":{\"totalCommitContributions\":14,\"totalPullRequestContributions\":2," +
                 "\"contributionCalendar\":{\"weeks\":[{\"contributionDays\":[{\"date\":\"2026-12-16\",\"contributionCount\":5}]}]}," +
-                "\"commitContributionsByRepository\":[{\"repository\":{\"nameWithOwner\":\"oflo-dev/local-aide\",\"pushedAt\":\"2026-12-16T11:00:00Z\"},\"contributions\":{\"nodes\":[{\"commitCount\":5,\"occurredAt\":\"2026-12-16T10:00:00Z\"}]}}]}," +
-                "\"pullRequests\":{\"nodes\":[{\"number\":12,\"title\":\"Cache test\",\"state\":\"OPEN\",\"createdAt\":\"2026-12-15T10:00:00Z\",\"mergedAt\":null,\"url\":\"https://github.com/oflo-dev/local-aide/pull/12\",\"repository\":{\"nameWithOwner\":\"oflo-dev/local-aide\"}}]}}}}";
+                "\"commitContributionsByRepository\":[{\"repository\":{\"nameWithOwner\":\"robloxbot012-wq/local-aide\",\"pushedAt\":\"2026-12-16T11:00:00Z\"},\"contributions\":{\"nodes\":[{\"commitCount\":5,\"occurredAt\":\"2026-12-16T10:00:00Z\"}]}}]}," +
+                "\"pullRequests\":{\"nodes\":[{\"number\":12,\"title\":\"Cache test\",\"state\":\"OPEN\",\"createdAt\":\"2026-12-15T10:00:00Z\",\"mergedAt\":null,\"url\":\"https://github.com/robloxbot012-wq/local-aide/pull/12\",\"repository\":{\"nameWithOwner\":\"robloxbot012-wq/local-aide\"}}]}}}}";
             const string events =
-                "[{\"type\":\"PushEvent\",\"created_at\":\"2026-12-16T11:00:00Z\",\"repo\":{\"name\":\"oflo-dev/local-aide\"},\"payload\":{\"ref\":\"refs/heads/main\",\"size\":3,\"commits\":[{\"message\":\"feat: cache\"}]}}]";
+                "[{\"type\":\"PushEvent\",\"created_at\":\"2026-12-16T11:00:00Z\",\"repo\":{\"name\":\"robloxbot012-wq/local-aide\"},\"payload\":{\"ref\":\"refs/heads/main\",\"size\":3,\"commits\":[{\"message\":\"feat: cache\"}]}}]";
 
             var snap = GitHubCollector.ParsePayloads(gql, events, now);
             using (var writer = new GitHubCollector(dir))
@@ -66,7 +66,7 @@ public sealed class GitHubParserTests
 
             using var reader = new GitHubCollector(dir);
             var reloaded = reader.Latest;
-            Assert.Equal("oflo-dev", reloaded.AccountLogin);
+            Assert.Equal("robloxbot012-wq", reloaded.AccountLogin);
             Assert.Equal(snap.ByWindow[TimeWindow.Days7].Commits, reloaded.ByWindow[TimeWindow.Days7].Commits);
             Assert.Equal(snap.ByWindow[TimeWindow.Days7].DailyCadence[0].LocalDate, reloaded.ByWindow[TimeWindow.Days7].DailyCadence[0].LocalDate);
             Assert.Single(reloaded.RecentPrs);

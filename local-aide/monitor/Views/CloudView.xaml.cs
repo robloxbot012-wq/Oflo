@@ -89,18 +89,21 @@ public partial class CloudView : UserControl
         _lastWindow = window;
         var agg = snap.ByWindow[window];
 
+        var optedOut = GetOptedOutHarnessSet();
         var cloudTools = agg.ToolSummaries
-            .Where(t => !IsLocalSummary(t))
+            .Where(t => !IsLocalSummary(t) && !optedOut.Contains(ResolveSummaryHarnessId(t)))
             .ToList();
 
-        var tabSpecs = BuildDynamicHarnessTabs(cloudTools, snap);
+        var tabSpecs = BuildDynamicHarnessTabs(cloudTools, snap, optedOut);
         if (!tabSpecs.Any(t => string.Equals(t.Id, _selectedHarnessId, StringComparison.OrdinalIgnoreCase)))
             _selectedHarnessId = "all";
         RebuildHarnessTabs(tabSpecs, force: false);
 
         var todayLocal = DateOnly.FromDateTime(DateTime.Now.Date);
         var windowSampleRecords = snap.FilteredRecordsSample
-            .Where(r => !r.IsLocal && UsageAggregator.IsInWindow(DateOnly.FromDateTime(r.TimestampUtc.ToLocalTime().Date), todayLocal, window))
+            .Where(r => !r.IsLocal
+                        && !optedOut.Contains(NormalizeHarnessId(r.EffectiveHarnessId))
+                        && UsageAggregator.IsInWindow(DateOnly.FromDateTime(r.TimestampUtc.ToLocalTime().Date), todayLocal, window))
             .ToList();
 
         var rawModelLookup = BuildRawModelLookup(windowSampleRecords);
@@ -119,7 +122,7 @@ public partial class CloudView : UserControl
         if (isAll)
         {
             filteredModels = agg.TopModels
-                .Where(m => !IsLocalModelEntry(m))
+                .Where(m => !IsLocalModelEntry(m) && !optedOut.Contains(NormalizeHarnessId(m.HarnessId)))
                 .ToList();
 
             inTok = agg.CloudTotals.UncachedInputTokens;
@@ -269,9 +272,31 @@ public partial class CloudView : UserControl
         KpiCloudProjects.Text = cloudProjects.ToString("N0");
     }
 
+    private HashSet<string> GetOptedOutHarnessSet()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var cfgStore = _configStore ?? App.Instance?.OfloConfigStore;
+            var list = cfgStore?.Load().OptedOutHarnesses;
+            if (list != null)
+            {
+                foreach (var h in list)
+                {
+                    string norm = NormalizeHarnessId(h);
+                    if (!string.IsNullOrEmpty(norm))
+                        set.Add(norm);
+                }
+            }
+        }
+        catch { }
+        return set;
+    }
+
     private List<(string Id, string Label, bool HasData)> BuildDynamicHarnessTabs(
         List<ProviderSummary> cloudTools,
-        CloudDashboardSnapshot snap)
+        CloudDashboardSnapshot snap,
+        HashSet<string> optedOut)
     {
         var tabs = new List<(string Id, string Label, bool HasData)>
         {
@@ -290,7 +315,7 @@ public partial class CloudView : UserControl
                 foreach (var rawId in connected)
                 {
                     string id = NormalizeHarnessId(rawId);
-                    if (string.IsNullOrEmpty(id) || id == "local-aide") continue;
+                    if (string.IsNullOrEmpty(id) || id == "local-aide" || optedOut.Contains(id)) continue;
                     if (!discovered.ContainsKey(id))
                         discovered[id] = false;
                 }
@@ -302,7 +327,7 @@ public partial class CloudView : UserControl
         foreach (var summary in cloudTools)
         {
             string id = ResolveSummaryHarnessId(summary);
-            if (string.IsNullOrEmpty(id) || id == "local-aide") continue;
+            if (string.IsNullOrEmpty(id) || id == "local-aide" || optedOut.Contains(id)) continue;
             bool hasData = summary.IsAvailable || summary.Totals.TotalTokens > 0 || summary.Totals.RequestCount > 0;
             if (!hasData) continue;
             discovered[id] = true;
@@ -313,7 +338,7 @@ public partial class CloudView : UserControl
         {
             if (rec.IsLocal) continue;
             string id = NormalizeHarnessId(rec.EffectiveHarnessId);
-            if (string.IsNullOrEmpty(id) || id == "local-aide") continue;
+            if (string.IsNullOrEmpty(id) || id == "local-aide" || optedOut.Contains(id)) continue;
             discovered[id] = true;
         }
 
@@ -780,8 +805,9 @@ public partial class CloudView : UserControl
 
         if (string.IsNullOrWhiteSpace(selectedHarnessId))
         {
+            var optedOut = GetOptedOutHarnessSet();
             items = (_showProjectsInsteadOfTools ? agg.TopProjects : agg.TopTools)
-                .Where(e => _showProjectsInsteadOfTools || !IsLocalEntry(e))
+                .Where(e => _showProjectsInsteadOfTools || (!IsLocalEntry(e) && !optedOut.Contains(NormalizeHarnessId(e.HarnessId))))
                 .Take(14)
                 .ToList();
         }

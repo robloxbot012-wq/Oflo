@@ -157,6 +157,17 @@ public sealed class DefaultServerModeExecutor : IServerModeExecutor
     }
 }
 
+public sealed record ServerModeLiveMetrics(
+    double GpuVramTotalMb = 0,
+    double GpuVramUsedMb = 0,
+    double GpuVramFreeMb = 0,
+    double GpuTempC = 0,
+    double GpuUtilPct = 0,
+    double RamTotalGb = 0,
+    double RamFreeGb = 0,
+    int PairedClientCount = 0
+);
+
 public sealed class ServerModeController
 {
     public const string ProgramDataRoot = @"C:\ProgramData\LocalAideServerMode";
@@ -164,6 +175,9 @@ public sealed class ServerModeController
     private readonly string? _toolkitOverride;
     private readonly string? _stateDirOverride;
     private readonly SemaphoreSlim _singleFlight = new(1, 1);
+
+    public Func<ServerModeLiveMetrics>? LiveMetricsProvider { get; set; }
+    public Func<int>? PairedClientCountProvider { get; set; }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -182,8 +196,26 @@ public sealed class ServerModeController
 
     public bool IsTransitioning => _singleFlight.CurrentCount == 0;
 
+    public static ServerModeActionKind ToLevelAction(ServerModeLevel level) => level switch
+    {
+        ServerModeLevel.Low => ServerModeActionKind.ApplyLow,
+        ServerModeLevel.Aggressive => ServerModeActionKind.ApplyAggressive,
+        _ => ServerModeActionKind.ApplyMedium
+    };
+
+    public static ServerModeLevel? TryMapActionToLevel(ServerModeActionKind action) => action switch
+    {
+        ServerModeActionKind.ApplyLow => ServerModeLevel.Low,
+        ServerModeActionKind.ApplyMedium or ServerModeActionKind.ApplySafe => ServerModeLevel.Medium,
+        ServerModeActionKind.ApplyAggressive or ServerModeActionKind.ApplyDedicatedAI => ServerModeLevel.Aggressive,
+        _ => null
+    };
+
     public static string ResolveTaskName(ServerModeActionKind action) => action switch
     {
+        ServerModeActionKind.ApplyLow         => "Apply-Low",
+        ServerModeActionKind.ApplyMedium      => "Apply-Medium",
+        ServerModeActionKind.ApplyAggressive  => "Apply-Aggressive",
         ServerModeActionKind.ApplySafe        => "Apply-Safe",
         ServerModeActionKind.ApplyDedicatedAI => "Apply-DedicatedAI",
         ServerModeActionKind.RestoreLive      => "Restore-Live",
@@ -196,7 +228,11 @@ public sealed class ServerModeController
     {
         action = default;
         if (string.IsNullOrWhiteSpace(raw)) return false;
-        return Enum.TryParse(raw.Trim(), ignoreCase: true, out action) && Enum.IsDefined(typeof(ServerModeActionKind), action);
+        string trimmed = raw.Trim();
+        if (trimmed.Equals("low", StringComparison.OrdinalIgnoreCase)) { action = ServerModeActionKind.ApplyLow; return true; }
+        if (trimmed.Equals("medium", StringComparison.OrdinalIgnoreCase)) { action = ServerModeActionKind.ApplyMedium; return true; }
+        if (trimmed.Equals("aggressive", StringComparison.OrdinalIgnoreCase)) { action = ServerModeActionKind.ApplyAggressive; return true; }
+        return Enum.TryParse(trimmed, ignoreCase: true, out action) && Enum.IsDefined(typeof(ServerModeActionKind), action);
     }
 
     public static string BuildFallbackPowerShellArgs(
@@ -208,8 +244,11 @@ public sealed class ServerModeController
         string ctl = Path.Combine(toolkitRoot, "server-mode.ps1");
         string actionFlags = action switch
         {
-            ServerModeActionKind.ApplySafe        => "-Action Apply -Profile Safe",
-            ServerModeActionKind.ApplyDedicatedAI => "-Action Apply -Profile DedicatedAI",
+            ServerModeActionKind.ApplyLow         => "-Action Apply -Level Low",
+            ServerModeActionKind.ApplyMedium      => "-Action Apply -Level Medium",
+            ServerModeActionKind.ApplyAggressive  => "-Action Apply -Level Aggressive",
+            ServerModeActionKind.ApplySafe        => "-Action Apply -Level Medium",
+            ServerModeActionKind.ApplyDedicatedAI => "-Action Apply -Level Aggressive",
             ServerModeActionKind.RestoreLive      => "-Action Restore -Scope All",
             ServerModeActionKind.RestoreFull      => "-Action Restore -Scope All -RevertBootTier",
             ServerModeActionKind.Reconcile        => "-Action Reconcile",
@@ -255,6 +294,7 @@ public sealed class ServerModeController
     {
         var (toolkitRoot, stateDir, helperBinPresent) = DiscoverPaths();
         string statePath = Path.Combine(stateDir, "server-mode-state.json");
+        ServerModeSnapshot snap;
         if (File.Exists(statePath))
         {
             try
@@ -262,13 +302,12 @@ public sealed class ServerModeController
                 using var fs = new FileStream(statePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 using var sr = new StreamReader(fs, Encoding.UTF8);
                 var raw = sr.ReadToEnd();
-                var snap = ParseStateJson(raw, currentBootUtcOverride);
+                snap = ParseStateJson(raw, currentBootUtcOverride);
                 if (helperBinPresent && !snap.HelperInstalled) snap.HelperInstalled = true;
-                return snap;
             }
             catch
             {
-                return new ServerModeSnapshot
+                snap = new ServerModeSnapshot
                 {
                     Phase = nameof(ServerModePhase.Unknown),
                     MachineName = Environment.MachineName,
@@ -277,24 +316,132 @@ public sealed class ServerModeController
                 };
             }
         }
-
-        if (string.IsNullOrWhiteSpace(toolkitRoot))
+        else if (string.IsNullOrWhiteSpace(toolkitRoot))
         {
-            return new ServerModeSnapshot
+            snap = new ServerModeSnapshot
             {
                 Phase = nameof(ServerModePhase.NotInstalled),
                 MachineName = Environment.MachineName,
                 HelperInstalled = false
             };
         }
-
-        return new ServerModeSnapshot
+        else
         {
-            Phase = nameof(ServerModePhase.NormalDesktop),
-            Enabled = false,
-            MachineName = Environment.MachineName,
-            HelperInstalled = helperBinPresent
-        };
+            snap = new ServerModeSnapshot
+            {
+                Phase = nameof(ServerModePhase.NormalDesktop),
+                Enabled = false,
+                MachineName = Environment.MachineName,
+                HelperInstalled = helperBinPresent
+            };
+        }
+
+        PopulateLiveTelemetry(snap);
+        return snap;
+    }
+
+    private void PopulateLiveTelemetry(ServerModeSnapshot snap)
+    {
+        // Derive activeLevel cleanly if not explicitly recorded in state file
+        if (string.IsNullOrWhiteSpace(snap.ActiveLevel))
+        {
+            if (!snap.Enabled)
+            {
+                snap.ActiveLevel = "desktop";
+            }
+            else if (!string.IsNullOrWhiteSpace(snap.ActiveProfile))
+            {
+                snap.ActiveLevel = ServerModeConfig.NormalizeLevel(snap.ActiveProfile);
+            }
+            else if (snap.ParsedPhase == ServerModePhase.ServerModeDedicatedAI_Active
+                     || snap.ParsedPhase == ServerModePhase.ServerModeDedicatedAI_RebootPending)
+            {
+                snap.ActiveLevel = "aggressive";
+            }
+            else if (snap.ParsedPhase == ServerModePhase.ServerModeSafe)
+            {
+                snap.ActiveLevel = "medium";
+            }
+        }
+
+        if (snap.StoppedServiceCount <= 0 && snap.ServicesSuspendedCount > 0)
+            snap.StoppedServiceCount = snap.ServicesSuspendedCount;
+        if (snap.TrimmedProcessCount <= 0 && snap.ProcessesTrimmedCount > 0)
+            snap.TrimmedProcessCount = snap.ProcessesTrimmedCount;
+
+        // Populate live RAM metrics (zero process spawn)
+        if (LiveMetricsProvider != null)
+        {
+            try
+            {
+                var live = LiveMetricsProvider();
+                if (live.GpuVramTotalMb > 0) snap.GpuVramTotalMb = live.GpuVramTotalMb;
+                if (live.GpuVramUsedMb > 0) snap.GpuVramUsedMb = live.GpuVramUsedMb;
+                if (live.GpuVramFreeMb > 0) snap.GpuVramFreeMb = live.GpuVramFreeMb;
+                else if (snap.GpuVramTotalMb > 0 && snap.GpuVramUsedMb >= 0)
+                    snap.GpuVramFreeMb = Math.Max(0, snap.GpuVramTotalMb - snap.GpuVramUsedMb);
+                if (live.GpuTempC > 0) snap.GpuTempC = live.GpuTempC;
+                if (live.GpuUtilPct >= 0 && live.GpuVramTotalMb > 0) snap.GpuUtilPct = live.GpuUtilPct;
+                if (live.RamTotalGb > 0) snap.RamTotalGb = live.RamTotalGb;
+                if (live.RamFreeGb > 0) snap.RamFreeGb = live.RamFreeGb;
+                if (live.PairedClientCount > 0) snap.PairedClientCount = live.PairedClientCount;
+            }
+            catch { }
+        }
+
+        if (PairedClientCountProvider != null)
+        {
+            try { snap.PairedClientCount = Math.Max(0, PairedClientCountProvider()); }
+            catch { }
+        }
+
+        if (snap.RamTotalGb <= 0)
+        {
+            var (totalGb, freeGb) = ProbeLocalSystemRamGb();
+            if (totalGb > 0) snap.RamTotalGb = totalGb;
+            if (freeGb > 0) snap.RamFreeGb = freeGb;
+        }
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct MemoryStatusEx
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx lpBuffer);
+
+    internal static (double TotalGb, double FreeGb) ProbeLocalSystemRamGb()
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                var mem = new MemoryStatusEx { dwLength = (uint)System.Runtime.InteropServices.Marshal.SizeOf<MemoryStatusEx>() };
+                if (GlobalMemoryStatusEx(ref mem) && mem.ullTotalPhys > 0)
+                {
+                    double totalGb = Math.Round(mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0), 2);
+                    double freeGb = Math.Round(mem.ullAvailPhys / (1024.0 * 1024.0 * 1024.0), 2);
+                    return (totalGb, freeGb);
+                }
+            }
+            var gcInfo = GC.GetGCMemoryInfo();
+            if (gcInfo.TotalAvailableMemoryBytes > 0)
+            {
+                return (Math.Round(gcInfo.TotalAvailableMemoryBytes / (1024.0 * 1024.0 * 1024.0), 2), 0);
+            }
+        }
+        catch { }
+        return (0, 0);
     }
 
     public static ServerModeSnapshot ParseStateJson(string? json, DateTime? currentBootUtcOverride = null)
@@ -382,6 +529,8 @@ public sealed class ServerModeController
         snap.GpuVramFreedMb = vramFreed;
         snap.ProcessesTrimmedCount = procsTrimmed;
         snap.ServicesSuspendedCount = svcsSuspended;
+        if (snap.StoppedServiceCount <= 0) snap.StoppedServiceCount = svcsSuspended;
+        if (snap.TrimmedProcessCount <= 0) snap.TrimmedProcessCount = procsTrimmed;
         snap.ActivePowerPlan = powerPlan;
 
         snap.Summary ??= new ServerModeSummary();
@@ -411,6 +560,9 @@ public sealed class ServerModeController
             return null;
         }
     }
+
+    public Task<ServerModeOperationResult> ExecuteApplyLevelAsync(ServerModeLevel level, CancellationToken ct = default)
+        => ExecuteActionAsync(ToLevelAction(level), ct);
 
     public async Task<ServerModeOperationResult> ExecuteActionAsync(ServerModeActionKind action, CancellationToken ct = default)
     {

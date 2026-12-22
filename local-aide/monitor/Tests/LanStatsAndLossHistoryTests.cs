@@ -249,9 +249,9 @@ public sealed class LanStatsAndLossHistoryTests
     [InlineData("172.31.255.254", true)]
     [InlineData("172.15.255.255", false)]
     [InlineData("172.32.0.1", false)]
-    [InlineData("192.168.1.20", true)]
-    [InlineData("192.168.50.1", true)]
-    [InlineData("::ffff:192.168.1.20", true)]
+    [InlineData("192.168.50.11", true)]
+    [InlineData("192.168.50.10", true)]
+    [InlineData("::ffff:192.168.50.11", true)]
     [InlineData("100.64.0.1", false)]
     [InlineData("100.100.50.10", false)]
     [InlineData("100.127.255.254", false)]
@@ -296,12 +296,12 @@ public sealed class LanStatsAndLossHistoryTests
 
         // Trusted LAN without token allowed when requireLanToken=false (preserves LAN Monitor & CLI callers)
         var lanOpen = LanStatsServer.AuthorizeMutatingRequest(
-            IPAddress.Parse("192.168.50.10"), emptyHeaders, validToken, requireLanToken: false);
+            IPAddress.Parse("192.168.50.20"), emptyHeaders, validToken, requireLanToken: false);
         Assert.True(lanOpen.Allowed);
 
         // Trusted LAN without token rejected when requireLanToken=true and token file exists
         var lanStrictMissing = LanStatsServer.AuthorizeMutatingRequest(
-            IPAddress.Parse("192.168.50.10"), emptyHeaders, validToken, requireLanToken: true);
+            IPAddress.Parse("192.168.50.20"), emptyHeaders, validToken, requireLanToken: true);
         Assert.False(lanStrictMissing.Allowed);
         Assert.StartsWith("401", lanStrictMissing.HttpStatus);
 
@@ -508,13 +508,13 @@ public sealed class LanStatsAndLossHistoryTests
         try
         {
             var cfgPath = Path.Combine(tempDir, "config.json");
-            Assert.Equal("qwen4-35b-a3b:iq4xs", LanStatsServer.ResolvePrewarmModelName(cfgPath));
+            Assert.Equal("", LanStatsServer.ResolvePrewarmModelName(cfgPath));
 
             File.WriteAllText(cfgPath, "{\"model\":\"custom-qwen:latest\"}", new UTF8Encoding(false));
             Assert.Equal("custom-qwen:latest", LanStatsServer.ResolvePrewarmModelName(cfgPath));
 
             File.WriteAllText(cfgPath, "{\"model\":\"   \"}", new UTF8Encoding(false));
-            Assert.Equal("qwen4-35b-a3b:iq4xs", LanStatsServer.ResolvePrewarmModelName(cfgPath));
+            Assert.Equal("", LanStatsServer.ResolvePrewarmModelName(cfgPath));
         }
         finally
         {
@@ -529,7 +529,7 @@ public sealed class LanStatsAndLossHistoryTests
         var defaults = StatsPoller.ParseConfiguredHosts(emptyDoc.RootElement);
         Assert.Empty(defaults);
 
-        using var customDoc = JsonDocument.Parse("{\"hosts\":[\"192.168.1.55\",\" 10.0.0.9 \",\"192.168.1.55\",\"100.64.0.44\",\"\"]}");
+        using var customDoc = JsonDocument.Parse("{\"hosts\":[\"192.168.1.55\",\" 10.0.0.9 \",\"192.168.1.55\",\"100.68.207.44\",\"\"]}");
         var custom = StatsPoller.ParseConfiguredHosts(customDoc.RootElement);
         Assert.Equal(new[] { "192.168.1.55", "10.0.0.9" }, custom);
     }

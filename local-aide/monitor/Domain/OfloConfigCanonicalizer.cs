@@ -53,7 +53,13 @@ public static class OfloConfigCanonicalizer
             StringComparison.Ordinal);
     }
 
-    private static JsonNode? NormalizeNode(JsonNode? node)
+    private static readonly HashSet<string> SortedStringArrayProperties = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "connectedHarnesses",
+        "optedOutHarnesses"
+    };
+
+    private static JsonNode? NormalizeNode(JsonNode? node, string? propertyName = null)
     {
         if (node == null) return null;
 
@@ -64,13 +70,26 @@ public static class OfloConfigCanonicalizer
             {
                 if (VolatilePropertyNames.Contains(kv.Key))
                     continue;
-                sorted[kv.Key] = NormalizeNode(kv.Value);
+                sorted[kv.Key] = NormalizeNode(kv.Value, kv.Key);
             }
             return sorted;
         }
 
         if (node is JsonArray arr)
         {
+            if (propertyName != null && SortedStringArrayProperties.Contains(propertyName))
+            {
+                var copySorted = new JsonArray();
+                var normalizedItems = arr
+                    .Select(item => item is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim().ToLowerInvariant() : null)
+                    .Where(s => !string.IsNullOrEmpty(s))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(s => s, StringComparer.OrdinalIgnoreCase);
+                foreach (var s in normalizedItems)
+                    copySorted.Add(s);
+                return copySorted;
+            }
+
             var copy = new JsonArray();
             foreach (var item in arr)
             {

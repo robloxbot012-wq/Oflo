@@ -396,7 +396,7 @@ public partial class MainWindow : Window
 
         (PageTitleText.Text, PageSubtitleText.Text) = _activeSection switch
         {
-            NavSection.Workflow => ("OFLO WORKFLOW", "Live cloud lead, dynamic local-aide slots, 0-LLM tools & per-chat Graphify"),
+            NavSection.Workflow => ("OFFLOAD WORKFLOW", "Live cloud lead, dynamic local-aide slots, 0-LLM tools & per-chat Graphify"),
             NavSection.Local => ("LOCAL LLMS & TRAINING", "Local GPU inference slots, scheduled multi-method training (SFT / GRPO / DPO) & saved loss history"),
             NavSection.Cloud => ("CLOUD AI USAGE", "Connected AI harnesses — per-harness token breakdown & real API value"),
             NavSection.GitHub => ("GITHUB ACTIVITY", "Pushes, commits & pull requests across repositories"),

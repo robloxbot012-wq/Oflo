@@ -1,0 +1,473 @@
+<UserControl x:Class="LocalAideMonitor.Views.Settings.ServerSettingsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="LevelCardButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,8"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="CardBd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CardBd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                                <Setter TargetName="CardBd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="CapacityBarStyle" TargetType="ProgressBar">
+            <Setter Property="Height" Value="10"/>
+            <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="{DynamicResource SignalLocal}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ProgressBar">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                SnapsToDevicePixels="True">
+                            <Grid x:Name="PART_Track">
+                                <Rectangle x:Name="PART_Indicator"
+                                           HorizontalAlignment="Left"
+                                           Fill="{TemplateBinding Foreground}"/>
+                            </Grid>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <!-- Card 1: 3-Level Reversible GPU Server Mode Selector -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+            <StackPanel>
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock Text="[ REVERSIBLE GPU SERVER MODE ]"
+                                   Style="{DynamicResource TypeCaption}"/>
+                        <TextBlock x:Name="ServerTargetSubtitleText"
+                                   Text="Reclaim idle Windows RAM, CPU, and VRAM for local AI inference &amp; training."
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="11"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="StatusPillBorder"
+                                Background="{DynamicResource SurfaceControl}"
+                                BorderBrush="{DynamicResource BorderStrong}"
+                                BorderThickness="1"
+                                CornerRadius="0"
+                                Padding="8,3"
+                                Margin="0,0,6,0"
+                                VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Rectangle x:Name="StatusPillDot" Width="6" Height="6" Fill="{DynamicResource TextTertiary}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="StatusPillText"
+                                           Text="DESKTOP"
+                                           Style="{DynamicResource TypeCaption}"
+                                           FontWeight="Bold"
+                                           Foreground="{DynamicResource TextPrimary}"/>
+                            </StackPanel>
+                        </Border>
+                        <Button x:Name="RefreshStatusBtn"
+                                Content="[ ↻ ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="7,2"
+                                MinHeight="24"
+                                MinWidth="28"
+                                FontSize="10.5"
+                                ToolTip="Refresh Server Mode status &amp; live GPU metrics"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="RefreshStatus_Click"/>
+                    </StackPanel>
+                </Grid>
+
+                <!-- 3 Crisp Monochrome Level Cards -->
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- LOW -->
+                    <Button x:Name="LevelLowCardBtn"
+                            Grid.Column="0"
+                            Tag="Low"
+                            Style="{StaticResource LevelCardButtonStyle}"
+                            AutomationProperties.Name="Server Mode Low"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="LevelCard_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="LevelLowBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="LevelLowBadgeText"
+                                               Text="[ SELECT ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="LevelLowTitle"
+                                           Text="LOW"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="LevelLowTagline"
+                                       Text="LIGHT TRIM"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,4"/>
+                            <TextBlock Text="Keeps core desktop &amp; productivity apps running; disables sleep/PCIe throttle, opens LAN ports, trims idle widgets."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="14"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <!-- MEDIUM -->
+                    <Button x:Name="LevelMediumCardBtn"
+                            Grid.Column="2"
+                            Tag="Medium"
+                            Style="{StaticResource LevelCardButtonStyle}"
+                            AutomationProperties.Name="Server Mode Medium"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="LevelCard_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="LevelMediumBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource TerminalInvertBg}"
+                                        BorderBrush="{DynamicResource BorderActive}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="LevelMediumBadgeText"
+                                               Text="[ SELECTED ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TerminalInvertFg}"/>
+                                </Border>
+                                <TextBlock x:Name="LevelMediumTitle"
+                                           Text="MEDIUM"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="LevelMediumTagline"
+                                       Text="RECOMMENDED"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,4"/>
+                            <TextBlock Text="Cuts background apps, updaters &amp; non-essential services while keeping Windows cleanly usable."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="14"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <!-- AGGRESSIVE -->
+                    <Button x:Name="LevelAggressiveCardBtn"
+                            Grid.Column="4"
+                            Tag="Aggressive"
+                            Style="{StaticResource LevelCardButtonStyle}"
+                            AutomationProperties.Name="Server Mode Aggressive"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="LevelCard_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="LevelAggressiveBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="LevelAggressiveBadgeText"
+                                               Text="[ SELECT ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="LevelAggressiveTitle"
+                                           Text="AGGRESSIVE"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="LevelAggressiveTagline"
+                                       Text="MAX RAM &amp; VRAM"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,4"/>
+                            <TextBlock Text="Cuts maximum background processes, overlays, updaters &amp; non-essential services and trims RAM aggressively for large models/training."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="14"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- Prominent Reboot-Safe Guarantee Banner -->
+                <Border Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderActive}"
+                        BorderThickness="2,1,1,1"
+                        CornerRadius="0"
+                        Padding="11,8"
+                        Margin="0,0,0,10">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0"
+                                Background="{DynamicResource TintLocalBg}"
+                                BorderBrush="{DynamicResource SignalLocal}"
+                                BorderThickness="1"
+                                CornerRadius="0"
+                                Padding="6,2"
+                                VerticalAlignment="Center"
+                                Margin="0,0,10,0">
+                            <TextBlock Text="REBOOT-SAFE"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource SignalLocal}"/>
+                        </Border>
+                        <TextBlock Grid.Column="1"
+                                   Text="REBOOT-SAFE GUARANTEE: Restarting Windows always boots cleanly into normal Desktop mode. Core OS, shell, login, and network services are never permanently disabled."
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="10.5"
+                                   Foreground="{DynamicResource TextPrimary}"
+                                   LineHeight="14.5"
+                                   TextWrapping="Wrap"
+                                   VerticalAlignment="Center"/>
+                    </Grid>
+                </Border>
+
+                <!-- Primary Action Buttons + Feedback -->
+                <DockPanel>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="ApplyServerModeBtn"
+                                Content="[ ENABLE SERVER MODE ]"
+                                Style="{DynamicResource ApplePrimaryButton}"
+                                Padding="12,5"
+                                MinHeight="28"
+                                FontSize="11"
+                                Margin="0,0,8,0"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="ApplyServerMode_Click"/>
+                        <Button x:Name="RestoreDesktopBtn"
+                                Content="[ RESTORE DESKTOP ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="11,5"
+                                MinHeight="28"
+                                FontSize="11"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="RestoreDesktop_Click"/>
+                    </StackPanel>
+                    <TextBlock x:Name="ActionFeedbackText"
+                               Text=""
+                               Style="{DynamicResource TypeCallout}"
+                               FontSize="11"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center"
+                               TextWrapping="Wrap"
+                               TextAlignment="Right"
+                               Margin="12,0,0,0"/>
+                </DockPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 2: Live Server Metrics & GPU Capacity -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,6">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                    <TextBlock x:Name="GpuFitSummaryBadge"
+                               DockPanel.Dock="Right"
+                               Text="fits up to —"
+                               Style="{DynamicResource TypeCaption}"
+                               FontWeight="Bold"
+                               Foreground="{DynamicResource SignalLocal}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock Text="[ SERVER METRICS &amp; GPU CAPACITY ]"
+                               Style="{DynamicResource TypeCaption}"
+                               VerticalAlignment="Center"/>
+                </DockPanel>
+
+                <!-- GPU VRAM Capacity Bar -->
+                <Border Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="11,9"
+                        Margin="0,0,0,8">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,5">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="GpuNameText"
+                                       Grid.Column="0"
+                                       Text="Probing GPU..."
+                                       Style="{DynamicResource TypeHeadline}"
+                                       FontSize="12"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="GpuUtilText"
+                                           Text="UTIL —%"
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource AccentPrimary}"
+                                           Margin="0,0,10,0"/>
+                                <TextBlock x:Name="GpuTempText"
+                                           Text="— °C"
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource TextPrimary}"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <ProgressBar x:Name="GpuVramBar"
+                                     Style="{StaticResource CapacityBarStyle}"
+                                     Minimum="0"
+                                     Maximum="100"
+                                     Value="0"
+                                     Margin="0,0,0,5"/>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="GpuVramUsedText"
+                                       Grid.Column="0"
+                                       Text="VRAM Used: — / — MiB"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Foreground="{DynamicResource TextSecondary}"/>
+                            <TextBlock x:Name="GpuVramFreeText"
+                                       Grid.Column="1"
+                                       Text="Free: — MiB"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource SignalLocal}"
+                                       Margin="10,0"/>
+                            <TextBlock x:Name="GpuMaxModelText"
+                                       Grid.Column="2"
+                                       Text="Max fit: —"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Foreground="{DynamicResource TextPrimary}"
+                                       HorizontalAlignment="Right"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- System Resource Recovery Grid -->
+                <TextBlock Text="SYSTEM RESOURCE RECOVERY"
+                           Style="{DynamicResource TypeCaption}"
+                           FontSize="9.5"
+                           Margin="0,0,0,5"/>
+                <UniformGrid Columns="4" Margin="0,0,0,6">
+                    <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" Padding="9,6" Margin="0,0,4,0">
+                        <StackPanel>
+                            <TextBlock Text="SYSTEM RAM" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                            <TextBlock x:Name="SysRamText" Text="— / — GB" Style="{DynamicResource TypeHeadline}" FontSize="12" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" Padding="9,6" Margin="2,0,2,0">
+                        <StackPanel>
+                            <TextBlock Text="RAM RECLAIMED" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                            <TextBlock x:Name="RamReclaimedText" Text="—" Style="{DynamicResource TypeHeadline}" FontSize="12" Foreground="{DynamicResource SignalLocal}" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" Padding="9,6" Margin="2,0,2,0">
+                        <StackPanel>
+                            <TextBlock Text="CPU DELTA" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                            <TextBlock x:Name="CpuDeltaText" Text="—" Style="{DynamicResource TypeHeadline}" FontSize="12" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" Padding="9,6" Margin="4,0,0,0">
+                        <StackPanel>
+                            <TextBlock Text="TRIMMED PROCS / SVCS" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                            <TextBlock x:Name="TrimmedCountsText" Text="0 procs · 0 svcs" Style="{DynamicResource TypeHeadline}" FontSize="11.5" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
+                </UniformGrid>
+
+                <UniformGrid Columns="3">
+                    <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" Padding="9,6" Margin="0,0,4,0">
+                        <StackPanel>
+                            <TextBlock Text="POWER PLAN" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                            <TextBlock x:Name="PowerPlanText" Text="—" Style="{DynamicResource TypeBody}" FontSize="11" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" Padding="9,6" Margin="2,0,2,0">
+                        <StackPanel>
+                            <TextBlock Text="LAN PORTS" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                            <TextBlock x:Name="LanPortsText" Text="11434 / 11435 / 11437" Style="{DynamicResource TypeBody}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SignalLocal}" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" Padding="9,6" Margin="4,0,0,0">
+                        <StackPanel>
+                            <TextBlock Text="PAIRED CLIENTS" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                            <TextBlock x:Name="PairedClientsText" Text="0 connected" Style="{DynamicResource TypeBody}" FontSize="11" FontWeight="SemiBold" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
+                </UniformGrid>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</UserControl>

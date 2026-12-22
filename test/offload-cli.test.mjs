@@ -55,14 +55,14 @@ function withTempDir(fn) {
 test("--help and --version exit 0 with expected output", () => {
   const help = runCli(["--help"]);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /offload v2\.0\.0/);
+  assert.match(help.stdout, /offload v2\.1\.0/);
   assert.match(help.stdout, /offload route \[low\|medium\|aggressive\]/);
   assert.match(help.stdout, /offload connect <harness\|all>/);
   assert.match(help.stdout, /--dry-run/);
 
   const ver = runCli(["--version"]);
   assert.equal(ver.status, 0, ver.stderr);
-  assert.equal(ver.stdout.trim(), "offload 2.0.0");
+  assert.equal(ver.stdout.trim(), "offload 2.1.0");
 });
 
 test("install --dry-run --role server --route aggressive outputs valid plan with zero disk mutations", () => {
@@ -325,9 +325,76 @@ test("npm pack --dry-run succeeds and includes bin/offload.mjs", () => {
   assert.ok(Array.isArray(parsed) && parsed.length === 1);
   const pkg = parsed[0];
   assert.equal(pkg.name, "offload-ai");
-  assert.equal(pkg.version, "2.0.0");
+  assert.equal(pkg.version, "2.1.0");
   const packedPaths = pkg.files.map((f) => f.path);
   assert.ok(packedPaths.includes("bin/offload.mjs"), `bin/offload.mjs missing from pack: ${packedPaths.join(", ")}`);
   assert.ok(packedPaths.includes("harnesses.json"), "harnesses.json missing from pack");
   assert.ok(packedPaths.includes("package.json"), "package.json missing from pack");
+});
+
+test("native Windows Search registration spec covers Start Menu, App Paths, and Uninstall entry", async () => {
+  const { buildWindowsRegistrationSpec, buildInstallPlan } = await import("../bin/offload.mjs");
+  withTempDir((tmp) => {
+    const distDir = join(tmp, "dist");
+    const exePath = join(distDir, "Oflo.exe");
+    const bundledIcon = join(distDir, "app.ico");
+    mkdirSync(distDir, { recursive: true });
+    writeFileSync(bundledIcon, "ico-placeholder", "utf8");
+
+    const spec = buildWindowsRegistrationSpec(exePath);
+    assert.equal(spec.displayName, "Offload");
+    assert.equal(spec.displayVersion, "2.1.0");
+    assert.equal(spec.publisher, "Offload");
+    assert.equal(spec.appUserModelId, "Offload.Desktop");
+    assert.equal(spec.description, "Offload — Local GPU AI Offloading & Training");
+    assert.equal(spec.iconPath, bundledIcon);
+    assert.equal(spec.iconLocation, `${bundledIcon},0`);
+    assert.match(spec.startMenuShortcut, /Microsoft[\\/]Windows[\\/]Start Menu[\\/]Programs[\\/]Offload\.lnk$/i);
+    assert.ok(spec.staleShortcuts.some((p) => /Oflo\.lnk$/i.test(p)));
+    assert.deepEqual(spec.appPaths, [
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Offload.exe",
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Oflo.exe",
+    ]);
+    assert.equal(
+      spec.uninstallKey,
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Offload"
+    );
+    assert.deepEqual(spec.uninstallValues, {
+      DisplayName: "Offload",
+      DisplayIcon: `${exePath},0`,
+      Publisher: "Offload",
+      DisplayVersion: "2.1.0",
+      InstallLocation: distDir,
+      NoModify: 1,
+      NoRepair: 1,
+    });
+
+    // Fallback to Oflo.exe,0 when explicit missing icon not found and no bundled icon
+    const fallbackSpec = buildWindowsRegistrationSpec(join(tmp, "other", "Oflo.exe"), "");
+    assert.ok(fallbackSpec.iconLocation.endsWith(",0"));
+
+    // Dry-run install plan exposes windowsRegistration metadata
+    const plan = buildInstallPlan({ dir: tmp, role: "server", route: "medium" }, "install");
+    const step4 = plan.steps.find((s) => s.id === "startup-and-launch");
+    assert.ok(step4?.windowsRegistration);
+    assert.equal(step4.windowsRegistration.displayName, "Offload");
+    assert.equal(step4.windowsRegistration.displayVersion, "2.1.0");
+    assert.equal(step4.windowsRegistration.appUserModelId, "Offload.Desktop");
+  });
+});
+
+test("register-startup.ps1 and build-oflo.ps1 contain Offload Start Menu, App Paths, Uninstall, and icon bundling", () => {
+  const regPs = readFileSync(join(REPO_ROOT, "scripts", "register-startup.ps1"), "utf8");
+  assert.match(regPs, /Offload\.lnk/);
+  assert.match(regPs, /Offload\.Desktop/);
+  assert.match(regPs, /App Paths\\\$aliasExe/);
+  assert.match(regPs, /Uninstall\\Offload/);
+  assert.match(regPs, /DisplayVersion.*2\.1\.0|DisplayVersion = '2\.1\.0'/);
+  assert.match(regPs, /NoModify/);
+  assert.match(regPs, /NoRepair/);
+  assert.match(regPs, /Remove-Item.*LocalAideMonitor/);
+
+  const buildPs = readFileSync(join(REPO_ROOT, "scripts", "build-oflo.ps1"), "utf8");
+  assert.match(buildPs, /Assets\\app\.ico/);
+  assert.match(buildPs, /Join-Path \$targetDir 'app\.ico'/);
 });

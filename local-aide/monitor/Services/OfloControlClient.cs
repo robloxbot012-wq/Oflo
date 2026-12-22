@@ -584,19 +584,59 @@ public sealed class OfloControlClient : IDisposable
     }
 
     public Task<OfloApiResult<ServerModeOperationResult>> ApplyServerModeAsync(
-        ServerModeProfile profile = ServerModeProfile.Safe,
+        ServerModeLevel level,
         string? hostIp = null,
         int? monitorPort = null,
         string? bearerToken = null,
         CancellationToken ct = default)
     {
-        var action = profile == ServerModeProfile.DedicatedAI
-            ? ServerModeActionKind.ApplyDedicatedAI
-            : ServerModeActionKind.ApplySafe;
+        var action = ServerModeController.ToLevelAction(level);
         return SendJsonAsync<ServerModeOperationResult>(
             HttpMethod.Post,
             "/server-mode/apply",
-            bodyObj: new ServerModeActionRequest { Action = action.ToString(), Profile = profile.ToString() },
+            bodyObj: new ServerModeActionRequest
+            {
+                Action = action.ToString(),
+                Level = ServerModeConfig.ToLevelString(level)
+            },
+            includeBearer: true,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(95),
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ServerModeOperationResult>> ApplyServerModeAsync(
+        ServerModeProfile profile = ServerModeProfile.Safe,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default,
+        string? level = null)
+    {
+        ServerModeActionKind action;
+        string? reqLevel = null;
+        if (!string.IsNullOrWhiteSpace(level))
+        {
+            reqLevel = ServerModeConfig.NormalizeLevel(level);
+            action = ServerModeController.ToLevelAction(ServerModeConfig.ParseLevel(reqLevel));
+        }
+        else
+        {
+            action = profile == ServerModeProfile.DedicatedAI
+                ? ServerModeActionKind.ApplyDedicatedAI
+                : ServerModeActionKind.ApplySafe;
+        }
+        return SendJsonAsync<ServerModeOperationResult>(
+            HttpMethod.Post,
+            "/server-mode/apply",
+            bodyObj: new ServerModeActionRequest
+            {
+                Action = action.ToString(),
+                Profile = profile.ToString(),
+                Level = reqLevel
+            },
             includeBearer: true,
             hostIpOverride: hostIp,
             monitorPortOverride: monitorPort,

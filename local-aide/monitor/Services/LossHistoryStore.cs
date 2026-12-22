@@ -136,11 +136,25 @@ public sealed class LossHistoryStore
         LoadFromDisk();
     }
 
-    public LossHistoryStore(bool isServerHost)
+    public LossHistoryStore(bool isServerHost, string? trainingDirOverride = null)
     {
-        if (isServerHost && Directory.Exists(@"A:\qwen4-lora"))
+        if (isServerHost)
         {
-            _storagePath = @"A:\qwen4-lora\state\loss-history.json";
+            string resolvedTrainingDir = ResolveLossHistoryTrainingDir(trainingDirOverride);
+            if (!string.IsNullOrWhiteSpace(resolvedTrainingDir) && Directory.Exists(resolvedTrainingDir))
+            {
+                _storagePath = Path.Combine(resolvedTrainingDir, "state", "loss-history.json");
+            }
+            else if (Directory.Exists(@"A:\qwen4-lora"))
+            {
+                _storagePath = @"A:\qwen4-lora\state\loss-history.json";
+            }
+            else
+            {
+                _storagePath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "local-aide", "state", "loss-history.json");
+            }
         }
         else
         {
@@ -149,6 +163,26 @@ public sealed class LossHistoryStore
                 "local-aide", "state", "loss-history.json");
         }
         LoadFromDisk();
+    }
+
+    private static string ResolveLossHistoryTrainingDir(string? trainingDirOverride)
+    {
+        if (!string.IsNullOrWhiteSpace(trainingDirOverride))
+            return trainingDirOverride.Trim();
+        try
+        {
+            string stateDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "local-aide", "state");
+            var store = new OfloConfigStore(stateDir);
+            string cfgTrainingDir = store.ResolveTrainingDir(store.Load());
+            if (!string.IsNullOrWhiteSpace(cfgTrainingDir) && Directory.Exists(cfgTrainingDir))
+                return cfgTrainingDir;
+        }
+        catch { }
+        string? env = Environment.GetEnvironmentVariable("OFLO_TRAINING_DIR")
+                   ?? Environment.GetEnvironmentVariable("LOCAL_AIDE_TRAINING_DIR");
+        return !string.IsNullOrWhiteSpace(env) ? env.Trim() : "";
     }
 
     public SavedLossHistory GetSnapshot()

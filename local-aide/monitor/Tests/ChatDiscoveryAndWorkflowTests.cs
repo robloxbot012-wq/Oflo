@@ -157,9 +157,9 @@ public sealed class ChatDiscoveryAndWorkflowTests
     [Fact]
     public void NormalizePath_StripsLeadingSlashBeforeDriveAndUnescapesPercentEncoding()
     {
-        Assert.Equal(@"C:\Users\dev\two-pc-display", ChatDiscoveryService.NormalizePath(@"\c:\Users\dev\two-pc-display"));
-        Assert.Equal(@"C:\Users\dev\two-pc-display", ChatDiscoveryService.NormalizePath("/c%3A/Users/dev/two-pc-display/"));
-        Assert.Equal(@"C:\Users\dev\local-aide", ChatDiscoveryService.NormalizePath("c:/Users/dev/local-aide"));
+        Assert.Equal(@"C:\Users\Dev\two-pc-display", ChatDiscoveryService.NormalizePath(@"\C:\Users\Dev\two-pc-display"));
+        Assert.Equal(@"C:\Users\Dev\two-pc-display", ChatDiscoveryService.NormalizePath("/c%3A/Users/Dev/two-pc-display/"));
+        Assert.Equal(@"C:\Users\Dev\local-aide", ChatDiscoveryService.NormalizePath("C:/Users/Dev/local-aide"));
     }
 
     [Fact]

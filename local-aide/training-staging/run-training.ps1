@@ -190,8 +190,62 @@ $script:ActiveChildProcess = $null
 $script:SpawnedChildPids   = New-Object 'System.Collections.Generic.HashSet[int]'
 $script:AnsiRegex          = [regex]'\x1B\[[0-9;?]*[ -/]*[@-~]'
 $script:LastTailFlush      = [DateTime]::MinValue
+$script:LastHeartbeatWrite = [DateTime]::MinValue
 $script:CrashBackoffSec    = @(15, 45, 120)
 $script:MaxCrashRetries    = 3
+$script:LastErrorMsg       = ""
+$script:LastErrorStage     = ""
+$script:RecoveryAction     = "none"
+$script:WakeLockActive     = $false
+
+# P/Invoke guard so Windows never enters sleep mid-epoch
+if (-not ([System.Management.Automation.PSTypeName]'Win32.PowerGuard').Type) {
+    try {
+        Add-Type -Namespace Win32 -Name PowerGuard -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto, SetLastError = true)]
+public static extern uint SetThreadExecutionState(uint esFlags);
+'@ -ErrorAction SilentlyContinue
+    } catch { }
+}
+
+function Enable-SystemWakeLock {
+    if ($DryRun) { return }
+    try {
+        $ES_CONTINUOUS = [uint32]2147483648
+        $ES_SYSTEM_REQUIRED = [uint32]1
+        [void][Win32.PowerGuard]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED)
+        $script:WakeLockActive = $true
+    } catch { }
+}
+
+function Disable-SystemWakeLock {
+    if (-not $script:WakeLockActive) { return }
+    try {
+        $ES_CONTINUOUS = [uint32]2147483648
+        [void][Win32.PowerGuard]::SetThreadExecutionState($ES_CONTINUOUS)
+        $script:WakeLockActive = $false
+    } catch { }
+}
+
+function Update-RunLockHeartbeat {
+    param([switch]$Force)
+    if (-not $script:OwnsRunLock) { return }
+    $nowUtc = [DateTime]::UtcNow
+    if (-not $Force -and ($nowUtc - $script:LastHeartbeatWrite).TotalSeconds -lt 30) { return }
+    try {
+        $myStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString("o")
+        $lkObj = [ordered]@{
+            pid              = $PID
+            startUtc         = $myStart
+            startedUtc       = $StartedUtc
+            lastHeartbeatUtc = $nowUtc.ToString("o")
+        }
+        $tmpLk = "$RunLockFile.tmp.$PID"
+        [System.IO.File]::WriteAllText($tmpLk, ($lkObj | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmpLk -Destination $RunLockFile -Force
+        $script:LastHeartbeatWrite = $nowUtc
+    } catch { }
+}
 
 function Strip-Ansi {
     param([string]$Text)
@@ -283,7 +337,7 @@ function Update-TrainingStatus {
     foreach ($arrKey in @("lossHistory", "lossStepIndices", "testingLossHistory", "testingLossStepIndices", "evalLossHistory", "logTail", "diskWarnings", "datasets")) {
         if ($patch.ContainsKey($arrKey) -and $null -ne $patch[$arrKey]) { $patch[$arrKey] = @($patch[$arrKey]) }
     }
-    if (Invoke-StatusWriterPatch -TargetFile $StatusPath -Fields $patch) { return }
+    if (Invoke-StatusWriterPatch -TargetFile $StatusPath -Fields $patch) { Update-RunLockHeartbeat; return }
     $data = Convert-JsonObjectToOrdered (Read-TrainingStatus)
     foreach ($key in $patch.Keys) { $data[$key] = $patch[$key] }
     $data["updatedUtc"] = [DateTime]::UtcNow.ToString("o")
@@ -295,6 +349,7 @@ function Update-TrainingStatus {
     } finally {
         if (Test-Path $tmpPath) { Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue }
     }
+    Update-RunLockHeartbeat
 }
 
 function Format-WindowsArg {
@@ -422,9 +477,13 @@ function Invoke-ProcessClean {
         [string]$FilePath,
         [string[]]$ArgumentList,
         [hashtable]$ExtraEnv = @{},
+        [int]$TimeoutSec = 3600,
         [switch]$IgnoreExitCode,
         [switch]$UpdateChildPid
     )
+
+    $effectiveTimeoutSec = if ($TimeoutSec -gt 0) { $TimeoutSec } else { 3600 }
+    $deadlineUtc = [DateTime]::UtcNow.AddSeconds($effectiveTimeoutSec)
 
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $FilePath
@@ -447,6 +506,16 @@ function Invoke-ProcessClean {
     }
     $psi.EnvironmentVariables["PATH"] = ($cleanPathParts -join ';')
 
+    # Force UTF-8 / ASCII progress bars / short HF timeouts for all Python subprocesses
+    $isPythonChild = ($FilePath -match 'python(\.exe)?$')
+    if ($isPythonChild) {
+        $psi.EnvironmentVariables["PYTHONUTF8"] = "1"
+        $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"
+        $psi.EnvironmentVariables["TQDM_ASCII"] = "1"
+        $psi.EnvironmentVariables["HF_HUB_ETAG_TIMEOUT"] = "10"
+        $psi.EnvironmentVariables["HF_HUB_DOWNLOAD_TIMEOUT"] = "25"
+    }
+
     foreach ($k in $ExtraEnv.Keys) {
         $psi.EnvironmentVariables[$k] = [string]$ExtraEnv[$k]
     }
@@ -465,12 +534,26 @@ function Invoke-ProcessClean {
 
     $lastErr = ""
     $dirtyTail = $false
+    $timedOut = $false
+    $code = -1
 
     try {
         $outTask = $proc.StandardOutput.ReadLineAsync()
         $errTask = $proc.StandardError.ReadLineAsync()
 
         while ($null -ne $outTask -or $null -ne $errTask) {
+            if ([DateTime]::UtcNow -ge $deadlineUtc) {
+                $timedOut = $true
+                $cid = $proc.Id
+                $lastErr = "$Tag timed out after ${effectiveTimeoutSec}s; killing process tree PID=$cid"
+                Write-Log "ERROR: $lastErr"
+                try {
+                    [void](Start-Process -FilePath "taskkill.exe" -ArgumentList @("/T", "/F", "/PID", "$cid") -NoNewWindow -PassThru -Wait -ErrorAction SilentlyContinue)
+                } catch { }
+                try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+                break
+            }
+
             $pending = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
             if ($null -ne $outTask) { [void]$pending.Add($outTask) }
             if ($null -ne $errTask) { [void]$pending.Add($errTask) }
@@ -528,13 +611,25 @@ function Invoke-ProcessClean {
                 } elseif (-not $UpdateChildPid) {
                     Update-TrainingStatus -IncludeLogTail
                 }
+                Update-RunLockHeartbeat
                 $script:LastTailFlush = [DateTime]::UtcNow
                 $dirtyTail = $false
             }
         }
 
-        $proc.WaitForExit()
-        $code = $proc.ExitCode
+        if ($timedOut) {
+            $code = 124
+        } else {
+            if (-not $proc.WaitForExit(3000)) {
+                try {
+                    [void](Start-Process -FilePath "taskkill.exe" -ArgumentList @("/T", "/F", "/PID", "$($proc.Id)") -NoNewWindow -PassThru -Wait -ErrorAction SilentlyContinue)
+                } catch { }
+                try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+                $code = 124
+            } else {
+                $code = $proc.ExitCode
+            }
+        }
     } finally {
         if ($UpdateChildPid) {
             $trackedId = $null
@@ -549,7 +644,10 @@ function Invoke-ProcessClean {
             Update-TrainingStatus -Fields @{ childPid = 0 } -IncludeLogTail
         } else {
             try {
-                if (-not $proc.HasExited) { $proc.Kill() }
+                if (-not $proc.HasExited) {
+                    [void](Start-Process -FilePath "taskkill.exe" -ArgumentList @("/T", "/F", "/PID", "$($proc.Id)") -NoNewWindow -PassThru -Wait -ErrorAction SilentlyContinue)
+                    if (-not $proc.HasExited) { $proc.Kill() }
+                }
                 $proc.Dispose()
             } catch { }
         }
@@ -617,21 +715,22 @@ function Write-DiskWarningIfLow {
 }
 
 function Invoke-PyStep {
-    param([string]$Tag, [string[]]$PyArgs)
+    param([string]$Tag, [string[]]$PyArgs, [int]$TimeoutSec = 1800)
     $pyEnv = @{
-        "HF_HOME"                        = $HfHome
-        "HUGGINGFACE_HUB_CACHE"          = (Join-Path $HfHome "hub")
-        "HF_DATASETS_CACHE"              = (Join-Path $HfHome "datasets")
+        "HF_HOME"                         = $HfHome
+        "HUGGINGFACE_HUB_CACHE"           = (Join-Path $HfHome "hub")
+        "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
         "HF_HUB_DISABLE_SYMLINKS_WARNING" = "1"
-        "HF_HUB_DISABLE_TELEMETRY"       = "1"
-        "HF_HUB_DOWNLOAD_TIMEOUT"        = "20"
-        "HF_HUB_ETAG_TIMEOUT"            = "10"
-        "TOKENIZERS_PARALLELISM"         = "false"
-        "PYTHONUNBUFFERED"               = "1"
-        "PYTHONUTF8"                     = "1"
-        "PYTHONIOENCODING"               = "utf-8"
+        "HF_HUB_DISABLE_TELEMETRY"        = "1"
+        "HF_HUB_DOWNLOAD_TIMEOUT"         = "25"
+        "HF_HUB_ETAG_TIMEOUT"             = "10"
+        "TOKENIZERS_PARALLELISM"          = "false"
+        "TQDM_ASCII"                      = "1"
+        "PYTHONUNBUFFERED"                = "1"
+        "PYTHONUTF8"                      = "1"
+        "PYTHONIOENCODING"                = "utf-8"
     }
-    Invoke-ProcessClean -Tag $Tag -FilePath $PythonExe -ArgumentList $PyArgs -ExtraEnv $pyEnv -UpdateChildPid
+    Invoke-ProcessClean -Tag $Tag -FilePath $PythonExe -ArgumentList $PyArgs -ExtraEnv $pyEnv -TimeoutSec $TimeoutSec -UpdateChildPid
 }
 
 function Test-PauseForQueryRequested {
@@ -747,6 +846,33 @@ function Test-OutsideTrainingWindow {
     return -not (Test-WithinTrainingWindow -Now $Now)
 }
 
+function Get-WindowEndEpoch {
+    param(
+        [DateTime]$Now = (Get-Date),
+        [bool]$Enabled = $ScheduleEnabled,
+        [string]$StartLocal = $WindowStartLocal,
+        [string]$EndLocal = $WindowEndLocal
+    )
+    if ($Force -or -not $Enabled) { return [int64]0 }
+    $startMin = Parse-LocalTimeMinutes -Value $StartLocal
+    $endMin   = Parse-LocalTimeMinutes -Value $EndLocal
+    if ($startMin -lt 0 -or $endMin -lt 0 -or $startMin -eq $endMin) { return [int64]0 }
+    $endHour = [int][Math]::Floor($endMin / 60)
+    $endMinute = $endMin % 60
+    $endDt = [DateTime]::new($Now.Year, $Now.Month, $Now.Day, $endHour, $endMinute, 0, $Now.Kind)
+    if ($startMin -gt $endMin) {
+        # Midnight-wrapping window: if now is >= start, end is tomorrow
+        $nowMin = ($Now.Hour * 60) + $Now.Minute
+        if ($nowMin -ge $startMin) {
+            $endDt = $endDt.AddDays(1)
+        }
+    } elseif ($endDt -le $Now) {
+        return [int64]0
+    }
+    $dto = [DateTimeOffset]::new($endDt)
+    return [int64]$dto.ToUnixTimeSeconds()
+}
+
 $script:OllamaWasRunning = $false
 
 function Stop-OllamaForTraining {
@@ -759,10 +885,28 @@ function Stop-OllamaForTraining {
             if ($nodeExe) { & $nodeExe $SwitchEngineScript --drain-for-lora | ForEach-Object { Write-Log "[switch-engine] $_" } }
         } catch { Write-Log "WARN: switch-engine drain failed: $($_.Exception.Message)" }
     }
-    $ollamaCmd = Get-Command ollama -ErrorAction SilentlyContinue
-    if ($ollamaCmd -and (Get-Process -Name "ollama" -ErrorAction SilentlyContinue)) {
-        Invoke-ProcessClean -Tag "ollama" -FilePath $ollamaCmd.Source -ArgumentList @("stop", $OllamaLiveTag) -IgnoreExitCode
-        Invoke-ProcessClean -Tag "ollama" -FilePath $ollamaCmd.Source -ArgumentList @("stop", $OllamaCandTag) -IgnoreExitCode
+    # Never spawn `ollama stop` via piped child process (auto-starts daemon and deadlocks pipes).
+    $ollamaProcs = Get-Process -Name "ollama" -ErrorAction SilentlyContinue
+    if ($ollamaProcs) {
+        $script:OllamaWasRunning = $true
+        try {
+            $psResp = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/ps" -Method Get -TimeoutSec 5 -ErrorAction Stop
+            if ($psResp -and $psResp.models) {
+                foreach ($m in $psResp.models) {
+                    $mName = [string]$m.name
+                    if (-not [string]::IsNullOrWhiteSpace($mName)) {
+                        Write-Log "Unloading Ollama model '$mName' via HTTP API (keep_alive=0)..."
+                        $unloadBody = @{ model = $mName; keep_alive = 0 } | ConvertTo-Json -Compress
+                        try {
+                            [void](Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/generate" -Method Post -ContentType "application/json" -Body $unloadBody -TimeoutSec 5 -ErrorAction SilentlyContinue)
+                        } catch { }
+                    }
+                }
+            }
+        } catch {
+            Write-Log "WARN: Ollama HTTP /api/ps unload probe skipped: $($_.Exception.Message)"
+        }
+        Stop-Process -Name "ollama", "ollama app" -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 1
     }
     foreach ($procName in @("ollama app", "ollama", "llama-server", "jstack-router", "ollama_llama_server")) {
@@ -872,9 +1016,9 @@ function Start-EvalOllama {
 }
 
 function Invoke-OllamaRecovery {
-    if ($DryRun) { return }
+    if ($DryRun) { return $true }
     try {
-        if (-not (Ensure-OllamaRunning)) { return }
+        if (-not (Ensure-OllamaRunning)) { return $false }
         $tagsResp = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -Method Get -TimeoutSec 10 -ErrorAction Stop
         $tagNames = @()
         if ($tagsResp -and $tagsResp.models) {
@@ -894,46 +1038,62 @@ function Invoke-OllamaRecovery {
         } | ConvertTo-Json -Depth 4
         $warm = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/generate" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 180 -ErrorAction Stop
         Write-Log "Ollama recovery: warmed $OllamaLiveTag (done=$($warm.done))."
+        return $true
     } catch {
         Write-Log "Ollama recovery warning: $($_.Exception.Message)"
+        return $false
     }
 }
 
 function Invoke-EngineRecovery {
-    if ($DryRun) { return }
+    if ($DryRun) { $script:RecoveryAction = "skipped_dry_run"; return $true }
     Stop-EvalOllama
     $mode = Get-EngineMode
-    if ($mode -eq "llama-server" -and (Test-Path -LiteralPath $SwitchEngineScript)) {
-        try {
-            $nodeExe = Resolve-NodeExecutable
-            if (-not $nodeExe) { throw "node.exe not found for switch-engine recovery." }
-            Write-Log "Engine recovery: reconciling llama-server + jstack-router via switch-engine.mjs --ensure..."
-            & $nodeExe $SwitchEngineScript --ensure | ForEach-Object { Write-Log "[switch-engine] $_" }
-            $eh = Invoke-RestMethod -Uri "http://127.0.0.1:11436/health" -TimeoutSec 5 -ErrorAction Stop
-            $rh = Invoke-RestMethod -Uri "http://127.0.0.1:11434/router/health" -TimeoutSec 5 -ErrorAction Stop
-            $rv = [string](Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/version" -TimeoutSec 5 -ErrorAction Stop).version
-            $tags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 5 -ErrorAction Stop
-            $firstTag = if ($tags -and $tags.models) { $tags.models | Select-Object -First 1 } else { $null }
-            $tagDigest = if ($firstTag -and $firstTag.digest) { [string]$firstTag.digest } else { "" }
-            $activeDigest = ""
-            if (Test-Path -LiteralPath $ActiveModelFile) {
-                try {
-                    $amObj = Get-Content -LiteralPath $ActiveModelFile -Raw -Encoding UTF8 | ConvertFrom-Json
-                    if ($amObj -and $amObj.digest) {
-                        $activeDigest = ([string]$amObj.digest) -replace '^sha256:', ''
-                    }
-                } catch { }
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        if ($mode -eq "llama-server" -and (Test-Path -LiteralPath $SwitchEngineScript)) {
+            try {
+                $nodeExe = Resolve-NodeExecutable
+                if (-not $nodeExe) { throw "node.exe not found for switch-engine recovery." }
+                Write-Log "Engine recovery (attempt $attempt/$maxAttempts): reconciling llama-server + jstack-router via switch-engine.mjs --ensure..."
+                & $nodeExe $SwitchEngineScript --ensure | ForEach-Object { Write-Log "[switch-engine] $_" }
+                $eh = Invoke-RestMethod -Uri "http://127.0.0.1:11436/health" -TimeoutSec 5 -ErrorAction Stop
+                $rh = Invoke-RestMethod -Uri "http://127.0.0.1:11434/router/health" -TimeoutSec 5 -ErrorAction Stop
+                $rv = [string](Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/version" -TimeoutSec 5 -ErrorAction Stop).version
+                $tags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 5 -ErrorAction Stop
+                $firstTag = if ($tags -and $tags.models) { $tags.models | Select-Object -First 1 } else { $null }
+                $tagDigest = if ($firstTag -and $firstTag.digest) { [string]$firstTag.digest } else { "" }
+                $activeDigest = ""
+                if (Test-Path -LiteralPath $ActiveModelFile) {
+                    try {
+                        $amObj = Get-Content -LiteralPath $ActiveModelFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                        if ($amObj -and $amObj.digest) {
+                            $activeDigest = ([string]$amObj.digest) -replace '^sha256:', ''
+                        }
+                    } catch { }
+                }
+                Write-Log "Engine recovery verified: engine=$($eh.status) routerOk=$($rh.ok) version=$rv tagDigestMatch=$($activeDigest -and ($tagDigest -replace '^sha256:','') -eq $activeDigest)"
+                $script:RecoveryAction = "engine_restored_llama_server_attempt_$attempt"
+                return $true
+            } catch {
+                Write-Log "ERROR: Engine recovery (llama-server attempt $attempt/$maxAttempts) failed: $($_.Exception.Message)"
+                if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds ($attempt * 2) }
             }
-            Write-Log "Engine recovery verified: engine=$($eh.status) routerOk=$($rh.ok) version=$rv tagDigestMatch=$($activeDigest -and ($tagDigest -replace '^sha256:','') -eq $activeDigest)"
-        } catch {
-            Write-Log "ERROR: Engine recovery (llama-server) failed: $($_.Exception.Message)"
+        } else {
+            Write-Log "Engine recovery (attempt $attempt/$maxAttempts): restoring Ollama..."
+            if (Invoke-OllamaRecovery) {
+                $script:RecoveryAction = "engine_restored_ollama_attempt_$attempt"
+                return $true
+            }
+            if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds ($attempt * 2) }
         }
-        return
     }
-    Invoke-OllamaRecovery
+    $script:RecoveryAction = "engine_recovery_failed_after_${maxAttempts}_attempts"
+    return $false
 }
 
 function Test-AndReapStaleRunLock {
+    param([int]$StaleHeartbeatMinutes = 20)
     if (-not (Test-Path -LiteralPath $RunLockFile)) { return $true }
     try {
         $rawLock = Get-Content -LiteralPath $RunLockFile -Raw -Encoding UTF8
@@ -959,13 +1119,25 @@ function Test-AndReapStaleRunLock {
                     $sameProcess = $true
                 }
             }
-            if ($sameProcess) {
-                Write-Log "Another training run owns run-lock.json (PID $lkPid). Exiting."
-                return $false
+            if (-not $sameProcess) {
+                Write-Log "Reaping stale run-lock.json (PID $lkPid recycled; startUtc mismatch)."
+                Remove-Item -LiteralPath $RunLockFile -Force -ErrorAction SilentlyContinue
+                return $true
             }
-            Write-Log "Reaping stale run-lock.json (PID $lkPid recycled; startUtc mismatch)."
-            Remove-Item -LiteralPath $RunLockFile -Force -ErrorAction SilentlyContinue
-            return $true
+            $hbRaw = if ($lk.PSObject.Properties['lastHeartbeatUtc'] -and $lk.lastHeartbeatUtc) { [string]$lk.lastHeartbeatUtc } elseif ($lk.startedUtc) { [string]$lk.startedUtc } else { "" }
+            if ($hbRaw) {
+                try {
+                    $hbDt = [DateTimeOffset]::Parse($hbRaw).UtcDateTime
+                    $ageMin = ([DateTime]::UtcNow - $hbDt).TotalMinutes
+                    if ($ageMin -gt $StaleHeartbeatMinutes) {
+                        Write-Log ("Reaping stale run-lock.json (PID {0} heartbeat {1:N1}m old > {2}m threshold)." -f $lkPid, $ageMin, $StaleHeartbeatMinutes)
+                        Remove-Item -LiteralPath $RunLockFile -Force -ErrorAction SilentlyContinue
+                        return $true
+                    }
+                } catch { }
+            }
+            Write-Log "Another training run owns run-lock.json (PID $lkPid). Exiting."
+            return $false
         }
         if ($lkPid -le 0) {
             Write-Log "Reaping malformed run-lock.json (invalid PID=$lkPid)."
@@ -1022,11 +1194,14 @@ if ($prev -and ($prev.state -in @("running", "evaluating")) -and $prev.pid -and 
 
 try {
     $myStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString("o")
-    $lkObj = [ordered]@{ pid = $PID; startUtc = $myStart; startedUtc = $StartedUtc }
+    $nowHb = [DateTime]::UtcNow.ToString("o")
+    $lkObj = [ordered]@{ pid = $PID; startUtc = $myStart; startedUtc = $StartedUtc; lastHeartbeatUtc = $nowHb }
     [System.IO.File]::WriteAllText("$RunLockFile.tmp.$PID", ($lkObj | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath "$RunLockFile.tmp.$PID" -Destination $RunLockFile -Force
     $script:OwnsRunLock = $true
+    $script:LastHeartbeatWrite = [DateTime]::UtcNow
 } catch { }
+Enable-SystemWakeLock
 
 $IsContinuousMode = Test-ContinuousEnabled
 if ($Continuous -and -not (Test-Path -LiteralPath $StopFlagFile)) {
@@ -1145,9 +1320,11 @@ try {
                 Stop-OllamaForTraining
 
                 $currentStage = "train_lora"
+                $winEndEpoch = Get-WindowEndEpoch
                 $pyArgs = @((Join-Path $ScriptsDir "continuous_trainer.py"), "--config", $ConfigPath, "--profile-index", "$continuousProfileIdx")
                 if ($MaxRounds -gt 0) { $pyArgs += @("--max-rounds", "$MaxRounds") }
                 if ($StageOnExit) { $pyArgs += "--stage-on-exit" }
+                if ($winEndEpoch -gt 0) { $pyArgs += @("--window-end-epoch", "$winEndEpoch") }
 
                 $pyEnv = @{
                     "HF_HOME"                         = $HfHome
@@ -1155,16 +1332,17 @@ try {
                     "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
                     "HF_HUB_DISABLE_SYMLINKS_WARNING" = "1"
                     "HF_HUB_DISABLE_TELEMETRY"        = "1"
-                    "HF_HUB_DOWNLOAD_TIMEOUT"         = "20"
+                    "HF_HUB_DOWNLOAD_TIMEOUT"         = "25"
                     "HF_HUB_ETAG_TIMEOUT"             = "10"
                     "TOKENIZERS_PARALLELISM"          = "false"
+                    "TQDM_ASCII"                      = "1"
                     "PYTORCH_CUDA_ALLOC_CONF"         = "max_split_size_mb:128,garbage_collection_threshold:0.8"
                     "UNSLOTH_GC_PINNED_MAX_GB"        = $(if ($cfg -and $null -ne $cfg.gc_pinned_max_gb) { "$($cfg.gc_pinned_max_gb)" } else { "4" })
                     "PYTHONUNBUFFERED"                = "1"
                     "PYTHONUTF8"                      = "1"
                     "PYTHONIOENCODING"                = "utf-8"
                 }
-                Invoke-ProcessClean -Tag "continuous_trainer" -FilePath $PythonExe -ArgumentList $pyArgs -ExtraEnv $pyEnv -IgnoreExitCode -UpdateChildPid
+                Invoke-ProcessClean -Tag "continuous_trainer" -FilePath $PythonExe -ArgumentList $pyArgs -ExtraEnv $pyEnv -TimeoutSec 28800 -IgnoreExitCode -UpdateChildPid
                 $rc = [int]$script:LastChildExitCode
                 Write-Log "continuous_trainer.py exited with code $rc"
 
@@ -1367,6 +1545,8 @@ try {
             Write-Log "Continuous supervisor finished cleanly: state=$finalState, result=$finalMsg"
         } catch {
             $errMsg = $_.Exception.Message
+            $script:LastErrorMsg = $errMsg
+            $script:LastErrorStage = $currentStage
             Write-Log "ERROR (continuous): $errMsg"
             Remove-Item -LiteralPath $StopFlagFile -Force -ErrorAction SilentlyContinue
             Update-TrainingStatus -Fields @{
@@ -1374,6 +1554,10 @@ try {
                 stage             = $currentStage
                 stageDetail       = $errMsg
                 lastResult        = $errMsg
+                lastError         = $errMsg
+                lastErrorStage    = $currentStage
+                recoveryAction    = "restoring_inference_engine"
+                baseModelTag      = $BaseModelTag
                 continuousEnabled = (Test-ContinuousEnabled)
                 pausedForQuery    = $false
                 stopRequested     = $false
@@ -1486,9 +1670,10 @@ try {
                     "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
                     "HF_HUB_DISABLE_SYMLINKS_WARNING" = "1"
                     "HF_HUB_DISABLE_TELEMETRY"        = "1"
-                    "HF_HUB_DOWNLOAD_TIMEOUT"         = "20"
+                    "HF_HUB_DOWNLOAD_TIMEOUT"         = "25"
                     "HF_HUB_ETAG_TIMEOUT"             = "10"
                     "TOKENIZERS_PARALLELISM"          = "false"
+                    "TQDM_ASCII"                      = "1"
                     "PYTORCH_CUDA_ALLOC_CONF"         = "max_split_size_mb:128,garbage_collection_threshold:0.8"
                     "UNSLOTH_GC_PINNED_MAX_GB"        = $(if ($cfg -and $null -ne $cfg.gc_pinned_max_gb) { "$($cfg.gc_pinned_max_gb)" } else { "4" })
                     "PYTHONUNBUFFERED"                = "1"
@@ -1510,7 +1695,7 @@ try {
                     $trainArgs = @((Join-Path $ScriptsDir "train_lora.py"), "--config", $ConfigPath, "--profile-index", "$trainProfileIdx")
                     if ($MaxSteps -gt 0) { $trainArgs += @("--max-steps", "$MaxSteps") }
                     if ($DryRun) { $trainArgs += "--dry-run" }
-                    Invoke-ProcessClean -Tag "train_lora" -FilePath $PythonExe -ArgumentList $trainArgs -ExtraEnv $trainPyEnv -IgnoreExitCode -UpdateChildPid
+                    Invoke-ProcessClean -Tag "train_lora" -FilePath $PythonExe -ArgumentList $trainArgs -ExtraEnv $trainPyEnv -TimeoutSec 28800 -IgnoreExitCode -UpdateChildPid
                     $trainRc = [int]$script:LastChildExitCode
                     if (Test-PauseForQueryRequested) {
                         $pqReason = Get-PauseForQueryReason
@@ -1644,16 +1829,22 @@ try {
             }
         } catch {
             $errMsg = $_.Exception.Message
+            $script:LastErrorMsg = $errMsg
+            $script:LastErrorStage = $currentStage
             Write-Log "ERROR: $errMsg"
             Update-TrainingStatus -Fields @{
-                state         = "failed"
-                stage         = $currentStage
-                stageDetail   = $errMsg
-                lastResult    = $errMsg
-                lastScore     = $lastScore
-                activeVersion = $activeVersion
-                pid           = 0
-                childPid      = 0
+                state          = "failed"
+                stage          = $currentStage
+                stageDetail    = $errMsg
+                lastResult     = $errMsg
+                lastError      = $errMsg
+                lastErrorStage = $currentStage
+                recoveryAction = "restoring_inference_engine"
+                baseModelTag   = $BaseModelTag
+                lastScore      = $lastScore
+                activeVersion  = $activeVersion
+                pid            = 0
+                childPid       = 0
             } -IncludeLogTail
             $finalState = "failed"
             $finalWritten = $true
@@ -1697,8 +1888,30 @@ try {
         Write-Log "WARN: failed to finalize training-status.json in finally: $($_.Exception.Message)"
     }
 
-    # 4. ALWAYS bring llama-server.exe + jstack-router.exe (or Ollama) back online
-    try { Invoke-EngineRecovery } catch { Write-Log "WARN: Invoke-EngineRecovery failed in finally: $($_.Exception.Message)" }
+    # 4. ALWAYS bring llama-server.exe + jstack-router.exe (or Ollama) back online (up to 3 retries)
+    $engineRecovered = $false
+    try {
+        $engineRecovered = [bool](Invoke-EngineRecovery)
+    } catch {
+        $script:RecoveryAction = "engine_recovery_exception"
+        Write-Log "WARN: Invoke-EngineRecovery failed in finally: $($_.Exception.Message)"
+    }
+    try {
+        if (-not $DryRun -or $script:LastErrorMsg) {
+            $recPatch = @{
+                recoveryAction = $script:RecoveryAction
+                baseModelTag   = $BaseModelTag
+            }
+            if ($script:LastErrorMsg) {
+                $recPatch["lastError"] = $script:LastErrorMsg
+                $recPatch["lastErrorStage"] = $script:LastErrorStage
+            } elseif (-not $engineRecovered) {
+                $recPatch["lastError"] = "Inference engine recovery failed after 3 attempts"
+                $recPatch["lastErrorStage"] = "engine_recovery"
+            }
+            Update-TrainingStatus -Fields $recPatch
+        }
+    } catch { }
 
     if ($didRunContinuous) {
         $cleanupScript = Join-Path $BaseDir "cleanup-storage.ps1"
@@ -1710,6 +1923,7 @@ try {
         }
     }
 
+    try { Disable-SystemWakeLock } catch { }
     try { Release-RunLock } catch { }
 }
 exit $exitCode

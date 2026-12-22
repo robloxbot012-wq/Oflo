@@ -36,7 +36,8 @@ DEFAULT_STATUS_KEYS = [
     "baselineScore", "lastScore", "lastResult", "activeVersion",
     "consecutiveRejections", "maxConsecutiveRejections", "pauseReason", "loopHealth",
     "aaSuiteHash", "aaProbeDelta", "diskWarnings",
-    "pid", "logTail",
+    "lastError", "lastErrorStage", "recoveryAction",
+    "pid", "childPid", "logTail",
 ]
 
 

@@ -24,10 +24,21 @@ public enum ServerModeProfile
     DedicatedAI
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum ServerModeLevel
+{
+    Low,
+    Medium,
+    Aggressive
+}
+
 public enum ServerModeActionKind
 {
     ApplySafe,
     ApplyDedicatedAI,
+    ApplyLow,
+    ApplyMedium,
+    ApplyAggressive,
     RestoreLive,
     RestoreFull,
     Reconcile
@@ -91,6 +102,20 @@ public sealed class ServerModeSnapshot
     [JsonPropertyName("servicesSuspendedCount")] public int ServicesSuspendedCount { get; set; }
     [JsonPropertyName("activePowerPlan")] public string ActivePowerPlan { get; set; } = "";
 
+    // V2.1 3-mode live hardware & safety telemetry
+    [JsonPropertyName("activeLevel")] public string ActiveLevel { get; set; } = "";
+    [JsonPropertyName("gpuVramTotalMb")] public double GpuVramTotalMb { get; set; }
+    [JsonPropertyName("gpuVramUsedMb")] public double GpuVramUsedMb { get; set; }
+    [JsonPropertyName("gpuVramFreeMb")] public double GpuVramFreeMb { get; set; }
+    [JsonPropertyName("gpuTempC")] public double GpuTempC { get; set; }
+    [JsonPropertyName("gpuUtilPct")] public double GpuUtilPct { get; set; }
+    [JsonPropertyName("ramTotalGb")] public double RamTotalGb { get; set; }
+    [JsonPropertyName("ramFreeGb")] public double RamFreeGb { get; set; }
+    [JsonPropertyName("pairedClientCount")] public int PairedClientCount { get; set; }
+    [JsonPropertyName("rebootSafe")] public bool RebootSafe { get; set; } = true;
+    [JsonPropertyName("stoppedServiceCount")] public int StoppedServiceCount { get; set; }
+    [JsonPropertyName("trimmedProcessCount")] public int TrimmedProcessCount { get; set; }
+
     [JsonIgnore]
     public ServerModePhase ParsedPhase => Enum.TryParse<ServerModePhase>(Phase, ignoreCase: true, out var p)
         ? p
@@ -115,5 +140,6 @@ public sealed class ServerModeActionRequest
 {
     [JsonPropertyName("action")] public string Action { get; set; } = "";
     [JsonPropertyName("profile")] public string? Profile { get; set; }
+    [JsonPropertyName("level")] public string? Level { get; set; }
     [JsonPropertyName("revertBootTier")] public bool RevertBootTier { get; set; }
 }

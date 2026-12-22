@@ -447,39 +447,58 @@
             <!-- Ollama Model Picker Card -->
             <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
                 <StackPanel>
-                    <DockPanel Margin="0,0,0,8">
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Grid Margin="0,0,0,8">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0"
+                                   Text="[ OLLAMA MODEL PICKER — NATIVE C++ ENGINE ]"
+                                   Style="{DynamicResource TypeCaption}"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   Margin="0,0,10,0"/>
+
+                        <Button x:Name="RefreshModelsBtn"
+                                Grid.Row="0" Grid.Column="1"
+                                Content="[ REFRESH ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="9,3"
+                                MinHeight="24"
+                                FontSize="10.5"
+                                VerticalAlignment="Center"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="RefreshModels_Click"/>
+
+                        <WrapPanel Grid.Row="1" Grid.ColumnSpan="2"
+                                   Orientation="Horizontal"
+                                   Margin="0,5,0,0"
+                                   VerticalAlignment="Center">
                             <Border x:Name="EngineTargetBadge"
                                     Background="{DynamicResource SurfaceControl}"
                                     BorderBrush="{DynamicResource BorderHairline}"
                                     BorderThickness="1"
                                     CornerRadius="0"
                                     Padding="7,2"
-                                    Margin="0,0,8,0"
                                     VerticalAlignment="Center">
                                 <TextBlock x:Name="EngineTargetBadgeText"
                                            Text="THIS PC ONLY"
                                            Style="{DynamicResource TypeCaption}"
                                            Foreground="{DynamicResource TextSecondary}"/>
                             </Border>
-                            <Button x:Name="RefreshModelsBtn"
-                                    Content="[ REFRESH ]"
-                                    Style="{DynamicResource AppleSecondaryButton}"
-                                    Padding="9,3"
-                                    MinHeight="24"
-                                    FontSize="10.5"
-                                    motion:FluidBehaviors.PressScaleEnabled="True"
-                                    Click="RefreshModels_Click"/>
-                        </StackPanel>
-                        <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="[ OLLAMA MODEL PICKER — NATIVE C++ ENGINE ]"
-                                       Style="{DynamicResource TypeCaption}"/>
                             <TextBlock x:Name="GpuVramHeaderText"
                                        Text="Probing GPU VRAM &amp; installed Ollama manifests..."
                                        Style="{DynamicResource TypeCallout}"
-                                       Margin="0,2,0,0"/>
-                        </StackPanel>
-                    </DockPanel>
+                                       Margin="8,0,0,0"
+                                       TextWrapping="Wrap"
+                                       VerticalAlignment="Center"/>
+                        </WrapPanel>
+                    </Grid>
 
                     <ComboBox x:Name="ModelComboBox"
                               Style="{StaticResource TerminalComboBoxStyle}"

@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Recreate,
-    [string]$BasePython = (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
+    [string]$BasePython = "%USERPROFILE%\AppData\Local\Programs\Python\Python312\python.exe",
     [string]$VenvDir = "A:\qwen4-lora\.venv"
 )
 

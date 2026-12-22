@@ -135,19 +135,28 @@ public sealed class ChatDiscoveryService : IDisposable
 
         var discovered = new Dictionary<string, ChatTabDescriptor>(StringComparer.OrdinalIgnoreCase);
         var nowUtc = DateTimeOffset.UtcNow;
+        var optedOut = _harnessRegistry?.GetOptedOutHarnessIds() ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // 1. Claude Code (~/.claude/projects/**/*.jsonl) — first-class peer (zero dependency on Antigravity)
-        string claudeDir = ResolveEffectiveClaudeProjectsDir();
-        DiscoverClaudeCodeSessions(claudeDir, discovered, pinned, gfRepoByConv, nowUtc);
+        if (!optedOut.Contains("claude"))
+        {
+            string claudeDir = ResolveEffectiveClaudeProjectsDir();
+            DiscoverClaudeCodeSessions(claudeDir, discovered, pinned, gfRepoByConv, nowUtc);
+        }
 
         // 2. Codex CLI (~/.codex/sessions/**/*.jsonl) — first-class peer
-        string codexDir = ResolveEffectiveCodexSessionsDir();
-        DiscoverCodexSessions(codexDir, discovered, pinned, gfRepoByConv, nowUtc);
+        if (!optedOut.Contains("codex"))
+        {
+            string codexDir = ResolveEffectiveCodexSessionsDir();
+            DiscoverCodexSessions(codexDir, discovered, pinned, gfRepoByConv, nowUtc);
+        }
 
         // 3. Antigravity conversations (optional peer; parent-child subagents grouped beneath parent)
         var childrenByParent = new Dictionary<string, List<ChildSubagentNode>>(StringComparer.OrdinalIgnoreCase);
         var rootAgRows = new List<RawAgRow>();
-        foreach (var r in agRows)
+        if (!optedOut.Contains("antigravity"))
+        {
+            foreach (var r in agRows)
         {
             if (string.IsNullOrWhiteSpace(r.ConversationId)) continue;
             bool isRunning = IsAgRunning(r.Status, r.NotFullyIdle, hubStates.GetValueOrDefault(r.ConversationId));
@@ -170,6 +179,7 @@ public sealed class ChatDiscoveryService : IDisposable
             else
             {
                 rootAgRows.Add(r);
+            }
             }
         }
 
@@ -222,6 +232,7 @@ public sealed class ChatDiscoveryService : IDisposable
         }
 
         // Include any live Antigravity Hub conversations not yet flushed to SQLite
+        if (!optedOut.Contains("antigravity"))
         foreach (var kv in hubStates)
         {
             if (discovered.ContainsKey(kv.Key) || archivedAgIds.Contains(kv.Key)) continue;
@@ -253,6 +264,7 @@ public sealed class ChatDiscoveryService : IDisposable
         }
 
         // 4. Cursor conversations (local read-only DB; show recently active or pinned)
+        if (!optedOut.Contains("cursor"))
         foreach (var cr in cursorRows)
         {
             if (string.IsNullOrWhiteSpace(cr.Id) || discovered.ContainsKey(cr.Id)) continue;
@@ -295,6 +307,7 @@ public sealed class ChatDiscoveryService : IDisposable
         {
             if (discovered.ContainsKey(kv.Key) || archivedAgIds.Contains(kv.Key)) continue;
             var hostKind = ParseHostKind(kv.Value.Host);
+            if (optedOut.Contains(HostToHarnessId(hostKind))) continue;
             if (hubRpcSucceeded && hostKind == ChatHostKind.Antigravity && !hubStates.ContainsKey(kv.Key))
                 continue;
             var ts = kv.Value.UpdatedAt > 0
@@ -1448,8 +1461,10 @@ public sealed class ChatDiscoveryService : IDisposable
         try
         {
             var doc = _harnessRegistry.LoadRegistry();
+            var optedOut = _harnessRegistry.GetOptedOutHarnessIds();
             foreach (var h in doc.Harnesses)
             {
+                if (optedOut.Contains(h.Id)) continue;
                 if (h.SessionSources == null || h.SessionSources.Count == 0) continue;
                 var hostKind = ParseHostKind(h.Id);
                 // Antigravity, Cursor, Claude Code, and Codex CLI have dedicated first-class discovery above

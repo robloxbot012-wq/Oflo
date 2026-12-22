@@ -4,7 +4,7 @@
         xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
         xmlns:views="clr-namespace:LocalAideMonitor.Views"
         xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
-        Title="Oflo"
+        Title="Offload"
         Width="1320" Height="860" MinWidth="880" MinHeight="640"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource SurfaceWindow}"
@@ -61,12 +61,35 @@
                             motion:FluidBehaviors.PressScaleEnabled="True"
                             Click="SidebarToggle_Click"/>
                     <StackPanel x:Name="BrandTitleGroup" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border Width="26" Height="26" CornerRadius="0" Background="{DynamicResource TerminalInvertBg}" BorderBrush="{DynamicResource BorderActive}" BorderThickness="1" Margin="0,0,8,0">
-                            <TextBlock Text="OF" Foreground="{DynamicResource TerminalInvertFg}" FontSize="11" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Border Width="26" Height="26" CornerRadius="0" Background="{DynamicResource TerminalInvertBg}" BorderBrush="{DynamicResource BorderActive}" BorderThickness="1" Margin="0,0,8,0" SnapsToDevicePixels="True">
+                            <!-- Cloud-to-GPU Offload Conduit 16x16 Monochrome Pixel-Art Glyph -->
+                            <Canvas Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center" SnapsToDevicePixels="True" RenderOptions.EdgeMode="Aliased">
+                                <!-- Cloud silhouette (rows 1..5) -->
+                                <Rectangle Canvas.Left="5" Canvas.Top="1" Width="6" Height="1" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <Rectangle Canvas.Left="3" Canvas.Top="2" Width="10" Height="1" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <Rectangle Canvas.Left="2" Canvas.Top="3" Width="12" Height="2" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <Rectangle Canvas.Left="3" Canvas.Top="5" Width="10" Height="1" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <!-- Hollow cutout inside cloud top-left for crisp terminal pixel depth -->
+                                <Rectangle Canvas.Left="4" Canvas.Top="3" Width="8" Height="1" Fill="{DynamicResource TerminalInvertBg}"/>
+                                <!-- Conduit drop shaft (rows 6..8) -->
+                                <Rectangle Canvas.Left="7" Canvas.Top="6" Width="2" Height="2" Fill="{DynamicResource SignalLocal}"/>
+                                <!-- Downward pixel arrowhead (rows 8..9) -->
+                                <Rectangle Canvas.Left="5" Canvas.Top="8" Width="6" Height="1" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <Rectangle Canvas.Left="6" Canvas.Top="9" Width="4" Height="1" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <Rectangle Canvas.Left="7" Canvas.Top="10" Width="2" Height="1" Fill="{DynamicResource SignalLocal}"/>
+                                <!-- GPU Die/Chip base (rows 11..14) -->
+                                <Rectangle Canvas.Left="2" Canvas.Top="11" Width="12" Height="3" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <Rectangle Canvas.Left="4" Canvas.Top="12" Width="8" Height="1" Fill="{DynamicResource TerminalInvertBg}"/>
+                                <Rectangle Canvas.Left="7" Canvas.Top="12" Width="2" Height="1" Fill="{DynamicResource SignalLocal}"/>
+                                <!-- GPU pins (row 14) -->
+                                <Rectangle Canvas.Left="3" Canvas.Top="14" Width="2" Height="1" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <Rectangle Canvas.Left="7" Canvas.Top="14" Width="2" Height="1" Fill="{DynamicResource TerminalInvertFg}"/>
+                                <Rectangle Canvas.Left="11" Canvas.Top="14" Width="2" Height="1" Fill="{DynamicResource TerminalInvertFg}"/>
+                            </Canvas>
                         </Border>
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="OFLO" Style="{DynamicResource TypeTitle2}"/>
-                            <TextBlock Text="LOCAL OFFLOAD" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                            <TextBlock Text="OFFLOAD" Style="{DynamicResource TypeTitle2}"/>
+                            <TextBlock Text="LOCAL GPU" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
                         </StackPanel>
                     </StackPanel>
                 </DockPanel>
@@ -88,7 +111,7 @@
 
                     <StackPanel x:Name="NavStack">
                         <Button x:Name="NavWorkflowButton" Style="{DynamicResource AppleSidebarButton}" Height="36" Margin="0,0,0,4"
-                                AutomationProperties.Name="Workflow" ToolTip="Oflo Workflow &amp; Per-Chat Graphify (Ctrl+1)"
+                                AutomationProperties.Name="Workflow" ToolTip="Offload Workflow &amp; Per-Chat Graphify (Ctrl+1)"
                                 motion:FluidBehaviors.PressScaleEnabled="True" Click="NavWorkflow_Click">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <TextBlock Text="◈" FontSize="13" Width="20" TextAlignment="Center" Margin="0,0,8,0"/>
@@ -193,7 +216,7 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                    <TextBlock x:Name="PageTitleText" Text="OFLO WORKFLOW" Style="{DynamicResource TypeLargeTitle}"/>
+                    <TextBlock x:Name="PageTitleText" Text="OFFLOAD WORKFLOW" Style="{DynamicResource TypeLargeTitle}"/>
                     <TextBlock x:Name="PageSubtitleText" Text="Live cloud lead, dynamic local-aide slots, 0-LLM tools &amp; per-chat Graphify" Style="{DynamicResource TypeCallout}"/>
                 </StackPanel>
 

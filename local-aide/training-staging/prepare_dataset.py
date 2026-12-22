@@ -280,7 +280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--live-inbox",
-        default=str(Path.home() / "local-aide" / "state" / "training-inbox.jsonl"),
+        default=r"~\\local-aide\state\training-inbox.jsonl",
         help="Path to live local-aide training-inbox.jsonl",
     )
     parser.add_argument(

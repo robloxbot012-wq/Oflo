@@ -54,6 +54,7 @@ public partial class EngineSettingsPanel : UserControl
     private string _selectedKvType = "q8_0";
     private string _selectedRoutingMode = "medium";
     private bool _suppressUiEvents;
+    private int _loadModelsGeneration;
 
     public event Action<OfloConfig>? ConfigUpdated;
     public event Action? GoToConnectRequested;
@@ -439,7 +440,7 @@ public partial class EngineSettingsPanel : UserControl
         ManualSlotsLabel.Text = manual ? "Manual Slot Count (1..8)" : "Manual Slot Count (click to override Auto)";
     }
 
-    private async Task LoadModelsAsync()
+    private async Task LoadModelsAsync(bool forceRefresh = false)
     {
         if (_configStore == null || _catalog == null) return;
         var cfg = _configStore.Load();
@@ -447,6 +448,7 @@ public partial class EngineSettingsPanel : UserControl
         if (targetMode == EngineTargetMode.ClientUnpaired)
             return;
 
+        int gen = Interlocked.Increment(ref _loadModelsGeneration);
         RefreshModelsBtn.IsEnabled = false;
         try
         {
@@ -454,24 +456,29 @@ public partial class EngineSettingsPanel : UserControl
 
             if (targetMode == EngineTargetMode.ClientPaired)
             {
-                GpuVramHeaderText.Text = $"Fetching installed Ollama models from GPU Server {cfg.LanHost!.Ip}...";
+                GpuVramHeaderText.Text = $"Fetching installed Ollama models from {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})...";
                 if (_remoteFetchModelsAsync != null)
                 {
                     models = await _remoteFetchModelsAsync(CancellationToken.None);
                 }
                 else
                 {
-                    var (remoteModels, remoteVramMb) = await DefaultRemoteFetchModelsAsync(CancellationToken.None);
+                    var (remoteModels, remoteVramMb) = await DefaultRemoteFetchModelsAsync(cfg, forceRefresh, CancellationToken.None);
                     models = remoteModels;
-                    if (remoteVramMb > 0) _gpuTotalVramMb = remoteVramMb;
+                    if (remoteVramMb > 0 && gen == Volatile.Read(ref _loadModelsGeneration))
+                        _gpuTotalVramMb = remoteVramMb;
                 }
             }
             else
             {
-                _gpuTotalVramMb = await Task.Run(() =>
+                long probedVram = await Task.Run(() =>
                     _gpuVramMbProvider != null ? _gpuVramMbProvider() : OllamaCatalogService.ProbeLocalGpuTotalVramMb());
-                models = await Task.Run(() => _catalog.ScanInstalledModels(_gpuTotalVramMb));
+                if (gen != Volatile.Read(ref _loadModelsGeneration)) return;
+                _gpuTotalVramMb = probedVram;
+                models = await Task.Run(() => _catalog.ScanInstalledModels(_gpuTotalVramMb, modelsDirOverride: null, forceRefresh: forceRefresh));
             }
+
+            if (gen != Volatile.Read(ref _loadModelsGeneration)) return;
 
             _suppressUiEvents = true;
             ModelComboBox.Items.Clear();
@@ -493,20 +500,23 @@ public partial class EngineSettingsPanel : UserControl
             _suppressUiEvents = false;
 
             string vramLabel = _gpuTotalVramMb > 0 ? $"{_gpuTotalVramMb / 1024.0:0.0} GB GPU VRAM" : "GPU VRAM probe unavailable";
+            string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
             GpuVramHeaderText.Text = targetMode == EngineTargetMode.ClientPaired
-                ? $"{models.Count} model(s) on GPU Server {cfg.LanHost!.Ip} · {vramLabel}"
-                : $"{models.Count} installed Ollama model(s) · {vramLabel}";
+                ? $"{models.Count} model{(models.Count == 1 ? "" : "s")} on {hostName} · {vramLabel}"
+                : $"{models.Count} model{(models.Count == 1 ? "" : "s")} installed locally · {vramLabel}";
 
             RecalculateVramPreview();
         }
         catch (Exception ex)
         {
+            if (gen != Volatile.Read(ref _loadModelsGeneration)) return;
             GpuVramHeaderText.Text = $"Model scan failed: {ex.Message}";
             RecalculateVramPreview();
         }
         finally
         {
-            RefreshModelsBtn.IsEnabled = true;
+            if (gen == Volatile.Read(ref _loadModelsGeneration))
+                RefreshModelsBtn.IsEnabled = true;
         }
     }
 
@@ -586,7 +596,7 @@ public partial class EngineSettingsPanel : UserControl
 
     private void RefreshModels_Click(object sender, RoutedEventArgs e)
     {
-        _ = LoadModelsAsync();
+        _ = LoadModelsAsync(forceRefresh: true);
     }
 
     private async void PullModel_Click(object sender, RoutedEventArgs e)
@@ -865,9 +875,38 @@ public partial class EngineSettingsPanel : UserControl
         }
     }
 
-    private async Task<(IReadOnlyList<OllamaModelDescriptor> Models, long GpuVramMb)> DefaultRemoteFetchModelsAsync(CancellationToken ct)
+    private async Task<(IReadOnlyList<OllamaModelDescriptor> Models, long GpuVramMb)> DefaultRemoteFetchModelsAsync(
+        OfloConfig cfg,
+        bool forceRefresh,
+        CancellationToken ct)
     {
         if (_configStore == null) return (Array.Empty<OllamaModelDescriptor>(), 0);
+
+        if (forceRefresh && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+        {
+            try
+            {
+                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+                string token = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
+                using var req = new System.Net.Http.HttpRequestMessage(
+                    System.Net.Http.HttpMethod.Get,
+                    $"http://{cfg.LanHost.Ip}:{cfg.LanHost.MonitorPort}/oflo/models?refresh=1");
+                if (!string.IsNullOrWhiteSpace(token))
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                using var resp = await http.SendAsync(req, ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    string json = await resp.Content.ReadAsStringAsync(ct);
+                    var parsed = System.Text.Json.JsonSerializer.Deserialize<OfloModelsResponse>(
+                        json,
+                        new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    if (parsed != null)
+                        return (parsed.Models ?? new List<OllamaModelDescriptor>(), parsed.GpuVramTotalMb);
+                }
+            }
+            catch { }
+        }
+
         OfloControlClient? owned = null;
         try
         {

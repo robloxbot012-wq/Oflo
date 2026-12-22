@@ -501,16 +501,54 @@ impl OfloConfigStore {
                     "training_method".to_string(),
                     Value::String(cfg.training.method.as_key().to_string()),
                 );
-                if !cfg.training.base_model_tag.trim().is_empty() {
+                let effective_base_tag = if !cfg.training.base_model_tag.trim().is_empty() {
+                    cfg.training.base_model_tag.trim().to_string()
+                } else {
+                    cfg.active_model.tag.trim().to_string()
+                };
+                let effective_base_digest = if !cfg.training.base_model_digest.trim().is_empty() {
+                    cfg.training.base_model_digest.trim().to_string()
+                } else if cfg.training.base_model_tag.trim().is_empty()
+                    || cfg
+                        .training
+                        .base_model_tag
+                        .trim()
+                        .eq_ignore_ascii_case(cfg.active_model.tag.trim())
+                {
+                    cfg.active_model.digest.trim().to_string()
+                } else {
+                    String::new()
+                };
+                if !effective_base_tag.is_empty() {
+                    obj.insert(
+                        "base_model_tag".to_string(),
+                        Value::String(effective_base_tag.clone()),
+                    );
                     obj.insert(
                         "ollama_live_tag".to_string(),
-                        Value::String(cfg.training.base_model_tag.clone()),
+                        Value::String(effective_base_tag.clone()),
                     );
                 }
-                if !cfg.training.base_model_digest.trim().is_empty() {
+                if !effective_base_digest.is_empty() {
                     obj.insert(
                         "base_model_digest".to_string(),
-                        Value::String(cfg.training.base_model_digest.clone()),
+                        Value::String(effective_base_digest),
+                    );
+                }
+                if !cfg.active_model.gguf_paths.is_empty()
+                    && (effective_base_tag.is_empty()
+                        || effective_base_tag.eq_ignore_ascii_case(cfg.active_model.tag.trim()))
+                {
+                    obj.insert(
+                        "base_model_gguf_paths".to_string(),
+                        Value::Array(
+                            cfg.active_model
+                                .gguf_paths
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect(),
+                        ),
                     );
                 }
                 obj.insert(
@@ -606,15 +644,27 @@ impl OfloConfigStore {
             }
         }
 
-        // Deduplicate & normalize connected_harnesses
+        // Deduplicate, normalize, and sort opted_out_harnesses & connected_harnesses
+        let mut opted_out = Vec::new();
+        for h in &cfg.opted_out_harnesses {
+            let norm = h.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !opted_out.contains(&norm) {
+                opted_out.push(norm);
+            }
+        }
+        opted_out.sort();
+
         let mut deduped = Vec::new();
         for h in &cfg.connected_harnesses {
             let norm = h.trim().to_ascii_lowercase();
-            if !norm.is_empty() && !deduped.contains(&norm) {
+            if !norm.is_empty() && !opted_out.contains(&norm) && !deduped.contains(&norm) {
                 deduped.push(norm);
             }
         }
+        deduped.sort();
+        cfg.opted_out_harnesses = opted_out;
         cfg.connected_harnesses = deduped;
+        cfg.server_mode.level = crate::models::ServerModeConfig::normalize_level(&cfg.server_mode.level);
         cfg
     }
 }
@@ -635,7 +685,7 @@ pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
 
 /// Client-safe remote Host config merge: updates Host-authoritative fields (`active_model`, `slots`,
 /// `training`, `routing`, `config_version`) WITHOUT clobbering Client-local `role`, `lan_host`,
-/// `last_known_lan_host`, `connected_harnesses`, or `machine_name`!
+/// `last_known_lan_host`, `connected_harnesses`, `opted_out_harnesses`, or `machine_name`!
 pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> OfloConfig {
     let mut merged = local.clone();
     merged.active_model = remote.active_model.clone();
@@ -643,6 +693,8 @@ pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> Oflo
     merged.training = remote.training.clone();
     merged.routing = remote.routing.clone();
     merged.config_version = local.config_version.max(remote.config_version);
+    merged.connected_harnesses = local.connected_harnesses.clone();
+    merged.opted_out_harnesses = local.opted_out_harnesses.clone();
     merged
 }
 
@@ -664,6 +716,18 @@ fn strip_volatile_fields(v: &mut Value) {
             map.remove("configVersion");
             map.remove("updatedUtc");
             map.remove("evaluatedUtc");
+            for key in ["connectedHarnesses", "optedOutHarnesses"] {
+                if let Some(Value::Array(arr)) = map.get_mut(key) {
+                    let mut items: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    items.sort();
+                    items.dedup();
+                    *arr = items.into_iter().map(Value::String).collect();
+                }
+            }
             for val in map.values_mut() {
                 strip_volatile_fields(val);
             }

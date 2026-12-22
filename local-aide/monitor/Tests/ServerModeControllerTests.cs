@@ -49,7 +49,7 @@ public sealed class ServerModeControllerTests
           ""bootTierApplied"": true,
           ""rebootPending"": true,
           ""appliedAtBootUtc"": ""2026-12-18T01:00:00Z"",
-          ""machineName"": ""GPU-SERVER"",
+          ""machineName"": ""SERVERPC"",
           ""helperInstalled"": true
         }", currentBootUtcOverride: DateTime.Parse("2026-12-18T01:00:00Z").ToUniversalTime());
 

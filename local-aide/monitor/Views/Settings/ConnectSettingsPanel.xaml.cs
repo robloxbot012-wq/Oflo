@@ -46,10 +46,9 @@ public partial class ConnectSettingsPanel : UserControl
 
     private readonly DispatcherTimer _pinTimer;
     private DateTimeOffset? _activePinExpiresUtc;
-    private ServerModeSnapshot? _lastServerModeSnap;
-    private bool _serverModeBusy;
 
     public event Action<OfloConfig>? ConfigUpdated;
+    public event Action? GoToServerTabRequested;
 
     public ConnectSettingsPanel()
     {
@@ -106,16 +105,6 @@ public partial class ConnectSettingsPanel : UserControl
             var cached = _discoveryService.GetDiscoveredHosts();
             if (cached.Count > 0) RenderDiscoveredHosts(cached);
         }
-
-        _ = RefreshServerModeStatusAsync(cfg);
-    }
-
-    public void ApplyServerModeSnapshotForCapture(ServerModeSnapshot snapshot)
-    {
-        if (snapshot == null) return;
-        _lastServerModeSnap = snapshot;
-        var cfg = _configStore?.Load() ?? OfloConfig.Default;
-        RenderServerModeSnapshot(cfg, snapshot);
     }
 
     public void TriggerReconnectLastHost()
@@ -157,7 +146,6 @@ public partial class ConnectSettingsPanel : UserControl
         RefreshActivePinIfOpen();
         RefreshPairedClientsList();
         RefreshClientPairingBanner(updated);
-        _ = RefreshServerModeStatusAsync(updated);
 
         if (_discoveryService != null && updated.Role == OfloRole.Client)
         {
@@ -180,6 +168,10 @@ public partial class ConnectSettingsPanel : UserControl
         HostCard.Visibility = cfg.Role == OfloRole.Host ? Visibility.Visible : Visibility.Collapsed;
         ClientCard.Visibility = cfg.Role == OfloRole.Client ? Visibility.Visible : Visibility.Collapsed;
         StandaloneCard.Visibility = cfg.Role == OfloRole.Standalone ? Visibility.Visible : Visibility.Collapsed;
+        bool showServerTabLink = cfg.Role == OfloRole.Host
+            || (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip));
+        if (GoToServerTabBtn != null)
+            GoToServerTabBtn.Visibility = showServerTabLink ? Visibility.Visible : Visibility.Collapsed;
 
         StyleRoleCard(RoleStandaloneCardBtn, RoleStandaloneBadge, RoleStandaloneBadgeText, RoleStandaloneTitle, RoleStandaloneSubtitle, cfg.Role == OfloRole.Standalone);
         StyleRoleCard(RoleHostCardBtn, RoleHostBadge, RoleHostBadgeText, RoleHostTitle, RoleHostSubtitle, cfg.Role == OfloRole.Host);
@@ -780,260 +772,9 @@ public partial class ConnectSettingsPanel : UserControl
         ConfigUpdated?.Invoke(updated);
     }
 
-    // ── Reversible GPU Server Mode Card ──────────────────────────────────────
-
-    private async Task RefreshServerModeStatusAsync(OfloConfig cfg)
+    private void GoToServerTab_Click(object sender, RoutedEventArgs e)
     {
-        var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
-        if (targetMode == EngineTargetMode.ClientUnpaired)
-        {
-            _lastServerModeSnap = null;
-            RenderServerModeUnpaired();
-            return;
-        }
-
-        try
-        {
-            ServerModeSnapshot? snap = null;
-            if (_serverModeStatusOverrideAsync != null)
-            {
-                snap = await _serverModeStatusOverrideAsync(CancellationToken.None);
-            }
-            else if (targetMode == EngineTargetMode.ClientPaired)
-            {
-                OfloControlClient? owned = null;
-                try
-                {
-                    var client = _controlClient ?? (_configStore != null ? (owned = new OfloControlClient(_configStore)) : null);
-                    if (client != null)
-                    {
-                        var res = await client.GetServerModeStatusAsync(cfg.LanHost!.Ip, cfg.LanHost.MonitorPort, ct: CancellationToken.None);
-                        if (res.Ok) snap = res.Data;
-                    }
-                }
-                finally
-                {
-                    owned?.Dispose();
-                }
-            }
-            else
-            {
-                var ctrl = _serverModeController ?? new ServerModeController();
-                snap = await Task.Run(() => ctrl.ReadStatus());
-            }
-
-            _lastServerModeSnap = snap;
-            RenderServerModeSnapshot(cfg, snap);
-        }
-        catch (Exception ex)
-        {
-            SmActionNoteText.Text = $"Status probe error: {ex.Message}";
-        }
-    }
-
-    private void RenderServerModeUnpaired()
-    {
-        ServerModePhaseText.Text = "UNPAIRED";
-        ServerModePhaseBadge.SetResourceReference(Border.BackgroundProperty, "TintWarningBg");
-        ServerModePhaseBadge.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
-        ServerModePhaseText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
-        ServerModeSubtitleText.Text = "Pair this Client PC with your GPU Server above to control Reversible Server Mode remotely over :11435.";
-
-        SmRamReclaimedText.Text = "—";
-        SmCpuDeltaText.Text = "—";
-        SmVramFreedText.Text = "—";
-        SmTrimmedText.Text = "—";
-        SmActionNoteText.Text = "Client PC never modifies local desktop services";
-        SetServerModeButtonsEnabled(enableSafe: false, enableDedicated: false, enableRestore: false);
-    }
-
-    private void RenderServerModeSnapshot(OfloConfig cfg, ServerModeSnapshot? snap)
-    {
-        var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
-        string targetLabel = targetMode == EngineTargetMode.ClientPaired
-            ? $"Remote GPU Server ({cfg.LanHost!.Ip}:11435)"
-            : (cfg.Role == OfloRole.Host ? "Local GPU Server" : "This PC (Local)");
-
-        if (snap == null)
-        {
-            ServerModePhaseText.Text = "UNREACHABLE";
-            ServerModePhaseBadge.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
-            ServerModePhaseBadge.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
-            ServerModePhaseText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
-            ServerModeSubtitleText.Text = $"{targetLabel} — Server Mode status unavailable.";
-            SmRamReclaimedText.Text = "—";
-            SmCpuDeltaText.Text = "—";
-            SmVramFreedText.Text = "—";
-            SmTrimmedText.Text = "—";
-            SetServerModeButtonsEnabled(enableSafe: false, enableDedicated: false, enableRestore: false);
-            return;
-        }
-
-        var phase = snap.ParsedPhase;
-        bool isActive = snap.Enabled
-            || phase == ServerModePhase.ServerModeSafe
-            || phase == ServerModePhase.ServerModeDedicatedAI_Active
-            || phase == ServerModePhase.ServerModeDedicatedAI_RebootPending;
-        bool notInstalled = phase == ServerModePhase.NotInstalled;
-
-        string badgeLabel = phase switch
-        {
-            ServerModePhase.ServerModeSafe => "ACTIVE · SAFE",
-            ServerModePhase.ServerModeDedicatedAI_Active => "ACTIVE · DEDICATED AI",
-            ServerModePhase.ServerModeDedicatedAI_RebootPending => "ACTIVE · REBOOT PENDING",
-            ServerModePhase.NormalDesktop_RebootPending => "DESKTOP · REBOOT PENDING",
-            ServerModePhase.Applying => "APPLYING...",
-            ServerModePhase.Restoring => "RESTORING...",
-            ServerModePhase.Degraded => "DEGRADED",
-            ServerModePhase.NotInstalled => "NOT INSTALLED",
-            _ => isActive ? "ACTIVE" : "DESKTOP"
-        };
-
-        ServerModePhaseText.Text = badgeLabel;
-        if (isActive)
-        {
-            ServerModePhaseBadge.SetResourceReference(Border.BackgroundProperty, "TintLocalBg");
-            ServerModePhaseBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
-            ServerModePhaseText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-        }
-        else if (phase == ServerModePhase.Degraded || phase == ServerModePhase.NormalDesktop_RebootPending)
-        {
-            ServerModePhaseBadge.SetResourceReference(Border.BackgroundProperty, "TintWarningBg");
-            ServerModePhaseBadge.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
-            ServerModePhaseText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
-        }
-        else
-        {
-            ServerModePhaseBadge.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
-            ServerModePhaseBadge.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
-            ServerModePhaseText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
-        }
-
-        string powerInfo = !string.IsNullOrWhiteSpace(snap.ActivePowerPlan) ? $" · Plan: {snap.ActivePowerPlan}" : "";
-        ServerModeSubtitleText.Text = notInstalled
-            ? $"{targetLabel} — Server Mode toolkit not installed on target machine."
-            : $"{targetLabel} · Reversible RAM/CPU/VRAM reclaim{powerInfo}";
-
-        double ramMb = snap.RamReclaimedMb > 0 ? snap.RamReclaimedMb : (snap.Summary?.RamReclaimedMb ?? snap.Summary?.RamFreedMb ?? 0);
-        double cpuDelta = Math.Abs(snap.CpuDeltaPct) > 0.001 ? snap.CpuDeltaPct : (snap.Summary?.CpuDeltaPct ?? 0);
-        double vramMb = snap.GpuVramFreedMb > 0 ? snap.GpuVramFreedMb : (snap.Summary?.GpuVramFreedMb ?? 0);
-        int procs = snap.ProcessesTrimmedCount > 0 ? snap.ProcessesTrimmedCount : (snap.Summary?.ProcessesTrimmedCount ?? 0);
-        int svcs = snap.ServicesSuspendedCount > 0 ? snap.ServicesSuspendedCount : (snap.Summary?.ServicesSuspendedCount ?? snap.Summary?.ServicesModified ?? 0);
-
-        SmRamReclaimedText.Text = ramMb > 0.1
-            ? (ramMb >= 1024 ? $"{ramMb / 1024.0:0.00} GB" : $"{ramMb:0} MB")
-            : "0 MB";
-        SmRamReclaimedText.SetResourceReference(TextBlock.ForegroundProperty, ramMb > 0.1 ? "SignalLocal" : "TextSecondary");
-
-        SmCpuDeltaText.Text = Math.Abs(cpuDelta) > 0.05
-            ? string.Format(CultureInfo.InvariantCulture, "{0:+0.0;-0.0}%", cpuDelta)
-            : "0.0%";
-        SmCpuDeltaText.SetResourceReference(TextBlock.ForegroundProperty, cpuDelta < -0.05 ? "SignalLocal" : "TextSecondary");
-
-        SmVramFreedText.Text = vramMb > 0.1
-            ? (vramMb >= 1024 ? $"{vramMb / 1024.0:0.00} GB" : $"{vramMb:0} MB")
-            : "0 MB";
-        SmVramFreedText.SetResourceReference(TextBlock.ForegroundProperty, vramMb > 0.1 ? "SignalLocal" : "TextSecondary");
-
-        SmTrimmedText.Text = (procs > 0 || svcs > 0) ? $"{procs}p / {svcs}s" : "0p / 0s";
-        SmTrimmedText.SetResourceReference(TextBlock.ForegroundProperty, (procs > 0 || svcs > 0) ? "TextPrimary" : "TextSecondary");
-
-        bool canControl = !notInstalled && !_serverModeBusy;
-        SetServerModeButtonsEnabled(
-            enableSafe: canControl,
-            enableDedicated: canControl,
-            enableRestore: canControl && (isActive || snap.BootTierApplied));
-    }
-
-    private void SetServerModeButtonsEnabled(bool enableSafe, bool enableDedicated, bool enableRestore)
-    {
-        SmEnableSafeBtn.IsEnabled = enableSafe;
-        SmDedicatedAiBtn.IsEnabled = enableDedicated;
-        SmRestoreDesktopBtn.IsEnabled = enableRestore;
-        ServerModeRefreshBtn.IsEnabled = !_serverModeBusy;
-    }
-
-    private async void ServerModeRefresh_Click(object sender, RoutedEventArgs e)
-    {
-        if (_configStore == null) return;
-        await RefreshServerModeStatusAsync(_configStore.Load());
-    }
-
-    private async void SmEnableSafe_Click(object sender, RoutedEventArgs e)
-        => await ExecuteServerModeAsync(ServerModeActionKind.ApplySafe, ServerModeProfile.Safe, revertBootTier: false);
-
-    private async void SmDedicatedAi_Click(object sender, RoutedEventArgs e)
-        => await ExecuteServerModeAsync(ServerModeActionKind.ApplyDedicatedAI, ServerModeProfile.DedicatedAI, revertBootTier: false);
-
-    private async void SmRestoreDesktop_Click(object sender, RoutedEventArgs e)
-    {
-        bool revertBoot = _lastServerModeSnap?.BootTierApplied == true;
-        await ExecuteServerModeAsync(
-            revertBoot ? ServerModeActionKind.RestoreFull : ServerModeActionKind.RestoreLive,
-            profile: null,
-            revertBootTier: revertBoot);
-    }
-
-    private async Task ExecuteServerModeAsync(ServerModeActionKind action, ServerModeProfile? profile, bool revertBootTier)
-    {
-        if (_configStore == null || _serverModeBusy) return;
-        var cfg = _configStore.Load();
-        var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
-        if (targetMode == EngineTargetMode.ClientUnpaired)
-        {
-            SetStatus("Pair a GPU Server before changing Server Mode.", isError: true);
-            return;
-        }
-
-        _serverModeBusy = true;
-        SetServerModeButtonsEnabled(false, false, false);
-        SmActionNoteText.Text = $"Executing {action}...";
-        SetStatus($"Running Reversible GPU Server Mode ({action})...", isError: false);
-
-        try
-        {
-            ServerModeOperationResult res;
-            if (targetMode == EngineTargetMode.ClientPaired)
-            {
-                OfloControlClient? owned = null;
-                try
-                {
-                    var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
-                    OfloApiResult<ServerModeOperationResult> apiRes = profile.HasValue
-                        ? await client.ApplyServerModeAsync(profile.Value, cfg.LanHost!.Ip, cfg.LanHost.MonitorPort, ct: CancellationToken.None)
-                        : await client.RestoreServerModeAsync(revertBootTier, cfg.LanHost!.Ip, cfg.LanHost.MonitorPort, ct: CancellationToken.None);
-                    res = apiRes.Ok && apiRes.Data != null
-                        ? apiRes.Data
-                        : new ServerModeOperationResult { Ok = false, Action = action.ToString(), ExitCode = apiRes.StatusCode, Summary = apiRes.Error };
-                }
-                finally
-                {
-                    owned?.Dispose();
-                }
-            }
-            else
-            {
-                var ctrl = _serverModeController ?? new ServerModeController();
-                res = await ctrl.ExecuteActionAsync(action, CancellationToken.None);
-            }
-
-            string summary = string.IsNullOrWhiteSpace(res.Summary)
-                ? (res.Ok ? $"Server Mode {action} complete." : $"Server Mode {action} failed (exit {res.ExitCode}).")
-                : res.Summary;
-            SmActionNoteText.Text = summary;
-            SetStatus(summary, isError: !res.Ok);
-            (System.Windows.Application.Current as App)?.StatsPoller?.RequestSync(forceRefresh: true);
-        }
-        catch (Exception ex)
-        {
-            SmActionNoteText.Text = ex.Message;
-            SetStatus($"Server Mode error: {ex.Message}", isError: true);
-        }
-        finally
-        {
-            _serverModeBusy = false;
-            await RefreshServerModeStatusAsync(cfg);
-        }
+        GoToServerTabRequested?.Invoke();
     }
 
     private async Task<PairStartResponse> DefaultStartHostPairingAsync(CancellationToken ct)

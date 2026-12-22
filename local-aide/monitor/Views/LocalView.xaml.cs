@@ -25,8 +25,6 @@ public partial class LocalView : UserControl
     private LossHistoryWindow? _lossHistoryWindow;
     private LocalSubView _subView = LocalSubView.Inference;
     private bool _trainRequestInFlight;
-    private bool _serverModeBusy;
-    private ServerModeSnapshot? _lastServerMode;
     private bool _wasTrainingActive;
     private string _lastAutoExportedDigest = "";
     private string _lastTrainingRunId = "";
@@ -69,7 +67,6 @@ public partial class LocalView : UserControl
                 cfgStore.ConfigChanged -= OnOfloConfigChanged;
                 cfgStore.ConfigChanged += OnOfloConfigChanged;
             }
-            RenderServerModeButton(_lastServerMode ?? _lastSnap.ServerMode);
             RenderSchedulePill();
         };
         Unloaded += (_, _) =>
@@ -265,8 +262,6 @@ public partial class LocalView : UserControl
         SubtitleText.Text = $"{sourceLabel}  •  {gpuName}  •  {loadedStr}";
 
         RenderTrainingControls(ts);
-        if (s.ServerMode != null) _lastServerMode = s.ServerMode;
-        RenderServerModeButton(_lastServerMode);
         RenderSchedulePill();
         InferencePanel.Render(s);
         TrainingPanel.Render(s);
@@ -321,129 +316,6 @@ public partial class LocalView : UserControl
             SchedulePillDot.Fill = (Brush)FindResource("TextTertiary");
             SchedulePillLabel.Foreground = (Brush)FindResource("TextSecondary");
             SchedulePillBtn.ToolTip = "Dedicated training schedule is OFF.\nClick to configure your daily training time frame in Settings -> TRAINING.";
-        }
-    }
-
-    private void RenderServerModeButton(ServerModeSnapshot? sm)
-    {
-        if (ServerModeToggleBtn == null) return;
-
-        if (_serverModeBusy)
-        {
-            ServerModeToggleBtn.IsEnabled = false;
-            ServerModeToggleBtn.Background = (Brush)FindResource("TintWarningBg");
-            ServerModeToggleBtn.BorderBrush = (Brush)FindResource("SignalWarning");
-            ServerModeDot.Fill = (Brush)FindResource("SignalWarning");
-            ServerModeLabel.Foreground = (Brush)FindResource("SignalWarning");
-            ServerModeLabel.Text = "SERVER MODE: SWITCHING...";
-            return;
-        }
-
-        ServerModeToggleBtn.IsEnabled = true;
-
-        if (sm != null && sm.Enabled)
-        {
-            double ramMb = sm.RamReclaimedMb > 0 ? sm.RamReclaimedMb : (sm.Metrics?.RamReclaimedMb ?? sm.Summary?.RamReclaimedMb ?? 0);
-            string ramPart = ramMb > 0.5 ? $" · -{Math.Round(ramMb):0}MB" : "";
-            ServerModeLabel.Text = $"SERVER MODE: ON{ramPart} · RESTORE";
-            ServerModeToggleBtn.Background = (Brush)FindResource("TintLocalBg");
-            ServerModeToggleBtn.BorderBrush = (Brush)FindResource("SignalLocal");
-            ServerModeDot.Fill = (Brush)FindResource("SignalLocal");
-            ServerModeLabel.Foreground = (Brush)FindResource("SignalLocal");
-            string profile = string.IsNullOrWhiteSpace(sm.ActiveProfile) ? sm.Phase : sm.ActiveProfile!;
-            ServerModeToggleBtn.ToolTip = $"Server Mode ACTIVE ({profile}) — RAM reclaimed {Math.Round(ramMb):0} MB · CPU {sm.CpuDeltaPct:+0.0;-0.0;0.0}% · VRAM freed {Math.Round(sm.GpuVramFreedMb):0} MB.\nClick to restore normal desktop.";
-        }
-        else if (sm != null && sm.ParsedPhase == ServerModePhase.NotInstalled)
-        {
-            ServerModeLabel.Text = "SERVER MODE: OFF";
-            ServerModeToggleBtn.Background = (Brush)FindResource("SurfaceControl");
-            ServerModeToggleBtn.BorderBrush = (Brush)FindResource("BorderHairline");
-            ServerModeDot.Fill = (Brush)FindResource("TextTertiary");
-            ServerModeLabel.Foreground = (Brush)FindResource("TextTertiary");
-            ServerModeToggleBtn.ToolTip = "Reversible GPU Server Mode toolkit not detected on target GPU host.";
-        }
-        else
-        {
-            ServerModeLabel.Text = "SERVER MODE: OFF";
-            ServerModeToggleBtn.Background = (Brush)FindResource("SurfaceControl");
-            ServerModeToggleBtn.BorderBrush = (Brush)FindResource("BorderStrong");
-            ServerModeDot.Fill = (Brush)FindResource("TextTertiary");
-            ServerModeLabel.Foreground = (Brush)FindResource("TextSecondary");
-            ServerModeToggleBtn.ToolTip = "Click to enable Reversible GPU Server Mode (reclaims background RAM/CPU/VRAM; 1-click desktop restore).";
-        }
-    }
-
-    private async void ServerModeToggleBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_serverModeBusy) return;
-        _serverModeBusy = true;
-        RenderServerModeButton(_lastServerMode);
-        try
-        {
-            var cfgStore = _ofloConfigStore ?? App.Instance?.OfloConfigStore;
-            var cfg = cfgStore?.Load() ?? OfloConfig.Default;
-            bool currentlyEnabled = _lastServerMode?.Enabled == true;
-            ServerModeSnapshot? refreshed = null;
-            string? feedback = null;
-
-            if (cfg.Role == OfloRole.Client)
-            {
-                if (OfloConfigStore.ResolveEngineTargetMode(cfg) != EngineTargetMode.ClientPaired)
-                {
-                    feedback = "Client PC is not paired to a GPU Server — pair in Settings -> Connect first.";
-                }
-                else
-                {
-                    var client = App.Instance?.OfloControlClient ?? _poller?.ControlClient;
-                    if (client != null)
-                    {
-                        var op = currentlyEnabled
-                            ? await client.RestoreServerModeAsync(revertBootTier: false)
-                            : await client.ApplyServerModeAsync(ServerModeProfile.Safe);
-                        feedback = op.Ok && op.Data != null
-                            ? op.Data.Summary
-                            : (string.IsNullOrWhiteSpace(op.Error) ? $"Remote Server Mode HTTP {op.StatusCode}" : op.Error);
-
-                        var st = await client.GetServerModeStatusAsync();
-                        if (st.Ok && st.Data != null)
-                            refreshed = st.Data;
-                    }
-                    else if (_poller != null)
-                    {
-                        var op = await _poller.ExecuteServerModeActionAsync(
-                            currentlyEnabled ? ServerModeActionKind.RestoreLive : ServerModeActionKind.ApplySafe);
-                        feedback = op.Summary;
-                    }
-                }
-            }
-            else
-            {
-                var ctrl = App.Instance?.ServerModeController ?? new ServerModeController();
-                var action = currentlyEnabled ? ServerModeActionKind.RestoreLive : ServerModeActionKind.ApplySafe;
-                var op = await ctrl.ExecuteActionAsync(action);
-                feedback = op.Summary;
-                refreshed = await Task.Run(() => ctrl.ReadStatus());
-            }
-
-            if (refreshed != null)
-            {
-                _lastServerMode = refreshed;
-                InferencePanel.UpdateServerModeSnapshot(refreshed);
-            }
-            if (!string.IsNullOrWhiteSpace(feedback))
-                ServerModeToggleBtn.ToolTip = feedback;
-
-            if (_poller != null)
-                _poller.RequestSync(forceRefresh: true);
-        }
-        catch (Exception ex)
-        {
-            ServerModeToggleBtn.ToolTip = $"Server Mode error: {ex.Message}";
-        }
-        finally
-        {
-            _serverModeBusy = false;
-            RenderServerModeButton(_lastServerMode ?? _lastSnap.ServerMode);
         }
     }
 

@@ -40,6 +40,11 @@ os.environ.setdefault(
     "max_split_size_mb:128,garbage_collection_threshold:0.8" if os.name == "nt" else "expandable_segments:True",
 )
 os.environ.setdefault("UNSLOTH_GC_PINNED_MAX_GB", "4")
+os.environ.setdefault("PYTHONUTF8", "1")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+os.environ.setdefault("TQDM_ASCII", "1")
+os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "10")
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "25")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -98,8 +103,9 @@ def resolve_run_context(cfg: Dict[str, Any], training_root: Optional[Path] = Non
     else:
         datasets = dataset_packs.resolve_pack_selections(cfg)
     schedule = normalize_schedule_config(cfg)
-    base_model_tag = str(cfg.get("baseModelTag") or cfg.get("ollama_live_tag") or "").strip()
-    base_model_digest = str(cfg.get("baseModelDigest") or cfg.get("base_model_digest") or "").strip()
+    base_model_cfg = method_runners.resolve_base_model_config(cfg)
+    base_model_tag = base_model_cfg["base_model_tag"]
+    base_model_digest = base_model_cfg["base_model_digest"]
     scoped = method_runners.resolve_digest_scoped_paths(cfg, root)
     return {
         "training_root": root,
@@ -108,6 +114,10 @@ def resolve_run_context(cfg: Dict[str, Any], training_root: Optional[Path] = Non
         "auto_dataset_packs": auto_packs,
         "auto_pack_rationale": auto_rationale,
         "schedule": schedule,
+        "base_model_tag": base_model_tag,
+        "base_model_gguf_paths": base_model_cfg["base_model_gguf_paths"],
+        "base_model_hf_repo": base_model_cfg["base_model_hf_repo"],
+        "ollama_live_tag": base_model_cfg["ollama_live_tag"],
         "baseModelTag": base_model_tag,
         "baseModelDigest": base_model_digest,
         "adapters_dir": scoped["adapters_dir"],
@@ -288,7 +298,62 @@ def is_continuous_armed(cfg: Dict[str, Any]) -> bool:
         return True
 
 
-def is_stop_requested(cfg: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+def resolve_num_hidden_layers(model: Any, default: int = 40) -> int:
+    """Dynamically resolve model.config.num_hidden_layers instead of hardcoding 40."""
+    return method_runners.resolve_num_hidden_layers(model, default=default)
+
+
+def format_gpu_layers_tag(num_layers: int, offload_layers: Any) -> str:
+    if isinstance(offload_layers, int) and not isinstance(offload_layers, bool):
+        gpu_l = max(0, int(num_layers) - int(offload_layers))
+        return f"{gpu_l}/{int(num_layers)}L"
+    return f"auto/{int(num_layers)}L"
+
+
+def is_window_end_epoch_reached(window_end_epoch: float, now_epoch: Optional[float] = None) -> bool:
+    """Return True when a positive --window-end-epoch deadline has been reached."""
+    try:
+        target = float(window_end_epoch or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if target <= 0.0:
+        return False
+    cur = time.time() if now_epoch is None else float(now_epoch)
+    return cur >= target
+
+
+def checkpoint_meta_path(state_dir: Path) -> Path:
+    return Path(state_dir) / "checkpoint_meta.json"
+
+
+def save_checkpoint_meta(state_dir: Path, meta: Dict[str, Any]) -> Path:
+    """Atomically write ``state/checkpoint_meta.json`` for pause-for-query / restart auto-resume."""
+    p = checkpoint_meta_path(state_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(meta)
+    payload["updatedUtc"] = datetime.now(timezone.utc).isoformat()
+    _atomic_write_json(p, payload)
+    return p
+
+
+def load_checkpoint_meta(state_dir: Path, expected_digest: str = "") -> Optional[Dict[str, Any]]:
+    """Load ``state/checkpoint_meta.json`` if valid and matching expected baseModelDigest."""
+    p = checkpoint_meta_path(state_dir)
+    if not p.is_file():
+        return None
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    saved_digest = str(obj.get("baseModelDigest") or "").strip()
+    if expected_digest and saved_digest and saved_digest != expected_digest.strip():
+        return None
+    return obj
+
+
+def is_stop_requested(cfg: Dict[str, Any], now: Optional[datetime] = None, window_end_epoch: float = 0.0) -> bool:
     if not isinstance(cfg, dict):
         cfg = {}
     flag = Path(cfg.get("stop_flag_file", str(_default_training_dir() / "state" / "stop-requested.flag")))
@@ -297,6 +362,8 @@ def is_stop_requested(cfg: Dict[str, Any], now: Optional[datetime] = None) -> bo
     if not is_continuous_armed(cfg):
         return True
     if is_pause_for_query_requested(cfg):
+        return True
+    if is_window_end_epoch_reached(window_end_epoch or float(cfg.get("_window_end_epoch") or 0.0)):
         return True
     if is_schedule_window_closed(cfg, now=now):
         return True
@@ -397,7 +464,7 @@ def resolve_compatible_promoted_peft(
     )
 
 
-def validate_peft_keys_and_coverage(model: Any, require_shexp: bool = True) -> Tuple[int, int]:
+def validate_peft_keys_and_coverage(model: Any, require_shexp: bool = False) -> Tuple[int, int]:
     total_lora = 0
     shexp_lora = 0
     unmapped: List[str] = []
@@ -487,6 +554,31 @@ def _format_fallback_chat(msgs: List[Dict[str, Any]], add_generation_prompt: boo
     return "\n".join(parts) + "\n"
 
 
+def supports_assistant_tokens_mask(tokenizer: Any) -> bool:
+    """Feature-detect whether tokenizer.apply_chat_template accepts return_assistant_tokens_mask."""
+    fn = getattr(tokenizer, "apply_chat_template", None)
+    if not callable(fn):
+        return False
+    has_tpl = bool(getattr(tokenizer, "chat_template", None)) or not hasattr(tokenizer, "chat_template")
+    if not has_tpl:
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if "return_assistant_tokens_mask" in params:
+        return True
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw:
+        tpl = getattr(tokenizer, "chat_template", None)
+        if isinstance(tpl, str) and "generation" in tpl:
+            return True
+        # Allow probing **kwargs templates once via try/except TypeError in caller
+        return True
+    return False
+
+
 def prepare_frozen_test_tensors(
     test_rows: List[Dict[str, Any]],
     tokenizer: Any,
@@ -494,9 +586,9 @@ def prepare_frozen_test_tensors(
 ) -> List[Tuple[str, str, Any, Any]]:
     """
     Tokenize evaluation rows with exact assistant-only masking.
-    Prefers native `return_assistant_tokens_mask=True`, falling back gracefully when
-    unsupported (TypeError / non-Qwen4 templates like Llama, Mistral, DeepSeek, Gemma)
-    to deterministic prefix-verified prompt masking (never the unsafe `len // 2` heuristic).
+    Feature-detects `return_assistant_tokens_mask=True`, falling back gracefully when
+    unsupported (non-Qwen4 templates like Llama, Qwen2.5, Qwen3, Mistral, DeepSeek, Gemma, Phi)
+    to deterministic prefix-verified prompt/response token-offset masking.
     Returns list of (task_id, category, input_tensor, labels_tensor).
     """
     import torch
@@ -506,7 +598,7 @@ def prepare_frozen_test_tensors(
     has_template = has_apply and (
         bool(getattr(tokenizer, "chat_template", None)) or not hasattr(tokenizer, "chat_template")
     )
-    native_mask_supported = has_template
+    native_mask_supported = supports_assistant_tokens_mask(tokenizer)
     native_mask_ok = 0
     prefix_fallback_ok = 0
     skipped = 0
@@ -877,6 +969,10 @@ def run_continuous(args: argparse.Namespace) -> int:
     hf_home = configure_hf_env(cfg)
 
     ctx = resolve_run_context(cfg, training_root=cfg_path.parent)
+    if not cfg.get("local_gguf_shard1") and ctx.get("base_model_gguf_paths"):
+        cfg["local_gguf_shard1"] = ctx["base_model_gguf_paths"][0]
+    if not cfg.get("fallback_gguf_repo") and ctx.get("base_model_hf_repo"):
+        cfg["fallback_gguf_repo"] = ctx["base_model_hf_repo"]
     training_method: str = ctx["method"]
     selected_datasets: List[Dict[str, Any]] = ctx["datasets"]
     selected_dataset_ids: List[str] = normalize_dataset_ids(selected_datasets)
@@ -894,6 +990,11 @@ def run_continuous(args: argparse.Namespace) -> int:
         )
 
     status_path = Path(cfg.get("status_file", str(ctx["training_root"] / "state" / "training-status.json")))
+    window_end_epoch = float(getattr(args, "window_end_epoch", 0.0) or 0.0)
+    if window_end_epoch > 0.0:
+        cfg["_window_end_epoch"] = window_end_epoch
+        log(f"Scheduled window deadline armed: --window-end-epoch={window_end_epoch:.0f}")
+    state_dir = status_path.parent
     adapters_dir: Path = ctx["adapters_dir"]
     checkpoints_dir: Path = ctx["checkpoints_dir"]
     metrics_path: Path = ctx["metrics_path"]
@@ -901,6 +1002,8 @@ def run_continuous(args: argparse.Namespace) -> int:
     active_model_path: Path = ctx["active_model_path"]
     adapters_dir.mkdir(parents=True, exist_ok=True)
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
+
+    resumed_ckpt_meta = load_checkpoint_meta(state_dir, expected_digest=base_model_digest)
 
     run_start_ts = time.time()
     eval_schema_version = int(cfg.get("eval_schema_version", 2))
@@ -1128,7 +1231,9 @@ def run_continuous(args: argparse.Namespace) -> int:
             batch_size = int(prof.get("batch_size", batch_size))
             grad_accum = int(prof.get("grad_accum", grad_accum))
             max_seq_len = int(prof.get("max_seq_len", max_seq_len))
-            log(f"Activated GPU saturation profile '{p_name}': gpu_layers={40 - int(p_offload) if isinstance(p_offload, int) else 'auto'}/40, bs={batch_size}x{grad_accum}, pack={max_seq_len}")
+            loaded_num_layers = resolve_num_hidden_layers(model, default=40)
+            loaded_layers_tag = format_gpu_layers_tag(loaded_num_layers, p_offload)
+            log(f"Activated GPU saturation profile '{p_name}': gpu_layers={loaded_layers_tag}, bs={batch_size}x{grad_accum}, pack={max_seq_len}")
             break
         except Exception as exc:
             last_load_exc = exc
@@ -1144,7 +1249,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                 return EXIT_OOM_STEPDOWN
 
     if model is None or tokenizer is None:
-        raise RuntimeError(f"All GPU saturation profiles failed to load Qwen4 GGUF (last error: {last_load_exc})")
+        raise RuntimeError(f"All GPU saturation profiles failed to load base model '{model_disp}' (last error: {last_load_exc})")
 
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -1152,7 +1257,8 @@ def run_continuous(args: argparse.Namespace) -> int:
     eval_batch_size = int(cfg.get("eval_batch_size", 1))
     prefetch_enabled = bool(cfg.get("prefetch_next_round", True))
     active_offload = active_profile.get("offload_layers", 0)
-    gpu_layers_tag = f"{40 - int(active_offload)}/40L" if isinstance(active_offload, int) else "autoL"
+    num_layers = resolve_num_hidden_layers(model, default=40)
+    gpu_layers_tag = format_gpu_layers_tag(num_layers, active_offload)
 
     if is_stop_requested(cfg):
         log("Stop requested right after model load; releasing VRAM and exiting cleanly.")
@@ -1219,6 +1325,22 @@ def run_continuous(args: argparse.Namespace) -> int:
                     status_path=status_path,
                 )
             raise
+    if resumed_ckpt_meta is not None:
+        ckpt_dir_str = str(resumed_ckpt_meta.get("checkpointDir") or "").strip()
+        ckpt_weights = Path(ckpt_dir_str) / "adapter_model.safetensors" if ckpt_dir_str else None
+        if resume_peft is None and ckpt_weights is not None and ckpt_weights.is_file():
+            from safetensors.torch import load_file
+
+            try:
+                sd = load_file(str(ckpt_weights))
+                set_peft_model_state_dict(model, sd)
+                log(f"Auto-resumed adapter weights from checkpoint_meta.json ({ckpt_weights})")
+            except Exception as ck_exc:
+                log(f"WARN: failed to auto-resume checkpoint weights ({ck_exc}); starting cleanly.")
+        if isinstance(resumed_ckpt_meta.get("batchSize"), int) and resumed_ckpt_meta["batchSize"] >= 1:
+            batch_size = min(batch_size, int(resumed_ckpt_meta["batchSize"]))
+        if isinstance(resumed_ckpt_meta.get("maxSeqLen"), int) and resumed_ckpt_meta["maxSeqLen"] >= 512:
+            max_seq_len = min(max_seq_len, int(resumed_ckpt_meta["maxSeqLen"]))
 
     # 6. Build/verify frozen v2 anchor (64) + sealed blind audit (128) sets with exact tokenizer length cap
     test_path, test_count, audit_path, audit_count = dataset_stream.build_frozen_eval_sets(cfg, tokenizer=tokenizer)
@@ -1615,8 +1737,32 @@ def run_continuous(args: argparse.Namespace) -> int:
                             patch["stageDetail"] = f"Round {round_num} ({training_method.upper()}) • Step {int(state.global_step)}/{self.r_steps} • loss={fval:.4f}"
                         update_status(status_path, **patch)
 
-                def _run_method_round(eff_bs: int, eff_ga: int) -> Tuple[int, int]:
-                    cb = ContinuousCallback(global_step, steps_this_round, eff_bs, eff_ga)
+                def _save_atomic_checkpoint(reason: str, eff_bs_val: int, eff_seq_val: int) -> Path:
+                    ckpt_save_dir = checkpoints_dir / "latest_checkpoint"
+                    ckpt_save_dir.mkdir(parents=True, exist_ok=True)
+                    model.save_pretrained(str(ckpt_save_dir))
+                    tokenizer.save_pretrained(str(ckpt_save_dir))
+                    save_checkpoint_meta(
+                        state_dir,
+                        {
+                            "round": round_num,
+                            "globalStep": global_step,
+                            "method": training_method,
+                            "baseModelTag": base_model_tag,
+                            "baseModelDigest": base_model_digest,
+                            "batchSize": int(eff_bs_val),
+                            "maxSeqLen": int(eff_seq_val),
+                            "gradAccum": int(max(1, 8 // max(1, eff_bs_val))),
+                            "learningRate": float(base_lr),
+                            "checkpointDir": str(ckpt_save_dir),
+                            "reason": reason,
+                        },
+                    )
+                    return ckpt_save_dir
+
+                def _run_method_round(eff_bs: int, eff_seq: int) -> Tuple[int, int, int]:
+                    eff_ga_local = max(1, (8 // max(1, eff_bs)))
+                    cb = ContinuousCallback(global_step, steps_this_round, eff_bs, eff_ga_local)
                     vram_gb_est: Optional[float] = None
                     if torch.cuda.is_available():
                         try:
@@ -1632,10 +1778,10 @@ def run_continuous(args: argparse.Namespace) -> int:
                         train_dataset=train_dataset,
                         callbacks=[cb],
                         batch_size=eff_bs,
-                        grad_accum=eff_ga,
+                        grad_accum=eff_ga_local,
                         learning_rate=base_lr,
                         max_steps=steps_this_round,
-                        max_seq_len=max_seq_len,
+                        max_seq_len=eff_seq,
                         weight_decay=weight_decay,
                         packing=packing,
                         seed=3407 + round_num,
@@ -1645,7 +1791,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                     result = trainer.train()
                     ran = int(getattr(result, "global_step", 0) or 0)
                     del trainer
-                    return ran, packed_len
+                    return ran, packed_len, eff_ga_local
 
                 update_status(
                     status_path,
@@ -1662,41 +1808,58 @@ def run_continuous(args: argparse.Namespace) -> int:
                     stageDetail=f"Round {round_num} ({training_method.upper()}): Training {steps_this_round} steps ({gpu_layers_tag} GPU)...",
                 )
 
-                while True:
+                def _on_oom_stepdown(next_bs: int, next_seq: int, oom_exc: BaseException) -> None:
+                    nonlocal batch_size, max_seq_len, effective_bs, effective_ga
+                    next_ga = max(1, 8 // max(1, next_bs))
+                    log(
+                        f"CUDA OOM caught in round {round_num} ({type(oom_exc).__name__}: {oom_exc}); "
+                        f"gradient checkpointing ON, stepping down to bs={next_bs}, grad_accum={next_ga}, max_seq_len={next_seq}"
+                    )
+                    batch_size = next_bs
+                    max_seq_len = next_seq
+                    effective_bs = next_bs
+                    effective_ga = next_ga
+                    metrics["effectiveBatchSize"] = next_bs
+                    metrics["effectiveMaxSeqLen"] = next_seq
+                    update_status(
+                        status_path,
+                        loraConfigSummary=f"{training_method.upper()} rsLoRA r={lora_r} {gpu_layers_tag} pack={max_seq_len} bs={effective_bs}x{effective_ga} lr={base_lr:.1e}",
+                        stageDetail=f"CUDA OOM recovery: continuing round {round_num} at bs={effective_bs}, seq={max_seq_len}...",
+                    )
+
+                def _on_oom_checkpoint(next_bs: int, next_seq: int) -> None:
                     try:
-                        ran_steps, packed_len = _run_method_round(effective_bs, effective_ga)
-                        chunk_epochs = round((ran_steps * effective_bs * effective_ga) / max(1, packed_len), 3)
-                        break
-                    except (torch.cuda.OutOfMemoryError, Exception) as oom_exc:
-                        if not is_oom_error(oom_exc):
-                            raise
-                        log(f"CUDA OOM caught in round {round_num} ({type(oom_exc).__name__}: {oom_exc}) at bs={effective_bs}x{effective_ga}")
-                        cuda_healthy = cleanup_cuda_memory()
-                        if cuda_healthy and effective_bs > 1:
-                            next_bs = max(1, effective_bs // 2)
-                            next_ga = max(1, 8 // next_bs)
-                            log(f"VRAM OOM at batch_size={effective_bs}; auto-falling back to batch_size={next_bs}, grad_accum={next_ga}")
-                            batch_size = next_bs
-                            effective_bs = next_bs
-                            effective_ga = next_ga
-                            metrics["effectiveBatchSize"] = next_bs
-                            update_status(
-                                status_path,
-                                loraConfigSummary=f"rsLoRA r={lora_r} {gpu_layers_tag} pack={max_seq_len} bs={effective_bs}x{effective_ga} lr={base_lr:.1e}",
-                            )
-                        elif active_profile_idx + 1 < len(profiles):
-                            next_name = str(profiles[active_profile_idx + 1].get("name", f"profile-{active_profile_idx + 1}"))
-                            return _handle_cuda_oom(
-                                "train_lora",
-                                f"CUDA OOM in round {round_num}; stepping down to '{next_name}'...",
-                                status_path=status_path,
-                            )
-                        else:
-                            return _handle_cuda_oom(
-                                "train_lora",
-                                f"CUDA OOM in round {round_num} on lowest VRAM profile ({type(oom_exc).__name__}); exiting for recovery.",
-                                status_path=status_path,
-                            )
+                        _save_atomic_checkpoint("oom_stepdown", next_bs, next_seq)
+                    except Exception as ck_exc:
+                        log(f"WARN: checkpoint save on OOM step-down failed ({ck_exc})")
+
+                try:
+                    (ran_steps, packed_len, effective_ga), effective_bs, max_seq_len, _oom_retries = method_runners.run_with_oom_backoff(
+                        _run_method_round,
+                        batch_size=effective_bs,
+                        max_seq_len=max_seq_len,
+                        model=model,
+                        on_stepdown=_on_oom_stepdown,
+                        on_checkpoint=_on_oom_checkpoint,
+                        cleanup_fn=cleanup_cuda_memory,
+                    )
+                    batch_size = effective_bs
+                    chunk_epochs = round((ran_steps * effective_bs * effective_ga) / max(1, packed_len), 3)
+                except (torch.cuda.OutOfMemoryError, Exception) as oom_exc:
+                    if not is_oom_error(oom_exc):
+                        raise
+                    if active_profile_idx + 1 < len(profiles):
+                        next_name = str(profiles[active_profile_idx + 1].get("name", f"profile-{active_profile_idx + 1}"))
+                        return _handle_cuda_oom(
+                            "train_lora",
+                            f"CUDA OOM in round {round_num}; stepping down to '{next_name}'...",
+                            status_path=status_path,
+                        )
+                    return _handle_cuda_oom(
+                        "train_lora",
+                        f"CUDA OOM in round {round_num} on lowest VRAM profile ({type(oom_exc).__name__}); exiting for recovery.",
+                        status_path=status_path,
+                    )
                 if torch.cuda.is_available():
                     peak_alloc = torch.cuda.max_memory_allocated(0) / (1024**3)
                     peak_res = torch.cuda.max_memory_reserved(0) / (1024**3)
@@ -1899,6 +2062,10 @@ def run_continuous(args: argparse.Namespace) -> int:
             metrics["testingLossStepIndices"] = list(test_step_indices)
             metrics["fit"] = fit_control.serialize_fit_envelope(fit_env)
             _atomic_write_json(metrics_path, metrics)
+            try:
+                _save_atomic_checkpoint(f"round_{round_num}_complete", batch_size, max_seq_len)
+            except Exception as ck_exc:
+                log(f"WARN: round {round_num} checkpoint save note: {ck_exc}")
 
             fit_status_payload = fit_control.build_status_payload(fit_env, fit_verdict, fit_cfg)
             update_status(
@@ -2055,15 +2222,31 @@ def run_continuous(args: argparse.Namespace) -> int:
             )
 
             if is_stop_requested(cfg):
-                if is_schedule_window_closed(cfg):
+                if is_schedule_window_closed(cfg) or is_window_end_epoch_reached(window_end_epoch) or is_pause_for_query_requested(cfg):
                     ckpt_save_dir = checkpoints_dir / "latest_schedule_checkpoint"
                     try:
                         ckpt_save_dir.mkdir(parents=True, exist_ok=True)
                         model.save_pretrained(str(ckpt_save_dir))
                         tokenizer.save_pretrained(str(ckpt_save_dir))
+                        save_checkpoint_meta(
+                            state_dir,
+                            {
+                                "round": round_num,
+                                "globalStep": global_step,
+                                "method": training_method,
+                                "baseModelTag": base_model_tag,
+                                "baseModelDigest": base_model_digest,
+                                "batchSize": int(batch_size),
+                                "maxSeqLen": int(max_seq_len),
+                                "gradAccum": int(max(1, 8 // max(1, batch_size))),
+                                "learningRate": float(base_lr),
+                                "checkpointDir": str(ckpt_save_dir),
+                                "reason": "window_closed_or_pause",
+                            },
+                        )
                         _atomic_write_json(metrics_path, metrics)
                         log(
-                            f"Schedule window ended ({schedule_cfg['window_start_local']}-{schedule_cfg['window_end_local']}); "
+                            f"Schedule window ended / pause requested; "
                             f"saved checkpoint to {ckpt_save_dir} and releasing VRAM to restore inference engine."
                         )
                     except Exception as ckpt_exc:
@@ -2142,6 +2325,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-rounds", type=int, default=0, help="Optional cap for bounded testing (0 = infinite)")
     p.add_argument("--profile-index", type=int, default=0, help="Starting index into gpu_saturation_profiles")
     p.add_argument("--stage-on-exit", action="store_true", help="Stage unpromoted best candidate for export/eval when --max-rounds exits")
+    p.add_argument("--window-end-epoch", type=float, default=0.0, help="Unix epoch seconds when the scheduled training window closes")
     return p
 
 

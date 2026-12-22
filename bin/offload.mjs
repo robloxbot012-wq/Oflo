@@ -395,23 +395,132 @@ function stopRunningOfloProcesses() {
   );
 }
 
-function registerWindowsStartup(ofloExePath) {
+const APP_DISPLAY_NAME = "Offload";
+const APP_DISPLAY_VERSION = "2.1.0";
+const APP_USER_MODEL_ID = "Offload.Desktop";
+const APP_DESCRIPTION = "Offload — Local GPU AI Offloading & Training";
+
+function buildWindowsRegistrationSpec(ofloExePath, iconPath = null) {
+  const exePath = resolve(String(ofloExePath));
+  const installDir = dirname(exePath);
+  const bundledIcon = join(installDir, "app.ico");
+  const repoAssetIcon = join(PACKAGE_ROOT, "local-aide", "monitor", "Assets", "app.ico");
+  const resolvedIconPath =
+    iconPath && String(iconPath).trim()
+      ? resolve(String(iconPath))
+      : existsSync(bundledIcon)
+        ? bundledIcon
+        : existsSync(repoAssetIcon)
+          ? repoAssetIcon
+          : exePath;
+
+  const appData = process.env.APPDATA?.trim() || join(getHomeDir(), "AppData", "Roaming");
+  const programsDir = join(appData, "Microsoft", "Windows", "Start Menu", "Programs");
+
+  return {
+    displayName: APP_DISPLAY_NAME,
+    displayVersion: APP_DISPLAY_VERSION,
+    publisher: APP_DISPLAY_NAME,
+    appUserModelId: APP_USER_MODEL_ID,
+    description: APP_DESCRIPTION,
+    exePath,
+    installDir,
+    iconPath: resolvedIconPath,
+    iconLocation: `${resolvedIconPath},0`,
+    startupRunKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Oflo",
+    startupRunValue: `"${exePath}" --minimized`,
+    startMenuShortcut: join(programsDir, "Offload.lnk"),
+    staleShortcuts: [join(programsDir, "Oflo.lnk"), join(programsDir, "LocalAideMonitor.lnk")],
+    appPaths: [
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Offload.exe",
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Oflo.exe",
+    ],
+    uninstallKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Offload",
+    uninstallValues: {
+      DisplayName: APP_DISPLAY_NAME,
+      DisplayIcon: `${exePath},0`,
+      Publisher: APP_DISPLAY_NAME,
+      DisplayVersion: APP_DISPLAY_VERSION,
+      InstallLocation: installDir,
+      NoModify: 1,
+      NoRepair: 1,
+    },
+    staleRegistryKeys: [
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LocalAideMonitor",
+    ],
+  };
+}
+
+function registerWindowsStartup(ofloExePath, iconPath = null) {
+  const spec = buildWindowsRegistrationSpec(ofloExePath, iconPath);
   const res = runPowerShell(
     [
       "-Command",
-      "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'; " +
+      "$ErrorActionPreference = 'Stop'; " +
+        "$exe = $env:OFLO_STARTUP_EXE; " +
+        "$dir = Split-Path -Parent $exe; " +
+        "$icon = $env:OFLO_ICON_PATH; " +
+        "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'; " +
         "if (Get-ItemProperty -Path $runKey -Name 'LocalAideMonitor' -ErrorAction SilentlyContinue) { " +
         "Remove-ItemProperty -Path $runKey -Name 'LocalAideMonitor' -ErrorAction SilentlyContinue }; " +
-        "Set-ItemProperty -Path $runKey -Name 'Oflo' -Value ('\"' + $env:OFLO_STARTUP_EXE + '\" --minimized')",
+        "Set-ItemProperty -Path $runKey -Name 'Oflo' -Value ('\"' + $exe + '\" --minimized'); " +
+        "$programsDir = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'; " +
+        "if (-not (Test-Path -LiteralPath $programsDir)) { New-Item -ItemType Directory -Path $programsDir -Force | Out-Null }; " +
+        "foreach ($s in @('Oflo.lnk','LocalAideMonitor.lnk')) { $p = Join-Path $programsDir $s; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }; " +
+        "$lnkPath = Join-Path $programsDir 'Offload.lnk'; " +
+        "$wsh = New-Object -ComObject WScript.Shell; " +
+        "$lnk = $wsh.CreateShortcut($lnkPath); " +
+        "$lnk.TargetPath = $exe; $lnk.WorkingDirectory = $dir; " +
+        "$lnk.Description = $env:OFLO_APP_DESC; $lnk.IconLocation = ($icon + ',0'); $lnk.Save(); " +
+        "foreach ($alias in @('Offload.exe','Oflo.exe')) { " +
+        "$ap = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\' + $alias; " +
+        "if (-not (Test-Path -LiteralPath $ap)) { New-Item -Path $ap -Force | Out-Null }; " +
+        "Set-ItemProperty -Path $ap -Name '(Default)' -Value $exe; " +
+        "Set-ItemProperty -Path $ap -Name 'Path' -Value $dir }; " +
+        "$staleU = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LocalAideMonitor'; " +
+        "if (Test-Path -LiteralPath $staleU) { Remove-Item -LiteralPath $staleU -Recurse -Force -ErrorAction SilentlyContinue }; " +
+        "$uk = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Offload'; " +
+        "if (-not (Test-Path -LiteralPath $uk)) { New-Item -Path $uk -Force | Out-Null }; " +
+        "Set-ItemProperty -Path $uk -Name 'DisplayName' -Value 'Offload'; " +
+        "Set-ItemProperty -Path $uk -Name 'DisplayIcon' -Value ($exe + ',0'); " +
+        "Set-ItemProperty -Path $uk -Name 'Publisher' -Value 'Offload'; " +
+        "Set-ItemProperty -Path $uk -Name 'DisplayVersion' -Value $env:OFLO_APP_VERSION; " +
+        "Set-ItemProperty -Path $uk -Name 'InstallLocation' -Value $dir; " +
+        "New-ItemProperty -Path $uk -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null; " +
+        "New-ItemProperty -Path $uk -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null; " +
+        "try { " +
+        "$cs = 'using System; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes; " +
+        "public static class OfloAumid { " +
+        "[ComImport, Guid(\"00021401-0000-0000-C000-000000000046\")] private class CShellLink {} " +
+        "[ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid(\"886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99\")] " +
+        "private interface IPropertyStore { int GetCount(out uint c); int GetAt(uint i, out PK k); int GetValue(ref PK k, out PV v); int SetValue(ref PK k, ref PV v); int Commit(); } " +
+        "[StructLayout(LayoutKind.Sequential, Pack=4)] private struct PK { public Guid f; public uint p; } " +
+        "[StructLayout(LayoutKind.Sequential)] private struct PV { public ushort vt, r1, r2, r3; public IntPtr p1, p2; } " +
+        "[DllImport(\"ole32.dll\")] private static extern int PropVariantClear(ref PV v); " +
+        "public static void Set(string lnk, string id) { var l = new CShellLink(); var pf = (IPersistFile)l; pf.Load(lnk, 2); " +
+        "var st = (IPropertyStore)l; var k = new PK { f = new Guid(\"9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3\"), p = 5 }; " +
+        "var v = new PV { vt = 31, p1 = Marshal.StringToCoTaskMemUni(id) }; " +
+        "try { Marshal.ThrowExceptionForHR(st.SetValue(ref k, ref v)); Marshal.ThrowExceptionForHR(st.Commit()); pf.Save(lnk, true); } " +
+        "finally { PropVariantClear(ref v); Marshal.ReleaseComObject(l); } } }'; " +
+        "Add-Type -TypeDefinition $cs -Language CSharp -ErrorAction Stop; " +
+        "[OfloAumid]::Set($lnkPath, $env:OFLO_APP_ID) " +
+        "} catch { }",
     ],
     {
       capture: true,
-      env: { OFLO_STARTUP_EXE: ofloExePath },
+      env: {
+        OFLO_STARTUP_EXE: spec.exePath,
+        OFLO_ICON_PATH: spec.iconPath,
+        OFLO_APP_DESC: spec.description,
+        OFLO_APP_VERSION: spec.displayVersion,
+        OFLO_APP_ID: spec.appUserModelId,
+      },
     }
   );
   if (res.status !== 0) {
-    throw new Error(`Windows Startup registration failed: ${(res.stderr || res.stdout || "").trim()}`);
+    throw new Error(`Windows app & startup registration failed: ${(res.stderr || res.stdout || "").trim()}`);
   }
+  return spec;
 }
 
 function launchOfloDetached(ofloExePath) {
@@ -480,13 +589,23 @@ function buildInstallPlan(opts, action = "install") {
     connectAll: Boolean(opts.connectAll),
   });
 
+  const regSpec = buildWindowsRegistrationSpec(ofloExeTarget, join(installDir, "dist", "app.ico"));
   steps.push({
     step: 4,
     id: "startup-and-launch",
-    action: "Configure Windows Startup Run entry and launch Oflo.exe",
+    action: "Register Offload Start Menu shortcut, App Paths, Uninstall entry, Windows Startup Run entry and launch Oflo.exe",
     registerStartup: !opts.noStartup,
-    startupRegistryKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Oflo",
-    startupValue: `"${ofloExeTarget}" --minimized`,
+    startupRegistryKey: regSpec.startupRunKey,
+    startupValue: regSpec.startupRunValue,
+    windowsRegistration: {
+      displayName: regSpec.displayName,
+      displayVersion: regSpec.displayVersion,
+      appUserModelId: regSpec.appUserModelId,
+      startMenuShortcut: regSpec.startMenuShortcut,
+      iconLocation: regSpec.iconLocation,
+      appPaths: regSpec.appPaths,
+      uninstallKey: regSpec.uninstallKey,
+    },
     launchGui: !opts.noLaunch,
     guiBinary: ofloExeTarget,
   });
@@ -604,6 +723,12 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir) {
       stopRunningOfloProcesses();
       const targetExe = join(distDir, "Oflo.exe");
       copyFileSync(ofloExeSrc, targetExe);
+    }
+
+    const iconSrc =
+      byName.get("app.ico") || join(PACKAGE_ROOT, "local-aide", "monitor", "Assets", "app.ico");
+    if (existsSync(iconSrc)) {
+      copyFileSync(iconSrc, join(distDir, "app.ico"));
     }
 
     for (const binName of RUST_BIN_NAMES) {
@@ -1304,10 +1429,24 @@ async function main(argv) {
   throw new CliUsageError(`Unknown command "${first}". Run "offload --help" for usage.`);
 }
 
-try {
-  const exitCode = await main(process.argv.slice(2));
-  process.exitCode = exitCode;
-} catch (err) {
-  console.error(`Error: ${err?.message || String(err)}`);
-  process.exitCode = typeof err?.exitCode === "number" ? err.exitCode : 1;
+const isDirectRun =
+  typeof process.argv[1] === "string" && resolve(process.argv[1]) === __filename;
+
+export {
+  APP_DISPLAY_NAME,
+  APP_DISPLAY_VERSION,
+  APP_USER_MODEL_ID,
+  buildInstallPlan,
+  buildWindowsRegistrationSpec,
+  registerWindowsStartup,
+};
+
+if (isDirectRun) {
+  try {
+    const exitCode = await main(process.argv.slice(2));
+    process.exitCode = exitCode;
+  } catch (err) {
+    console.error(`Error: ${err?.message || String(err)}`);
+    process.exitCode = typeof err?.exitCode === "number" ? err.exitCode : 1;
+  }
 }

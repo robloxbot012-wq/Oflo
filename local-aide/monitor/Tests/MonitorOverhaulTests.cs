@@ -219,7 +219,7 @@ public sealed class MonitorOverhaulTests
     [Fact]
     public void StatsPoller_ParseConfiguredHosts_RejectsTailscaleAndKeepsRfc1918Lan()
     {
-        using var doc = JsonDocument.Parse("{\"hosts\":[\"192.168.1.50\",\"100.64.0.44\",\"8.8.8.8\"],\"tailscaleHost\":\"100.64.0.44\"}");
+        using var doc = JsonDocument.Parse("{\"hosts\":[\"192.168.1.50\",\"100.68.207.44\",\"8.8.8.8\"],\"tailscaleHost\":\"100.68.207.44\"}");
         var hosts = StatsPoller.ParseConfiguredHosts(doc.RootElement);
         Assert.Equal(new[] { "192.168.1.50" }, hosts);
     }

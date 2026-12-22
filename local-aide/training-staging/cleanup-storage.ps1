@@ -44,8 +44,8 @@ function Remove-DirCounted([string]$DirPath) {
 }
 
 # 1. Verify base backups & hardlinks exist BEFORE removing any Ollama -base tag
-$fitShard1 = Join-Path $env:USERPROFILE 'qwen4-fit\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf'
-$fitShard2 = Join-Path $env:USERPROFILE 'qwen4-fit\Qwen4-35B-A3B-DMix-IQ4_XS-00002-of-00002.gguf'
+$fitShard1 = '%USERPROFILE%\qwen4-fit\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf'
+$fitShard2 = '%USERPROFILE%\qwen4-fit\Qwen4-35B-A3B-DMix-IQ4_XS-00002-of-00002.gguf'
 $coldShard1 = 'A:\qwen4-lora\base-gguf\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf'
 if (-not ((Test-Path -LiteralPath $fitShard1) -and (Test-Path -LiteralPath $fitShard2) -and (Test-Path -LiteralPath $coldShard1))) {
     throw "Safety abort: base GGUF shards in qwen4-fit or A:\qwen4-lora\base-gguf are missing!"

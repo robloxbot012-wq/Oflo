@@ -14,6 +14,7 @@ public sealed class CloudTelemetryCoordinator : IDisposable
     private readonly SettingsStore _settingsStore;
     private readonly IncrementalCacheStore _cache;
     private readonly IReadOnlyList<IUsageCollector> _collectors;
+    private readonly OfloConfigStore _ofloConfigStore;
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
     private CloudDashboardSnapshot _latest = CloudDashboardSnapshot.Empty;
@@ -23,11 +24,13 @@ public sealed class CloudTelemetryCoordinator : IDisposable
     public CloudTelemetryCoordinator(
         SettingsStore settingsStore,
         IncrementalCacheStore? cache = null,
-        IReadOnlyList<IUsageCollector>? collectors = null)
+        IReadOnlyList<IUsageCollector>? collectors = null,
+        OfloConfigStore? ofloConfigStore = null)
     {
         _settingsStore = settingsStore;
+        _ofloConfigStore = ofloConfigStore ?? new OfloConfigStore(settingsStore.StateDir);
         _cache = cache ?? new IncrementalCacheStore(settingsStore.StateDir);
-        _collectors = collectors ?? CreateDefaultCollectors(_settingsStore);
+        _collectors = collectors ?? CreateDefaultCollectors(_settingsStore, _ofloConfigStore);
     }
 
     public static IReadOnlyList<IUsageCollector> CreateDefaultCollectors(
@@ -76,9 +79,25 @@ public sealed class CloudTelemetryCoordinator : IDisposable
         var allRecords = new List<UsageRecord>(512);
         var allWarnings = new List<string>();
 
+        var optedOut = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var cfg = _ofloConfigStore.Load();
+            foreach (var h in cfg.OptedOutHarnesses ?? new List<string>())
+            {
+                if (!string.IsNullOrWhiteSpace(h))
+                    optedOut.Add(h.Trim().ToLowerInvariant());
+            }
+        }
+        catch { }
+
         foreach (var collector in _collectors)
         {
             ct.ThrowIfCancellationRequested();
+            if (collector is AntigravityCollector && optedOut.Contains("antigravity"))
+                continue;
+            if (collector is GeminiCliCollector && optedOut.Contains("gemini-cli"))
+                continue;
             try
             {
                 var res = await collector.CollectAsync(settings, _cache, ct);

@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Motion;
@@ -16,9 +18,17 @@ namespace LocalAideMonitor.Views;
 
 public partial class SettingsSheet : UserControl
 {
-    private static readonly string[] TabLabels = { "CONNECT", "HARNESSES", "MODELS & SLOTS", "TRAINING", "GENERAL" };
+    private sealed record TabSpec(string Key, string Label);
 
     private readonly SpringChannel _slideY;
+    private readonly List<TabSpec> _tabs = new();
+    private readonly Dictionary<string, Button> _tabButtons = new(StringComparer.OrdinalIgnoreCase);
+    private double _tabScrollPos;
+    private double _tabScrollVel;
+    private double _tabScrollTarget;
+    private bool _tabScrollAnimating;
+    private long _lastRenderTicks;
+
     private SettingsStore? _settingsStore;
     private CloudTelemetryCoordinator? _cloudCoord;
     private OfloConfigStore? _ofloConfigStore;
@@ -40,7 +50,8 @@ public partial class SettingsSheet : UserControl
     private AppSettings _working = AppSettings.Default;
     private string _selectedThemePref = "dark";
     private string _originalThemePref = "dark";
-    private int _activeTabIndex;
+    private string _activeTabKey = "connect";
+    private bool _serverTabVisible;
 
     public event Action? Closed;
     public event Action<AppSettings>? SettingsSaved;
@@ -51,19 +62,17 @@ public partial class SettingsSheet : UserControl
     public HarnessesSettingsPanel HarnessesPanel => HarnessesTabPanel;
     public EngineSettingsPanel EnginePanel => EngineTabPanel;
     public TrainingSettingsPanel TrainingPanel => TrainingTabPanel;
+    public ServerSettingsPanel ServerPanel => ServerTabPanel;
 
-    public string ActiveTabName => (_activeTabIndex >= 0 && _activeTabIndex < TabLabels.Length)
-        ? TabLabels[_activeTabIndex]
-        : TabLabels[0];
+    public string ActiveTabName => _tabs.FirstOrDefault(t => string.Equals(t.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase))?.Label ?? "CONNECT";
 
     public SettingsSheet()
     {
         InitializeComponent();
         _slideY = new SpringChannel(20.0, y => SheetTranslate.Y = y, SpringSpec.UiDefault, 0.05, 0.05);
 
-        SettingsTabs.SetItems(TabLabels);
-        SettingsTabs.SelectionChanged += ApplyTabIndex;
-        ApplyTabIndex(0);
+        RebuildTabStrip(OfloConfig.Default, force: true);
+        ApplyTabKey("connect");
 
         ThemeSegmented.SetItems("DARK", "PAPER", "SYS");
         ThemeSegmented.SelectionChanged += idx =>
@@ -79,11 +88,15 @@ public partial class SettingsSheet : UserControl
 
         ConnectTabPanel.ConfigUpdated += cfg =>
         {
+            RebuildTabStrip(cfg, force: false);
             HarnessesTabPanel.RefreshView();
             EngineTabPanel.RefreshView();
             TrainingTabPanel.RefreshFromConfig();
+            ServerTabPanel.RefreshView();
             OfloConfigChanged?.Invoke(cfg);
         };
+
+        ConnectTabPanel.GoToServerTabRequested += () => SelectTab("server");
 
         HarnessesTabPanel.HarnessesChanged += () =>
         {
@@ -92,7 +105,7 @@ public partial class SettingsSheet : UserControl
                 _cloudCoord.ClearCache();
                 _ = _cloudCoord.RefreshAsync();
             }
-            if (_activeTabIndex == 4)
+            if (string.Equals(_activeTabKey, "general", StringComparison.OrdinalIgnoreCase))
                 RefreshEnvironmentDiscovery();
         };
 
@@ -104,6 +117,11 @@ public partial class SettingsSheet : UserControl
         };
 
         TrainingTabPanel.ConfigUpdated += cfg =>
+        {
+            OfloConfigChanged?.Invoke(cfg);
+        };
+
+        ServerTabPanel.ConfigUpdated += cfg =>
         {
             OfloConfigChanged?.Invoke(cfg);
         };
@@ -121,7 +139,246 @@ public partial class SettingsSheet : UserControl
             ConnectTabPanel.TriggerReconnectLastHost();
         };
 
+        Unloaded += (_, _) => StopTabScrollAnimation();
         Visibility = Visibility.Collapsed;
+    }
+
+    private static bool ShouldShowServerTab(OfloConfig cfg)
+    {
+        return cfg.Role == OfloRole.Host
+            || (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip));
+    }
+
+    private void RebuildTabStrip(OfloConfig cfg, bool force)
+    {
+        bool showServer = ShouldShowServerTab(cfg);
+        if (!force && showServer == _serverTabVisible && _tabs.Count > 0)
+            return;
+
+        _serverTabVisible = showServer;
+        _tabs.Clear();
+        _tabs.Add(new TabSpec("connect", "CONNECT"));
+        _tabs.Add(new TabSpec("harnesses", "HARNESSES"));
+        _tabs.Add(new TabSpec("models", "MODELS & SLOTS"));
+        _tabs.Add(new TabSpec("training", "TRAINING"));
+        if (showServer)
+            _tabs.Add(new TabSpec("server", "SERVER"));
+        _tabs.Add(new TabSpec("general", "GENERAL"));
+
+        _tabButtons.Clear();
+        SettingsTabsStack.Children.Clear();
+
+        var monoFont = TryFindResource("MonoFontFamily") as FontFamily ?? new FontFamily("Cascadia Mono, Consolas");
+        for (int i = 0; i < _tabs.Count; i++)
+        {
+            var spec = _tabs[i];
+            string capturedKey = spec.Key;
+            var btn = new Button
+            {
+                Content = spec.Label,
+                FontFamily = monoFont,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Padding = new Thickness(16, 6, 16, 6),
+                MinWidth = showServer ? 116 : 110,
+                MinHeight = 30,
+                Margin = new Thickness(0, 0, i == _tabs.Count - 1 ? 0 : 2, 0),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                SnapsToDevicePixels = true,
+                Tag = spec.Key
+            };
+            btn.SetResourceReference(Control.FocusVisualStyleProperty, "AppleFocusVisual");
+
+            var tpl = new ControlTemplate(typeof(Button));
+            var bd = new FrameworkElementFactory(typeof(Border));
+            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(0));
+            bd.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            cp.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
+            bd.AppendChild(cp);
+            tpl.VisualTree = bd;
+            btn.Template = tpl;
+
+            btn.Click += (_, _) => ApplyTabKey(capturedKey);
+            _tabButtons[spec.Key] = btn;
+            SettingsTabsStack.Children.Add(btn);
+        }
+
+        if (!_tabs.Any(t => string.Equals(t.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase)))
+            _activeTabKey = "connect";
+
+        UpdateTabButtonStyles();
+        Dispatcher.BeginInvoke(new Action(UpdateTabOverflowIndicators), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void UpdateTabButtonStyles()
+    {
+        foreach (var spec in _tabs)
+        {
+            if (!_tabButtons.TryGetValue(spec.Key, out var btn)) continue;
+            bool active = string.Equals(spec.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase);
+            btn.SetResourceReference(Control.BackgroundProperty, active ? "TerminalInvertBg" : "SurfaceWindow");
+            btn.SetResourceReference(Control.BorderBrushProperty, active ? "BorderActive" : "BorderHairline");
+            btn.SetResourceReference(Control.ForegroundProperty, active ? "TerminalInvertFg" : "TextSecondary");
+            btn.FontWeight = active ? FontWeights.Bold : FontWeights.SemiBold;
+        }
+    }
+
+    private void SettingsTabsScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (SettingsTabsScroller == null) return;
+        e.Handled = true;
+        double max = SettingsTabsScroller.ScrollableWidth;
+        if (max <= 0.5) return;
+
+        if (!_tabScrollAnimating)
+            _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
+
+        _tabScrollTarget = Math.Clamp(_tabScrollTarget - e.Delta * 0.9, 0.0, max);
+        StartTabScrollAnimation();
+    }
+
+    private void TabOverflowLeft_Click(object sender, RoutedEventArgs e)
+    {
+        if (SettingsTabsScroller == null) return;
+        double max = SettingsTabsScroller.ScrollableWidth;
+        if (!_tabScrollAnimating) _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
+        _tabScrollTarget = Math.Clamp(_tabScrollTarget - Math.Max(160.0, SettingsTabsScroller.ViewportWidth * 0.55), 0.0, max);
+        StartTabScrollAnimation();
+    }
+
+    private void TabOverflowRight_Click(object sender, RoutedEventArgs e)
+    {
+        if (SettingsTabsScroller == null) return;
+        double max = SettingsTabsScroller.ScrollableWidth;
+        if (!_tabScrollAnimating) _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
+        _tabScrollTarget = Math.Clamp(_tabScrollTarget + Math.Max(160.0, SettingsTabsScroller.ViewportWidth * 0.55), 0.0, max);
+        StartTabScrollAnimation();
+    }
+
+    private void SettingsTabsScroller_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (!_tabScrollAnimating)
+        {
+            _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
+            _tabScrollTarget = _tabScrollPos;
+        }
+        UpdateTabOverflowIndicators();
+    }
+
+    private void SettingsTabsScroller_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateTabOverflowIndicators();
+    }
+
+    private void UpdateTabOverflowIndicators()
+    {
+        if (SettingsTabsScroller == null || TabOverflowLeftBtn == null || TabOverflowRightBtn == null)
+            return;
+
+        double scrollable = SettingsTabsScroller.ScrollableWidth;
+        double offset = SettingsTabsScroller.HorizontalOffset;
+        TabOverflowLeftBtn.Visibility = (scrollable > 1.0 && offset > 1.5) ? Visibility.Visible : Visibility.Collapsed;
+        TabOverflowRightBtn.Visibility = (scrollable > 1.0 && offset < scrollable - 1.5) ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void StartTabScrollAnimation()
+    {
+        if (_tabScrollAnimating) return;
+        _tabScrollAnimating = true;
+        _lastRenderTicks = DateTime.UtcNow.Ticks;
+        CompositionTarget.Rendering += OnTabScrollRendering;
+    }
+
+    private void StopTabScrollAnimation()
+    {
+        if (!_tabScrollAnimating) return;
+        _tabScrollAnimating = false;
+        CompositionTarget.Rendering -= OnTabScrollRendering;
+    }
+
+    private void OnTabScrollRendering(object? sender, EventArgs e)
+    {
+        if (SettingsTabsScroller == null)
+        {
+            StopTabScrollAnimation();
+            return;
+        }
+
+        long now = DateTime.UtcNow.Ticks;
+        double dt = Math.Clamp((now - _lastRenderTicks) / (double)TimeSpan.TicksPerSecond, 1.0 / 240.0, 1.0 / 20.0);
+        _lastRenderTicks = now;
+
+        double max = SettingsTabsScroller.ScrollableWidth;
+        _tabScrollTarget = Math.Clamp(_tabScrollTarget, 0.0, max);
+
+        var st = SpringSolver.Step(_tabScrollPos, _tabScrollVel, _tabScrollTarget, dt, SpringSpec.UiDefault, 0.35, 0.5);
+        _tabScrollPos = Math.Clamp(st.Position, 0.0, max);
+        _tabScrollVel = st.Velocity;
+        SettingsTabsScroller.ScrollToHorizontalOffset(_tabScrollPos);
+
+        if (st.IsSettled || Math.Abs(_tabScrollTarget - _tabScrollPos) < 0.4)
+        {
+            _tabScrollPos = _tabScrollTarget;
+            _tabScrollVel = 0.0;
+            SettingsTabsScroller.ScrollToHorizontalOffset(_tabScrollTarget);
+            StopTabScrollAnimation();
+        }
+        UpdateTabOverflowIndicators();
+    }
+
+    private void EnsureActiveTabVisible(bool immediate = false)
+    {
+        if (SettingsTabsScroller == null || !_tabButtons.TryGetValue(_activeTabKey, out var btn))
+            return;
+
+        SettingsTabsScroller.UpdateLayout();
+        if (SettingsTabsScroller.ScrollableWidth <= 0.5)
+        {
+            UpdateTabOverflowIndicators();
+            return;
+        }
+
+        try
+        {
+            var pt = btn.TransformToAncestor(SettingsTabsStack).Transform(new Point(0, 0));
+            double btnLeft = pt.X;
+            double btnRight = btnLeft + btn.ActualWidth;
+            double viewLeft = SettingsTabsScroller.HorizontalOffset;
+            double viewRight = viewLeft + SettingsTabsScroller.ViewportWidth;
+            double target = viewLeft;
+
+            if (btnLeft < viewLeft)
+                target = Math.Max(0, btnLeft - 8);
+            else if (btnRight > viewRight)
+                target = Math.Min(SettingsTabsScroller.ScrollableWidth, btnRight - SettingsTabsScroller.ViewportWidth + 8);
+
+            if (Math.Abs(target - viewLeft) > 0.5)
+            {
+                if (immediate)
+                {
+                    StopTabScrollAnimation();
+                    _tabScrollPos = target;
+                    _tabScrollTarget = target;
+                    _tabScrollVel = 0;
+                    SettingsTabsScroller.ScrollToHorizontalOffset(target);
+                    UpdateTabOverflowIndicators();
+                }
+                else
+                {
+                    _tabScrollPos = viewLeft;
+                    _tabScrollTarget = target;
+                    StartTabScrollAnimation();
+                }
+            }
+        }
+        catch { }
     }
 
     public void ConfigureOflo(
@@ -170,6 +427,11 @@ public partial class SettingsSheet : UserControl
             configStore: _ofloConfigStore,
             orchestrator: _trainingOrchestrator,
             controlClient: _controlClient);
+        ServerTabPanel.Configure(
+            configStore: _ofloConfigStore,
+            controlClient: _controlClient,
+            serverModeController: _serverModeController);
+        RebuildTabStrip(_ofloConfigStore.Load(), force: true);
         _ofloPanelsWired = true;
     }
 
@@ -179,23 +441,26 @@ public partial class SettingsSheet : UserControl
     }
 
     /// <summary>
-    /// Selects one of the 5 settings tabs ("connect", "harnesses", "models &amp; slots" / "models" / "engine", "training" / "schedule", or "general").
+    /// Selects one of the settings tabs ("connect", "harnesses", "models", "training", "server", or "general").
     /// Used by interactive navigation and --capture-ui screenshot verification.
     /// </summary>
     public void SelectTab(string tabName)
     {
+        if (_ofloConfigStore != null)
+            RebuildTabStrip(_ofloConfigStore.Load(), force: false);
+
         string key = (tabName ?? "").Trim().ToLowerInvariant();
-        int idx = key switch
+        string resolved = key switch
         {
-            "connect" or "lan" or "pairing" or "0" => 0,
-            "harnesses" or "harness" or "mcp" or "1" => 1,
-            "models & slots" or "models" or "slots" or "engine" or "models-slots" or "models_slots" or "2" => 2,
-            "training" or "schedule" or "train" or "window" or "3" => 3,
-            "general" or "preferences" or "4" => 4,
-            _ => 0
+            "connect" or "lan" or "pairing" or "0" => "connect",
+            "harnesses" or "harness" or "mcp" or "1" => "harnesses",
+            "models & slots" or "models" or "slots" or "engine" or "models-slots" or "models_slots" or "2" => "models",
+            "training" or "schedule" or "train" or "window" or "3" => "training",
+            "server" or "server-mode" or "server_mode" or "server mode" => _serverTabVisible ? "server" : "connect",
+            "general" or "preferences" or "4" or "5" => "general",
+            _ => "connect"
         };
-        SettingsTabs.SelectIndex(idx, raiseEvent: false);
-        ApplyTabIndex(idx);
+        ApplyTabKey(resolved);
     }
 
     public void Open(SettingsStore store, CloudTelemetryCoordinator cloudCoord)
@@ -227,6 +492,7 @@ public partial class SettingsSheet : UserControl
         if (_ofloConfigStore != null)
         {
             var ofloCfg = _ofloConfigStore.Load();
+            RebuildTabStrip(ofloCfg, force: false);
             OllamaModelsDirBox.Text = ofloCfg.OllamaModelsDir ?? "";
             TrainingDirBox.Text = ofloCfg.TrainingDir ?? "";
         }
@@ -244,15 +510,22 @@ public partial class SettingsSheet : UserControl
         HarnessesTabPanel.RefreshView();
         EngineTabPanel.RefreshView();
         TrainingTabPanel.RefreshFromConfig();
+        ServerTabPanel.RefreshView();
 
         Visibility = Visibility.Visible;
         SheetScrollViewer.ScrollToHome();
         _slideY.SetImmediate(24.0);
         _slideY.SetTarget(0.0, SpringSpec.UiDefault);
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            UpdateTabOverflowIndicators();
+            EnsureActiveTabVisible(immediate: true);
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     public void Dismiss()
     {
+        StopTabScrollAnimation();
         ConnectTabPanel.StopTimers();
         EngineTabPanel.StopTimers();
         TrainingTabPanel.StopTimers();
@@ -263,26 +536,35 @@ public partial class SettingsSheet : UserControl
     public void SnapAnimationsImmediate()
     {
         _slideY.SetImmediate(0.0);
+        UpdateTabOverflowIndicators();
+        EnsureActiveTabVisible(immediate: true);
     }
 
-    private void ApplyTabIndex(int idx)
+    private void ApplyTabKey(string key)
     {
-        _activeTabIndex = Math.Clamp(idx, 0, TabLabels.Length - 1);
-        ConnectTabPanel.Visibility = _activeTabIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
-        HarnessesTabPanel.Visibility = _activeTabIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
-        EngineTabPanel.Visibility = _activeTabIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
-        TrainingTabPanel.Visibility = _activeTabIndex == 3 ? Visibility.Visible : Visibility.Collapsed;
-        GeneralTabPanel.Visibility = _activeTabIndex == 4 ? Visibility.Visible : Visibility.Collapsed;
+        if (!_tabs.Any(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase)))
+            key = _tabs.Count > 0 ? _tabs[0].Key : "connect";
 
+        _activeTabKey = key;
+        ConnectTabPanel.Visibility = string.Equals(key, "connect", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        HarnessesTabPanel.Visibility = string.Equals(key, "harnesses", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        EngineTabPanel.Visibility = string.Equals(key, "models", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        TrainingTabPanel.Visibility = string.Equals(key, "training", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        ServerTabPanel.Visibility = string.Equals(key, "server", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        GeneralTabPanel.Visibility = string.Equals(key, "general", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+
+        UpdateTabButtonStyles();
         SheetScrollViewer?.ScrollToHome();
+        EnsureActiveTabVisible(immediate: false);
 
         if (_ofloPanelsWired)
         {
-            if (_activeTabIndex == 0) ConnectTabPanel.RefreshFromConfig();
-            else if (_activeTabIndex == 1) HarnessesTabPanel.RefreshView();
-            else if (_activeTabIndex == 2) EngineTabPanel.RefreshView();
-            else if (_activeTabIndex == 3) TrainingTabPanel.RefreshFromConfig();
-            else if (_activeTabIndex == 4)
+            if (string.Equals(key, "connect", StringComparison.OrdinalIgnoreCase)) ConnectTabPanel.RefreshFromConfig();
+            else if (string.Equals(key, "harnesses", StringComparison.OrdinalIgnoreCase)) HarnessesTabPanel.RefreshView();
+            else if (string.Equals(key, "models", StringComparison.OrdinalIgnoreCase)) EngineTabPanel.RefreshView();
+            else if (string.Equals(key, "training", StringComparison.OrdinalIgnoreCase)) TrainingTabPanel.RefreshFromConfig();
+            else if (string.Equals(key, "server", StringComparison.OrdinalIgnoreCase)) ServerTabPanel.RefreshView();
+            else if (string.Equals(key, "general", StringComparison.OrdinalIgnoreCase))
             {
                 RefreshEnvironmentDiscovery();
                 RefreshProviderKeyPreviews();

@@ -143,9 +143,7 @@ fn graph_projection_determinism_touched_and_expand() {
 
 #[test]
 fn real_local_aide_graph_scale_and_bounds() {
-    let real_repo = std::env::var_os("USERPROFILE")
-        .map(|u| PathBuf::from(u).join("local-aide"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\dev\local-aide"));
+    let real_repo = PathBuf::from(r"%USERPROFILE%\local-aide");
     if !real_repo.join("graphify-out").join("graph.json").is_file() {
         return;
     }

@@ -6,14 +6,15 @@
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [ValidateSet('Safe', 'DedicatedAI')][string]$Profile = 'Safe',
+    [ValidateSet('Low', 'Medium', 'Aggressive')][string]$Level,
+    [ValidateSet('Safe', 'DedicatedAI')][string]$Profile,
     [switch]$SkipPowerTune,
     [switch]$SkipFirewall,
     [switch]$SkipRamCleanup,
     [switch]$NoTask,
     [switch]$InstallHelper,
     [switch]$DryRun,
-    [int[]]$FirewallPorts = @(11434, 11435),
+    [int[]]$FirewallPorts = @(11434, 11435, 11437),
     [string]$ConfigPath,
     [string]$StateDir
 )
@@ -35,9 +36,10 @@ if ($InstallHelper) {
 
 $applyArgs = @{
     Action        = 'Apply'
-    Profile       = $Profile
     FirewallPorts = $FirewallPorts
 }
+if ($Level) { $applyArgs['Level'] = $Level }
+if ($Profile) { $applyArgs['Profile'] = $Profile }
 if ($SkipPowerTune) { $applyArgs['SkipPowerTune'] = $true }
 if ($SkipFirewall) { $applyArgs['SkipFirewall'] = $true }
 if ($SkipRamCleanup) { $applyArgs['SkipRamCleanup'] = $true }

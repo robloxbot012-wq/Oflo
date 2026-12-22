@@ -8,6 +8,8 @@
 param(
     [ValidateSet('Apply', 'Restore', 'Status', 'Reconcile', 'Health', 'InstallHelper', 'UninstallHelper')]
     [string]$Action = 'Status',
+    [ValidateSet('Low', 'Medium', 'Aggressive')]
+    [string]$Level,
     [ValidateSet('Safe', 'DedicatedAI')]
     [string]$Profile,
     [switch]$RevertBootTier,
@@ -43,11 +45,31 @@ if (-not $StateDir) {
     }
 }
 $cfg = Import-ServerModeConfig -ConfigPath $ConfigPath -ScriptRoot $scriptRoot
-if (-not $Profile) { $Profile = [string]$cfg['defaultProfile'] }
+$resolvedLevel = Resolve-ServerModeLevel -Level $Level -Profile $Profile -Config $cfg
+$activeLevelName = $resolvedLevel.ToLowerInvariant()
+$levelPlan = Get-ServerModeLevelPlan -Level $resolvedLevel -Config $cfg
+if (-not $Profile) {
+    $Profile = if ($resolvedLevel -eq 'Aggressive') { 'DedicatedAI' } else { 'Safe' }
+}
 $simOnly = [bool]($DryRun -or $WhatIfPreference)
 $statePath = Join-Path $StateDir 'server-mode-state.json'
 $lastOpPath = Join-Path $StateDir 'last-operation.json'
 $bootId = Get-CurrentBootIdUtc
+
+function Restore-PowerPlanIfAutoReconciled {
+    param([System.Collections.IDictionary]$ReconciledState, [System.Collections.IDictionary]$LiveSnap)
+    if ($simOnly) { return }
+    if (-not $ReconciledState.Contains('autoReconciledReboot') -or -not [bool]$ReconciledState['autoReconciledReboot']) { return }
+    if (-not (Test-ServerModeAdmin)) { return }
+    if ($null -eq $LiveSnap -or [string]$LiveSnap['activePowerPlan'] -ne 'JStack Server Mode') { return }
+    try {
+        $base = Read-BaselineSnapshot -StateDir $StateDir
+        if ($base['power'] -is [System.Collections.IDictionary] -and $base['power'].Contains('originalSchemeGuid') -and $base['power']['originalSchemeGuid']) {
+            $origGuid = [string]$base['power']['originalSchemeGuid']
+            $null = & powercfg /setactive $origGuid 2>&1
+        }
+    } catch {}
+}
 
 function Get-HelperInstalledFlag {
     try {
@@ -113,16 +135,36 @@ if ($Action -eq 'Status') {
     $reconciled = Resolve-ReconciledState -State $st -CurrentBootIdUtc $bootId -KernelLiveCheck $kLive
     $reconciled['helperInstalled'] = Get-HelperInstalledFlag
     $reconciled['currentBootIdUtc'] = $bootId
+    $reconciled['rebootSafe'] = $true
     $liveSnap = Get-SystemMetricsSnapshot
+    Restore-PowerPlanIfAutoReconciled -ReconciledState $reconciled -LiveSnap $liveSnap
+    if (-not $simOnly -and $reconciled.Contains('autoReconciledReboot') -and [bool]$reconciled['autoReconciledReboot']) {
+        try { Write-AtomicJson -Path $statePath -Object $reconciled } catch {}
+    }
     $reconciled['currentMetrics'] = $liveSnap
+    $statusActiveLevel = if ([bool]$reconciled['enabled'] -and $reconciled.Contains('activeLevel') -and $reconciled['activeLevel']) { [string]$reconciled['activeLevel'] } else { 'desktop' }
+    $reconciled['activeLevel'] = $statusActiveLevel
     if (-not $reconciled.Contains('metrics') -or $null -eq $reconciled['metrics']) {
-        $statusMetrics = New-ServerModeMetricsDelta -Before $liveSnap -After $liveSnap -ProcessesTrimmedCount 0 -ServicesSuspendedCount 0
+        $statusMetrics = New-ServerModeMetricsDelta -Before $liveSnap -After $liveSnap -ProcessesTrimmedCount 0 -ServicesSuspendedCount 0 -ActiveLevel $statusActiveLevel
         $reconciled['metrics'] = $statusMetrics
     } else {
+        $reconciled['metrics']['activeLevel'] = $statusActiveLevel
+        $reconciled['metrics']['rebootSafe'] = $true
+        $reconciled['metrics']['ramTotalMb'] = $liveSnap['ramTotalMb']
+        $reconciled['metrics']['ramFreeMb'] = $liveSnap['ramFreeMb']
+        $reconciled['metrics']['gpuVramTotalMb'] = $liveSnap['gpuVramTotalMb']
+        $reconciled['metrics']['gpuVramFreeMb'] = $liveSnap['gpuVramFreeMb']
+        $reconciled['metrics']['gpuTempC'] = $liveSnap['gpuTempC']
+        $reconciled['metrics']['gpuUtilPct'] = $liveSnap['gpuUtilPct']
         $reconciled['metrics']['activePowerPlan'] = $liveSnap['activePowerPlan']
     }
     $reconciled['reclaimed'] = $reconciled['metrics']
-    foreach ($flatKey in @('beforeRamUsedMb', 'afterRamUsedMb', 'ramReclaimedMb', 'cpuDeltaPct', 'gpuVramFreedMb', 'processesTrimmedCount', 'servicesSuspendedCount', 'activePowerPlan')) {
+    $flatKeys = @(
+        'beforeRamUsedMb', 'afterRamUsedMb', 'ramReclaimedMb', 'ramTotalMb', 'ramFreeMb',
+        'cpuDeltaPct', 'gpuVramFreedMb', 'gpuVramTotalMb', 'gpuVramFreeMb', 'gpuTempC', 'gpuUtilPct',
+        'trimmedProcessCount', 'stoppedServiceCount', 'processesTrimmedCount', 'servicesSuspendedCount', 'activePowerPlan'
+    )
+    foreach ($flatKey in $flatKeys) {
         if ($reconciled['metrics'].Contains($flatKey)) {
             $reconciled[$flatKey] = $reconciled['metrics'][$flatKey]
         }
@@ -130,11 +172,13 @@ if ($Action -eq 'Status') {
     if (-not $reconciled.Contains('summary') -or $null -eq $reconciled['summary']) {
         $reconciled['summary'] = [ordered]@{}
     }
+    $reconciled['summary']['activeLevel'] = $statusActiveLevel
+    $reconciled['summary']['rebootSafe'] = $true
     $reconciled['summary']['activePowerPlan'] = $liveSnap['activePowerPlan']
     if ($Json) {
         Write-Output ($reconciled | ConvertTo-Json -Depth 10)
     } else {
-        Write-Host "Server Mode Phase: $($reconciled['phase']) | Enabled: $($reconciled['enabled']) | Profile: $($reconciled['activeProfile']) | RebootPending: $($reconciled['rebootPending']) | PowerPlan: $($liveSnap['activePowerPlan']) | Helper: $($reconciled['helperInstalled'])" -ForegroundColor Cyan
+        Write-Host "Server Mode Phase: $($reconciled['phase']) | Enabled: $($reconciled['enabled']) | Level: $statusActiveLevel | RebootSafe: True | PowerPlan: $($liveSnap['activePowerPlan']) | Helper: $($reconciled['helperInstalled'])" -ForegroundColor Cyan
     }
     exit 0
 }
@@ -152,18 +196,25 @@ try {
 
     if ($Action -eq 'Reconcile') {
         $state['helperInstalled'] = Get-HelperInstalledFlag
+        $state['rebootSafe'] = $true
+        $liveSnap = Get-SystemMetricsSnapshot
+        Restore-PowerPlanIfAutoReconciled -ReconciledState $state -LiveSnap $liveSnap
         if (-not $simOnly) {
             Write-AtomicJson -Path $statePath -Object $state
         }
+        $recLevel = if ([bool]$state['enabled'] -and $state.Contains('activeLevel') -and $state['activeLevel']) { [string]$state['activeLevel'] } else { 'desktop' }
         Emit-OpResult ([ordered]@{
             operationId = $opId
             action      = 'Reconcile'
+            level       = $recLevel
+            activeLevel = $recLevel
+            rebootSafe  = $true
             profile     = $state['activeProfile']
             exitCode    = if ($state['phase'] -eq 'Degraded') { 2 } else { 0 }
             startedUtc  = $startedUtc
             finishedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             phaseAfter  = $state['phase']
-            summary     = "Reconciled state -> $($state['phase'])"
+            summary     = "Reconciled state -> $($state['phase']) (activeLevel=$recLevel)"
             errors      = @($state['failedModules'])
         })
         exit $(if ($state['phase'] -eq 'Degraded') { 2 } else { 0 })
@@ -214,32 +265,35 @@ try {
         if ($ConfigPath) { $commonArgs['ConfigPath'] = $ConfigPath }
         if ($simOnly) { $commonArgs['DryRun'] = $true }
 
-        # 1. RAM & Startup Bloat Optimizer
+        # 1. RAM & Startup Bloat Optimizer (tier-aware; Low keeps startup apps & desktop intact)
+        $stoppedSvcs = @()
         if (-not $SkipRamCleanup) {
-            $ramArgs = @{} + $commonArgs + @{ DisableStartupBloat = $true; CloseRunningBloat = $true; Profile = $Profile }
-            if ([bool]$cfg['includeWslShutdown']) { $ramArgs['IncludeWslShutdown'] = $true }
-            if (-not $NoTask) { $ramArgs['RegisterTask'] = $true }
+            $ramArgs = @{} + $commonArgs + @{ CloseRunningBloat = $true; Level = $resolvedLevel }
+            if ([bool]$levelPlan['disableStartupBloat']) { $ramArgs['DisableStartupBloat'] = $true }
+            if ([bool]$levelPlan['allowWslShutdown']) { $ramArgs['IncludeWslShutdown'] = $true }
+            if (-not $NoTask -and $resolvedLevel -in @('Medium', 'Aggressive')) { $ramArgs['RegisterTask'] = $true }
             $r = & (Join-Path $scriptRoot 'scripts\ram-optimizer.ps1') @ramArgs
             $modResults['ram'] = $r
             $ramFreed = [double]$r['freedRamMb']
-            $procsTrimmed = if ($r.Contains('processesTrimmedCount')) { [int]$r['processesTrimmedCount'] } elseif ($r.Contains('processesStopped')) { [int]$r['processesStopped'] } else { 0 }
+            $procsTrimmed = if ($r.Contains('trimmedProcessCount')) { [int]$r['trimmedProcessCount'] } elseif ($r.Contains('processesTrimmedCount')) { [int]$r['processesTrimmedCount'] } elseif ($r.Contains('processesStopped')) { [int]$r['processesStopped'] } else { 0 }
             $tasksDis = [int]$r['tasksDisabled']
             if ($r['status'] -eq 'Failed') { $failedModules += 'ram'; $allErrors += @($r['errors']) }
         }
 
-        # 2. Power Plan, CPU Unparking, Win32PrioritySeparation & Inference Priority
+        # 2. Power Plan, PCIe ASPM, (Medium/Aggressive: CPU Unparking, Win32PrioritySeparation & Inference Priority)
         if (-not $SkipPowerTune) {
-            $pArgs = @{} + $commonArgs + @{ Apply = $true; BoostInferencePriority = $true }
+            $pArgs = @{} + $commonArgs + @{ Apply = $true; BoostInferencePriority = $true; Level = $resolvedLevel }
             $r = & (Join-Path $scriptRoot 'scripts\server-power-tune.ps1') @pArgs
             $modResults['power'] = $r
             if ($r['status'] -eq 'Failed') { $failedModules += 'power'; $allErrors += @($r['errors']) }
         }
 
-        # 3. Windows & Vendor Services Tuner
-        $sArgs = @{} + $commonArgs + @{ Apply = $true; Profile = $Profile }
+        # 3. Runtime-only Windows & Vendor Services Tuner (NEVER sets StartupType=Disabled / Start=4)
+        $sArgs = @{} + $commonArgs + @{ Apply = $true; Level = $resolvedLevel }
         $r = & (Join-Path $scriptRoot 'scripts\service-tuner.ps1') @sArgs
         $modResults['services'] = $r
-        $svcsMod = [int]$r['changes']
+        $svcsMod = if ($r.Contains('stoppedServiceCount')) { [int]$r['stoppedServiceCount'] } else { [int]$r['changes'] }
+        if ($r.Contains('stoppedServices')) { $stoppedSvcs = @($r['stoppedServices']) }
         if ($r['status'] -eq 'Failed') { $failedModules += 'services'; $allErrors += @($r['errors']) }
 
         # 4. Windows Defender Targeted AI Exclusions (Real-Time Protection stays ON)
@@ -249,7 +303,7 @@ try {
         $defAdded = [int]$r['changes']
         if ($r['status'] -eq 'Failed') { $failedModules += 'defender'; $allErrors += @($r['errors']) }
 
-        # 5. Firewall Rules
+        # 5. Firewall Rules (11434/TCP, 11435/TCP, 11437/UDP)
         if (-not $SkipFirewall) {
             $fArgs = @{} + $commonArgs
             if ($FirewallPorts -and $FirewallPorts.Count -gt 0) { $fArgs['Ports'] = $FirewallPorts }
@@ -258,35 +312,19 @@ try {
             if ($r['status'] -eq 'Failed') { $failedModules += 'firewall'; $allErrors += @($r['errors']) }
         }
 
-        # 6. DedicatedAI Boot-Tier Kernel & Memory Tuning
-        $bootTierChanged = $false
-        $rebootReasons = @()
-        if ($Profile -eq 'DedicatedAI') {
-            $kArgs = @{} + $commonArgs + @{ Apply = $true }
-            if ($TargetUserSid) { $kArgs['TargetUserSid'] = $TargetUserSid }
-            $r = & (Join-Path $scriptRoot 'scripts\kernel-memory-tune.ps1') @kArgs
-            $modResults['kernelMemory'] = $r
-            if ($r['status'] -eq 'Failed') {
-                $failedModules += 'kernelMemory'
-                $allErrors += @($r['errors'])
-            } else {
-                $bootTierChanged = [bool]$r['rebootRequired']
-                $rebootReasons = @($r['rebootReasons'])
+        # Reboot-safety invariant: never alter hypervisor launch type or mutate boot/kernel registry.
+        $nextPhase = if ($failedModules.Count -gt 0) {
+            'Degraded'
+        } else {
+            switch ($resolvedLevel) {
+                'Low'        { 'ServerModeLow' }
+                'Medium'     { 'ServerModeMedium' }
+                'Aggressive' { 'ServerModeAggressive' }
             }
         }
 
-        $nextPhase = if ($failedModules.Count -gt 0) {
-            'Degraded'
-        } elseif ($Profile -eq 'Safe') {
-            'ServerModeSafe'
-        } elseif ($bootTierChanged) {
-            'ServerModeDedicatedAI_RebootPending'
-        } else {
-            'ServerModeDedicatedAI_Active'
-        }
-
         $metricsAfter = Get-SystemMetricsSnapshot
-        $opMetrics = New-ServerModeMetricsDelta -Before $metricsBefore -After $metricsAfter -ProcessesTrimmedCount $procsTrimmed -ServicesSuspendedCount $svcsMod
+        $opMetrics = New-ServerModeMetricsDelta -Before $metricsBefore -After $metricsAfter -ProcessesTrimmedCount $procsTrimmed -ServicesSuspendedCount $svcsMod -ActiveLevel $activeLevelName
         $reportedRamReclaimed = [double]$opMetrics['ramReclaimedMb']
         if ($ramFreed -eq 0.0 -and $reportedRamReclaimed -ne 0.0) { $ramFreed = $reportedRamReclaimed }
 
@@ -294,14 +332,18 @@ try {
             schemaVersion          = 2
             phase                  = $nextPhase
             enabled                = $true
+            activeLevel            = $activeLevelName
+            rebootSafe             = $true
             activeProfile          = $Profile
-            bootTierApplied        = [bool]($state['bootTierApplied'] -or ($Profile -eq 'DedicatedAI' -and $failedModules -notcontains 'kernelMemory'))
-            rebootPending          = ($nextPhase -eq 'ServerModeDedicatedAI_RebootPending')
-            rebootReasons          = $rebootReasons
+            bootTierApplied        = $false
+            rebootPending          = $false
+            rebootReasons          = @()
             appliedAtUtc           = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             appliedAtBootUtc       = $bootId
             restoredAtUtc          = $state['restoredAtUtc']
             restoredAtBootUtc      = $state['restoredAtBootUtc']
+            autoReconciledReboot   = $false
+            stoppedServices        = $stoppedSvcs
             lastUpdatedUtc         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             machineName            = $env:COMPUTERNAME
             helperInstalled        = Get-HelperInstalledFlag
@@ -312,18 +354,36 @@ try {
             beforeRamUsedMb        = $opMetrics['beforeRamUsedMb']
             afterRamUsedMb         = $opMetrics['afterRamUsedMb']
             ramReclaimedMb         = $opMetrics['ramReclaimedMb']
+            ramTotalMb             = $opMetrics['ramTotalMb']
+            ramFreeMb              = $opMetrics['ramFreeMb']
             cpuDeltaPct            = $opMetrics['cpuDeltaPct']
             gpuVramFreedMb         = $opMetrics['gpuVramFreedMb']
+            gpuVramTotalMb         = $opMetrics['gpuVramTotalMb']
+            gpuVramFreeMb          = $opMetrics['gpuVramFreeMb']
+            gpuTempC               = $opMetrics['gpuTempC']
+            gpuUtilPct             = $opMetrics['gpuUtilPct']
+            trimmedProcessCount    = $opMetrics['trimmedProcessCount']
+            stoppedServiceCount    = $opMetrics['stoppedServiceCount']
             processesTrimmedCount  = $opMetrics['processesTrimmedCount']
             servicesSuspendedCount = $opMetrics['servicesSuspendedCount']
             activePowerPlan        = $opMetrics['activePowerPlan']
             summary                = [ordered]@{
+                activeLevel             = $activeLevelName
+                rebootSafe              = $true
                 ramFreedMb              = $ramFreed
                 beforeRamUsedMb         = $opMetrics['beforeRamUsedMb']
                 afterRamUsedMb          = $opMetrics['afterRamUsedMb']
                 ramReclaimedMb          = $opMetrics['ramReclaimedMb']
+                ramTotalMb              = $opMetrics['ramTotalMb']
+                ramFreeMb               = $opMetrics['ramFreeMb']
                 cpuDeltaPct             = $opMetrics['cpuDeltaPct']
                 gpuVramFreedMb          = $opMetrics['gpuVramFreedMb']
+                gpuVramTotalMb          = $opMetrics['gpuVramTotalMb']
+                gpuVramFreeMb           = $opMetrics['gpuVramFreeMb']
+                gpuTempC                = $opMetrics['gpuTempC']
+                gpuUtilPct              = $opMetrics['gpuUtilPct']
+                trimmedProcessCount     = $opMetrics['trimmedProcessCount']
+                stoppedServiceCount     = $opMetrics['stoppedServiceCount']
                 processesTrimmedCount   = $opMetrics['processesTrimmedCount']
                 servicesSuspendedCount  = $opMetrics['servicesSuspendedCount']
                 activePowerPlan         = $opMetrics['activePowerPlan']
@@ -339,33 +399,43 @@ try {
 
         $exitCode = if ($failedModules.Count -gt 0) { 1 } else { 0 }
         $msg = if ($simOnly) {
-            "[DryRun] Previewed Apply ($Profile) -> $nextPhase"
-        } elseif ($nextPhase -eq 'ServerModeDedicatedAI_RebootPending') {
-            "Applied DedicatedAI (reclaimed $($opMetrics['ramReclaimedMb']) MB RAM, $procsTrimmed procs, $svcsMod services). 1 reboot required for: $($rebootReasons -join ', ')."
+            "[DryRun] Previewed reboot-safe Apply (Level=$resolvedLevel) -> $nextPhase"
         } elseif ($failedModules.Count -gt 0) {
-            "Applied $Profile with module errors: $($failedModules -join ', ')."
+            "Applied $resolvedLevel with module errors: $($failedModules -join ', ')."
         } else {
-            "Applied $Profile cleanly (reclaimed $($opMetrics['ramReclaimedMb']) MB RAM, $procsTrimmed procs, $svcsMod services, $defAdded Defender exclusions)."
+            "Applied $resolvedLevel cleanly (reboot-safe, reclaimed $($opMetrics['ramReclaimedMb']) MB RAM, $procsTrimmed procs, $svcsMod runtime-stopped services, $defAdded Defender exclusions)."
         }
 
         Emit-OpResult ([ordered]@{
             ok                     = ($exitCode -eq 0)
             operationId            = $opId
             action                 = 'Apply'
+            level                  = $resolvedLevel
+            activeLevel            = $activeLevelName
+            rebootSafe             = $true
             profile                = $Profile
             dryRun                 = $simOnly
             exitCode               = $exitCode
             startedUtc             = $startedUtc
             finishedUtc            = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             phaseAfter             = $nextPhase
-            rebootPending          = [bool]$newState['rebootPending']
+            rebootPending          = $false
+            stoppedServices        = $stoppedSvcs
             reclaimed              = $opMetrics
             metrics                = $opMetrics
             beforeRamUsedMb        = $opMetrics['beforeRamUsedMb']
             afterRamUsedMb         = $opMetrics['afterRamUsedMb']
             ramReclaimedMb         = $opMetrics['ramReclaimedMb']
+            ramTotalMb             = $opMetrics['ramTotalMb']
+            ramFreeMb              = $opMetrics['ramFreeMb']
             cpuDeltaPct            = $opMetrics['cpuDeltaPct']
             gpuVramFreedMb         = $opMetrics['gpuVramFreedMb']
+            gpuVramTotalMb         = $opMetrics['gpuVramTotalMb']
+            gpuVramFreeMb          = $opMetrics['gpuVramFreeMb']
+            gpuTempC               = $opMetrics['gpuTempC']
+            gpuUtilPct             = $opMetrics['gpuUtilPct']
+            trimmedProcessCount    = $opMetrics['trimmedProcessCount']
+            stoppedServiceCount    = $opMetrics['stoppedServiceCount']
             processesTrimmedCount  = $opMetrics['processesTrimmedCount']
             servicesSuspendedCount = $opMetrics['servicesSuspendedCount']
             activePowerPlan        = $opMetrics['activePowerPlan']
@@ -456,12 +526,14 @@ try {
         }
 
         $metricsAfter = Get-SystemMetricsSnapshot
-        $restoreMetrics = New-ServerModeMetricsDelta -Before $metricsBefore -After $metricsAfter -ProcessesTrimmedCount 0 -ServicesSuspendedCount 0
+        $restoreMetrics = New-ServerModeMetricsDelta -Before $metricsBefore -After $metricsAfter -ProcessesTrimmedCount 0 -ServicesSuspendedCount 0 -ActiveLevel 'desktop'
 
         $newState = [ordered]@{
             schemaVersion          = 2
             phase                  = $nextPhase
             enabled                = $false
+            activeLevel            = 'desktop'
+            rebootSafe             = $true
             activeProfile          = $null
             bootTierApplied        = $bootTierStillActive
             rebootPending          = $needsRebootAfterRestore
@@ -470,6 +542,8 @@ try {
             appliedAtBootUtc       = $state['appliedAtBootUtc']
             restoredAtUtc          = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             restoredAtBootUtc      = $bootId
+            autoReconciledReboot   = $false
+            stoppedServices        = @()
             lastUpdatedUtc         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             machineName            = $env:COMPUTERNAME
             helperInstalled        = Get-HelperInstalledFlag
@@ -480,18 +554,36 @@ try {
             beforeRamUsedMb        = $restoreMetrics['beforeRamUsedMb']
             afterRamUsedMb         = $restoreMetrics['afterRamUsedMb']
             ramReclaimedMb         = $restoreMetrics['ramReclaimedMb']
+            ramTotalMb             = $restoreMetrics['ramTotalMb']
+            ramFreeMb              = $restoreMetrics['ramFreeMb']
             cpuDeltaPct            = $restoreMetrics['cpuDeltaPct']
             gpuVramFreedMb         = $restoreMetrics['gpuVramFreedMb']
+            gpuVramTotalMb         = $restoreMetrics['gpuVramTotalMb']
+            gpuVramFreeMb          = $restoreMetrics['gpuVramFreeMb']
+            gpuTempC               = $restoreMetrics['gpuTempC']
+            gpuUtilPct             = $restoreMetrics['gpuUtilPct']
+            trimmedProcessCount    = 0
+            stoppedServiceCount    = 0
             processesTrimmedCount  = 0
             servicesSuspendedCount = 0
             activePowerPlan        = $restoreMetrics['activePowerPlan']
             summary                = [ordered]@{
+                activeLevel             = 'desktop'
+                rebootSafe              = $true
                 ramFreedMb              = 0.0
                 beforeRamUsedMb         = $restoreMetrics['beforeRamUsedMb']
                 afterRamUsedMb          = $restoreMetrics['afterRamUsedMb']
                 ramReclaimedMb          = $restoreMetrics['ramReclaimedMb']
+                ramTotalMb              = $restoreMetrics['ramTotalMb']
+                ramFreeMb               = $restoreMetrics['ramFreeMb']
                 cpuDeltaPct             = $restoreMetrics['cpuDeltaPct']
                 gpuVramFreedMb          = $restoreMetrics['gpuVramFreedMb']
+                gpuVramTotalMb          = $restoreMetrics['gpuVramTotalMb']
+                gpuVramFreeMb           = $restoreMetrics['gpuVramFreeMb']
+                gpuTempC                = $restoreMetrics['gpuTempC']
+                gpuUtilPct              = $restoreMetrics['gpuUtilPct']
+                trimmedProcessCount     = 0
+                stoppedServiceCount     = 0
                 processesTrimmedCount   = 0
                 servicesSuspendedCount  = 0
                 activePowerPlan         = $restoreMetrics['activePowerPlan']
@@ -520,6 +612,9 @@ try {
             ok                     = ($exitCode -eq 0)
             operationId            = $opId
             action                 = 'Restore'
+            level                  = 'desktop'
+            activeLevel            = 'desktop'
+            rebootSafe             = $true
             revertBootTier         = $shouldRevertBootTier
             dryRun                 = $simOnly
             exitCode               = $exitCode
@@ -532,8 +627,16 @@ try {
             beforeRamUsedMb        = $restoreMetrics['beforeRamUsedMb']
             afterRamUsedMb         = $restoreMetrics['afterRamUsedMb']
             ramReclaimedMb         = $restoreMetrics['ramReclaimedMb']
+            ramTotalMb             = $restoreMetrics['ramTotalMb']
+            ramFreeMb              = $restoreMetrics['ramFreeMb']
             cpuDeltaPct            = $restoreMetrics['cpuDeltaPct']
             gpuVramFreedMb         = $restoreMetrics['gpuVramFreedMb']
+            gpuVramTotalMb         = $restoreMetrics['gpuVramTotalMb']
+            gpuVramFreeMb          = $restoreMetrics['gpuVramFreeMb']
+            gpuTempC               = $restoreMetrics['gpuTempC']
+            gpuUtilPct             = $restoreMetrics['gpuUtilPct']
+            trimmedProcessCount    = 0
+            stoppedServiceCount    = 0
             processesTrimmedCount  = 0
             servicesSuspendedCount = 0
             activePowerPlan        = $restoreMetrics['activePowerPlan']

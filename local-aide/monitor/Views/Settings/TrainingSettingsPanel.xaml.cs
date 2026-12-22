@@ -17,6 +17,22 @@ namespace LocalAideMonitor.Views.Settings;
 
 public partial class TrainingSettingsPanel : UserControl
 {
+    private sealed class BaseModelOption
+    {
+        public string Tag { get; }
+        public string Digest { get; }
+        public string DisplayLabel { get; }
+
+        public BaseModelOption(string tag, string digest, string displayLabel)
+        {
+            Tag = tag;
+            Digest = digest;
+            DisplayLabel = displayLabel;
+        }
+
+        public override string ToString() => DisplayLabel;
+    }
+
     private OfloConfigStore? _configStore;
     private TrainingOrchestratorService? _orchestrator;
     private OfloControlClient? _controlClient;
@@ -30,6 +46,7 @@ public partial class TrainingSettingsPanel : UserControl
     private bool _suppressEvents;
     private bool _saveInFlight;
     private bool _hasUnsavedEdits;
+    private bool _modelsLoadedOnce;
 
     public event Action<OfloConfig>? ConfigUpdated;
     public event Action? OpenFullDashboardRequested;
@@ -101,6 +118,7 @@ public partial class TrainingSettingsPanel : UserControl
         var store = ResolveConfigStore();
         var cfg = store?.Load() ?? OfloConfig.Default;
         ApplyConfigToControls(cfg, clearFeedback: true);
+        _ = RefreshBaseModelsAsync(forceRefresh: false);
         if (IsLoaded && !_statusTimer.IsEnabled)
             _statusTimer.Start();
     }
@@ -232,10 +250,12 @@ public partial class TrainingSettingsPanel : UserControl
                 _autoPackRationale = autoRes.Rationale;
             }
 
-            string modelTag = !string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag)
-                ? cfg.ActiveModel.Tag
-                : (!string.IsNullOrWhiteSpace(tr.BaseModelTag) ? tr.BaseModelTag : "auto");
-            MethodModelLabel.Text = $"Base Model: {modelTag}";
+            string modelTag = !string.IsNullOrWhiteSpace(tr.BaseModelTag)
+                ? tr.BaseModelTag
+                : (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag) ? cfg.ActiveModel.Tag : "");
+            SyncBaseModelComboSelection(modelTag, tr.BaseModelDigest ?? cfg.ActiveModel.Digest ?? "");
+            if (!_modelsLoadedOnce)
+                _ = RefreshBaseModelsAsync(forceRefresh: false);
 
             _hasUnsavedEdits = false;
             if (clearFeedback && ScheduleSaveFeedbackText != null)
@@ -614,18 +634,172 @@ public partial class TrainingSettingsPanel : UserControl
         return true;
     }
 
+    private async Task RefreshBaseModelsAsync(bool forceRefresh)
+    {
+        var store = ResolveConfigStore();
+        if (store == null || BaseModelComboBox == null) return;
+        _modelsLoadedOnce = true;
+
+        try
+        {
+            var cfg = store.Load();
+            var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
+            var options = new List<BaseModelOption>();
+
+            if (targetMode == EngineTargetMode.ClientPaired)
+            {
+                OfloControlClient? owned = null;
+                try
+                {
+                    var client = ResolveControlClient() ?? (owned = new OfloControlClient(store));
+                    var res = await client.GetModelsAsync(ct: CancellationToken.None);
+                    if (res.Ok && res.Data?.Models != null)
+                    {
+                        foreach (var m in res.Data.Models)
+                        {
+                            double gb = m.SizeBytes / (1024.0 * 1024.0 * 1024.0);
+                            options.Add(new BaseModelOption(m.Tag, m.Digest ?? "", $"{m.Tag} ({gb:0.0} GB)"));
+                        }
+                    }
+                }
+                finally
+                {
+                    owned?.Dispose();
+                }
+            }
+            else if (targetMode == EngineTargetMode.LocalEngine)
+            {
+                var catalog = new OllamaCatalogService(store);
+                long vramMb = App.Instance?.StatsPoller?.Latest?.Gpu?.Available == true
+                    ? App.Instance!.StatsPoller!.Latest.Gpu.VramTotalMb : 0;
+                var scanned = await Task.Run(() => catalog.ScanInstalledModels(vramMb, forceRefresh: forceRefresh));
+                foreach (var m in scanned)
+                {
+                    double gb = m.SizeBytes / (1024.0 * 1024.0 * 1024.0);
+                    options.Add(new BaseModelOption(m.Tag, m.Digest ?? "", $"{m.Tag} ({gb:0.0} GB)"));
+                }
+            }
+
+            string preferredTag = !string.IsNullOrWhiteSpace(cfg.Training?.BaseModelTag)
+                ? cfg.Training!.BaseModelTag
+                : (cfg.ActiveModel?.Tag ?? "");
+            string preferredDigest = !string.IsNullOrWhiteSpace(cfg.Training?.BaseModelDigest)
+                ? cfg.Training!.BaseModelDigest
+                : (cfg.ActiveModel?.Digest ?? "");
+
+            if (!string.IsNullOrWhiteSpace(preferredTag)
+                && !options.Any(o => o.Tag.Equals(preferredTag, StringComparison.OrdinalIgnoreCase)))
+            {
+                options.Insert(0, new BaseModelOption(preferredTag, preferredDigest, preferredTag));
+            }
+
+            if (options.Count == 0)
+            {
+                options.Add(new BaseModelOption("", "", "no models detected"));
+            }
+
+            _suppressEvents = true;
+            try
+            {
+                BaseModelComboBox.Items.Clear();
+                int selIdx = 0;
+                for (int i = 0; i < options.Count; i++)
+                {
+                    BaseModelComboBox.Items.Add(options[i]);
+                    if (!string.IsNullOrWhiteSpace(preferredTag)
+                        && options[i].Tag.Equals(preferredTag, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selIdx = i;
+                    }
+                }
+                BaseModelComboBox.SelectedIndex = selIdx;
+            }
+            finally
+            {
+                _suppressEvents = false;
+            }
+        }
+        catch { }
+    }
+
+    private void SyncBaseModelComboSelection(string tag, string digest)
+    {
+        if (BaseModelComboBox == null) return;
+        string cleanTag = (tag ?? "").Trim();
+        for (int i = 0; i < BaseModelComboBox.Items.Count; i++)
+        {
+            if (BaseModelComboBox.Items[i] is BaseModelOption opt
+                && opt.Tag.Equals(cleanTag, StringComparison.OrdinalIgnoreCase))
+            {
+                if (BaseModelComboBox.SelectedIndex != i)
+                    BaseModelComboBox.SelectedIndex = i;
+                return;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(cleanTag))
+        {
+            var added = new BaseModelOption(cleanTag, digest ?? "", cleanTag);
+            BaseModelComboBox.Items.Insert(0, added);
+            BaseModelComboBox.SelectedIndex = 0;
+        }
+        else if (BaseModelComboBox.Items.Count == 0)
+        {
+            BaseModelComboBox.Items.Add(new BaseModelOption("", "", "no models detected"));
+            BaseModelComboBox.SelectedIndex = 0;
+        }
+    }
+
+    private async void BaseModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        if (BaseModelComboBox.SelectedItem is not BaseModelOption opt || string.IsNullOrWhiteSpace(opt.Tag)) return;
+
+        var store = ResolveConfigStore();
+        if (store == null) return;
+
+        var currentCfg = store.Load();
+        var updatedTraining = (currentCfg.Training ?? TrainingSelectionConfig.Default) with
+        {
+            BaseModelTag = opt.Tag,
+            BaseModelDigest = opt.Digest ?? ""
+        };
+        var candidate = currentCfg with { Training = updatedTraining };
+        var (saved, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
+        if (changed)
+        {
+            SetFeedback($"Base model set to {opt.Tag}", "SignalLocal");
+            ConfigUpdated?.Invoke(saved);
+            if (saved.Role == OfloRole.Client
+                && OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
+            {
+                var client = ResolveControlClient();
+                if (client != null)
+                {
+                    try { _ = await client.ApplyTrainingConfigAsync(updatedTraining, ct: CancellationToken.None); } catch { }
+                }
+            }
+        }
+        RefreshAdvisorSummary();
+    }
+
     private TrainingSelectionConfig BuildCurrentSelection(OfloConfig currentCfg)
     {
         var datasets = (_currentDatasets != null && _currentDatasets.Count > 0)
             ? new List<DatasetPackSelection>(_currentDatasets)
             : new List<DatasetPackSelection>(TrainingSelectionConfig.Default.Datasets);
 
-        string baseTag = !string.IsNullOrWhiteSpace(currentCfg.ActiveModel.Tag)
-            ? currentCfg.ActiveModel.Tag
-            : (currentCfg.Training?.BaseModelTag ?? "");
-        string baseDigest = !string.IsNullOrWhiteSpace(currentCfg.ActiveModel.Digest)
-            ? currentCfg.ActiveModel.Digest
-            : (currentCfg.Training?.BaseModelDigest ?? "");
+        var selectedOpt = BaseModelComboBox?.SelectedItem as BaseModelOption;
+        string baseTag = !string.IsNullOrWhiteSpace(selectedOpt?.Tag)
+            ? selectedOpt!.Tag
+            : (!string.IsNullOrWhiteSpace(currentCfg.Training?.BaseModelTag)
+                ? currentCfg.Training!.BaseModelTag
+                : (currentCfg.ActiveModel.Tag ?? ""));
+        string baseDigest = !string.IsNullOrWhiteSpace(selectedOpt?.Tag)
+            ? (selectedOpt!.Digest ?? "")
+            : (!string.IsNullOrWhiteSpace(currentCfg.Training?.BaseModelDigest)
+                ? currentCfg.Training!.BaseModelDigest
+                : (currentCfg.ActiveModel.Digest ?? ""));
 
         return new TrainingSelectionConfig(
             Method: _selectedMethod,

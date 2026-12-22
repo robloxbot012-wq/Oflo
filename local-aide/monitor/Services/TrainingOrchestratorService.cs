@@ -248,11 +248,17 @@ public sealed class TrainingOrchestratorService
 
         string baseTag = !string.IsNullOrWhiteSpace(selection.BaseModelTag)
             ? selection.BaseModelTag.Trim()
-            : (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag) ? cfg.ActiveModel.Tag : ResolveFallbackModelTag(cfg));
+            : (!string.IsNullOrWhiteSpace(cfg.Training.BaseModelTag)
+                ? cfg.Training.BaseModelTag.Trim()
+                : (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag) ? cfg.ActiveModel.Tag : ResolveFallbackModelTag(cfg)));
 
+        bool tagMatchesActive = string.Equals(baseTag, cfg.ActiveModel.Tag?.Trim(), StringComparison.OrdinalIgnoreCase);
         string baseDigest = !string.IsNullOrWhiteSpace(selection.BaseModelDigest)
             ? selection.BaseModelDigest.Trim()
-            : (cfg.ActiveModel.Digest ?? "").Trim();
+            : (string.Equals(baseTag, cfg.Training.BaseModelTag?.Trim(), StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(cfg.Training.BaseModelDigest)
+                ? cfg.Training.BaseModelDigest.Trim()
+                : (tagMatchesActive ? (cfg.ActiveModel.Digest ?? "").Trim() : ""));
 
         var rawSched = selection.Schedule ?? cfg.Training.EffectiveSchedule;
         var cleanSched = rawSched with

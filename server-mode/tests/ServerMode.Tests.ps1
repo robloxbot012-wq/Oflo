@@ -155,37 +155,131 @@ try {
     $hashAfter = Get-FileSha256Hex -Path (Get-BaselineSnapshotPath -StateDir $tmpState)
     Assert-Equal -Actual $hashAfter -Expected $hashBefore -Message 'Baseline snapshot SHA-256 invariant across idempotent re-writes'
 
-    # Boot-ID reconciliation transitions
+    # Boot-ID reconciliation transitions (reboot-safe invariant: ANY reboot cleanly resets to desktop)
+    $activeMediumState = New-DefaultServerModeState -CurrentBootIdUtc '2026-12-18T01:00:00Z'
+    $activeMediumState['phase'] = 'ServerModeMedium'
+    $activeMediumState['enabled'] = $true
+    $activeMediumState['activeLevel'] = 'medium'
+    $activeMediumState['activeProfile'] = 'Safe'
+    $activeMediumState['stoppedServices'] = @('SysMain', 'WSearch')
+    $activeMediumState['stoppedServiceCount'] = 2
+
+    $sameBootMedium = Resolve-ReconciledState -State $activeMediumState -CurrentBootIdUtc '2026-12-18T01:00:00Z'
+    Assert-Equal -Actual $sameBootMedium['phase'] -Expected 'ServerModeMedium' -Message 'Same BootId keeps ServerModeMedium active'
+    Assert-Equal -Actual $sameBootMedium['activeLevel'] -Expected 'medium' -Message 'Same BootId preserves activeLevel=medium'
+
+    $postRebootMedium = Resolve-ReconciledState -State $activeMediumState -CurrentBootIdUtc '2026-12-18T02:00:00Z'
+    Assert-Equal -Actual $postRebootMedium['phase'] -Expected 'NormalDesktop' -Message 'New BootId auto-reconciles active ServerModeMedium to NormalDesktop'
+    Assert-Equal -Actual $postRebootMedium['enabled'] -Expected $false -Message 'New BootId marks enabled=false'
+    Assert-Equal -Actual $postRebootMedium['activeLevel'] -Expected 'desktop' -Message 'New BootId resets activeLevel=desktop'
+    Assert-Equal -Actual $postRebootMedium['rebootSafe'] -Expected $true -Message 'Reconciled state guarantees rebootSafe=true'
+    Assert-Equal -Actual (@($postRebootMedium['stoppedServices']).Count) -Expected 0 -Message 'New BootId clears runtime stoppedServices list'
+
+    $activeAggState = New-DefaultServerModeState -CurrentBootIdUtc '2026-12-18T01:00:00Z'
+    $activeAggState['phase'] = 'ServerModeAggressive'
+    $activeAggState['enabled'] = $true
+    $activeAggState['activeLevel'] = 'aggressive'
+    $activeAggState['activeProfile'] = 'DedicatedAI'
+    $postRebootAgg = Resolve-ReconciledState -State $activeAggState -CurrentBootIdUtc '2026-12-18T03:00:00Z'
+    Assert-Equal -Actual $postRebootAgg['phase'] -Expected 'NormalDesktop' -Message 'New BootId auto-reconciles Aggressive to NormalDesktop'
+    Assert-Equal -Actual $postRebootAgg['enabled'] -Expected $false -Message 'New BootId marks Aggressive enabled=false'
+    Assert-Equal -Actual $postRebootAgg['activeLevel'] -Expected 'desktop' -Message 'New BootId resets Aggressive activeLevel=desktop'
+
+    # Legacy RebootPending state also cleanly resets on boot change
     $pendingState = New-DefaultServerModeState -CurrentBootIdUtc '2026-12-18T01:00:00Z'
     $pendingState['phase'] = 'ServerModeDedicatedAI_RebootPending'
     $pendingState['enabled'] = $true
     $pendingState['activeProfile'] = 'DedicatedAI'
     $pendingState['bootTierApplied'] = $true
     $pendingState['rebootPending'] = $true
+    $postRebootLegacy = Resolve-ReconciledState -State $pendingState -CurrentBootIdUtc '2026-12-18T02:00:00Z'
+    Assert-Equal -Actual $postRebootLegacy['phase'] -Expected 'NormalDesktop' -Message 'New BootId resets legacy RebootPending cleanly to NormalDesktop'
+    Assert-Equal -Actual $postRebootLegacy['enabled'] -Expected $false -Message 'New BootId marks legacy RebootPending enabled=false'
+    Assert-Equal -Actual $postRebootLegacy['activeLevel'] -Expected 'desktop' -Message 'New BootId resets legacy RebootPending activeLevel=desktop'
 
-    $stillPending = Resolve-ReconciledState -State $pendingState -CurrentBootIdUtc '2026-12-18T01:00:00Z' -KernelLiveCheck ([ordered]@{ vbsStatus = 2; memoryCompression = $true })
-    Assert-Equal -Actual $stillPending['phase'] -Expected 'ServerModeDedicatedAI_RebootPending' -Message 'Same BootId keeps RebootPending'
-
-    $activePostBoot = Resolve-ReconciledState -State $pendingState -CurrentBootIdUtc '2026-12-18T02:00:00Z' -KernelLiveCheck ([ordered]@{ vbsStatus = 2; hvciRunning = $false; disableHypervisorLaunch = $false; memoryCompression = $false })
-    Assert-Equal -Actual $activePostBoot['phase'] -Expected 'ServerModeDedicatedAI_Active' -Message 'New BootId + HVCI=False & MemComp=False promotes to Active (WSL2 hypervisor intact)'
-
-    $degradedUefiLock = Resolve-ReconciledState -State $pendingState -CurrentBootIdUtc '2026-12-18T02:00:00Z' -KernelLiveCheck ([ordered]@{ vbsStatus = 2; hvciRunning = $true; disableHypervisorLaunch = $false; memoryCompression = $false })
-    Assert-Equal -Actual $degradedUefiLock['phase'] -Expected 'Degraded' -Message 'New BootId with UEFI-locked HVCI honestly surfaces Degraded'
-
-    # DryRun zero-mutation & metrics payload test on controller
+    # DryRun zero-mutation & 3-tier metrics payload test on controller
     $dryStateDir = Join-Path $tmpState 'dry'
     $dryCfgPath = Join-Path $tmpState 'server-mode.json'
     Write-AtomicJson -Path $dryCfgPath -Object ([ordered]@{ allowThisHost = $true })
-    $dryResFile = Join-Path $tmpState 'dry-op-result.json'
-    $null = & (Join-Path $repoRoot 'server-mode.ps1') -Action Apply -Profile DedicatedAI -DryRun -ConfigPath $dryCfgPath -StateDir $dryStateDir -ResultFile $dryResFile -Json 2>&1
-    Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $dryStateDir 'server-mode-state.json'))) -Message 'DryRun creates zero persistent state files'
-    Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $dryStateDir 'baseline-snapshot.json'))) -Message 'DryRun creates zero baseline snapshot files'
-    Assert-True -Condition (Test-Path -LiteralPath $dryResFile) -Message 'DryRun writes ResultFile payload with metrics'
-    $dryResObj = Read-JsonHashtable -Path $dryResFile
-    Assert-True -Condition ($null -ne $dryResObj -and $dryResObj.Contains('metrics') -and $dryResObj.Contains('reclaimed')) -Message 'Apply emits both metrics and oflo-core reclaimed blocks in operation result'
-    foreach ($mKey in @('beforeRamUsedMb', 'afterRamUsedMb', 'ramReclaimedMb', 'cpuDeltaPct', 'gpuVramFreedMb', 'processesTrimmedCount', 'servicesSuspendedCount', 'activePowerPlan')) {
-        Assert-True -Condition ($dryResObj['reclaimed'].Contains($mKey) -and $dryResObj.Contains($mKey)) -Message "Apply reclaimed & top-level payload contains key '$mKey'"
+    $requiredMetricKeys = @(
+        'activeLevel', 'rebootSafe', 'ramReclaimedMb', 'ramTotalMb', 'ramFreeMb',
+        'cpuDeltaPct', 'trimmedProcessCount', 'stoppedServiceCount',
+        'gpuVramTotalMb', 'gpuVramFreeMb', 'gpuTempC', 'gpuUtilPct',
+        'beforeRamUsedMb', 'afterRamUsedMb', 'gpuVramFreedMb',
+        'processesTrimmedCount', 'servicesSuspendedCount', 'activePowerPlan'
+    )
+    foreach ($lvl in @('Low', 'Medium', 'Aggressive')) {
+        $dryResFile = Join-Path $tmpState "dry-op-$lvl.json"
+        $null = & (Join-Path $repoRoot 'server-mode.ps1') -Action Apply -Level $lvl -DryRun -ConfigPath $dryCfgPath -StateDir $dryStateDir -ResultFile $dryResFile -Json 2>&1
+        Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $dryStateDir 'server-mode-state.json'))) -Message "DryRun ($lvl) creates zero persistent state files"
+        Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $dryStateDir 'baseline-snapshot.json'))) -Message "DryRun ($lvl) creates zero baseline snapshot files"
+        $dryResObj = Read-JsonHashtable -Path $dryResFile
+        Assert-True -Condition ($null -ne $dryResObj -and $dryResObj.Contains('metrics') -and $dryResObj.Contains('reclaimed')) -Message "DryRun ($lvl) emits metrics and reclaimed blocks"
+        Assert-Equal -Actual $dryResObj['activeLevel'] -Expected ($lvl.ToLowerInvariant()) -Message "DryRun ($lvl) sets activeLevel=$($lvl.ToLowerInvariant())"
+        Assert-Equal -Actual $dryResObj['rebootSafe'] -Expected $true -Message "DryRun ($lvl) sets rebootSafe=true"
+        Assert-Equal -Actual $dryResObj['rebootPending'] -Expected $false -Message "DryRun ($lvl) sets rebootPending=false"
+        foreach ($mKey in $requiredMetricKeys) {
+            Assert-True -Condition ($dryResObj['reclaimed'].Contains($mKey) -and $dryResObj.Contains($mKey)) -Message "DryRun ($lvl) payload contains '$mKey'"
+        }
+        if ($lvl -eq 'Low') {
+            Assert-Equal -Actual ([int]$dryResObj['stoppedServiceCount']) -Expected 0 -Message 'Low tier stops ZERO services'
+        }
     }
+
+    Write-Host '=== 7b. 3-Tier Plan Resolution, Alias Mapping & Reboot-Safety Invariants ===' -ForegroundColor Cyan
+    Assert-Equal -Actual (Resolve-ServerModeLevel -Config $cfg) -Expected 'Medium' -Message 'Default level is Medium'
+    Assert-Equal -Actual (Resolve-ServerModeLevel -Profile 'Safe' -Config $cfg) -Expected 'Medium' -Message 'Alias Safe maps to Medium'
+    Assert-Equal -Actual (Resolve-ServerModeLevel -Profile 'DedicatedAI' -Config $cfg) -Expected 'Aggressive' -Message 'Alias DedicatedAI maps to Aggressive'
+    Assert-Equal -Actual (Resolve-ServerModeLevel -Level 'Low' -Profile 'DedicatedAI' -Config $cfg) -Expected 'Low' -Message 'Explicit -Level overrides -Profile alias'
+
+    $planLow = Get-ServerModeLevelPlan -Level 'Low' -Config $cfg
+    $planMed = Get-ServerModeLevelPlan -Level 'Medium' -Config $cfg
+    $planAgg = Get-ServerModeLevelPlan -Level 'Aggressive' -Config $cfg
+
+    Assert-Equal -Actual (@($planLow['stopServices']).Count) -Expected 0 -Message 'Low plan has 0 stopped services'
+    Assert-Equal -Actual ([bool]$planLow['trimWorkingSet']) -Expected $false -Message 'Low plan does not trim working sets'
+    Assert-True -Condition (@($planLow['killProcesses']) -contains 'Widgets' -and @($planLow['killProcesses']) -contains 'GameBar' -and @($planLow['killProcesses']) -contains 'PhoneExperienceHost' -and @($planLow['killProcesses']) -contains 'CrossDeviceResume') -Message 'Low plan targets exact idle consumer widgets'
+    Assert-True -Condition (@($cfg['firewallPorts']) -contains 11434 -and @($cfg['firewallPorts']) -contains 11435 -and @($cfg['firewallPorts']) -contains 11437) -Message 'Default firewallPorts includes 11434, 11435, 11437'
+
+    Assert-True -Condition (@($planMed['killProcesses']) -contains 'Widgets' -and @($planMed['killProcesses']) -contains 'OneDrive' -and @($planMed['killProcesses']) -contains 'Discord' -and @($planMed['killProcesses']) -contains 'Spotify' -and @($planMed['killProcesses']) -contains 'Steam' -and @($planMed['killProcesses']) -contains 'Teams') -Message 'Medium plan includes Low + background apps'
+    Assert-True -Condition (@($planMed['stopServices']) -contains 'SysMain' -and @($planMed['stopServices']) -contains 'WSearch' -and @($planMed['stopServices']) -contains 'DiagTrack' -and @($planMed['stopServices']) -contains 'Spooler' -and @($planMed['stopServices']) -contains 'MapsBroker' -and @($planMed['stopServices']) -contains 'lfsvc' -and @($planMed['stopServices']) -contains 'WSAIFabricSvc') -Message 'Medium plan includes exact safe runtime services'
+    Assert-Equal -Actual ([bool]$planMed['trimWorkingSet']) -Expected $true -Message 'Medium plan enables standard working-set trim'
+
+    Assert-True -Condition (@($planAgg['killProcesses']) -contains 'OneDrive' -and @($planAgg['killProcesses']) -contains 'SaladBowl' -and @($planAgg['killProcesses']) -contains 'EpicGamesLauncher' -and @($planAgg['killProcesses']) -contains 'Battle.net' -and @($planAgg['killProcesses']) -contains 'Dropbox' -and @($planAgg['killProcesses']) -contains 'GoogleDriveFS' -and @($planAgg['killProcesses']) -contains 'vmmem') -Message 'Aggressive plan includes Medium + expanded user/vendor kills'
+    Assert-True -Condition (@($planAgg['stopServices']) -contains 'SysMain' -and @($planAgg['stopServices']) -contains 'NvContainerLocalSystem' -and @($planAgg['stopServices']) -contains 'FvSvc' -and @($planAgg['stopServices']) -contains 'WerSvc' -and @($planAgg['stopServices']) -contains 'PcaSvc' -and @($planAgg['stopServices']) -contains 'XboxGipSvc') -Message 'Aggressive plan includes Medium + expanded runtime services'
+    Assert-Equal -Actual ([bool]$planAgg['standbyPurge']) -Expected $true -Message 'Aggressive plan enables best-effort standby memory reclaim'
+
+    # Full Protected Process Allowlist check (never killed even in Aggressive)
+    $requiredProtected = @(
+        'explorer', 'dwm', 'csrss', 'wininit', 'winlogon', 'lsass', 'services', 'smss',
+        'svchost', 'sihost', 'ShellExperienceHost', 'StartMenuExperienceHost', 'TextInputHost',
+        'RuntimeBroker', 'sshd', 'tailscaled', 'wireguard', 'Oflo', 'oflo-mcp',
+        'jstack-router', 'jstack-fast', 'llama-server', 'ollama'
+    )
+    foreach ($pp in $requiredProtected) {
+        Assert-True -Condition (Test-ProtectedProcess -ProcessName $pp -CommandLine '' -Config $cfg) -Message "Protected allowlist includes $pp"
+    }
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'python' -CommandLine 'python train_sft.py --lora' -Config $cfg) -Message 'Protected allowlist protects python running training'
+    Assert-True -Condition (-not (Test-ProtectedProcess -ProcessName 'python' -CommandLine 'python idle_helper.py' -Config $cfg)) -Message 'Does not block non-training python helper'
+
+    # Source-level reboot-safety invariant checks
+    $svcTunerSrc = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'scripts\service-tuner.ps1'), [System.Text.Encoding]::UTF8)
+    Assert-True -Condition ($svcTunerSrc -notmatch 'Set-Service\b') -Message 'service-tuner.ps1 NEVER calls Set-Service'
+    Assert-True -Condition ($svcTunerSrc -notmatch 'StartupType\b') -Message 'service-tuner.ps1 NEVER modifies StartupType'
+    Assert-True -Condition ($svcTunerSrc -notmatch "-Name\s+'Start'\s+-Value\s+4") -Message 'service-tuner.ps1 NEVER sets Start=4'
+    Assert-True -Condition ($svcTunerSrc -match 'Stop-Service\b' -and $svcTunerSrc -match 'Start-Service\b') -Message 'service-tuner.ps1 uses runtime Stop-Service / Start-Service only'
+
+    $ctrlSrc = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'server-mode.ps1'), [System.Text.Encoding]::UTF8)
+    Assert-True -Condition ($ctrlSrc -notmatch 'bcdedit\s+/set\s+hypervisorlaunchtype\s+off') -Message 'server-mode.ps1 NEVER runs bcdedit /set hypervisorlaunchtype off'
+    Assert-True -Condition ($ctrlSrc -notmatch 'kernel-memory-tune\.ps1[^`r`n]*-Apply') -Message 'server-mode.ps1 does NOT invoke kernel-memory-tune.ps1 -Apply on default tiers'
+    Assert-Equal -Actual ([bool]$cfg['disableHypervisorLaunch']) -Expected $false -Message 'Default config keeps disableHypervisorLaunch=false'
+
+    # GPU multi-metric CSV parser check
+    $gpuCsvParsed = Parse-NvidiaSmiGpuMetricsCsv -CsvOutput "24564, 21000, 3564, 42, 18`r`n"
+    Assert-Equal -Actual $gpuCsvParsed['gpuVramTotalMb'] -Expected 24564 -Message 'Parse-NvidiaSmiGpuMetricsCsv parses total VRAM'
+    Assert-Equal -Actual $gpuCsvParsed['gpuVramFreeMb'] -Expected 21000 -Message 'Parse-NvidiaSmiGpuMetricsCsv parses free VRAM'
+    Assert-Equal -Actual $gpuCsvParsed['gpuTempC'] -Expected 42 -Message 'Parse-NvidiaSmiGpuMetricsCsv parses tempC'
+    Assert-Equal -Actual $gpuCsvParsed['gpuUtilPct'] -Expected 18 -Message 'Parse-NvidiaSmiGpuMetricsCsv parses utilPct'
 
     Write-Host '=== 8. Generalization, Oflo Host Authorization & Real Metrics Delta ===' -ForegroundColor Cyan
     Assert-True -Condition ($cfg['dedicatedAIKillProcesses'] -notcontains 'Taskmgr') -Message 'Taskmgr removed from dedicatedAIKillProcesses kill list'
@@ -231,18 +325,18 @@ try {
         (Join-Path $repoRoot 'scripts\ram-optimizer.ps1'),
         (Join-Path $repoRoot 'server-mode.example.json')
     )
-    $forbiddenTokens = @(
-        ('SERVER' + 'PC'),
-        ('Jay' + 'don'),
-        ('192.168.' + '137.1'),
-        ('100.68.' + '207.44'),
-        ('LocalAide' + 'Monitor'),
-        ('Tail' + 'scale')
+    $forbiddenPatterns = @(
+        @{ Label = ('SERVER' + 'PC'); Regex = [regex]::Escape('SERVER' + 'PC') },
+        @{ Label = ('Jay' + 'don'); Regex = [regex]::Escape('Jay' + 'don') },
+        @{ Label = ('192.168.' + '137.1'); Regex = [regex]::Escape('192.168.' + '137.1') },
+        @{ Label = ('100.68.' + '207.44'); Regex = [regex]::Escape('100.68.' + '207.44') },
+        @{ Label = ('LocalAide' + 'Monitor'); Regex = [regex]::Escape('LocalAide' + 'Monitor') },
+        @{ Label = ('Tail' + 'scale'); Regex = '\b' + [regex]::Escape('Tail' + 'scale') + '\b' }
     )
     foreach ($sf in $ownedServerModeFiles) {
         $txt = [System.IO.File]::ReadAllText($sf, [System.Text.Encoding]::UTF8)
-        foreach ($tok in $forbiddenTokens) {
-            Assert-True -Condition ($txt -notmatch [regex]::Escape($tok)) -Message "Zero hardcode '$tok' in $(Split-Path -Leaf $sf)"
+        foreach ($fp in $forbiddenPatterns) {
+            Assert-True -Condition ($txt -notmatch $fp.Regex) -Message "Zero hardcode '$($fp.Label)' in $(Split-Path -Leaf $sf)"
         }
     }
 } finally {

@@ -190,7 +190,7 @@ public sealed class OfloConfigStore
 
     /// <summary>
     /// Merges Host-authoritative model, slot, training, routing, and version fields into a local Client config
-    /// without clobbering Client-local Role, LanHost, LastKnownLanHost, or ConnectedHarnesses.
+    /// without clobbering Client-local Role, LanHost, LastKnownLanHost, ConnectedHarnesses, or OptedOutHarnesses.
     /// </summary>
     public static OfloConfig MergeRemoteHostConfig(OfloConfig local, OfloConfig remote)
     {
@@ -204,7 +204,9 @@ public sealed class OfloConfigStore
             ActiveModel = remote.ActiveModel ?? local.ActiveModel,
             Slots = remote.Slots ?? local.Slots,
             Training = remote.Training ?? local.Training,
-            Routing = remote.Routing ?? local.Routing ?? new RoutingPolicyConfig()
+            Routing = remote.Routing ?? local.Routing ?? new RoutingPolicyConfig(),
+            ConnectedHarnesses = local.ConnectedHarnesses ?? new List<string>(),
+            OptedOutHarnesses = local.OptedOutHarnesses ?? new List<string>()
         });
     }
 
@@ -363,12 +365,26 @@ public sealed class OfloConfigStore
                 ? $"{eh:00}:{em:00}" : "12:00",
             DaysOfWeek = TrainingScheduleEvaluator.NormalizeDaysList(rawSched.DaysOfWeek)
         };
-        var cleanHarnesses = (cfg.ConnectedHarnesses ?? new List<string>())
+        var cleanOptedOut = (cfg.OptedOutHarnesses ?? new List<string>())
             .Where(h => !string.IsNullOrWhiteSpace(h))
             .Select(h => h.Trim().ToLowerInvariant())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(h => h, StringComparer.OrdinalIgnoreCase)
             .ToList();
+        var optedOutSet = new HashSet<string>(cleanOptedOut, StringComparer.OrdinalIgnoreCase);
+        var cleanHarnesses = (cfg.ConnectedHarnesses ?? new List<string>())
+            .Where(h => !string.IsNullOrWhiteSpace(h))
+            .Select(h => h.Trim().ToLowerInvariant())
+            .Where(h => !optedOutSet.Contains(h))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(h => h, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var rawServerMode = cfg.ServerMode ?? ServerModeConfig.Default;
+        var cleanServerMode = new ServerModeConfig
+        {
+            Level = ServerModeConfig.NormalizeLevel(rawServerMode.Level),
+            AutoRestoreOnReboot = rawServerMode.AutoRestoreOnReboot
+        };
         var rawRouting = cfg.Routing ?? new RoutingPolicyConfig();
         var cleanRouting = new RoutingPolicyConfig
         {
@@ -384,6 +400,8 @@ public sealed class OfloConfigStore
             LanHost = cleanHost,
             LastKnownLanHost = cleanLastKnown,
             ConnectedHarnesses = cleanHarnesses,
+            OptedOutHarnesses = cleanOptedOut,
+            ServerMode = cleanServerMode,
             Slots = cfg.Slots with
             {
                 ManualCount = clampedManual,
@@ -581,21 +599,54 @@ public sealed class OfloConfigStore
         // 6. Project training config.json (both live trainingDir and staging if present)
         if (cfg.Role != OfloRole.Client)
         {
+            string liveTrainingDir = ResolveTrainingDir(cfg);
+            string effectiveBaseTag = !string.IsNullOrWhiteSpace(cfg.Training.BaseModelTag)
+                ? cfg.Training.BaseModelTag.Trim()
+                : (cfg.ActiveModel.Tag ?? "").Trim();
+            string effectiveBaseDigest = !string.IsNullOrWhiteSpace(cfg.Training.BaseModelDigest)
+                ? cfg.Training.BaseModelDigest.Trim()
+                : ((string.IsNullOrWhiteSpace(cfg.Training.BaseModelTag)
+                    || string.Equals(cfg.Training.BaseModelTag.Trim(), cfg.ActiveModel.Tag?.Trim(), StringComparison.OrdinalIgnoreCase))
+                    ? (cfg.ActiveModel.Digest ?? "").Trim()
+                    : "");
+            bool ggufMatchesBase = cfg.ActiveModel.GgufPaths.Length > 0
+                && (string.IsNullOrWhiteSpace(effectiveBaseTag)
+                    || string.Equals(effectiveBaseTag, cfg.ActiveModel.Tag?.Trim(), StringComparison.OrdinalIgnoreCase));
+
             foreach (var trPath in new[]
             {
-                Path.Combine(ResolveTrainingDir(cfg), "config.json"),
+                Path.Combine(liveTrainingDir, "config.json"),
                 Path.Combine(repoRoot, "local-aide", "training-staging", "config.json")
             }.Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 try
                 {
-                    if (!File.Exists(trPath)) continue;
+                    string? parentDir = Path.GetDirectoryName(trPath);
+                    bool isLiveTrainingTarget = string.Equals(
+                        trPath,
+                        Path.Combine(liveTrainingDir, "config.json"),
+                        StringComparison.OrdinalIgnoreCase);
+                    if (!File.Exists(trPath) && !(isLiveTrainingTarget && !string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir)))
+                        continue;
+
                     var obj = ReadJsonObjectOrNew(trPath);
                     obj["training_method"] = cfg.Training.Method.ToString().ToLowerInvariant();
-                    if (!string.IsNullOrWhiteSpace(cfg.Training.BaseModelTag))
-                        obj["ollama_live_tag"] = cfg.Training.BaseModelTag;
-                    if (!string.IsNullOrWhiteSpace(cfg.Training.BaseModelDigest))
-                        obj["base_model_digest"] = cfg.Training.BaseModelDigest;
+                    if (!string.IsNullOrWhiteSpace(effectiveBaseTag))
+                    {
+                        obj["base_model_tag"] = effectiveBaseTag;
+                        obj["ollama_live_tag"] = effectiveBaseTag;
+                    }
+                    if (!string.IsNullOrWhiteSpace(effectiveBaseDigest))
+                        obj["base_model_digest"] = effectiveBaseDigest;
+                    if (ggufMatchesBase)
+                    {
+                        var ggufArr = new JsonArray();
+                        foreach (var p in cfg.ActiveModel.GgufPaths)
+                        {
+                            if (!string.IsNullOrWhiteSpace(p)) ggufArr.Add(p);
+                        }
+                        obj["base_model_gguf_paths"] = ggufArr;
+                    }
                     var packsArr = new JsonArray();
                     foreach (var ds in cfg.Training.Datasets)
                     {

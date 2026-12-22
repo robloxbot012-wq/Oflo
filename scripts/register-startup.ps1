@@ -1,4 +1,4 @@
-# Register Hybrid WPF Oflo.exe to auto-start minimized on Windows login (no admin required)
+﻿# Register Hybrid WPF Oflo.exe as native Windows app ("Offload") & login auto-start (no admin required)
 $ErrorActionPreference = 'Stop'
 $RepoRoot       = Split-Path -Parent $PSScriptRoot
 $DistExe        = Join-Path $RepoRoot 'dist\Oflo.exe'
@@ -9,6 +9,86 @@ if (-not $ExePath) {
     throw "Oflo.exe not found at $DistExe or $MonitorDistExe. Run scripts/build-oflo.ps1 first."
 }
 
+$InstallDir  = Split-Path -Parent $ExePath
+$BundledIcon = Join-Path $InstallDir 'app.ico'
+$AssetIcon   = Join-Path $RepoRoot 'local-aide\monitor\Assets\app.ico'
+$IconPath    = if (Test-Path -LiteralPath $BundledIcon) { $BundledIcon } elseif (Test-Path -LiteralPath $AssetIcon) { $AssetIcon } else { $ExePath }
+$AppUserModelId = 'Offload.Desktop'
+$DisplayVersion = '2.1.0'
+
+function Set-ShortcutAppUserModelId {
+    param(
+        [Parameter(Mandatory = $true)][string]$ShortcutPath,
+        [Parameter(Mandatory = $true)][string]$AppId
+    )
+    if (-not ('OffloadShellShortcut' -as [type])) {
+        $cs = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+public static class OffloadShellShortcut {
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class CShellLink { }
+
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    private interface IPropertyStore {
+        int GetCount(out uint cProps);
+        int GetAt(uint iProp, out PropertyKey pkey);
+        int GetValue(ref PropertyKey key, out PropVariant pv);
+        int SetValue(ref PropertyKey key, ref PropVariant pv);
+        int Commit();
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct PropertyKey {
+        public Guid fmtid;
+        public uint pid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PropVariant {
+        public ushort vt;
+        public ushort wReserved1;
+        public ushort wReserved2;
+        public ushort wReserved3;
+        public IntPtr ptrVal;
+        public IntPtr ptrVal2;
+    }
+
+    [DllImport("ole32.dll")]
+    private static extern int PropVariantClear(ref PropVariant pvar);
+
+    public static void SetAppUserModelId(string lnkPath, string appId) {
+        var link = new CShellLink();
+        var persist = (IPersistFile)link;
+        persist.Load(lnkPath, 2); // STGM_READWRITE
+        var store = (IPropertyStore)link;
+        var pkey = new PropertyKey {
+            fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+            pid = 5
+        };
+        var pv = new PropVariant {
+            vt = 31, // VT_LPWSTR
+            ptrVal = Marshal.StringToCoTaskMemUni(appId)
+        };
+        try {
+            Marshal.ThrowExceptionForHR(store.SetValue(ref pkey, ref pv));
+            Marshal.ThrowExceptionForHR(store.Commit());
+            persist.Save(lnkPath, true);
+        } finally {
+            PropVariantClear(ref pv);
+            Marshal.ReleaseComObject(link);
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $cs -Language CSharp -ErrorAction Stop
+    }
+    [OffloadShellShortcut]::SetAppUserModelId($ShortcutPath, $AppId)
+}
+
+# 1. Clean up stale LocalAideMonitor startup / uninstall entries and register Run key
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if (Get-ItemProperty -Path $runKey -Name 'LocalAideMonitor' -ErrorAction SilentlyContinue) {
     Remove-ItemProperty -Path $runKey -Name 'LocalAideMonitor' -ErrorAction SilentlyContinue
@@ -16,7 +96,62 @@ if (Get-ItemProperty -Path $runKey -Name 'LocalAideMonitor' -ErrorAction Silentl
 Set-ItemProperty -Path $runKey -Name 'Oflo' -Value "`"$ExePath`" --minimized"
 Write-Host "Registered Windows Startup: Oflo -> `"$ExePath`" --minimized"
 
-# Add LAN inbound firewall rules when elevated (used in GPU SERVER mode)
+# 2. (a) Start Menu shortcut: %APPDATA%\Microsoft\Windows\Start Menu\Programs\Offload.lnk
+$programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+if (-not (Test-Path -LiteralPath $programsDir)) {
+    New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
+}
+foreach ($staleName in @('Oflo.lnk', 'LocalAideMonitor.lnk')) {
+    $staleLnk = Join-Path $programsDir $staleName
+    if (Test-Path -LiteralPath $staleLnk) {
+        Remove-Item -LiteralPath $staleLnk -Force -ErrorAction SilentlyContinue
+    }
+}
+$shortcutPath = Join-Path $programsDir 'Offload.lnk'
+$wsh = New-Object -ComObject WScript.Shell
+$lnk = $wsh.CreateShortcut($shortcutPath)
+$lnk.TargetPath = $ExePath
+$lnk.WorkingDirectory = $InstallDir
+$lnk.Description = 'Offload — Local GPU AI Offloading & Training'
+$lnk.IconLocation = "$IconPath,0"
+$lnk.Save()
+try {
+    Set-ShortcutAppUserModelId -ShortcutPath $shortcutPath -AppId $AppUserModelId
+} catch {
+    Write-Warning "Could not stamp AppUserModelID on ${shortcutPath}: $_"
+}
+Write-Host "Registered Start Menu shortcut: $shortcutPath (AppUserModelID=$AppUserModelId)"
+
+# 3. (b) Windows App Paths (Offload.exe and Oflo.exe)
+foreach ($aliasExe in @('Offload.exe', 'Oflo.exe')) {
+    $appPathKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\$aliasExe"
+    if (-not (Test-Path -LiteralPath $appPathKey)) {
+        New-Item -Path $appPathKey -Force | Out-Null
+    }
+    Set-ItemProperty -Path $appPathKey -Name '(Default)' -Value $ExePath
+    Set-ItemProperty -Path $appPathKey -Name 'Path' -Value $InstallDir
+}
+Write-Host "Registered Windows App Paths: Offload.exe & Oflo.exe -> $ExePath"
+
+# 4. (c) Windows Apps / Uninstall entry (clean up stale LocalAideMonitor key)
+$staleUninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LocalAideMonitor'
+if (Test-Path -LiteralPath $staleUninstall) {
+    Remove-Item -LiteralPath $staleUninstall -Recurse -Force -ErrorAction SilentlyContinue
+}
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Offload'
+if (-not (Test-Path -LiteralPath $uninstallKey)) {
+    New-Item -Path $uninstallKey -Force | Out-Null
+}
+Set-ItemProperty -Path $uninstallKey -Name 'DisplayName' -Value 'Offload'
+Set-ItemProperty -Path $uninstallKey -Name 'DisplayIcon' -Value "$ExePath,0"
+Set-ItemProperty -Path $uninstallKey -Name 'Publisher' -Value 'Offload'
+Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value $DisplayVersion
+Set-ItemProperty -Path $uninstallKey -Name 'InstallLocation' -Value $InstallDir
+New-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
+Write-Host "Registered Windows Apps entry: Offload v$DisplayVersion ($uninstallKey)"
+
+# 5. Add LAN inbound firewall rules when elevated (used in GPU SERVER mode)
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($isAdmin) {
     $rules = @(

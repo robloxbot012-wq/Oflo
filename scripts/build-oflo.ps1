@@ -11,6 +11,7 @@ $MonitorDir            = Join-Path $RepoRoot 'local-aide\monitor'
 $MonitorCsproj         = Join-Path $MonitorDir 'Oflo.csproj'
 $MonitorDistDir        = Join-Path $MonitorDir 'dist'
 $MonitorDistExe        = Join-Path $MonitorDistDir 'Oflo.exe'
+$AssetIcon             = Join-Path $MonitorDir 'Assets\app.ico'
 $RustEngineDll         = Join-Path $MonitorDir 'rust-engine\target\release\jstack_graph_engine.dll'
 $RustBinDir            = Join-Path $RepoRoot 'rust\bin'
 $McpExe                = Join-Path $RustBinDir 'oflo-mcp.exe'
@@ -109,6 +110,12 @@ foreach ($targetExe in @($DistExe, $MonitorDistExe)) {
             if ($attempt -eq 8) { throw }
             Start-Sleep -Milliseconds 500
         }
+    }
+}
+
+if (Test-Path -LiteralPath $AssetIcon) {
+    foreach ($targetDir in @($DistDir, $MonitorDistDir)) {
+        Copy-Item -Force -LiteralPath $AssetIcon -Destination (Join-Path $targetDir 'app.ico')
     }
 }
 

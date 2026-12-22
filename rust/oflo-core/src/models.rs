@@ -587,6 +587,38 @@ impl RoutingConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModeConfig {
+    #[serde(default = "default_server_mode_level")]
+    pub level: String,
+    #[serde(default = "default_true")]
+    pub auto_restore_on_reboot: bool,
+}
+
+fn default_server_mode_level() -> String {
+    "medium".to_string()
+}
+
+impl Default for ServerModeConfig {
+    fn default() -> Self {
+        Self {
+            level: default_server_mode_level(),
+            auto_restore_on_reboot: true,
+        }
+    }
+}
+
+impl ServerModeConfig {
+    pub fn normalize_level(raw: &str) -> String {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "light" => "low".to_string(),
+            "aggressive" | "agg" | "dedicatedai" | "dedicated" | "max" => "aggressive".to_string(),
+            _ => "medium".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfloConfig {
@@ -604,6 +636,10 @@ pub struct OfloConfig {
     pub last_known_lan_host: Option<LanHostBinding>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub connected_harnesses: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub opted_out_harnesses: Vec<String>,
+    #[serde(default)]
+    pub server_mode: ServerModeConfig,
     #[serde(default)]
     pub active_model: ActiveModelSelection,
     #[serde(default)]
@@ -644,6 +680,8 @@ impl Default for OfloConfig {
             lan_host: None,
             last_known_lan_host: None,
             connected_harnesses: Vec::new(),
+            opted_out_harnesses: Vec::new(),
+            server_mode: ServerModeConfig::default(),
             active_model: ActiveModelSelection::default(),
             slots: SlotConfig::default(),
             training: TrainingSelectionConfig::default(),
@@ -1670,6 +1708,44 @@ pub enum ServerModeProfile {
     DedicatedAi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerModeLevel {
+    Low,
+    #[default]
+    Medium,
+    Aggressive,
+}
+
+impl ServerModeLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerModeLevel::Low => "low",
+            ServerModeLevel::Medium => "medium",
+            ServerModeLevel::Aggressive => "aggressive",
+        }
+    }
+
+    pub fn ps_arg(self) -> &'static str {
+        match self {
+            ServerModeLevel::Low => "Low",
+            ServerModeLevel::Medium => "Medium",
+            ServerModeLevel::Aggressive => "Aggressive",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "light" => Some(ServerModeLevel::Low),
+            "medium" | "med" | "safe" | "balanced" => Some(ServerModeLevel::Medium),
+            "aggressive" | "agg" | "dedicatedai" | "dedicated" | "max" => {
+                Some(ServerModeLevel::Aggressive)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ServerModeActionKind {
     ApplySafe,
@@ -1768,6 +1844,31 @@ pub struct ServerModeSnapshot {
     pub services_suspended_count: Option<i32>,
     #[serde(default)]
     pub active_power_plan: Option<String>,
+    // V2.1 3-mode live hardware & safety telemetry
+    #[serde(default)]
+    pub active_level: String,
+    #[serde(default)]
+    pub gpu_vram_total_mb: f64,
+    #[serde(default)]
+    pub gpu_vram_used_mb: f64,
+    #[serde(default)]
+    pub gpu_vram_free_mb: f64,
+    #[serde(default)]
+    pub gpu_temp_c: f64,
+    #[serde(default)]
+    pub gpu_util_pct: f64,
+    #[serde(default)]
+    pub ram_total_gb: f64,
+    #[serde(default)]
+    pub ram_free_gb: f64,
+    #[serde(default)]
+    pub paired_client_count: i32,
+    #[serde(default = "default_true")]
+    pub reboot_safe: bool,
+    #[serde(default)]
+    pub stopped_service_count: i32,
+    #[serde(default)]
+    pub trimmed_process_count: i32,
 }
 
 fn default_not_installed() -> String {
@@ -1802,6 +1903,18 @@ impl Default for ServerModeSnapshot {
             processes_trimmed_count: None,
             services_suspended_count: None,
             active_power_plan: None,
+            active_level: String::new(),
+            gpu_vram_total_mb: 0.0,
+            gpu_vram_used_mb: 0.0,
+            gpu_vram_free_mb: 0.0,
+            gpu_temp_c: 0.0,
+            gpu_util_pct: 0.0,
+            ram_total_gb: 0.0,
+            ram_free_gb: 0.0,
+            paired_client_count: 0,
+            reboot_safe: true,
+            stopped_service_count: 0,
+            trimmed_process_count: 0,
         }
     }
 }
@@ -1877,6 +1990,17 @@ pub struct ServerModeOperationResult {
 #[serde(rename_all = "camelCase")]
 pub struct ServerModeActionRequest {
     pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModeApplyRequest {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub level: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

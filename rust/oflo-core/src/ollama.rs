@@ -117,6 +117,8 @@ pub struct OllamaCatalogService {
     pull_state: Arc<Mutex<ModelPullState>>,
     cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     ollama_exe_override: Option<PathBuf>,
+    tags_api_base_url_override: Option<String>,
+    cache_path_override: Option<PathBuf>,
 }
 
 impl OllamaCatalogService {
@@ -126,12 +128,30 @@ impl OllamaCatalogService {
             pull_state: Arc::new(Mutex::new(ModelPullState::default())),
             cancel_tx: Arc::new(Mutex::new(None)),
             ollama_exe_override: None,
+            tags_api_base_url_override: None,
+            cache_path_override: None,
         }
     }
 
     pub fn with_ollama_exe_override(mut self, path: PathBuf) -> Self {
         self.ollama_exe_override = Some(path);
         self
+    }
+
+    pub fn with_tags_api_base_url_override(mut self, url: impl Into<String>) -> Self {
+        self.tags_api_base_url_override = Some(url.into());
+        self
+    }
+
+    pub fn with_cache_path_override(mut self, path: PathBuf) -> Self {
+        self.cache_path_override = Some(path);
+        self
+    }
+
+    pub fn catalog_cache_path(&self) -> PathBuf {
+        self.cache_path_override
+            .clone()
+            .unwrap_or_else(|| self.config_store.state_dir().join("ollama-catalog-cache.json"))
     }
 
     pub fn get_pull_state(&self) -> ModelPullState {
@@ -163,9 +183,6 @@ impl OllamaCatalogService {
 
         let manifests_root = models_root.join("manifests");
         let blobs_root = models_root.join("blobs");
-        if !manifests_root.is_dir() {
-            return Vec::new();
-        }
 
         let effective_vram = if gpu_total_vram_mb > 0 {
             gpu_total_vram_mb
@@ -173,18 +190,31 @@ impl OllamaCatalogService {
             slots::probe_local_gpu_total_vram_mb()
         };
 
-        let mut files = Vec::new();
-        collect_files_recursive(&manifests_root, &mut files);
+        let mut by_tag: std::collections::BTreeMap<String, OllamaModelDescriptor> =
+            std::collections::BTreeMap::new();
 
-        let mut results = Vec::new();
-        for manifest_path in files {
-            if let Some(desc) =
-                parse_manifest_file(&manifests_root, &blobs_root, &manifest_path, effective_vram)
-            {
-                results.push(desc);
+        if manifests_root.is_dir() {
+            let mut files = Vec::new();
+            collect_files_recursive(&manifests_root, &mut files);
+            for manifest_path in files {
+                if let Some(desc) =
+                    parse_manifest_file(&manifests_root, &blobs_root, &manifest_path, effective_vram)
+                {
+                    by_tag.insert(desc.tag.to_ascii_lowercase(), desc);
+                }
             }
         }
 
+        // Union with persistent cache when not running an isolated models_dir_override test
+        let allow_cache = models_dir_override.is_none() || self.cache_path_override.is_some();
+        if allow_cache {
+            for cached in self.load_catalog_cache() {
+                let key = cached.tag.to_ascii_lowercase();
+                by_tag.entry(key).or_insert(cached);
+            }
+        }
+
+        let mut results: Vec<OllamaModelDescriptor> = by_tag.into_values().collect();
         let active_tag_lower = cfg.active_model.tag.to_ascii_lowercase();
         results.sort_by(|a, b| {
             let a_act = a.tag.to_ascii_lowercase() == active_tag_lower;
@@ -194,6 +224,102 @@ impl OllamaCatalogService {
                 .then_with(|| a.tag.to_ascii_lowercase().cmp(&b.tag.to_ascii_lowercase()))
         });
         results
+    }
+
+    pub async fn scan_installed_models_async(
+        &self,
+        gpu_total_vram_mb: i64,
+        models_dir_override: Option<&Path>,
+        force_refresh: bool,
+    ) -> Vec<OllamaModelDescriptor> {
+        let cfg = self.config_store.load();
+        let models_root = models_dir_override
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config_store.resolve_default_ollama_models_dir(Some(&cfg)));
+
+        let manifests_root = models_root.join("manifests");
+        let blobs_root = models_root.join("blobs");
+        let effective_vram = if gpu_total_vram_mb > 0 {
+            gpu_total_vram_mb
+        } else {
+            slots::probe_local_gpu_total_vram_mb()
+        };
+
+        let mut by_tag: std::collections::BTreeMap<String, OllamaModelDescriptor> =
+            std::collections::BTreeMap::new();
+        if manifests_root.is_dir() {
+            let mut files = Vec::new();
+            collect_files_recursive(&manifests_root, &mut files);
+            for manifest_path in files {
+                if let Some(desc) =
+                    parse_manifest_file(&manifests_root, &blobs_root, &manifest_path, effective_vram)
+                {
+                    by_tag.insert(desc.tag.to_ascii_lowercase(), desc);
+                }
+            }
+        }
+
+        let allow_external = models_dir_override.is_none()
+            || self.tags_api_base_url_override.is_some()
+            || self.cache_path_override.is_some();
+
+        if allow_external {
+            let base_url = self
+                .tags_api_base_url_override
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:11434")
+                .trim_end_matches('/');
+
+            let mut live_succeeded = false;
+            if let Some(live_models) =
+                fetch_live_ollama_models(base_url, &by_tag, effective_vram, force_refresh).await
+            {
+                live_succeeded = true;
+                for live in live_models {
+                    let key = live.tag.to_ascii_lowercase();
+                    by_tag
+                        .entry(key)
+                        .and_modify(|existing| merge_descriptor(existing, &live, effective_vram))
+                        .or_insert(live);
+                }
+            }
+
+            if live_succeeded {
+                let merged_vec: Vec<OllamaModelDescriptor> = by_tag.values().cloned().collect();
+                self.save_catalog_cache(&merged_vec);
+            } else {
+                for cached in self.load_catalog_cache() {
+                    let key = cached.tag.to_ascii_lowercase();
+                    by_tag.entry(key).or_insert(cached);
+                }
+            }
+        }
+
+        let mut results: Vec<OllamaModelDescriptor> = by_tag.into_values().collect();
+        let active_tag_lower = cfg.active_model.tag.to_ascii_lowercase();
+        results.sort_by(|a, b| {
+            let a_act = a.tag.to_ascii_lowercase() == active_tag_lower;
+            let b_act = b.tag.to_ascii_lowercase() == active_tag_lower;
+            b_act
+                .cmp(&a_act)
+                .then_with(|| a.tag.to_ascii_lowercase().cmp(&b.tag.to_ascii_lowercase()))
+        });
+        results
+    }
+
+    pub fn load_catalog_cache(&self) -> Vec<OllamaModelDescriptor> {
+        let path = self.catalog_cache_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+    }
+
+    pub fn save_catalog_cache(&self, models: &[OllamaModelDescriptor]) {
+        let path = self.catalog_cache_path();
+        if let Ok(json) = serde_json::to_string_pretty(models) {
+            let _ = crate::config::write_atomic(&path, &(json + "\n"));
+        }
     }
 
     pub fn find_by_tag(
@@ -602,22 +728,353 @@ pub fn resolve_validated_ollama_exe() -> Option<PathBuf> {
 }
 
 pub fn normalize_tag_from_relative_manifest_path(rel_path: &str) -> String {
-    let parts: Vec<&str> = rel_path.split('/').filter(|p| !p.is_empty()).collect();
+    let clean = rel_path.trim().replace('\\', "/");
+    let parts: Vec<&str> = clean
+        .trim_matches('/')
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect();
     if parts.len() < 2 {
         return String::new();
     }
-    if parts.len() == 4
+    let tag = parts[parts.len() - 1].trim();
+    if tag.is_empty() {
+        return String::new();
+    }
+    if parts.len() >= 4
         && parts[0].eq_ignore_ascii_case("registry.ollama.ai")
         && parts[1].eq_ignore_ascii_case("library")
     {
-        return format!("{}:{}", parts[2], parts[3]);
+        return format!("{}:{tag}", parts[2..parts.len() - 1].join("/"));
     }
-    if parts.len() == 4 && parts[0].eq_ignore_ascii_case("registry.ollama.ai") {
-        return format!("{}/{}:{}", parts[1], parts[2], parts[3]);
+    if parts.len() >= 4 && parts[0].eq_ignore_ascii_case("registry.ollama.ai") {
+        return format!("{}:{tag}", parts[1..parts.len() - 1].join("/"));
     }
-    let tag = parts[parts.len() - 1];
     let name = parts[..parts.len() - 1].join("/");
     format!("{name}:{tag}")
+}
+
+#[derive(Debug, Clone)]
+struct RawTagEntry {
+    tag: String,
+    digest: String,
+    size_bytes: i64,
+    family: String,
+    param_size: String,
+    quant: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ShowInfo {
+    shard_paths: Vec<String>,
+    family: String,
+    param_size: String,
+    quant: String,
+    context_length: i32,
+}
+
+fn parse_ollama_tags_payload(json: &str) -> Option<Vec<RawTagEntry>> {
+    let root: Value = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
+    let models = root.get("models")?.as_array()?;
+    let mut entries = Vec::new();
+    let mut valid_count = 0usize;
+    for item in models {
+        let Some(obj) = item.as_object() else { continue };
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("model"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let has_size = obj.get("size").and_then(Value::as_i64).is_some_and(|s| s >= 0);
+        let has_digest = obj
+            .get("digest")
+            .and_then(Value::as_str)
+            .is_some_and(|d| !d.trim().is_empty());
+        if name.is_empty() || (!has_size && !has_digest) {
+            continue;
+        }
+        valid_count += 1;
+        let details = obj.get("details").and_then(Value::as_object);
+        entries.push(RawTagEntry {
+            tag: name,
+            digest: obj
+                .get("digest")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            size_bytes: obj.get("size").and_then(Value::as_i64).unwrap_or(0),
+            family: details
+                .and_then(|d| d.get("family"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            param_size: details
+                .and_then(|d| d.get("parameter_size"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            quant: details
+                .and_then(|d| d.get("quantization_level"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        });
+    }
+    if !models.is_empty() && valid_count == 0 {
+        return None;
+    }
+    Some(entries)
+}
+
+fn parse_ollama_show_payload(json: &str) -> Option<ShowInfo> {
+    let root: Value = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
+    let mut info = ShowInfo::default();
+    if let Some(modelfile) = root.get("modelfile").and_then(Value::as_str) {
+        for raw_line in modelfile.lines() {
+            let line = raw_line.trim();
+            if line.len() > 5 && line[..5].eq_ignore_ascii_case("FROM ") {
+                let target = line[5..].trim().trim_matches('"');
+                let lower = target.to_ascii_lowercase();
+                if !target.is_empty()
+                    && (Path::new(target).is_absolute()
+                        || lower.contains("blobs")
+                        || lower.ends_with(".gguf"))
+                    && !info
+                        .shard_paths
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(target))
+                {
+                    info.shard_paths.push(target.to_string());
+                }
+            }
+        }
+    }
+    if let Some(details) = root.get("details").and_then(Value::as_object) {
+        info.family = details
+            .get("family")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        info.param_size = details
+            .get("parameter_size")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        info.quant = details
+            .get("quantization_level")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+    }
+    if let Some(mi) = root.get("model_info").and_then(Value::as_object) {
+        for (k, v) in mi {
+            let lk = k.to_ascii_lowercase();
+            if lk == "context_length" || lk.ends_with(".context_length") {
+                if let Some(ctx) = v.as_i64() {
+                    if ctx > 0 {
+                        info.context_length = ctx as i32;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Some(info)
+}
+
+async fn fetch_live_ollama_models(
+    base_url: &str,
+    disk_by_tag: &std::collections::BTreeMap<String, OllamaModelDescriptor>,
+    gpu_total_vram_mb: i64,
+    force_refresh: bool,
+) -> Option<Vec<OllamaModelDescriptor>> {
+    let timeout = Duration::from_millis(if force_refresh { 3000 } else { 2000 });
+    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
+    let resp = client.get(format!("{base_url}/api/tags")).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let entries = parse_ollama_tags_payload(&body)?;
+
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let key = entry.tag.to_ascii_lowercase();
+        let needs_show = match disk_by_tag.get(&key) {
+            Some(d) => d.shard_paths.is_empty() || d.gguf.is_none(),
+            None => true,
+        };
+        let show = if needs_show {
+            if let Ok(sr) = client
+                .post(format!("{base_url}/api/show"))
+                .json(&serde_json::json!({ "name": entry.tag }))
+                .send()
+                .await
+            {
+                if sr.status().is_success() {
+                    sr.text().await.ok().and_then(|t| parse_ollama_show_payload(&t))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let shard_paths = show.as_ref().map(|s| s.shard_paths.clone()).unwrap_or_default();
+        let first_present = shard_paths
+            .first()
+            .is_some_and(|p| Path::new(p).is_file());
+        let gguf_info = if first_present {
+            gguf::read_gguf_header_from_path(Path::new(&shard_paths[0]))
+        } else {
+            None
+        };
+        let mut caps = gguf::classify_model(&entry.tag, gguf_info.as_ref(), first_present);
+        if !first_present && caps.fallback_reason.is_none() {
+            caps.fallback_reason = Some(if shard_paths.is_empty() {
+                "Discovered via Ollama API (manifest not on disk)".to_string()
+            } else {
+                "GGUF blob not accessible on disk".to_string()
+            });
+        }
+        let family = gguf_info
+            .as_ref()
+            .map(|g| g.architecture.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                show.as_ref()
+                    .map(|s| s.family.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| (!entry.family.trim().is_empty()).then_some(entry.family.as_str()))
+            .unwrap_or("unknown")
+            .to_string();
+        let quant = show
+            .as_ref()
+            .map(|s| s.quant.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!entry.quant.trim().is_empty()).then_some(entry.quant.as_str()))
+            .or_else(|| {
+                gguf_info
+                    .as_ref()
+                    .map(|g| g.quantization.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("GGUF")
+            .to_string();
+        let param_b = gguf::parse_param_billions_from_tag(&entry.tag, entry.size_bytes, &quant);
+        let param_size = show
+            .as_ref()
+            .map(|s| s.param_size.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!entry.param_size.trim().is_empty()).then_some(entry.param_size.as_str()))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if param_b > 0.0 {
+                    format!("{param_b:.1}B").replace(".0B", "B")
+                } else {
+                    "unknown".to_string()
+                }
+            });
+        let native_ctx = gguf_info
+            .as_ref()
+            .map(|g| g.context_length)
+            .or_else(|| show.as_ref().map(|s| s.context_length).filter(|c| *c > 0))
+            .unwrap_or(32768);
+        let auto_slot = slots::calculate_slots(
+            entry.size_bytes,
+            gguf_info.as_ref(),
+            gpu_total_vram_mb,
+            0,
+            0,
+            SlotAllocationMode::Auto,
+            4,
+            "q8_0",
+        );
+        let shard_digests = if entry.digest.is_empty() {
+            Vec::new()
+        } else {
+            vec![entry.digest.clone()]
+        };
+        out.push(OllamaModelDescriptor {
+            tag: entry.tag,
+            digest: entry.digest,
+            family,
+            param_size,
+            quant,
+            size_bytes: entry.size_bytes,
+            native_context_length: native_ctx,
+            shard_paths,
+            shard_digests,
+            capabilities: caps,
+            gguf: gguf_info,
+            auto_slot_preview: auto_slot,
+        });
+    }
+    Some(out)
+}
+
+fn merge_descriptor(
+    existing: &mut OllamaModelDescriptor,
+    live: &OllamaModelDescriptor,
+    gpu_total_vram_mb: i64,
+) {
+    if existing.shard_paths.is_empty() && !live.shard_paths.is_empty() {
+        existing.shard_paths = live.shard_paths.clone();
+    }
+    if existing.shard_digests.is_empty() && !live.shard_digests.is_empty() {
+        existing.shard_digests = live.shard_digests.clone();
+    }
+    if existing.gguf.is_none() && live.gguf.is_some() {
+        existing.gguf = live.gguf.clone();
+        existing.capabilities = live.capabilities.clone();
+        existing.native_context_length = live.native_context_length;
+    }
+    if existing.size_bytes <= 0 && live.size_bytes > 0 {
+        existing.size_bytes = live.size_bytes;
+    }
+    if existing.digest.trim().is_empty() && !live.digest.trim().is_empty() {
+        existing.digest = live.digest.clone();
+    }
+    if (existing.family.trim().is_empty() || existing.family.eq_ignore_ascii_case("unknown"))
+        && !live.family.trim().is_empty()
+    {
+        existing.family = live.family.clone();
+    }
+    if (existing.param_size.trim().is_empty()
+        || existing.param_size.eq_ignore_ascii_case("unknown"))
+        && !live.param_size.trim().is_empty()
+    {
+        existing.param_size = live.param_size.clone();
+    }
+    if (existing.quant.trim().is_empty() || existing.quant.eq_ignore_ascii_case("GGUF"))
+        && !live.quant.trim().is_empty()
+        && !live.quant.eq_ignore_ascii_case("GGUF")
+    {
+        existing.quant = live.quant.clone();
+    }
+    existing.auto_slot_preview = slots::calculate_slots(
+        existing.size_bytes,
+        existing.gguf.as_ref(),
+        gpu_total_vram_mb,
+        0,
+        0,
+        SlotAllocationMode::Auto,
+        4,
+        "q8_0",
+    );
 }
 
 pub fn parse_manifest_file(
@@ -669,8 +1126,30 @@ pub fn parse_manifest_file(
         }
     }
 
+    let mut layer_fallback_reason: Option<String> = None;
     if shard_digests.is_empty() {
-        return None;
+        for layer in layers {
+            let digest = layer.get("digest").and_then(Value::as_str).unwrap_or("");
+            if digest.trim().is_empty() {
+                continue;
+            }
+            let blob_path = blobs_root.join(digest.replace(':', "-"));
+            shard_digests.push(digest.to_string());
+            shard_paths.push(blob_path.to_string_lossy().to_string());
+            if let Ok(meta) = fs::metadata(&blob_path) {
+                total_bytes += meta.len() as i64;
+            } else {
+                all_present = false;
+                if let Some(sz) = layer.get("size").and_then(Value::as_i64) {
+                    total_bytes += sz;
+                }
+            }
+            layer_fallback_reason = Some("Non-standard or embedding manifest layer".to_string());
+            break;
+        }
+        if shard_digests.is_empty() {
+            return None;
+        }
     }
 
     let mut cfg_family = String::new();
@@ -708,7 +1187,10 @@ pub fn parse_manifest_file(
     } else {
         None
     };
-    let caps = gguf::classify_model(&tag, gguf_info.as_ref(), all_present);
+    let mut caps = gguf::classify_model(&tag, gguf_info.as_ref(), all_present);
+    if caps.fallback_reason.is_none() {
+        caps.fallback_reason = layer_fallback_reason;
+    }
 
     let family = gguf_info
         .as_ref()

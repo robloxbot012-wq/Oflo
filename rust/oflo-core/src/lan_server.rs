@@ -5,8 +5,9 @@ use crate::models::{
     EngineApplyResult, GpuInfo, ModelPullState, OfloApplyModelRequest, OfloApplySlotsRequest,
     OfloHostInfo, OfloModelPullRequest, OfloModelPullStartResponse, OfloModelsResponse,
     OfloRevokeResponse, OfloRoutingConfigResponse, OfloTrainingConfigResponse, OllamaModelInfo,
-    PairClaimRequest, PauseForQueryState, RoutingMode, ServerModeActionRequest, StatsSnapshot,
-    TelemetryEvent, TrainingSelectionConfig, TrainingStatus,
+    PairClaimRequest, PauseForQueryState, RoutingMode, ServerModeActionRequest,
+    ServerModeApplyRequest, ServerModeLevel, StatsSnapshot, TelemetryEvent,
+    TrainingSelectionConfig, TrainingStatus,
 };
 use crate::ollama::OllamaCatalogService;
 use crate::schedule::{ScheduleAction, ScheduleSupervisor};
@@ -417,6 +418,7 @@ pub fn build_lan_router(state: Arc<LanServerState>) -> Router {
         .route("/oflo/training/advisor", get(handle_oflo_training_advisor))
         .route("/oflo/training/config", post(handle_oflo_training_config))
         .route("/server-mode/status", get(handle_server_mode_status))
+        .route("/server-mode/apply", post(handle_server_mode_apply))
         .route("/server-mode/action", post(handle_server_mode_action))
         .route("/train/start", post(handle_train_start))
         .route("/train/stop", post(handle_train_stop))
@@ -735,9 +737,16 @@ async fn handle_oflo_set_routing(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ModelsQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
 async fn handle_oflo_models(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    Query(query): Query<ModelsQuery>,
     State(st): State<Arc<LanServerState>>,
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
@@ -745,12 +754,19 @@ async fn handle_oflo_models(
     if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
         return resp;
     }
+    let force_refresh = query
+        .refresh
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let vram_mb = st
         .latest_gpu
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .vram_total_mb as i64;
-    let models = st.catalog.scan_installed_models(vram_mb, None);
+    let models = st
+        .catalog
+        .scan_installed_models_async(vram_mb, None, force_refresh)
+        .await;
     let active_tag = st.config_store.load().active_model.tag;
     Json(OfloModelsResponse {
         models,
@@ -1033,7 +1049,70 @@ async fn handle_server_mode_status(
     if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
         return resp;
     }
-    Json(st.server_mode.read_status()).into_response()
+    let mut snap = st.server_mode.read_status();
+    let gpu = st.latest_gpu.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if gpu.vram_total_mb > 0 {
+        snap.gpu_vram_total_mb = gpu.vram_total_mb as f64;
+        snap.gpu_vram_used_mb = gpu.vram_used_mb as f64;
+        snap.gpu_vram_free_mb = (gpu.vram_total_mb - gpu.vram_used_mb).max(0) as f64;
+        snap.gpu_temp_c = gpu.temp_c;
+        snap.gpu_util_pct = gpu.utilization_pct as f64;
+    }
+    snap.paired_client_count = st.pairing.get_paired_clients().len() as i32;
+    Json(snap).into_response()
+}
+
+async fn handle_server_mode_apply(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    Json(req): Json<ServerModeApplyRequest>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+
+    let level = if let Some(ref raw_lvl) = req.level {
+        let Some(parsed) = ServerModeLevel::parse_strict(raw_lvl) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid server-mode level (expected low, medium, or aggressive)" })),
+            )
+                .into_response();
+        };
+        parsed
+    } else if let Some(ref raw_prof) = req.profile {
+        ServerModeLevel::parse_strict(raw_prof).unwrap_or(ServerModeLevel::Medium)
+    } else if let Some(ref raw_act) = req.action {
+        if raw_act.to_ascii_lowercase().contains("dedicated")
+            || raw_act.to_ascii_lowercase().contains("aggressive")
+        {
+            ServerModeLevel::Aggressive
+        } else if raw_act.to_ascii_lowercase().contains("low") {
+            ServerModeLevel::Low
+        } else {
+            ServerModeLevel::Medium
+        }
+    } else {
+        ServerModeLevel::Medium
+    };
+
+    let result = st.server_mode.execute_apply_level(level).await;
+    if result.ok {
+        let mut cfg = st.config_store.load();
+        cfg.server_mode.level = level.as_str().to_string();
+        let _ = st.config_store.save(cfg, false);
+    }
+    let status = if result.exit_code == 409 {
+        StatusCode::CONFLICT
+    } else if result.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(result)).into_response()
 }
 
 async fn handle_server_mode_action(

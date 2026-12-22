@@ -27,6 +27,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PACKS_PATH = SCRIPT_DIR / "training-packs.json"
+LOCAL_BUFFER_MAX_ROWS = 4000
+HF_MAX_RETRIES = 2
+DEFAULT_CHUNK_SIZE = 512
+DEFAULT_MAX_ROW_CHARS = 8000
+ALL_PACK_IDS: Tuple[str, ...] = ("coding", "math", "reasoning", "literature", "general", "custom", "auto")
+os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "10")
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "25")
 
 SYSTEM_DEFAULT = (
     "You are a concise and accurate coding, reasoning, writing, and engineering assistant. "
@@ -839,11 +846,226 @@ def _read_local_jsonl(path: Path, limit: Optional[int] = None) -> List[Dict[str,
     return rows
 
 
+def _is_network_abort_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror)):
+        return True
+    msg = str(exc).lower()
+    cls = type(exc).__name__.lower()
+    if any(t in cls for t in ("localentrynotfound", "connecttimeout", "readtimeout", "connectionerror", "nameresolutionerror")):
+        return True
+    return any(
+        tok in msg
+        for tok in (
+            "getaddrinfo",
+            "errno 11001",
+            "could not resolve",
+            "failed to resolve",
+            "nameresolutionerror",
+            "temporary failure in name resolution",
+            "connection timed out",
+            "connecttimeout",
+            "connectionerror",
+            "connection refused",
+            "connection reset",
+            "network is unreachable",
+            "timeouterror",
+            "timed out",
+            "localentrynotfounderror",
+            "max retries exceeded",
+        )
+    )
+
+
+def resolve_local_buffer_dir(cfg: Optional[Dict[str, Any]] = None) -> Path:
+    conf = cfg if isinstance(cfg, dict) else {}
+    explicit = conf.get("local_buffer_dir")
+    if explicit:
+        return Path(str(explicit))
+    train_p = conf.get("dataset_train_path")
+    if train_p:
+        return Path(str(train_p)).parent / "local_buffer"
+    env_dir = (os.environ.get("OFLO_TRAINING_DIR") or os.environ.get("LOCAL_AIDE_TRAINING_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir) / "datasets" / "local_buffer"
+    return Path.home() / "oflo" / "training" / "datasets" / "local_buffer"
+
+
+def filter_and_validate_row(row: Any, max_chars: int = DEFAULT_MAX_ROW_CHARS) -> bool:
+    """Return True only when row is a well-formed, non-empty, non-oversized training dict."""
+    if not isinstance(row, dict):
+        return False
+    if isinstance(row.get("messages"), list):
+        msgs = [m for m in row["messages"] if isinstance(m, dict) and str(m.get("content") or "").strip()]
+        if len(msgs) < 2:
+            return False
+        total = sum(len(str(m.get("content") or "")) for m in msgs)
+        return 12 <= total <= max_chars
+    if row.get("prompt") and row.get("chosen") and row.get("rejected"):
+        total = len(str(row["prompt"])) + len(_extract_message_text(row["chosen"])) + len(_extract_message_text(row["rejected"]))
+        return 12 <= total <= max_chars
+    if isinstance(row.get("text"), str) and row["text"].strip():
+        return 16 <= len(row["text"]) <= max_chars
+    if row.get("prompt") and (row.get("completion") or row.get("response") or row.get("expected_answer") or row.get("tests") or row.get("reference_solution")):
+        total = len(str(row["prompt"])) + len(str(row.get("completion") or row.get("response") or row.get("reference_solution") or ""))
+        return 8 <= total <= max_chars
+    return False
+
+
+def append_to_local_buffer(
+    buffer_dir: Path | str,
+    pack_id: str,
+    rows: Sequence[Dict[str, Any]],
+    max_rows: int = LOCAL_BUFFER_MAX_ROWS,
+) -> int:
+    """Persist curated rows atomically into ``datasets/local_buffer/<pack_id>.jsonl`` (capped)."""
+    if not rows:
+        return 0
+    bdir = Path(buffer_dir)
+    bdir.mkdir(parents=True, exist_ok=True)
+    clean_pack = re.sub(r"[^a-z0-9_-]+", "_", (pack_id or "general").strip().lower()) or "general"
+    buf_path = bdir / f"{clean_pack}.jsonl"
+    cap = max(1, int(max_rows))
+
+    existing: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    if buf_path.is_file():
+        for obj in _read_local_jsonl(buf_path):
+            if not filter_and_validate_row(obj):
+                continue
+            ch = content_hash_for_row(obj)
+            if ch not in seen:
+                seen.add(ch)
+                existing.append(obj)
+
+    added = 0
+    for row in rows:
+        if not filter_and_validate_row(row):
+            continue
+        ch = content_hash_for_row(row)
+        if ch in seen:
+            continue
+        seen.add(ch)
+        existing.append(row)
+        added += 1
+
+    if added > 0:
+        trimmed = existing[-cap:]
+        tmp = buf_path.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            for item in trimmed:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+        os.replace(tmp, buf_path)
+    return added
+
+
+def load_local_buffer(
+    buffer_dir: Path | str,
+    pack_id: str,
+    exclude_hashes: Optional[Set[str]] = None,
+    limit: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Read valid curated rows from ``datasets/local_buffer/<pack_id>.jsonl``."""
+    bdir = Path(buffer_dir)
+    clean_pack = re.sub(r"[^a-z0-9_-]+", "_", (pack_id or "general").strip().lower()) or "general"
+    buf_path = bdir / f"{clean_pack}.jsonl"
+    if not buf_path.is_file():
+        return []
+    excl = exclude_hashes or set()
+    out: List[Dict[str, Any]] = []
+    for obj in _read_local_jsonl(buf_path):
+        if not filter_and_validate_row(obj):
+            continue
+        ch = content_hash_for_row(obj)
+        ph = prompt_hash_for_row(obj)
+        if ch in excl or ph in excl:
+            continue
+        out.append(obj)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def load_pack_cursor(cursor_path: Path | str) -> Dict[str, Any]:
+    """Load deterministic cursor state for long multi-hour streaming across all packs & methods."""
+    p = Path(cursor_path)
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                data.setdefault("offsets", {})
+                data.setdefault("pack_positions", {})
+                return data
+        except Exception:
+            pass
+    return {"offsets": {}, "pack_positions": {}}
+
+
+def save_pack_cursor(cursor_path: Path | str, cursor: Dict[str, Any]) -> None:
+    p = Path(cursor_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cursor, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def stream_tokenize_chunks(
+    rows: Iterable[Dict[str, Any]],
+    tokenizer: Any,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    max_chars: int = DEFAULT_MAX_ROW_CHARS,
+    max_seq_len: int = 2048,
+) -> Tuple[List[List[Dict[str, Any]]], Dict[str, int]]:
+    """Filter malformed/oversized rows and tokenize in bounded chunks for long runs."""
+    csize = max(1, int(chunk_size))
+    chunks: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    stats = {"accepted": 0, "dropped_invalid": 0, "chunks": 0, "tokens": 0}
+
+    for row in rows:
+        if not filter_and_validate_row(row, max_chars=max_chars):
+            stats["dropped_invalid"] += 1
+            continue
+        if isinstance(row.get("messages"), list):
+            text = "\n".join(str(m.get("content") or "") for m in row["messages"] if isinstance(m, dict))
+        elif row.get("prompt") and row.get("chosen"):
+            text = f"{row['prompt']}\n{_extract_message_text(row['chosen'])}"
+        elif row.get("text"):
+            text = str(row["text"])
+        else:
+            text = str(row.get("prompt") or "")
+
+        token_ids: List[int]
+        if tokenizer is not None:
+            try:
+                enc = tokenizer(text, truncation=True, max_length=max_seq_len, add_special_tokens=False)
+                raw_ids = enc.get("input_ids") if isinstance(enc, dict) else getattr(enc, "input_ids", [])
+                token_ids = [int(t) for t in (raw_ids or [])[:max_seq_len]]
+            except Exception:
+                token_ids = []
+        else:
+            token_ids = []
+
+        cur.append({"row": row, "input_ids": token_ids})
+        stats["accepted"] += 1
+        stats["tokens"] += len(token_ids)
+        if len(cur) >= csize:
+            chunks.append(cur)
+            stats["chunks"] += 1
+            cur = []
+
+    if cur:
+        chunks.append(cur)
+        stats["chunks"] += 1
+    return chunks, stats
+
+
 def _hf_reachable(timeout_sec: float = 3.0) -> bool:
     try:
         with socket.create_connection(("huggingface.co", 443), timeout=timeout_sec):
             return True
-    except OSError:
+    except OSError as exc:
+        print(f"[dataset_packs] [offline-fallback] huggingface.co unreachable ({exc}); using local buffer.", flush=True)
         return False
 
 
@@ -853,19 +1075,31 @@ def _stream_hf_rows(
     config_name: Optional[str],
     offset: int,
     max_rows: int,
+    max_retries: int = HF_MAX_RETRIES,
 ) -> List[Dict[str, Any]]:
     from datasets import load_dataset
 
-    ds = load_dataset(repo, config_name, split=split, streaming=True) if config_name else load_dataset(repo, split=split, streaming=True)
-    if offset > 0:
-        ds = ds.skip(offset)
-    collected: List[Dict[str, Any]] = []
-    for row in ds:
-        if isinstance(row, dict):
-            collected.append(row)
-        if len(collected) >= max_rows:
-            break
-    return collected
+    retries = max(1, min(int(max_retries), HF_MAX_RETRIES))
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            ds = load_dataset(repo, config_name, split=split, streaming=True) if config_name else load_dataset(repo, split=split, streaming=True)
+            if offset > 0:
+                ds = ds.skip(offset)
+            collected: List[Dict[str, Any]] = []
+            for row in ds:
+                if isinstance(row, dict):
+                    collected.append(row)
+                if len(collected) >= max_rows:
+                    break
+            return collected
+        except Exception as exc:
+            last_exc = exc
+            if _is_network_abort_error(exc) or attempt + 1 >= retries:
+                raise
+            time.sleep(0.5)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _allocate_weighted_quotas(weights: Sequence[float], total: int) -> List[int]:
@@ -895,6 +1129,9 @@ def _load_source_rows(
     local_source_overrides: Optional[Dict[str, Path]] = None,
     inbox_path: Optional[Path] = None,
     gold_path: Optional[Path] = None,
+    buffer_dir: Optional[Path] = None,
+    cached_eval_paths: Optional[Sequence[Path]] = None,
+    cursor_offset: Optional[int] = None,
     allow_hf_stream: bool = True,
     hf_online: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
@@ -904,6 +1141,8 @@ def _load_source_rows(
     overrides = local_source_overrides or {}
 
     raw_rows: List[Dict[str, Any]] = []
+    fetched_from_hf = False
+    offline_fallback = False
 
     # 1. Explicit local fixture override (offline unit tests or air-gapped datasets)
     if src_id in overrides and Path(overrides[src_id]).is_file():
@@ -920,10 +1159,10 @@ def _load_source_rows(
     # 3. Direct local file path
     elif repo and Path(repo).is_file():
         raw_rows = _read_local_jsonl(Path(repo))
-    # 4. Online HuggingFace stream using disjoint SOURCE_BANDS
+    # 4. Online HuggingFace stream using disjoint SOURCE_BANDS (capped retries, fail-fast on DNS/net drop)
     elif repo and allow_hf_stream and (hf_online if hf_online is not None else _hf_reachable()):
         band = SOURCE_BANDS.get(src_id, DEFAULT_BAND)
-        offset = band["fresh_start"] if band_slice == "eval" else band["train_start"]
+        offset = int(cursor_offset) if cursor_offset is not None else (band["fresh_start"] if band_slice == "eval" else band["train_start"])
         try:
             raw_rows = _stream_hf_rows(
                 repo=repo,
@@ -931,15 +1170,49 @@ def _load_source_rows(
                 config_name=src.get("config"),
                 offset=offset,
                 max_rows=max(need_count * 4, 32),
+                max_retries=HF_MAX_RETRIES,
             )
-        except Exception:
+            fetched_from_hf = bool(raw_rows)
+        except Exception as exc:
+            if _is_network_abort_error(exc):
+                print(f"[dataset_packs] [offline-fallback] HF stream failed for {src_id} ({exc}); falling back to local buffer.", flush=True)
+                offline_fallback = True
             raw_rows = []
+    elif repo and allow_hf_stream:
+        offline_fallback = True
 
     normalized: List[Dict[str, Any]] = []
     for raw in raw_rows:
         norm = normalize_row(raw, pack_id=pack_id, source_id=src_id, category=category, target_method=method)
-        if norm is not None:
+        if norm is not None and filter_and_validate_row(norm):
             normalized.append(norm)
+
+    # Opportunistically populate persistent local buffer when HF Hub is reachable
+    if fetched_from_hf and normalized and buffer_dir is not None:
+        append_to_local_buffer(buffer_dir, pack_id, normalized, max_rows=LOCAL_BUFFER_MAX_ROWS)
+
+    # Offline fallback: local_buffer/<pack_id>.jsonl + local inbox + cached eval sets
+    if offline_fallback or (not normalized and allow_hf_stream and repo):
+        if offline_fallback:
+            print(f"[dataset_packs] [offline-fallback] loading local fallback sources for pack='{pack_id}' (source='{src_id}').", flush=True)
+        if buffer_dir is not None:
+            buf_rows = load_local_buffer(buffer_dir, pack_id, limit=max(need_count * 2, 64))
+            for br in buf_rows:
+                norm_b = normalize_row(br, pack_id=pack_id, source_id=f"{src_id}_buffer", category=category, target_method=method) if br.get("schema") is None else br
+                if norm_b is not None and filter_and_validate_row(norm_b):
+                    normalized.append(norm_b)
+        if len(normalized) < need_count and inbox_path is not None and inbox_path.is_file():
+            for raw in _read_local_jsonl(inbox_path, limit=max(need_count * 2, 64)):
+                nr = normalize_row(raw, pack_id=pack_id, source_id="local_inbox", category=category, target_method=method)
+                if nr is not None and filter_and_validate_row(nr):
+                    normalized.append(nr)
+        if len(normalized) < need_count and cached_eval_paths:
+            for ep in cached_eval_paths:
+                if ep.is_file():
+                    for raw in _read_local_jsonl(ep, limit=max(need_count, 32)):
+                        nr = normalize_row(raw, pack_id=pack_id, source_id="cached_eval", category=category, target_method=method)
+                        if nr is not None and filter_and_validate_row(nr):
+                            normalized.append(nr)
     return normalized
 
 
@@ -953,6 +1226,9 @@ def build_pack_datasets(
     local_source_overrides: Optional[Dict[str, Path | str]] = None,
     inbox_path: Optional[Path | str] = None,
     gold_path: Optional[Path | str] = None,
+    buffer_dir: Optional[Path | str] = None,
+    cached_eval_paths: Optional[Sequence[Path | str]] = None,
+    cursor_path: Optional[Path | str] = None,
     packs_cfg: Optional[Dict[str, Any]] = None,
     allow_hf_stream: bool = True,
     seed: int = 3407,
@@ -969,6 +1245,10 @@ def build_pack_datasets(
     overrides = {k: Path(v) for k, v in (local_source_overrides or {}).items()}
     inbox_p = Path(inbox_path) if inbox_path is not None else None
     gold_p = Path(gold_path) if gold_path is not None else None
+    buf_dir = Path(buffer_dir) if buffer_dir is not None else None
+    eval_cache_p = [Path(p) for p in (cached_eval_paths or ())]
+    cursor_p = Path(cursor_path) if cursor_path is not None else None
+    cursor_state = load_pack_cursor(cursor_p) if cursor_p is not None else {"offsets": {}, "pack_positions": {}}
 
     # Check HF connectivity at most once if streaming is allowed and needed
     hf_online_cache: Optional[bool] = None
@@ -1028,7 +1308,8 @@ def build_pack_datasets(
                     norm_custom.append(nr)
             source_entries.append(("custom", 1.0, norm_custom))
         else:
-            pdef = packs_by_id.get(pid, {})
+            lookup_pid = "math" if (pid == "reasoning" and "reasoning" not in packs_by_id) else pid
+            pdef = packs_by_id.get(lookup_pid, {})
             sources_list: List[Dict[str, Any]] = []
             if clean_method == "dpo" and isinstance(pdef.get("dpoSource"), dict):
                 dsrc = dict(pdef["dpoSource"])
@@ -1045,6 +1326,9 @@ def build_pack_datasets(
                 src_id = str(src.get("id") or pid)
                 src_w = float(src.get("weight", 1.0))
                 need_src = max(4, int(round(need_total * src_w)) + 2)
+                cur_key = f"{clean_method}:{pid}:{src_id}"
+                band = SOURCE_BANDS.get(src_id, DEFAULT_BAND)
+                cur_off = int(cursor_state.get("offsets", {}).get(cur_key, band["train_start"])) if cursor_p is not None else None
                 rows_for_src = _load_source_rows(
                     src,
                     pack_id=pid,
@@ -1054,9 +1338,18 @@ def build_pack_datasets(
                     local_source_overrides=overrides,
                     inbox_path=inbox_p,
                     gold_path=gold_p,
+                    buffer_dir=buf_dir,
+                    cached_eval_paths=eval_cache_p,
+                    cursor_offset=cur_off,
                     allow_hf_stream=allow_hf_stream,
                     hf_online=_is_hf_online() if allow_hf_stream else False,
                 )
+                if cursor_p is not None and rows_for_src:
+                    next_off = (cur_off or band["train_start"]) + len(rows_for_src)
+                    if next_off >= band["train_end"]:
+                        next_off = band["train_start"]
+                    cursor_state.setdefault("offsets", {})[cur_key] = next_off
+                    cursor_state.setdefault("pack_positions", {})[f"{clean_method}:{pid}"] = next_off
                 source_entries.append((src_id, src_w, rows_for_src))
 
         pack_pools.append((sel, t_quota, e_quota, source_entries))
@@ -1148,6 +1441,9 @@ def build_pack_datasets(
                     source_counts[src_id] += 1
                     pack_train_added += 1
 
+    if cursor_p is not None:
+        save_pack_cursor(cursor_p, cursor_state)
+
     rng.shuffle(train_rows)
     return {
         "method": clean_method,
@@ -1188,6 +1484,11 @@ def fetch_pack_round_files(
     target_eval = int(cfg.get("fresh_eval_size", 32))
     inbox_path = Path(cfg["inbox_dataset_path"]) if cfg.get("inbox_dataset_path") else None
     gold_path = Path(cfg["gold_dataset_path"]) if cfg.get("gold_dataset_path") else None
+    buffer_dir = resolve_local_buffer_dir(cfg)
+    cached_evals = [
+        Path(p) for p in (cfg.get("dataset_test_path"), cfg.get("dataset_audit_test_path")) if p
+    ]
+    cursor_path = Path(cfg["stream_cursor_file"]) if cfg.get("stream_cursor_file") else None
 
     built = build_pack_datasets(
         selections,
@@ -1198,6 +1499,9 @@ def fetch_pack_round_files(
         local_source_overrides=local_source_overrides,
         inbox_path=inbox_path,
         gold_path=gold_path,
+        buffer_dir=buffer_dir,
+        cached_eval_paths=cached_evals,
+        cursor_path=cursor_path,
         allow_hf_stream=allow_hf_stream,
         seed=3407 + int(round_num),
     )

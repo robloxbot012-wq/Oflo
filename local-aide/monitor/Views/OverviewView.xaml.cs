@@ -132,9 +132,30 @@ public partial class OverviewView : UserControl
         RenderTokenAccountingLedger(agg, avoidedUsd, avoidedIsExact);
     }
 
+    private static HashSet<string> GetOptedOutHarnessSet()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var list = App.Instance?.OfloConfigStore?.Load().OptedOutHarnesses;
+            if (list != null)
+            {
+                foreach (var h in list)
+                {
+                    string norm = (h ?? "").Trim().ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(norm))
+                        set.Add(norm);
+                }
+            }
+        }
+        catch { }
+        return set;
+    }
+
     private void RenderTokenAccountingLedger(WindowAggregate agg, decimal avoidedUsd, bool avoidedIsExact)
     {
         TokenAccountingPanel.Children.Clear();
+        var optedOut = GetOptedOutHarnessSet();
 
         void AddRow(string label, string value, string brushKey)
         {
@@ -169,6 +190,7 @@ public partial class OverviewView : UserControl
         int activeHarnesses = agg.ToolSummaries
             .Count(t => t.Tool != AiTool.LocalAide
                 && !string.Equals(t.HarnessId, "local-aide", StringComparison.OrdinalIgnoreCase)
+                && !optedOut.Contains((t.HarnessId ?? "").Trim().ToLowerInvariant())
                 && (t.IsAvailable || t.Totals.TotalTokens > 0 || t.Totals.RequestCount > 0));
 
         AddRow("Cloud All-In (In + Cache + Out)", $"{Formatters.FormatCount(cldTot)}", "SignalCloud");
@@ -215,8 +237,12 @@ public partial class OverviewView : UserControl
         }
 
         var pricing = ResolvePricingService();
-        long maxMain = Math.Max(1L, agg.TopModels.Max(x => x.MainTokens));
-        foreach (var m in agg.TopModels.Take(8))
+        var optedOut = GetOptedOutHarnessSet();
+        var visibleModels = agg.TopModels
+            .Where(m => !optedOut.Contains((m.HarnessId ?? "").Trim().ToLowerInvariant()))
+            .ToList();
+        long maxMain = Math.Max(1L, visibleModels.Count > 0 ? visibleModels.Max(x => x.MainTokens) : 1L);
+        foreach (var m in visibleModels.Take(8))
         {
             var row = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
             var header = new Grid();
@@ -363,11 +389,15 @@ public partial class OverviewView : UserControl
             TopToolsAndProjectsPanel.Children.Add(g);
         }
 
-        var allTools = agg.TopTools.ToList();
+        var optedOut = GetOptedOutHarnessSet();
+        var allTools = agg.TopTools
+            .Where(t => !optedOut.Contains((t.HarnessId ?? "").Trim().ToLowerInvariant()))
+            .ToList();
         if (allTools.Count == 0 && agg.ToolSummaries.Count > 0)
         {
             allTools = agg.ToolSummaries
-                .Where(s => s.IsAvailable || s.Totals.MainTokens > 0 || s.Totals.RequestCount > 0)
+                .Where(s => !optedOut.Contains((s.HarnessId ?? "").Trim().ToLowerInvariant())
+                            && (s.IsAvailable || s.Totals.MainTokens > 0 || s.Totals.RequestCount > 0))
                 .Select(s => new LeaderboardEntry(
                     Key: !string.IsNullOrWhiteSpace(s.HarnessId) ? s.HarnessId : s.Tool.ToString(),
                     DisplayName: !string.IsNullOrWhiteSpace(s.DisplayName) ? s.DisplayName : ModelNormalizer.HarnessDisplayName(s.HarnessId, s.Tool),

@@ -13,7 +13,8 @@ param(
     [switch]$IncludeWslShutdown,
     [switch]$Restore,
     [switch]$StartupOnly,
-    [ValidateSet('Safe', 'DedicatedAI')][string]$Profile = 'Safe',
+    [ValidateSet('Low', 'Medium', 'Aggressive')][string]$Level,
+    [ValidateSet('Safe', 'DedicatedAI')][string]$Profile,
     [switch]$DryRun,
     [int]$TerminalThresholdMb = 0,
     [string]$ConfigPath,
@@ -31,13 +32,15 @@ $defaults = Get-ServerModeDefaultPaths -ScriptRoot $scriptRoot
 if (-not $StateDir) { $StateDir = $defaults.StateDir }
 if (-not $LogDir) { $LogDir = $defaults.LogDir }
 $cfg = Import-ServerModeConfig -ConfigPath $ConfigPath -ScriptRoot $scriptRoot
+$resolvedLevel = Resolve-ServerModeLevel -Level $Level -Profile $Profile -Config $cfg
+$plan = Get-ServerModeLevelPlan -Level $resolvedLevel -Config $cfg
 $simOnly = [bool]($DryRun -or $WhatIfPreference)
 if ($TerminalThresholdMb -le 0) { $TerminalThresholdMb = [int]$cfg['terminalIdleThresholdMb'] }
 
 if (-not $Restore -and -not $DisableStartupBloat -and -not $CloseRunningBloat -and -not $RegisterTask) {
-    $DisableStartupBloat = $true
+    $DisableStartupBloat = [bool]$plan['disableStartupBloat']
     $CloseRunningBloat = $true
-    if ([bool]$cfg['includeWslShutdown']) { $IncludeWslShutdown = $true }
+    if ([bool]$plan['allowWslShutdown']) { $IncludeWslShutdown = $true }
 }
 
 if (-not $simOnly -and -not (Test-Path -LiteralPath $LogDir)) {
@@ -66,6 +69,71 @@ function Get-FreeRamMb {
     return (Get-RamUsageSnapshot)['freeMb']
 }
 
+function Ensure-WorkingSetTrimApi {
+    if (-not ('ServerModeNativeMem' -as [type])) {
+        $sig = @'
+using System;
+using System.Runtime.InteropServices;
+public static class ServerModeNativeMem {
+    [DllImport("psapi.dll", SetLastError = true)]
+    public static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+    [DllImport("ntdll.dll")]
+    public static extern int NtSetSystemInformation(int SystemInformationClass, IntPtr SystemInformation, int SystemInformationLength);
+}
+'@
+        Add-Type -TypeDefinition $sig -Language CSharp -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-ProcessWorkingSetTrim {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Low', 'Medium', 'Aggressive')][string]$TrimLevel,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Config,
+        [switch]$DryRunMode
+    )
+    if ($TrimLevel -eq 'Low') { return 0 }
+    $minBytes = if ($TrimLevel -eq 'Aggressive') { 25MB } else { 100MB }
+    $trimmed = 0
+    if (-not $DryRunMode) { Ensure-WorkingSetTrimApi }
+    $allProcs = @(Get-Process -ErrorAction SilentlyContinue)
+    foreach ($proc in $allProcs) {
+        if ($proc.Id -le 4 -or $proc.Id -eq $PID) { continue }
+        if ($proc.WorkingSet64 -lt $minBytes) { continue }
+        if (Test-ProtectedProcess -ProcessName $proc.ProcessName -CommandLine '' -Config $Config) { continue }
+        if ($DryRunMode) {
+            $trimmed++
+            continue
+        }
+        try {
+            if ([ServerModeNativeMem]::EmptyWorkingSet($proc.Handle)) {
+                $trimmed++
+            }
+        } catch {}
+    }
+    return $trimmed
+}
+
+function Invoke-StandbyListPurge {
+    param([switch]$DryRunMode)
+    if ($DryRunMode) { return $false }
+    if (-not (Test-ServerModeAdmin)) { return $false }
+    try {
+        Ensure-WorkingSetTrimApi
+        # SystemMemoryListInformation = 80, MemoryPurgeStandbyList = 4 (best-effort; never throws if privilege absent)
+        $ptr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal(4)
+        try {
+            [System.Runtime.InteropServices.Marshal]::WriteInt32($ptr, 4)
+            $ntStatus = [ServerModeNativeMem]::NtSetSystemInformation(80, $ptr, 4)
+            return ($ntStatus -eq 0)
+        } finally {
+            [System.Runtime.InteropServices.Marshal]::FreeHGlobal($ptr)
+        }
+    } catch {
+        return $false
+    }
+}
+
 $baseline = Read-BaselineSnapshot -StateDir $StateDir
 $baselineDirty = $false
 $changes = 0
@@ -74,6 +142,8 @@ $afterRamUsedMb = 0.0
 $freedRamMb = 0.0
 $tasksDisabled = 0
 $processesStopped = 0
+$workingSetTrimmed = 0
+$standbyPurged = $false
 $warnings = @()
 $errors = @()
 
@@ -206,10 +276,10 @@ if ($Restore) {
 }
 
 # --- APPLY: DISABLE STARTUP BLOAT & TASKS ---
-if ($DisableStartupBloat) {
-    Write-RamLog "=== Disabling Startup Bloat (Profile=$Profile) ==="
+if ($DisableStartupBloat -and [bool]$plan['disableStartupBloat']) {
+    Write-RamLog "=== Disabling Startup Bloat (Level=$resolvedLevel) ==="
 
-    $bloatRunEntries = Merge-UniqueStringArray $cfg['safeDisableStartupRun'] $cfg['extraDisableStartupRun']
+    $bloatRunEntries = @($plan['disableStartupRun'])
     if (Test-Path -LiteralPath $runKey) {
         $regKeyObj = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $false)
         try {
@@ -269,13 +339,7 @@ if ($DisableStartupBloat) {
     $baseline['startupQuarantine'] = @($quarantineList.ToArray())
 
     # Disable non-essential scheduled tasks (allowlist checked first)
-    $taskPatterns = New-Object System.Collections.ArrayList
-    foreach ($p in @($cfg['safeDisableTasks'])) { [void]$taskPatterns.Add([string]$p) }
-    if ($Profile -eq 'DedicatedAI') {
-        foreach ($p in @($cfg['dedicatedAIDisableTasks'])) { [void]$taskPatterns.Add([string]$p) }
-    }
-    foreach ($p in @($cfg['extraDisableTasks'])) { [void]$taskPatterns.Add([string]$p) }
-    $uniqueTaskPatterns = Merge-UniqueStringArray @() $taskPatterns.ToArray()
+    $uniqueTaskPatterns = @($plan['disableTasks'])
 
     $allTasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue)
     foreach ($pat in $uniqueTaskPatterns) {
@@ -310,7 +374,7 @@ if ($DisableStartupBloat) {
 
 # --- APPLY: CLOSE RUNNING BLOAT ---
 if ($CloseRunningBloat) {
-    Write-RamLog "=== Closing Running Bloat (Profile=$Profile) ==="
+    Write-RamLog "=== Closing Running Bloat (Level=$resolvedLevel) ==="
     $ramSnapBefore = Get-RamUsageSnapshot
     $freeBefore = $ramSnapBefore['freeMb']
     $beforeRamUsedMb = $ramSnapBefore['usedMb']
@@ -318,17 +382,13 @@ if ($CloseRunningBloat) {
     Write-RamLog "Free RAM before: $freeBefore MB (Used: $beforeRamUsedMb MB)"
 
     $killList = New-Object System.Collections.ArrayList
-    foreach ($p in @($cfg['safeKillProcesses'])) { [void]$killList.Add([string]$p) }
-    if ($Profile -eq 'Safe' -and [bool]$cfg['closeBrowsersInSafe']) {
+    foreach ($p in @($plan['killProcesses'])) { [void]$killList.Add([string]$p) }
+    if ($resolvedLevel -eq 'Medium' -and [bool]$cfg['closeBrowsersInSafe']) {
         foreach ($b in @('chrome', 'msedge')) { [void]$killList.Add($b) }
     }
-    if ($Profile -eq 'DedicatedAI') {
-        foreach ($p in @($cfg['dedicatedAIKillProcesses'])) { [void]$killList.Add([string]$p) }
-        if ([bool]$cfg['closeBrowsersInDedicatedAI']) {
-            foreach ($b in @('chrome', 'msedge')) { [void]$killList.Add($b) }
-        }
+    if ($resolvedLevel -eq 'Aggressive' -and [bool]$cfg['closeBrowsersInDedicatedAI']) {
+        foreach ($b in @('chrome', 'msedge')) { [void]$killList.Add($b) }
     }
-    foreach ($p in @($cfg['extraKillProcesses'])) { [void]$killList.Add([string]$p) }
     $uniqueKills = Merge-UniqueStringArray @() $killList.ToArray()
 
     $allWmiProcs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
@@ -347,7 +407,7 @@ if ($CloseRunningBloat) {
                 break
             }
         }
-        if (-not $shouldKill -and $Profile -eq 'DedicatedAI' -and -not [string]::IsNullOrWhiteSpace($cmdLine)) {
+        if (-not $shouldKill -and $resolvedLevel -eq 'Aggressive' -and -not [string]::IsNullOrWhiteSpace($cmdLine)) {
             foreach ($rx in @($cfg['dedicatedAIKillCmdLinePatterns'])) {
                 if ($rx -and $cmdLine -match [string]$rx) {
                     $shouldKill = $true
@@ -427,13 +487,31 @@ if ($CloseRunningBloat) {
         }
     }
 
+    # Working-set RAM trim (Medium/Aggressive) & best-effort standby memory reclaim (Aggressive)
+    if ([bool]$plan['trimWorkingSet']) {
+        $workingSetTrimmed = Invoke-ProcessWorkingSetTrim -TrimLevel $resolvedLevel -Config $cfg -DryRunMode:$simOnly
+        if ($workingSetTrimmed -gt 0) {
+            Write-RamLog "$(if ($simOnly) { '[DryRun] Would trim' } else { 'Trimmed' }) working set on $workingSetTrimmed non-protected process(es) (Level=$resolvedLevel)."
+            $changes += $workingSetTrimmed
+        }
+    }
+    if ([bool]$plan['standbyPurge']) {
+        $standbyPurged = Invoke-StandbyListPurge -DryRunMode:$simOnly
+        if ($standbyPurged) {
+            Write-RamLog 'Purged standby memory list (Aggressive mode).'
+            $changes++
+        } elseif ($simOnly) {
+            Write-RamLog '[DryRun] Would attempt best-effort standby memory list reclaim (Aggressive mode).'
+        }
+    }
+
     if (-not $simOnly) {
         Start-Sleep -Seconds 2
         $ramSnapAfter = Get-RamUsageSnapshot
         $freeAfter = $ramSnapAfter['freeMb']
         $afterRamUsedMb = $ramSnapAfter['usedMb']
         $freedRamMb = [math]::Round($beforeRamUsedMb - $afterRamUsedMb, 2)
-        Write-RamLog "Free RAM after: $freeAfter MB (Used: $afterRamUsedMb MB, reclaimed: $freedRamMb MB, closed: $processesStopped)"
+        Write-RamLog "Free RAM after: $freeAfter MB (Used: $afterRamUsedMb MB, reclaimed: $freedRamMb MB, closed: $processesStopped, trimmed: $workingSetTrimmed)"
     }
 }
 
@@ -441,7 +519,8 @@ if ($CloseRunningBloat) {
 if ($RegisterTask) {
     $taskName = 'ServerModeRamGuard'
     $scriptPath = Join-Path $PSScriptRoot 'ram-optimizer.ps1'
-    $argParts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$scriptPath`"", '-DisableStartupBloat', '-CloseRunningBloat', '-Profile', $Profile, '-StateDir', "`"$StateDir`"")
+    $argParts = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$scriptPath`"", '-CloseRunningBloat', '-Level', $resolvedLevel, '-StateDir', "`"$StateDir`"")
+    if ([bool]$plan['disableStartupBloat']) { $argParts += '-DisableStartupBloat' }
     if ($IncludeWslShutdown) { $argParts += '-IncludeWslShutdown' }
     if ($ConfigPath) { $argParts += @('-ConfigPath', "`"$ConfigPath`"") }
     $argLine = $argParts -join ' '
@@ -466,9 +545,11 @@ if ($baselineDirty -and -not $simOnly) {
     Write-BaselineSnapshot -StateDir $StateDir -Baseline $baseline
 }
 
+$totalTrimmed = $processesStopped + $workingSetTrimmed
 $status = if ($errors.Count -gt 0) { 'Failed' } elseif ($changes -gt 0) { 'Applied' } else { 'Unchanged' }
 return [ordered]@{
     status                = $status
+    level                 = $resolvedLevel
     changes               = $changes
     beforeRamUsedMb       = $beforeRamUsedMb
     afterRamUsedMb        = $afterRamUsedMb
@@ -476,7 +557,10 @@ return [ordered]@{
     ramReclaimedMb        = $freedRamMb
     tasksDisabled         = $tasksDisabled
     processesStopped      = $processesStopped
-    processesTrimmedCount = $processesStopped
+    workingSetTrimmed     = $workingSetTrimmed
+    standbyPurged         = $standbyPurged
+    trimmedProcessCount   = $totalTrimmed
+    processesTrimmedCount = $totalTrimmed
     warnings              = $warnings
     errors                = $errors
 }

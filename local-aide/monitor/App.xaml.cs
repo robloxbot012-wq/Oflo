@@ -198,7 +198,8 @@ public partial class App : System.Windows.Application
         _githubAuth = new GitHubAuthService(_settingsStore);
         _cloudCoord = new CloudTelemetryCoordinator(
             _settingsStore,
-            collectors: CloudTelemetryCoordinator.CreateDefaultCollectors(_settingsStore, _ofloStore, _pricingService));
+            collectors: CloudTelemetryCoordinator.CreateDefaultCollectors(_settingsStore, _ofloStore, _pricingService),
+            ofloConfigStore: _ofloStore);
         _githubCollector = new GitHubCollector(stateDir, settings.GitHubRefreshIntervalSeconds, _githubAuth);
         var chatDiscovery = new ChatDiscoveryService(harnessRegistry: _harnessRegistry);
         _workflowCoord = new JStackWorkflowCoordinator(_poller, _settingsStore, discovery: chatDiscovery, ofloConfigStore: _ofloStore);
@@ -496,7 +497,7 @@ public partial class App : System.Windows.Application
                 {
                     ProcessRunnerOverride = (_, _, _) => Task.FromResult((1, "", ""))
                 };
-                using var cloudCoord = new CloudTelemetryCoordinator(settingsStore);
+                using var cloudCoord = new CloudTelemetryCoordinator(settingsStore, ofloConfigStore: ofloStore);
                 using var ghCollector = new GitHubCollector(stateDir, authService: ghAuth);
                 using var wfCoord = new JStackWorkflowCoordinator(poller, settingsStore, ofloConfigStore: ofloStore);
 
@@ -530,6 +531,7 @@ public partial class App : System.Windows.Application
                 mw.SelectSettingsTab("harnesses");
                 mw.SelectSettingsTab("models");
                 mw.SelectSettingsTab("training");
+                mw.SelectSettingsTab("server");
                 mw.SelectSettingsTab("general");
                 mw.DismissSettings();
 
@@ -698,7 +700,7 @@ public partial class App : System.Windows.Application
             {
                 ProcessRunnerOverride = (_, _, _) => Task.FromResult((1, "", ""))
             };
-            using var cloudCoord = new CloudTelemetryCoordinator(settingsStore);
+            using var cloudCoord = new CloudTelemetryCoordinator(settingsStore, ofloConfigStore: ofloStore);
             using var ghCollector = new GitHubCollector(stateDir, authService: ghAuth);
             using var wfCoord = new JStackWorkflowCoordinator(poller, settingsStore, ofloConfigStore: ofloStore);
 
@@ -731,8 +733,12 @@ public partial class App : System.Windows.Application
                     new Views.Settings.PairedClientSummary("WORKSTATION-01", "192.168.10.42", DateTimeOffset.UtcNow.AddMinutes(-12))
                 },
                 localLanIpsOverride: () => new[] { "192.168.10.20" },
+                serverModeController: ServerModeController);
+            mw.SettingsModal.ServerPanel.Configure(
+                configStore: ofloStore,
+                controlClient: controlClient,
                 serverModeController: ServerModeController,
-                serverModeStatusOverrideAsync: _ => Task.FromResult<ServerModeSnapshot?>(captureServerMode));
+                statusOverrideAsync: _ => Task.FromResult<ServerModeSnapshot?>(captureServerMode));
 
             var sampleSnap = BuildCaptureSnapshot(vramMb, captureServerMode);
             var sampleCloudSnap = BuildCaptureCloudSnapshot();
@@ -742,7 +748,7 @@ public partial class App : System.Windows.Application
             mw.RenderWorkflowForCapture(BuildCaptureWorkflowFleet(vramMb));
             mw.RenderCloudAndGitHubForCapture(sampleCloudSnap, sampleGhSignedIn);
 
-            // Switch OllamaModelsDir back to actual seeded disk path right before opening Models tab
+            // Switch OllamaModelsDir back to actual seeded disk path right before opening Models/Training views
             ofloStore.Save(initialCfg with { OllamaModelsDir = ollamaDir, TrainingDir = trainDir }, projectCompatFiles: false);
 
             mw.WindowStyle = WindowStyle.None;
@@ -756,104 +762,84 @@ public partial class App : System.Windows.Application
             mw.ShowActivated = false;
             mw.Show();
 
-            // 1. 2-Concurrent-Harness Split Tier-1 Workflow (Dark)
+            // 1. Workflow View — New Custom Pixel-Art Logo & "Offload" Branding (Dark)
             ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Dark);
             mw.NavigateTo(NavSection.Workflow);
             mw.SetWorkflowViewMode(WorkflowViewMode.Workflow);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "01-workflow-split-dark.png"));
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "01-workflow-new-logo-dark.png"));
 
-            // 2. Local -> Training (Schedule Window 08:00-12:00 + AUTO Packs + Server Mode) (Dark)
+            // 2. Local Inference View — Clean Header (no Server Mode toggle/card, no hardcoded qwen4) (Dark)
             mw.NavigateTo(NavSection.Local);
+            mw.SetLocalSubView(LocalSubView.Inference);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "02-local-clean-header-dark.png"));
+
+            // 3. Local Training View — Real Base Model Picker ComboBox (Dark)
             mw.SetLocalSubView(LocalSubView.Training);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "02-training-dark.png"));
+            await Task.Delay(250);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "03-training-model-picker-dark.png"));
 
-            // 3. Settings -> CONNECT (3 Clear Roles + PIN + Reversible Server Mode Card) (Dark)
-            mw.NavigateTo(NavSection.Workflow);
-            mw.OpenSettings("connect");
-            mw.SnapSettingsAnimationsImmediate();
-            mw.SettingsModal.ConnectPanel.ApplyServerModeSnapshotForCapture(captureServerMode);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "03-settings-connect-dark.png"));
-
-            // 4. Settings -> HARNESSES (14 Supported Tools + Universal MCP) (Dark)
-            mw.SelectSettingsTab("harnesses");
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "04-settings-harnesses-dark.png"));
-
-            // 5. Settings -> MODELS & SLOTS (GPU Server Local + Active Byte-Accurate Pull Progress) (Dark)
-            mw.SelectSettingsTab("models");
-            await Task.Delay(350);
-            mw.SettingsModal.EnginePanel.RenderPullStateForPreview(new ModelPullState(
-                InProgress: true,
-                Tag: "qwen2.5-coder:14b",
-                StatusText: "pulling sha256:9c4a...f182 (layer 2/3)",
-                Succeeded: null,
-                Error: null,
-                UpdatedUtc: DateTimeOffset.UtcNow,
-                CompletedBytes: 5_770_000_000L,
-                TotalBytes: 8_990_000_000L,
-                ProgressPct: 64.2,
-                SpeedMbps: 48.4,
-                Phase: "downloading"));
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "05-settings-models-pull-dark.png"));
-
-            // 6. Settings -> MODELS & SLOTS (Unpaired CLIENT PC Gate Card) (Dark)
-            var lastKnownHost = new LanHostBinding("192.168.10.20", "OFLO-GPU-01", 11434, 11435, DateTimeOffset.UtcNow.AddHours(-2));
-            ofloStore.Save(ofloStore.Load() with
+            // 4. Settings -> MODELS & SLOTS (Paired Client PC ServerPC — zero header overlap + 25 models count) (Dark)
+            var pairedHost = new LanHostBinding("192.168.10.20", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow.AddMinutes(-30));
+            ofloStore.Save(initialCfg with
             {
                 Role = OfloRole.Client,
-                LanHost = null,
-                LastKnownLanHost = lastKnownHost
+                LanHost = pairedHost,
+                LastKnownLanHost = pairedHost,
+                OllamaModelsDir = ollamaDir,
+                TrainingDir = trainDir
             }, projectCompatFiles: false);
-            mw.SettingsModal.EnginePanel.RefreshView();
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "06-settings-models-unpaired-dark.png"));
-
-            // Restore GPU Server role for remaining scenes
-            ofloStore.Save(initialCfg with { OllamaModelsDir = @"C:\Users\dev\.ollama\models", TrainingDir = @"C:\Users\dev\oflo\training" }, projectCompatFiles: false);
-
-            // 6b. Settings -> TRAINING (Dedicated Schedule Window 08:00-12:00 + Quick Presets + Weekday Chips + Method & Auto Packs) (Dark)
-            mw.SelectSettingsTab("training");
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "06b-settings-training-dark.png"));
-
-            // 7. Settings -> GENERAL (Environment Auto-Discovery + 6 DPAPI Keys + LiteLLM Catalog) (Dark)
-            mw.SelectSettingsTab("general");
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "07-settings-general-dark.png"));
-
-            // 8. Cloud AI Usage (Dynamic Per-Harness Tabs) (Dark)
-            mw.DismissSettings();
-            mw.NavigateTo(NavSection.Cloud);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "08-cloud-harnesses-dark.png"));
-
-            // 9. GitHub Activity (Signed-In @oflo-dev) (Dark)
-            mw.SetGitHubAuthPreviewForCapture(new GitHubAuthState(
-                IsAuthenticated: true,
-                Mode: GitHubAuthMode.PersonalAccessToken,
-                Login: "oflo-dev",
-                GhCliAvailable: true,
-                DeviceFlowConfigured: false,
-                StatusMessage: "Signed in via PersonalAccessToken"));
-            mw.NavigateTo(NavSection.GitHub);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "09-github-signedin-dark.png"));
-
-            // 10. GitHub Activity (Signed-Out Sign-In Card) (Dark)
-            settingsStore.ClearGitHubAuth();
-            mw.RenderCloudAndGitHubForCapture(sampleCloudSnap, GitHubSnapshot.Empty);
-            mw.SetGitHubAuthPreviewForCapture(new GitHubAuthState(
-                IsAuthenticated: false,
-                Mode: GitHubAuthMode.None,
-                Login: "",
-                GhCliAvailable: true,
-                DeviceFlowConfigured: false,
-                StatusMessage: "Not signed in to GitHub"));
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "10-github-signedout-dark.png"));
-
-            // 11. 2-Concurrent-Harness Split Tier-1 Workflow (Light Paper)
-            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);
-            mw.NavigateTo(NavSection.Workflow);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "11-workflow-split-light.png"));
-
-            // 12. Settings -> HARNESSES (Light Paper)
-            mw.OpenSettings("harnesses");
+            var captureRemoteModels = BuildCaptureRemoteModels(vramMb);
+            mw.SettingsModal.EnginePanel.Configure(
+                configStore: ofloStore,
+                catalog: ollamaCatalog,
+                orchestrator: engineOrch,
+                controlClient: controlClient,
+                gpuVramMbProvider: () => vramMb,
+                remoteFetchModelsAsync: _ => Task.FromResult<IReadOnlyList<OllamaModelDescriptor>>(captureRemoteModels));
+            mw.OpenSettings("models");
             mw.SnapSettingsAnimationsImmediate();
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "12-settings-harnesses-light.png"));
+            await Task.Delay(300);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "04-settings-models-paired-dark.png"));
+
+            // Restore GPU Server role with local seeded disk models for remaining shots
+            ofloStore.Save(initialCfg with { OllamaModelsDir = ollamaDir, TrainingDir = trainDir }, projectCompatFiles: false);
+            mw.SettingsModal.EnginePanel.Configure(
+                configStore: ofloStore,
+                catalog: ollamaCatalog,
+                orchestrator: engineOrch,
+                controlClient: controlClient,
+                gpuVramMbProvider: () => vramMb);
+
+            // 5. Settings -> TRAINING (Base Model Picker ComboBox synced) (Dark)
+            mw.SelectSettingsTab("training");
+            await Task.Delay(250);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "05-settings-training-model-dark.png"));
+
+            // 6. Settings -> SERVER Tab (Scrollable Tab Strip + 3 Levels + Reboot-Safe + GPU/RAM Metrics) (Dark)
+            mw.SelectSettingsTab("server");
+            mw.SettingsModal.ServerPanel.ApplyCaptureSnapshot(captureServerMode, "NVIDIA GeForce RTX 4090 (24 GB)", pairedClients: 1);
+            await Task.Delay(250);
+            mw.SnapSettingsAnimationsImmediate();
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "06-settings-server-tab-dark.png"));
+
+            // 7. Settings -> HARNESSES (Claude Code OPTED OUT + [ RE-ENABLE ] + [ OPT OUT ] buttons) (Dark)
+            ofloStore.Save(ofloStore.Load() with
+            {
+                ConnectedHarnesses = new List<string> { "antigravity", "codex", "cursor", "vscode" },
+                OptedOutHarnesses = new List<string> { "claude" }
+            }, projectCompatFiles: false);
+            mw.SelectSettingsTab("harnesses");
+            await Task.Delay(200);
+            mw.SnapSettingsAnimationsImmediate();
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "07-settings-harnesses-optout-dark.png"));
+
+            // 8. Settings -> SERVER Tab (Light Paper Theme)
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);
+            mw.SelectSettingsTab("server");
+            mw.SettingsModal.ServerPanel.ApplyCaptureSnapshot(captureServerMode, "NVIDIA GeForce RTX 4090 (24 GB)", pairedClients: 1);
+            await Task.Delay(250);
+            mw.SnapSettingsAnimationsImmediate();
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "08-settings-server-tab-light.png"));
 
             mw.DismissSettings();
             ThemeManager.Instance.ApplyThemeOverrideForTest(null);
@@ -986,6 +972,51 @@ public partial class App : System.Windows.Application
         File.WriteAllText(Path.Combine(appDataDir, "Code", "User", "mcp.json"), vscodeMcp, new UTF8Encoding(false));
     }
 
+    private static List<OllamaModelDescriptor> BuildCaptureRemoteModels(long vramMb)
+    {
+        var specs = new (string Tag, string Family, string Params, string Quant, long SizeBytes, int Ctx)[]
+        {
+            ("qwen2.5-coder:14b", "qwen2", "14B", "Q4_K_M", 8_990_000_000L, 32768),
+            ("qwen2.5-coder:32b", "qwen2", "32B", "Q4_K_M", 19_800_000_000L, 32768),
+            ("qwen2.5-coder:7b", "qwen2", "7B", "Q4_K_M", 4_680_000_000L, 32768),
+            ("qwen2.5:14b", "qwen2", "14B", "Q4_K_M", 9_000_000_000L, 32768),
+            ("qwen2.5:32b", "qwen2", "32B", "Q4_K_M", 19_800_000_000L, 32768),
+            ("qwen3:8b", "qwen3", "8B", "Q4_K_M", 5_200_000_000L, 40960),
+            ("qwen3:14b", "qwen3", "14B", "Q4_K_M", 9_300_000_000L, 40960),
+            ("qwen3:32b", "qwen3", "32B", "Q4_K_M", 20_200_000_000L, 40960),
+            ("deepseek-r1:14b", "qwen2", "14B", "Q4_K_M", 8_980_000_000L, 65536),
+            ("deepseek-r1:32b", "qwen2", "32B", "Q4_K_M", 19_850_000_000L, 65536),
+            ("deepseek-coder-v2:16b", "deepseek2", "16B", "Q4_0", 8_900_000_000L, 32768),
+            ("llama3.3:70b", "llama", "70B", "Q4_K_M", 42_500_000_000L, 131072),
+            ("llama3.2:3b", "llama", "3B", "Q4_K_M", 2_020_000_000L, 131072),
+            ("llama3.1:8b", "llama", "8B", "Q4_K_M", 4_920_000_000L, 131072),
+            ("gemma3:12b", "gemma3", "12B", "Q4_K_M", 8_150_000_000L, 131072),
+            ("gemma3:27b", "gemma3", "27B", "Q4_K_M", 17_400_000_000L, 131072),
+            ("mistral-small:24b", "llama", "24B", "Q4_K_M", 14_300_000_000L, 32768),
+            ("codestral:22b", "llama", "22B", "Q4_0", 12_600_000_000L, 32768),
+            ("devstral:24b", "llama", "24B", "Q4_K_M", 14_330_000_000L, 131072),
+            ("phi4:14b", "phi3", "14B", "Q4_K_M", 9_050_000_000L, 16384),
+            ("phi4-mini:3.8b", "phi3", "3.8B", "Q4_K_M", 2_490_000_000L, 131072),
+            ("starcoder2:15b", "starcoder2", "15B", "Q4_0", 9_090_000_000L, 16384),
+            ("command-r:35b", "command-r", "35B", "Q4_0", 20_400_000_000L, 131072),
+            ("nomic-embed-text:latest", "nomic-bert", "137M", "F16", 274_000_000L, 8192),
+            ("bge-m3:latest", "bert", "567M", "F16", 1_160_000_000L, 8192)
+        };
+
+        var list = new List<OllamaModelDescriptor>(specs.Length);
+        for (int i = 0; i < specs.Length; i++)
+        {
+            var s = specs[i];
+            string digest = $"sha256:capture{i:0000}" + new string('a', 53);
+            var fit = Domain.VramSlotCalculator.Calculate(s.SizeBytes, null, vramMb, mode: SlotAllocationMode.Auto, manualCount: 4, kvCacheType: "q8_0");
+            list.Add(new OllamaModelDescriptor(
+                s.Tag, digest, s.Family, s.Params, s.Quant, s.SizeBytes, s.Ctx,
+                Array.Empty<string>(), Array.Empty<string>(),
+                ModelCapabilityFlags.SafeDefault, null, fit));
+        }
+        return list;
+    }
+
     private static ServerModeSnapshot BuildCaptureServerModeSnapshot()
     {
         return new ServerModeSnapshot
@@ -993,9 +1024,11 @@ public partial class App : System.Windows.Application
             SchemaVersion = 2,
             Phase = nameof(ServerModePhase.ServerModeSafe),
             Enabled = true,
-            ActiveProfile = "Safe",
+            ActiveProfile = "Medium",
+            ActiveLevel = "medium",
             BootTierApplied = false,
             RebootPending = false,
+            RebootSafe = true,
             MachineName = "OFLO-GPU-01",
             HelperInstalled = true,
             RamReclaimedMb = 3840,
@@ -1003,6 +1036,16 @@ public partial class App : System.Windows.Application
             AfterRamUsedMb = 10360,
             CpuDeltaPct = -14.2,
             GpuVramFreedMb = 620,
+            GpuVramTotalMb = 24576,
+            GpuVramUsedMb = 11264,
+            GpuVramFreeMb = 13312,
+            GpuTempC = 59,
+            GpuUtilPct = 46,
+            RamTotalGb = 64.0,
+            RamFreeGb = 46.8,
+            PairedClientCount = 1,
+            StoppedServiceCount = 9,
+            TrimmedProcessCount = 12,
             ProcessesTrimmedCount = 12,
             ServicesSuspendedCount = 9,
             ActivePowerPlan = "Ultimate Performance",

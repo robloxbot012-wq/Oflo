@@ -1,6 +1,7 @@
 {
   "schemaVersion": 2,
-  "defaultProfile": "DedicatedAI",
+  "defaultLevel": "Medium",
+  "defaultProfile": "Safe",
   "allowThisHost": true,
   "cpuMinStateAcPct": 5,
   "videoIdleSecAc": 600,
@@ -54,7 +55,8 @@
   ],
   "firewallPorts": [
     11434,
-    11435
+    11435,
+    11437
   ],
   "inference": {
     "endpoint": "http://127.0.0.1:11434",

@@ -1,11 +1,12 @@
-# Offload Server Mode (`server-mode/`)
+# local-aide-server (`JStack/server-mode`)
 
-**Zero-dependency Windows 10/11 GPU Server Mode Toolkit: maximize local AI inference throughput (`tok/s`) and VRAM/RAM capacity with 100% reversible rollback.**
+**Zero-dependency Windows 10/11 Server Mode Toolkit: maximize local AI inference throughput (`tok/s`) and VRAM/RAM capacity with 100% reversible rollback.**
 
-> **Part of the Offload Stack:**
-> 1. **`server-mode/`** *(this toolkit)* — Reversible Windows OS, power, service, Defender exclusion, memory/VBS, and VRAM optimization + health & benchmark CLIs
-> 2. **`local-aide/` + `rust/`** — Native Rust MCP/router (`oflo-mcp.exe`, `jstack-router.exe`, `jstack-fast.exe`), multi-slot `llama-server` engine, scheduled LoRA/SFT/GRPO/DPO trainer, and Windows WPF desktop monitor (`Oflo.exe`)
-> 3. **`graphify/`** — Bundled deterministic AST codebase knowledge graph
+> **Part of the JStack AI Stack:**
+> 1. **`server-mode/` ([local-aide-server](https://github.com/robloxbot012-wq/local-aide-server))** *(this toolkit)* — Reversible Windows OS, power, service, Defender exclusion, memory/VBS, and VRAM optimization + health & benchmark CLIs
+> 2. **`local-aide/`** — 5-slot native C++ `llama-server` engine, async router, MCP tools, and single-tray WPF Monitor (`LocalAideMonitor`)
+> 3. **`skills/`, `rules/`, `agents/`, `prompt-translator/`** — Unified skills and rules for Cursor & Antigravity
+> 4. **`graphify/`** — Deterministic AST codebase knowledge graph
 
 ## Optimization Profiles
 
@@ -49,11 +50,14 @@ Copy-Item .\server-mode.example.json .\server-mode.local.json
 - **Defender Stays ON:** Never disables Real-Time Protection; rejects root drives and generic interpreters (`node.exe`, `powershell.exe`, `python.exe`).
 - **Admin-ACL Tray Security Boundary:** `InstallHelper` deploys scripts into `C:\ProgramData\LocalAideServerMode\bin` (`Users: ReadAndExecute`) behind 5 argument-free action-pinned Scheduled Tasks (`\LocalAideServerMode\*`) with user-SID execute permissions.
 
-## Automated Tests
+## Automated Tests & Mirror Sync
 
 ```powershell
 # Run pure PowerShell 5.1 AST + unit + dry-run + rollback tests
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\ServerMode.Tests.ps1
+
+# Verify SHA-256 mirror parity against local-aide-server
+.\scripts\sync-mirror.ps1 -TargetDir %USERPROFILE%\local-aide-server -VerifyOnly
 ```
 
 ## License

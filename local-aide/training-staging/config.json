@@ -10,8 +10,8 @@
   "auto_dataset_packs": false,
   "auto_pack_rationale": "",
   "base_gguf_shards": [
-    "C:\\Users\\dev\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf",
-    "C:\\Users\\dev\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00002-of-00002.gguf"
+    "%USERPROFILE%\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf",
+    "%USERPROFILE%\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00002-of-00002.gguf"
   ],
   "base_model": "unsloth/Qwen4-35B-A3B-GGUF",
   "batch_size": 2,
@@ -34,7 +34,7 @@
   "dataset_test_path": "A:\\qwen4-lora\\datasets\\test_v2.jsonl",
   "dataset_train_path": "A:\\qwen4-lora\\datasets\\train.jsonl",
   "delete_base_ollama_tag": true,
-  "engine_config_path": "C:\\Users\\dev\\local-aide\\engine\\engine-config.json",
+  "engine_config_path": "%USERPROFILE%\\local-aide\\engine\\engine-config.json",
   "eval_batch_size": 1,
   "eval_category_weights": {
     "coding": 0.25,
@@ -153,13 +153,13 @@
   ],
   "gradient_accumulation_steps": 4,
   "hf_home": "A:\\qwen4-lora\\hf-cache",
-  "inbox_dataset_path": "C:\\Users\\dev\\local-aide\\state\\training-inbox.jsonl",
+  "inbox_dataset_path": "%USERPROFILE%\\local-aide\\state\\training-inbox.jsonl",
   "keep_promoted_peft_count": 1,
   "keep_rejected_count": 0,
   "learning_rate": 0.00002,
-  "local_aide_active_model_file": "C:\\Users\\dev\\local-aide\\state\\active-model.json",
-  "local_aide_cache_dir": "C:\\Users\\dev\\local-aide\\state\\cache",
-  "local_gguf_shard1": "C:\\Users\\dev\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf",
+  "local_aide_active_model_file": "%USERPROFILE%\\local-aide\\state\\active-model.json",
+  "local_aide_cache_dir": "%USERPROFILE%\\local-aide\\state\\cache",
+  "local_gguf_shard1": "%USERPROFILE%\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf",
   "logging_steps": 1,
   "lora_alpha": 16,
   "lora_dropout": 0.0,
@@ -195,6 +195,9 @@
   "round_steps": 20,
   "round_tmp_dir": "A:\\qwen4-lora\\state\\round_tmp",
   "schedule": {
+    "enabled": false,
+    "startTimeLocal": "08:00",
+    "endTimeLocal": "12:00",
     "daysOfWeek": [
       "Mon",
       "Tue",
@@ -204,10 +207,7 @@
       "Sat",
       "Sun"
     ],
-    "enabled": false,
-    "endTimeLocal": "12:00",
-    "pauseOnActiveQuery": true,
-    "startTimeLocal": "08:00"
+    "pauseOnActiveQuery": true
   },
   "schedule_enabled": false,
   "status_file": "A:\\qwen4-lora\\state\\training-status.json",
@@ -263,7 +263,7 @@
       "weight": 0.1
     }
   ],
-  "switch_engine_script": "C:\\Users\\dev\\local-aide\\engine\\switch-engine.mjs",
+  "switch_engine_script": "%USERPROFILE%\\local-aide\\engine\\switch-engine.mjs",
   "target_modules": [
     "q_proj",
     "k_proj",

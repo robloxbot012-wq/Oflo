@@ -161,9 +161,87 @@ public sealed record OfloConfig
     [JsonPropertyName("ollamaModelsDir")] public string OllamaModelsDir { get; init; } = "";
     [JsonPropertyName("trainingDir")] public string TrainingDir { get; init; } = "";
     [JsonPropertyName("connectedHarnesses")] public List<string> ConnectedHarnesses { get; init; } = new();
+    [JsonPropertyName("optedOutHarnesses")] public List<string> OptedOutHarnesses { get; init; } = new();
+    [JsonPropertyName("serverMode")] public ServerModeConfig ServerMode { get; init; } = ServerModeConfig.Default;
     [JsonPropertyName("updatedUtc")] public DateTimeOffset UpdatedUtc { get; init; } = DateTimeOffset.UtcNow;
 
     public static OfloConfig Default { get; } = new();
+}
+
+public sealed record ServerModeConfig
+{
+    private string _level = "medium";
+
+    [JsonPropertyName("level")]
+    public string Level
+    {
+        get => _level;
+        init => _level = NormalizeLevel(value);
+    }
+
+    [JsonPropertyName("autoRestoreOnReboot")]
+    public bool AutoRestoreOnReboot { get; init; } = true;
+
+    [JsonIgnore]
+    public ServerModeLevel ParsedLevel => ParseLevel(Level);
+
+    public static ServerModeConfig Default { get; } = new();
+
+    public static string NormalizeLevel(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch
+    {
+        "low" or "light" => "low",
+        "aggressive" or "agg" or "dedicatedai" or "dedicated" or "max" => "aggressive",
+        _ => "medium"
+    };
+
+    public static bool TryParseLevel(string? raw, out ServerModeLevel level)
+    {
+        string key = (raw ?? "").Trim().ToLowerInvariant();
+        switch (key)
+        {
+            case "low":
+            case "light":
+                level = ServerModeLevel.Low;
+                return true;
+            case "medium":
+            case "med":
+            case "safe":
+            case "balanced":
+                level = ServerModeLevel.Medium;
+                return true;
+            case "aggressive":
+            case "agg":
+            case "dedicatedai":
+            case "dedicated":
+            case "max":
+                level = ServerModeLevel.Aggressive;
+                return true;
+            default:
+                level = ServerModeLevel.Medium;
+                return false;
+        }
+    }
+
+    public static ServerModeLevel ParseLevel(string? raw) => NormalizeLevel(raw) switch
+    {
+        "low" => ServerModeLevel.Low,
+        "aggressive" => ServerModeLevel.Aggressive,
+        _ => ServerModeLevel.Medium
+    };
+
+    public static string ToLevelString(ServerModeLevel level) => level switch
+    {
+        ServerModeLevel.Low => "low",
+        ServerModeLevel.Aggressive => "aggressive",
+        _ => "medium"
+    };
+
+    public static string ToPowerShellLevelArg(ServerModeLevel level) => level switch
+    {
+        ServerModeLevel.Low => "Low",
+        ServerModeLevel.Aggressive => "Aggressive",
+        _ => "Medium"
+    };
 }
 
 public sealed record LanHostBinding(
@@ -474,7 +552,8 @@ public sealed record HarnessStatus(
     [property: JsonPropertyName("accentColorDark")] string AccentColorDark = "#60A5FA",
     [property: JsonPropertyName("accentColorLight")] string AccentColorLight = "#1D4ED8",
     [property: JsonPropertyName("openaiCompatible")] bool OpenaiCompatible = false,
-    [property: JsonPropertyName("cloudUsageProvider")] string CloudUsageProvider = "multi"
+    [property: JsonPropertyName("cloudUsageProvider")] string CloudUsageProvider = "multi",
+    [property: JsonPropertyName("isOptedOut")] bool IsOptedOut = false
 );
 
 public sealed record HarnessActionResult(

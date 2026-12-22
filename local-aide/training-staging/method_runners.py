@@ -20,8 +20,10 @@ Stdlib-only at import time (lazy-imports ``trl`` only when instantiating live tr
 from __future__ import annotations
 
 import dataclasses
+import gc
 import inspect
 import re
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -190,6 +192,218 @@ def filter_kwargs_for_callable(
     return filtered
 
 
+OOM_SEQ_LEN_LADDER: Tuple[int, ...] = (2048, 1024, 512)
+_OOM_ERROR_TOKENS: Tuple[str, ...] = (
+    "out of memory",
+    "cudaerrormemoryallocation",
+    "cublas_status_alloc_failed",
+    "cuda_error_out_of_memory",
+    "hip out of memory",
+)
+
+
+def resolve_base_model_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Resolve base model fields dynamically from config.json without Qwen4 hardcodes."""
+    conf = cfg if isinstance(cfg, dict) else {}
+    base_model_tag = str(
+        conf.get("base_model_tag")
+        or conf.get("baseModelTag")
+        or conf.get("ollama_live_tag")
+        or ""
+    ).strip()
+    ollama_live_tag = str(
+        conf.get("ollama_live_tag")
+        or base_model_tag
+        or ""
+    ).strip()
+    base_model_digest = str(
+        conf.get("baseModelDigest")
+        or conf.get("base_model_digest")
+        or ""
+    ).strip()
+
+    gguf_paths: List[str] = []
+    raw_paths = conf.get("base_model_gguf_paths")
+    if isinstance(raw_paths, (list, tuple)):
+        gguf_paths.extend(str(p).strip() for p in raw_paths if str(p or "").strip())
+    elif isinstance(raw_paths, str) and raw_paths.strip():
+        gguf_paths.append(raw_paths.strip())
+    if not gguf_paths:
+        raw_shards = conf.get("base_gguf_shards")
+        if isinstance(raw_shards, (list, tuple)):
+            gguf_paths.extend(str(p).strip() for p in raw_shards if str(p or "").strip())
+        single_shard = str(conf.get("local_gguf_shard1") or "").strip()
+        if single_shard and single_shard not in gguf_paths:
+            gguf_paths.insert(0, single_shard)
+
+    base_model_hf_repo = str(
+        conf.get("base_model_hf_repo")
+        or conf.get("base_model")
+        or conf.get("official_hf_model")
+        or conf.get("fallback_gguf_repo")
+        or ""
+    ).strip()
+
+    return {
+        "base_model_tag": base_model_tag,
+        "base_model_gguf_paths": gguf_paths,
+        "base_model_hf_repo": base_model_hf_repo,
+        "ollama_live_tag": ollama_live_tag,
+        "base_model_digest": base_model_digest,
+    }
+
+
+def resolve_num_hidden_layers(model: Any, default: int = 40) -> int:
+    """Safely read model.config.num_hidden_layers, falling back to default (40)."""
+    if model is not None:
+        m_cfg = getattr(model, "config", None)
+        raw = getattr(m_cfg, "num_hidden_layers", None)
+        if raw is not None:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return max(1, int(default))
+
+
+def is_oom_exception(exc: BaseException) -> bool:
+    """Detect torch.cuda.OutOfMemoryError or CUDA OOM RuntimeError without hard-importing torch."""
+    torch_mod = sys.modules.get("torch")
+    oom_types: List[type] = []
+    if torch_mod is not None:
+        for path in (("cuda", "OutOfMemoryError"), ("OutOfMemoryError",)):
+            cur: Any = torch_mod
+            for part in path:
+                cur = getattr(cur, part, None)
+                if cur is None:
+                    break
+            if isinstance(cur, type) and issubclass(cur, BaseException):
+                oom_types.append(cur)
+    seen: set[int] = set()
+    cur_exc: Optional[BaseException] = exc
+    while cur_exc is not None and id(cur_exc) not in seen:
+        seen.add(id(cur_exc))
+        if oom_types and isinstance(cur_exc, tuple(oom_types)):
+            return True
+        msg = str(cur_exc).lower()
+        cls_name = type(cur_exc).__name__.lower()
+        if "outofmemory" in cls_name or any(tok in msg for tok in _OOM_ERROR_TOKENS):
+            return True
+        cur_exc = cur_exc.__cause__ or cur_exc.__context__
+    return False
+
+
+def clear_cuda_cache() -> None:
+    """Reclaim Python objects and release cached CUDA memory blocks if torch is loaded."""
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    cuda = getattr(torch_mod, "cuda", None)
+    if cuda is None:
+        return
+    try:
+        if cuda.is_available():
+            cuda.empty_cache()
+            if hasattr(cuda, "ipc_collect"):
+                cuda.ipc_collect()
+    except Exception:
+        pass
+
+
+def enable_gradient_checkpointing(model: Any) -> bool:
+    """Turn on gradient checkpointing on the loaded model (safe no-op if unsupported)."""
+    enabled = False
+    if model is None:
+        return False
+    gc_fn = getattr(model, "gradient_checkpointing_enable", None)
+    if callable(gc_fn):
+        try:
+            gc_fn()
+            enabled = True
+        except Exception:
+            pass
+    in_grad_fn = getattr(model, "enable_input_require_grads", None)
+    if callable(in_grad_fn):
+        try:
+            in_grad_fn()
+        except Exception:
+            pass
+    m_cfg = getattr(model, "config", None)
+    if m_cfg is not None and hasattr(m_cfg, "use_cache"):
+        try:
+            m_cfg.use_cache = False
+        except Exception:
+            pass
+    return enabled
+
+
+def next_oom_stepdown(
+    batch_size: int,
+    max_seq_len: int,
+    seq_ladder: Sequence[int] = OOM_SEQ_LEN_LADDER,
+) -> Optional[Tuple[int, int]]:
+    """Return the next smaller (batch_size, max_seq_len) step or None when floor is reached.
+
+    Order: step batch_size down first (e.g. 2 -> 1), then step max_seq_len down
+    along ``2048 -> 1024 -> 512``.
+    """
+    cur_bs = max(1, int(batch_size))
+    cur_seq = max(1, int(max_seq_len))
+    if cur_bs > 1:
+        return max(1, cur_bs // 2), cur_seq
+    sorted_ladder = sorted((int(x) for x in seq_ladder if int(x) > 0), reverse=True)
+    for cand in sorted_ladder:
+        if cand < cur_seq:
+            return 1, cand
+    return None
+
+
+def run_with_oom_backoff(
+    step_fn: Callable[[int, int], Any],
+    *,
+    batch_size: int,
+    max_seq_len: int,
+    model: Any = None,
+    seq_ladder: Sequence[int] = OOM_SEQ_LEN_LADDER,
+    on_stepdown: Optional[Callable[[int, int, BaseException], None]] = None,
+    on_checkpoint: Optional[Callable[[int, int], None]] = None,
+    cleanup_fn: Optional[Callable[[], Any]] = None,
+) -> Tuple[Any, int, int, int]:
+    """Execute an SFT/GRPO/DPO step with automatic CUDA OOM step-down ladder.
+
+    On OOM: ``gc.collect()`` + ``torch.cuda.empty_cache()``, enables gradient checkpointing,
+    steps down ``(batch_size, max_seq_len)`` (``bs 2 -> 1``, ``2048 -> 1024 -> 512``),
+    invokes ``on_checkpoint`` so progress is preserved, and retries.
+    Returns ``(result, final_batch_size, final_max_seq_len, oom_retries)``.
+    """
+    cur_bs = max(1, int(batch_size))
+    cur_seq = max(1, int(max_seq_len))
+    retries = 0
+    while True:
+        try:
+            res = step_fn(cur_bs, cur_seq)
+            return res, cur_bs, cur_seq, retries
+        except Exception as exc:
+            if not is_oom_exception(exc):
+                raise
+            clear_cuda_cache()
+            if cleanup_fn is not None:
+                cleanup_fn()
+            nxt = next_oom_stepdown(cur_bs, cur_seq, seq_ladder=seq_ladder)
+            if nxt is None:
+                raise
+            enable_gradient_checkpointing(model)
+            cur_bs, cur_seq = nxt
+            retries += 1
+            if on_stepdown is not None:
+                on_stepdown(cur_bs, cur_seq, exc)
+            if on_checkpoint is not None:
+                on_checkpoint(cur_bs, cur_seq)
+
+
 # ---------------------------------------------------------------------------
 # Dynamic target_modules discovery for arbitrary architectures
 # ---------------------------------------------------------------------------
@@ -218,15 +432,6 @@ def discover_target_modules(
     discovers standard attention/MLP + optional SSM/MoE projections for all other models.
     """
     arch_norm = str(arch or "").strip().lower()
-    if arch_norm == "qwen4exp":
-        return TargetModulePlan(
-            target_modules=QWEN4_TARGET_REGEX,
-            is_regex=True,
-            target_parameters=[],
-            discovered_hybrid=["linear_attn.out_proj", "mlp.shared_expert"],
-            architecture_mode="qwen4_shared_expert",
-        )
-
     module_names: List[Tuple[str, Any]] = []
     if model is not None:
         if hasattr(model, "named_modules") and callable(model.named_modules):
@@ -288,6 +493,15 @@ def discover_target_modules(
                 discovered_hybrid=ordered_hyb,
                 architecture_mode="dynamic_modules",
             )
+
+    if model is None and arch_norm == "qwen4exp":
+        return TargetModulePlan(
+            target_modules=QWEN4_TARGET_REGEX,
+            is_regex=True,
+            target_parameters=[],
+            discovered_hybrid=["linear_attn.out_proj", "mlp.shared_expert"],
+            architecture_mode="qwen4_shared_expert",
+        )
 
     fallback = [str(m) for m in (configured_modules or STANDARD_TARGET_MODULES) if str(m).strip()]
     if not fallback:

@@ -9,6 +9,9 @@ $script:SchemaVersion = 2
 $script:ValidPhases = @(
     'NormalDesktop',
     'Applying',
+    'ServerModeLow',
+    'ServerModeMedium',
+    'ServerModeAggressive',
     'ServerModeSafe',
     'ServerModeDedicatedAI_RebootPending',
     'ServerModeDedicatedAI_Active',
@@ -16,14 +19,23 @@ $script:ValidPhases = @(
     'NormalDesktop_RebootPending',
     'Degraded'
 )
+$script:ValidLevels = @('Low', 'Medium', 'Aggressive')
 $script:ValidProfiles = @('Safe', 'DedicatedAI')
 $script:ForbiddenDefenderExes = @('node.exe', 'powershell.exe', 'pwsh.exe', 'cmd.exe', 'python.exe', 'pythonw.exe', 'wscript.exe', 'cscript.exe', 'explorer.exe')
 
 $script:CoreProtectedProcesses = @(
     'System', 'Idle', 'Registry', 'smss', 'csrss', 'wininit', 'winlogon', 'services', 'lsass',
-    'svchost', 'dwm', 'explorer', 'sihost', 'ShellHost', 'taskhostw', 'conhost', 'OpenConsole',
-    'powershell', 'pwsh', 'cmd', 'sshd', 'ssh-agent', 'wireguard',
-    'Oflo', 'oflo-mcp', 'jstack-router', 'llama-server', 'ollama', 'FanControl', 'NVDisplay.Container'
+    'svchost', 'dwm', 'explorer', 'sihost', 'ShellHost', 'ShellExperienceHost',
+    'StartMenuExperienceHost', 'TextInputHost', 'RuntimeBroker',
+    'taskhostw', 'conhost', 'OpenConsole', 'powershell', 'pwsh', 'cmd',
+    'sshd', 'ssh-agent', 'tailscaled', 'wireguard',
+    'Oflo', 'oflo-mcp', 'jstack-router', 'jstack-fast', 'llama-server', 'ollama',
+    'FanControl', 'NVDisplay.Container'
+)
+
+$script:TrainingCommandLinePatterns = @(
+    '\b(train|finetune|fine_tune|qlora|lora|grpo|sft|dpo|unsloth|axolotl|accelerate|deepspeed)\b',
+    '(?i)(pytorch|torchrun|transformers|trl|peft|vllm|jupyter)'
 )
 
 $script:CoreProtectedServices = @(
@@ -133,57 +145,188 @@ function Get-CurrentBootIdUtc {
     }
 }
 
-function Get-DefaultServerModeConfig {
+function Resolve-ServerModeLevel {
+    param(
+        [string]$Level,
+        [string]$Profile,
+        [System.Collections.IDictionary]$Config
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Level)) {
+        switch ($Level.Trim().ToLowerInvariant()) {
+            'low'        { return 'Low' }
+            'medium'     { return 'Medium' }
+            'aggressive' { return 'Aggressive' }
+            default      { throw "Invalid -Level '$Level'. Expected Low, Medium, or Aggressive." }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Profile)) {
+        switch ($Profile.Trim().ToLowerInvariant()) {
+            'safe'        { return 'Medium' }
+            'dedicatedai' { return 'Aggressive' }
+            default       { throw "Invalid -Profile '$Profile'. Expected Safe or DedicatedAI." }
+        }
+    }
+    if ($null -ne $Config) {
+        if ($Config.Contains('defaultLevel') -and -not [string]::IsNullOrWhiteSpace([string]$Config['defaultLevel'])) {
+            return (Resolve-ServerModeLevel -Level ([string]$Config['defaultLevel']))
+        }
+        if ($Config.Contains('defaultProfile') -and -not [string]::IsNullOrWhiteSpace([string]$Config['defaultProfile'])) {
+            return (Resolve-ServerModeLevel -Profile ([string]$Config['defaultProfile']))
+        }
+    }
+    return 'Medium'
+}
+
+function Get-ServerModeLevelPlan {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Low', 'Medium', 'Aggressive')][string]$Level,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Config
+    )
+    $killProcs = New-Object System.Collections.ArrayList
+    $stopServices = New-Object System.Collections.ArrayList
+    $disableTasks = New-Object System.Collections.ArrayList
+    $disableRun = New-Object System.Collections.ArrayList
+
+    # Low tier baseline (always included)
+    foreach ($p in @($Config['lowKillProcesses'])) { [void]$killProcs.Add([string]$p) }
+    foreach ($s in @($Config['lowDisableServices'])) { [void]$stopServices.Add([string]$s) }
+    foreach ($t in @($Config['lowDisableTasks'])) { [void]$disableTasks.Add([string]$t) }
+    foreach ($r in @($Config['lowDisableStartupRun'])) { [void]$disableRun.Add([string]$r) }
+
+    $trimWorkingSet = $false
+    $standbyPurge = $false
+    $tuneScheduler = $false
+    $disableStartupBloat = $false
+    $allowWslShutdown = $false
+
+    if ($Level -in @('Medium', 'Aggressive')) {
+        foreach ($p in @($Config['mediumKillProcesses'])) { [void]$killProcs.Add([string]$p) }
+        foreach ($s in @($Config['mediumDisableServices'])) { [void]$stopServices.Add([string]$s) }
+        foreach ($t in @($Config['mediumDisableTasks'])) { [void]$disableTasks.Add([string]$t) }
+        foreach ($r in @($Config['mediumDisableStartupRun'])) { [void]$disableRun.Add([string]$r) }
+        $trimWorkingSet = $true
+        $tuneScheduler = $true
+        $disableStartupBloat = $true
+        $allowWslShutdown = [bool]$Config['includeWslShutdown']
+    }
+
+    if ($Level -eq 'Aggressive') {
+        foreach ($p in @($Config['aggressiveKillProcesses'])) { [void]$killProcs.Add([string]$p) }
+        foreach ($s in @($Config['aggressiveDisableServices'])) { [void]$stopServices.Add([string]$s) }
+        foreach ($t in @($Config['aggressiveDisableTasks'])) { [void]$disableTasks.Add([string]$t) }
+        foreach ($r in @($Config['aggressiveDisableStartupRun'])) { [void]$disableRun.Add([string]$r) }
+        $standbyPurge = $true
+    }
+
+    foreach ($p in @($Config['extraKillProcesses'])) { [void]$killProcs.Add([string]$p) }
+    foreach ($s in @($Config['extraDisableServices'])) { [void]$stopServices.Add([string]$s) }
+    foreach ($t in @($Config['extraDisableTasks'])) { [void]$disableTasks.Add([string]$t) }
+    foreach ($r in @($Config['extraDisableStartupRun'])) { [void]$disableRun.Add([string]$r) }
+
     return [ordered]@{
-        schemaVersion                 = $script:SchemaVersion
-        defaultProfile                = 'DedicatedAI'
-        allowedHostnames              = @()
-        cpuMinStateAcPct              = 5
-        videoIdleSecAc                = 600
-        win32PrioritySeparationHex    = '0x18'
-        closeBrowsersInSafe           = $false
-        closeBrowsersInDedicatedAI    = $false
-        disableHypervisorLaunch       = $false
-        includeWslShutdown            = $true
-        terminalIdleThresholdMb       = 500
-        ramGuardDelaySec              = 45
-        protectedProcesses            = @($script:CoreProtectedProcesses)
-        protectedCommandLinePatterns  = @('llama-router\.mjs', 'local-aide-mcp\.mjs', 'oflo-mcp', 'cloud-gateway\.mjs')
-        protectedServices             = @($script:CoreProtectedServices)
-        protectedTasks                = @($script:CoreProtectedTasks)
-        safeDisableServices           = @('SysMain', 'WSearch', 'DiagTrack', 'Spooler', 'WSAIFabricSvc', 'lfsvc', 'MapsBroker')
-        dedicatedAIDisableServices    = @(
-            'SaladBowl', 'FvSvc', 'NvContainerLocalSystem', 'GigabyteUpdateService',
-            'AMD Crash Defender Service', 'AMD External Events Utility', 'AmdPpkgSvc',
-            'AdobeUpdateService', 'AdobeARMservice', 'AGMService', 'AGSService'
-        )
-        safeDisableTasks              = @(
-            'StartCN', 'StartDVR', 'Launch Adobe CCXProcess', 'AMD Install Manager*', 'OneDrive*',
-            'MicrosoftEdgeUpdateTaskMachine*', 'GoogleUpdaterTaskSystem*', 'XblGameSaveTask',
-            'Microsoft Compatibility Appraiser', 'ProgramDataUpdater', 'Consolidator', 'UsbCeip'
-        )
-        dedicatedAIDisableTasks       = @(
-            'AMDRyzenMasterSDKTask', 'NvDriverUpdateCheckDaily_*', 'NVIDIA App SelfUpdate_*',
-            'NvTmRep*', 'NvProfileUpdater*'
-        )
-        safeDisableStartupRun         = @('Docker Desktop', 'OneDrive', 'AMDNoiseSuppression', 'Discord', 'Spotify', 'Steam', 'EpicGamesLauncher', 'Teams')
-        safeKillProcesses             = @('Docker Desktop', 'com.docker.backend', 'com.docker.build', 'docker-scout', 'OneDrive', 'PhoneExperienceHost', 'CrossDeviceResume', 'Widgets', 'GameBar', 'CCXProcess', 'Creative Cloud', 'AdobeIPCBroker')
-        dedicatedAIKillProcesses      = @(
-            'Salad.Bowl.Service', 'SaladBowl', 'GPUQuery_External_x64',
-            'NVIDIA Overlay', 'NVIDIA Share', 'nvsphelper64', 'PresentMon_x64', 'FvContainer', 'FvContainer.System',
-            'RadeonSoftware', 'AMDRSServ', 'AMDRSSrcExt', 'AMDNoiseSuppression',
-            'Adobe Desktop Service', 'AdobeNotificationClient', 'CoreSync'
-        )
+        level               = $Level
+        activeLevel         = $Level.ToLowerInvariant()
+        killProcesses       = (Merge-UniqueStringArray @() $killProcs.ToArray())
+        stopServices        = (Merge-UniqueStringArray @() $stopServices.ToArray())
+        disableTasks        = (Merge-UniqueStringArray @() $disableTasks.ToArray())
+        disableStartupRun   = (Merge-UniqueStringArray @() $disableRun.ToArray())
+        trimWorkingSet      = $trimWorkingSet
+        standbyPurge        = $standbyPurge
+        tuneScheduler       = $tuneScheduler
+        disableStartupBloat = $disableStartupBloat
+        allowWslShutdown    = $allowWslShutdown
+    }
+}
+
+function Get-DefaultServerModeConfig {
+    $lowKills = @('Widgets', 'GameBar', 'PhoneExperienceHost', 'CrossDeviceResume')
+    $mediumKills = @(
+        'OneDrive', 'Docker Desktop', 'com.docker.backend', 'com.docker.build', 'docker-scout',
+        'Creative Cloud', 'CCXProcess', 'AdobeIPCBroker',
+        'NVIDIA Overlay', 'NVIDIA Share', 'RadeonSoftware',
+        'Discord', 'Spotify', 'Steam', 'Teams'
+    )
+    $aggressiveKills = @(
+        'Salad.Bowl.Service', 'SaladBowl', 'GPUQuery_External_x64',
+        'FvContainer', 'FvContainer.System', 'CoreSync',
+        'Adobe Desktop Service', 'AdobeNotificationClient',
+        'AMDRSServ', 'AMDRSSrcExt', 'AMDNoiseSuppression',
+        'nvsphelper64', 'PresentMon_x64',
+        'EpicGamesLauncher', 'Battle.net', 'Dropbox', 'GoogleDriveFS',
+        'YourPhone', 'SearchApp', 'vmmem', 'vmmemWSL'
+    )
+
+    $mediumServices = @(
+        'SysMain', 'WSearch', 'DiagTrack', 'Spooler', 'MapsBroker', 'lfsvc', 'WSAIFabricSvc'
+    )
+    $aggressiveServices = @(
+        'NvContainerLocalSystem', 'FvSvc', 'SaladBowl', 'GigabyteUpdateService',
+        'AMD Crash Defender Service', 'AMD External Events Utility', 'AmdPpkgSvc',
+        'AdobeUpdateService', 'AdobeARMservice', 'AGMService', 'AGSService',
+        'Fax', 'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc', 'XboxGipSvc',
+        'RetailDemo', 'WMPNetworkSvc', 'WerSvc', 'PcaSvc'
+    )
+
+    $mediumTasks = @(
+        'StartCN', 'StartDVR', 'Launch Adobe CCXProcess', 'AMD Install Manager*', 'OneDrive*',
+        'MicrosoftEdgeUpdateTaskMachine*', 'GoogleUpdaterTaskSystem*', 'XblGameSaveTask',
+        'Microsoft Compatibility Appraiser', 'ProgramDataUpdater', 'Consolidator', 'UsbCeip'
+    )
+    $aggressiveTasks = @(
+        'AMDRyzenMasterSDKTask', 'NvDriverUpdateCheckDaily_*', 'NVIDIA App SelfUpdate_*',
+        'NvTmRep*', 'NvProfileUpdater*'
+    )
+    $mediumRun = @('Docker Desktop', 'OneDrive', 'AMDNoiseSuppression', 'Discord', 'Spotify', 'Steam', 'EpicGamesLauncher', 'Teams')
+
+    return [ordered]@{
+        schemaVersion                  = $script:SchemaVersion
+        defaultLevel                   = 'Medium'
+        defaultProfile                 = 'Safe'
+        allowedHostnames               = @()
+        cpuMinStateAcPct               = 5
+        videoIdleSecAc                 = 600
+        win32PrioritySeparationHex     = '0x18'
+        closeBrowsersInSafe            = $false
+        closeBrowsersInDedicatedAI     = $false
+        disableHypervisorLaunch        = $false
+        includeWslShutdown             = $true
+        terminalIdleThresholdMb        = 500
+        ramGuardDelaySec               = 45
+        protectedProcesses             = @($script:CoreProtectedProcesses)
+        protectedCommandLinePatterns   = @('llama-router\.mjs', 'local-aide-mcp\.mjs', 'oflo-mcp', 'cloud-gateway\.mjs')
+        protectedServices              = @($script:CoreProtectedServices)
+        protectedTasks                 = @($script:CoreProtectedTasks)
+        # 3-tier reboot-safe definitions
+        lowDisableServices             = @()
+        mediumDisableServices          = $mediumServices
+        aggressiveDisableServices      = $aggressiveServices
+        lowDisableTasks                = @()
+        mediumDisableTasks             = $mediumTasks
+        aggressiveDisableTasks         = $aggressiveTasks
+        lowDisableStartupRun           = @()
+        mediumDisableStartupRun        = $mediumRun
+        aggressiveDisableStartupRun    = @()
+        lowKillProcesses               = $lowKills
+        mediumKillProcesses            = $mediumKills
+        aggressiveKillProcesses        = $aggressiveKills
+        # Backwards-compatible aliases
+        safeDisableServices            = $mediumServices
+        dedicatedAIDisableServices     = $aggressiveServices
+        safeDisableTasks               = $mediumTasks
+        dedicatedAIDisableTasks        = $aggressiveTasks
+        safeDisableStartupRun          = $mediumRun
+        safeKillProcesses              = (Merge-UniqueStringArray $lowKills $mediumKills)
+        dedicatedAIKillProcesses       = $aggressiveKills
         dedicatedAIKillCmdLinePatterns = @('Adobe Creative Cloud Experience')
-        extraDisableServices          = @()
-        extraDisableTasks             = @()
-        extraKillProcesses            = @()
-        extraDisableStartupRun        = @()
-        extraQuarantineStartupFiles   = @()
-        defenderExcludePaths          = @()
-        defenderExcludeProcesses      = @()
-        firewallPorts                 = @(11434, 11435)
-        inference                     = [ordered]@{
+        extraDisableServices           = @()
+        extraDisableTasks              = @()
+        extraKillProcesses             = @()
+        extraDisableStartupRun         = @()
+        extraQuarantineStartupFiles    = @()
+        defenderExcludePaths           = @()
+        defenderExcludeProcesses       = @()
+        firewallPorts                  = @(11434, 11435, 11437)
+        inference                      = [ordered]@{
             endpoint          = 'http://127.0.0.1:11434'
             engineEndpoint    = 'http://127.0.0.1:11436'
             protocol          = 'openai'
@@ -269,6 +412,13 @@ function Import-ServerModeConfig {
     if ($resolvedPath) {
         $user = Read-JsonHashtable -Path $resolvedPath
         if ($null -eq $user) { throw "Invalid or empty JSON config at $resolvedPath" }
+
+        if ($user.Contains('defaultLevel')) {
+            if ($script:ValidLevels -notcontains [string]$user['defaultLevel']) {
+                throw "Invalid defaultLevel '$($user['defaultLevel'])'. Expected Low, Medium, or Aggressive."
+            }
+            $cfg['defaultLevel'] = [string]$user['defaultLevel']
+        }
 
         if ($user.Contains('defaultProfile')) {
             if ($script:ValidProfiles -notcontains [string]$user['defaultProfile']) {
@@ -445,6 +595,11 @@ function Test-ProtectedProcess {
     $cleanName = if ($ProcessName) { $ProcessName -replace '\.exe$', '' } else { '' }
     if (Test-WildcardListMatch -Target $cleanName -Patterns $Config['protectedProcesses']) { return $true }
     if ($ProcessName -and (Test-WildcardListMatch -Target $ProcessName -Patterns $Config['protectedProcesses'])) { return $true }
+    if ($cleanName -in @('python', 'pythonw') -and -not [string]::IsNullOrWhiteSpace($CommandLine)) {
+        foreach ($trx in @($script:TrainingCommandLinePatterns)) {
+            if ($CommandLine -match [string]$trx) { return $true }
+        }
+    }
     if (-not [string]::IsNullOrWhiteSpace($CommandLine) -and $Config['protectedCommandLinePatterns']) {
         foreach ($rx in @($Config['protectedCommandLinePatterns'])) {
             if ([string]::IsNullOrWhiteSpace([string]$rx)) { continue }
@@ -699,6 +854,7 @@ function Read-BaselineSnapshot {
         power                   = [ordered]@{}
         win32PrioritySeparation = $null
         services                = [ordered]@{}
+        stoppedServices         = @()
         scheduledTasks          = [ordered]@{}
         startupRun              = [ordered]@{}
         startupQuarantine       = @()
@@ -847,6 +1003,42 @@ function Get-ActivePowerPlanName {
     return 'Unknown'
 }
 
+function Parse-NvidiaSmiGpuMetricsCsv {
+    param([string]$CsvOutput)
+    if ([string]::IsNullOrWhiteSpace($CsvOutput)) { return $null }
+    $totalVram = 0.0
+    $freeVram = 0.0
+    $usedVram = 0.0
+    $maxTemp = $null
+    $maxUtil = $null
+    $count = 0
+    foreach ($line in ($CsvOutput -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+        $parts = $trimmed -split ',\s*'
+        if ($parts.Count -lt 5) { continue }
+        $t = 0.0; $f = 0.0; $u = 0.0; $tmp = 0.0; $ut = 0.0
+        if ([double]::TryParse($parts[0], [ref]$t)) { $totalVram += $t }
+        if ([double]::TryParse($parts[1], [ref]$f)) { $freeVram += $f }
+        if ([double]::TryParse($parts[2], [ref]$u)) { $usedVram += $u }
+        if ([double]::TryParse($parts[3], [ref]$tmp)) {
+            if ($null -eq $maxTemp -or $tmp -gt $maxTemp) { $maxTemp = $tmp }
+        }
+        if ([double]::TryParse($parts[4], [ref]$ut)) {
+            if ($null -eq $maxUtil -or $ut -gt $maxUtil) { $maxUtil = $ut }
+        }
+        $count++
+    }
+    if ($count -eq 0) { return $null }
+    return [ordered]@{
+        gpuVramTotalMb = [math]::Round($totalVram, 2)
+        gpuVramFreeMb  = [math]::Round($freeVram, 2)
+        gpuVramUsedMb  = [math]::Round($usedVram, 2)
+        gpuTempC       = if ($null -ne $maxTemp) { [math]::Round($maxTemp, 1) } else { $null }
+        gpuUtilPct     = if ($null -ne $maxUtil) { [math]::Round($maxUtil, 1) } else { $null }
+    }
+}
+
 function Get-SystemMetricsSnapshot {
     $ramTotalMb = 0.0
     $ramFreeMb = 0.0
@@ -854,7 +1046,8 @@ function Get-SystemMetricsSnapshot {
     try {
         $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
         $ramTotalMb = [math]::Round(([double]$os.TotalVisibleMemorySize) / 1024.0, 2)
-        $ramFreeMb = [math]::Round(([double]$os.FreePhysicalMemory) / 1024.0, 2)
+        $freeRaw = [math]::Round(([double]$os.FreePhysicalMemory) / 1024.0, 2)
+        $ramFreeMb = $freeRaw
         $ramUsedMb = [math]::Round([math]::Max(0.0, $ramTotalMb - $ramFreeMb), 2)
     } catch {}
 
@@ -866,15 +1059,26 @@ function Get-SystemMetricsSnapshot {
         }
     } catch {}
 
+    $gpuVramTotalMb = $null
+    $gpuVramFreeMb = $null
     $gpuVramUsedMb = $null
+    $gpuTempC = $null
+    $gpuUtilPct = $null
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         $nvCmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
         if ($null -ne $nvCmd) {
-            $nvOut = & $nvCmd.Source --query-gpu=memory.used --format=csv,noheader,nounits 2>$null
+            $nvOut = & $nvCmd.Source --query-gpu=memory.total,memory.free,memory.used,temperature.gpu,utilization.gpu --format=csv,noheader,nounits 2>$null
             if ($LASTEXITCODE -eq 0 -and $null -ne $nvOut) {
-                $gpuVramUsedMb = Parse-NvidiaSmiVramUsedMb -CsvOutput ((@($nvOut) | ForEach-Object { [string]$_ }) -join "`n")
+                $gpuParsed = Parse-NvidiaSmiGpuMetricsCsv -CsvOutput ((@($nvOut) | ForEach-Object { [string]$_ }) -join "`n")
+                if ($null -ne $gpuParsed) {
+                    $gpuVramTotalMb = $gpuParsed['gpuVramTotalMb']
+                    $gpuVramFreeMb = $gpuParsed['gpuVramFreeMb']
+                    $gpuVramUsedMb = $gpuParsed['gpuVramUsedMb']
+                    $gpuTempC = $gpuParsed['gpuTempC']
+                    $gpuUtilPct = $gpuParsed['gpuUtilPct']
+                }
             }
         }
     } catch {
@@ -888,7 +1092,11 @@ function Get-SystemMetricsSnapshot {
         ramFreeMb       = $ramFreeMb
         ramUsedMb       = $ramUsedMb
         cpuPct          = $cpuPct
+        gpuVramTotalMb  = $gpuVramTotalMb
+        gpuVramFreeMb   = $gpuVramFreeMb
         gpuVramUsedMb   = $gpuVramUsedMb
+        gpuTempC        = $gpuTempC
+        gpuUtilPct      = $gpuUtilPct
         activePowerPlan = $powerPlan
         capturedAtUtc   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
@@ -899,11 +1107,14 @@ function New-ServerModeMetricsDelta {
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Before,
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$After,
         [int]$ProcessesTrimmedCount = 0,
-        [int]$ServicesSuspendedCount = 0
+        [int]$ServicesSuspendedCount = 0,
+        [string]$ActiveLevel = 'desktop'
     )
     $bRam = if ($Before.Contains('ramUsedMb') -and $null -ne $Before['ramUsedMb']) { [double]$Before['ramUsedMb'] } else { 0.0 }
     $aRam = if ($After.Contains('ramUsedMb') -and $null -ne $After['ramUsedMb']) { [double]$After['ramUsedMb'] } else { 0.0 }
     $ramReclaimed = [math]::Round($bRam - $aRam, 2)
+    $ramTotal = if ($After.Contains('ramTotalMb') -and $null -ne $After['ramTotalMb']) { [math]::Round([double]$After['ramTotalMb'], 2) } else { 0.0 }
+    $ramFree = if ($After.Contains('ramFreeMb') -and $null -ne $After['ramFreeMb']) { [math]::Round([double]$After['ramFreeMb'], 2) } else { 0.0 }
 
     $bCpu = if ($Before.Contains('cpuPct') -and $null -ne $Before['cpuPct']) { [double]$Before['cpuPct'] } else { 0.0 }
     $aCpu = if ($After.Contains('cpuPct') -and $null -ne $After['cpuPct']) { [double]$After['cpuPct'] } else { 0.0 }
@@ -913,6 +1124,11 @@ function New-ServerModeMetricsDelta {
     $aVram = if ($After.Contains('gpuVramUsedMb') -and $null -ne $After['gpuVramUsedMb']) { [double]$After['gpuVramUsedMb'] } else { $null }
     $vramFreed = if ($null -ne $bVram -and $null -ne $aVram) { [math]::Round($bVram - $aVram, 2) } else { 0.0 }
 
+    $vramTotal = if ($After.Contains('gpuVramTotalMb') -and $null -ne $After['gpuVramTotalMb']) { [double]$After['gpuVramTotalMb'] } else { $null }
+    $vramFree = if ($After.Contains('gpuVramFreeMb') -and $null -ne $After['gpuVramFreeMb']) { [double]$After['gpuVramFreeMb'] } else { $null }
+    $gpuTemp = if ($After.Contains('gpuTempC') -and $null -ne $After['gpuTempC']) { [double]$After['gpuTempC'] } else { $null }
+    $gpuUtil = if ($After.Contains('gpuUtilPct') -and $null -ne $After['gpuUtilPct']) { [double]$After['gpuUtilPct'] } else { $null }
+
     $plan = if ($After.Contains('activePowerPlan') -and -not [string]::IsNullOrWhiteSpace([string]$After['activePowerPlan'])) {
         [string]$After['activePowerPlan']
     } else {
@@ -920,15 +1136,25 @@ function New-ServerModeMetricsDelta {
     }
 
     return [ordered]@{
+        activeLevel            = $ActiveLevel
+        rebootSafe             = $true
         beforeRamUsedMb        = [math]::Round($bRam, 2)
         afterRamUsedMb         = [math]::Round($aRam, 2)
         ramReclaimedMb         = $ramReclaimed
+        ramTotalMb             = $ramTotal
+        ramFreeMb              = $ramFree
         beforeCpuPct           = [math]::Round($bCpu, 2)
         afterCpuPct            = [math]::Round($aCpu, 2)
         cpuDeltaPct            = $cpuDelta
         beforeGpuVramUsedMb    = $bVram
         afterGpuVramUsedMb     = $aVram
         gpuVramFreedMb         = $vramFreed
+        gpuVramTotalMb         = $vramTotal
+        gpuVramFreeMb          = $vramFree
+        gpuTempC               = $gpuTemp
+        gpuUtilPct             = $gpuUtil
+        trimmedProcessCount    = [int]$ProcessesTrimmedCount
+        stoppedServiceCount    = [int]$ServicesSuspendedCount
         processesTrimmedCount  = [int]$ProcessesTrimmedCount
         servicesSuspendedCount = [int]$ServicesSuspendedCount
         activePowerPlan        = $plan
@@ -941,15 +1167,25 @@ function New-ServerModeMetricsDelta {
 function New-DefaultServerModeState {
     param([string]$CurrentBootIdUtc)
     $emptyMetrics = [ordered]@{
+        activeLevel            = 'desktop'
+        rebootSafe             = $true
         beforeRamUsedMb        = 0.0
         afterRamUsedMb         = 0.0
         ramReclaimedMb         = 0.0
+        ramTotalMb             = 0.0
+        ramFreeMb              = 0.0
         beforeCpuPct           = 0.0
         afterCpuPct            = 0.0
         cpuDeltaPct            = 0.0
         beforeGpuVramUsedMb    = $null
         afterGpuVramUsedMb     = $null
         gpuVramFreedMb         = 0.0
+        gpuVramTotalMb         = $null
+        gpuVramFreeMb          = $null
+        gpuTempC               = $null
+        gpuUtilPct             = $null
+        trimmedProcessCount    = 0
+        stoppedServiceCount    = 0
         processesTrimmedCount  = 0
         servicesSuspendedCount = 0
         activePowerPlan        = 'Unknown'
@@ -958,6 +1194,8 @@ function New-DefaultServerModeState {
         schemaVersion          = $script:SchemaVersion
         phase                  = 'NormalDesktop'
         enabled                = $false
+        activeLevel            = 'desktop'
+        rebootSafe             = $true
         activeProfile          = $null
         bootTierApplied        = $false
         rebootPending          = $false
@@ -966,6 +1204,8 @@ function New-DefaultServerModeState {
         appliedAtBootUtc       = $CurrentBootIdUtc
         restoredAtUtc          = $null
         restoredAtBootUtc      = $null
+        autoReconciledReboot   = $false
+        stoppedServices        = @()
         lastUpdatedUtc         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         machineName            = $env:COMPUTERNAME
         helperInstalled        = $false
@@ -976,18 +1216,36 @@ function New-DefaultServerModeState {
         beforeRamUsedMb        = 0.0
         afterRamUsedMb         = 0.0
         ramReclaimedMb         = 0.0
+        ramTotalMb             = 0.0
+        ramFreeMb              = 0.0
         cpuDeltaPct            = 0.0
         gpuVramFreedMb         = 0.0
+        gpuVramTotalMb         = $null
+        gpuVramFreeMb          = $null
+        gpuTempC               = $null
+        gpuUtilPct             = $null
+        trimmedProcessCount    = 0
+        stoppedServiceCount    = 0
         processesTrimmedCount  = 0
         servicesSuspendedCount = 0
         activePowerPlan        = 'Unknown'
         summary                = [ordered]@{
+            activeLevel             = 'desktop'
+            rebootSafe              = $true
             ramFreedMb              = 0.0
             beforeRamUsedMb         = 0.0
             afterRamUsedMb          = 0.0
             ramReclaimedMb          = 0.0
+            ramTotalMb              = 0.0
+            ramFreeMb               = 0.0
             cpuDeltaPct             = 0.0
             gpuVramFreedMb          = 0.0
+            gpuVramTotalMb          = $null
+            gpuVramFreeMb           = $null
+            gpuTempC                = $null
+            gpuUtilPct              = $null
+            trimmedProcessCount     = 0
+            stoppedServiceCount     = 0
             processesTrimmedCount   = 0
             servicesSuspendedCount  = 0
             activePowerPlan         = 'Unknown'
@@ -1006,52 +1264,49 @@ function Resolve-ReconciledState {
     )
     $copy = ConvertTo-HashtableDeep $State
     $phase = [string]$copy['phase']
+    $appliedBoot = if ($copy.Contains('appliedAtBootUtc')) { [string]$copy['appliedAtBootUtc'] } else { '' }
+    $bootChanged = (-not [string]::IsNullOrWhiteSpace($appliedBoot) -and -not [string]::IsNullOrWhiteSpace($CurrentBootIdUtc) -and $appliedBoot -ne $CurrentBootIdUtc)
+    $isEnabled = ($copy.Contains('enabled') -and [bool]$copy['enabled'])
+    $copy['rebootSafe'] = $true
 
-    if ($phase -eq 'ServerModeDedicatedAI_RebootPending') {
-        $appliedBoot = [string]$copy['appliedAtBootUtc']
-        if (-not [string]::IsNullOrWhiteSpace($appliedBoot) -and $appliedBoot -ne $CurrentBootIdUtc) {
-            $kernelOk = $true
-            $reasons = @()
-            if ($null -ne $KernelLiveCheck) {
-                $requireVbsZero = ($KernelLiveCheck.Contains('disableHypervisorLaunch') -and [bool]$KernelLiveCheck['disableHypervisorLaunch'])
-                if ($requireVbsZero -and $KernelLiveCheck.Contains('vbsStatus') -and [int]$KernelLiveCheck['vbsStatus'] -ne 0) {
-                    $kernelOk = $false
-                    $reasons += "VBS still active after reboot (status=$($KernelLiveCheck['vbsStatus']); check UEFI Lock)"
-                } elseif ($KernelLiveCheck.Contains('hvciRunning') -and [bool]$KernelLiveCheck['hvciRunning']) {
-                    $kernelOk = $false
-                    $reasons += 'HVCI (Memory Integrity) still running after reboot (check UEFI Lock)'
-                }
-                if ($KernelLiveCheck.Contains('memoryCompression') -and [bool]$KernelLiveCheck['memoryCompression']) {
-                    $kernelOk = $false
-                    $reasons += 'MemoryCompression still True after reboot'
-                }
-            }
-            if ($kernelOk) {
-                $copy['phase'] = 'ServerModeDedicatedAI_Active'
-                $copy['enabled'] = $true
-                $copy['rebootPending'] = $false
-                $copy['rebootReasons'] = @()
-                $copy['failedModules'] = @()
-            } else {
-                $copy['phase'] = 'Degraded'
-                $copy['enabled'] = $true
-                $copy['rebootPending'] = $false
-                $copy['rebootReasons'] = @()
-                $copy['failedModules'] = @($reasons)
-            }
-            $copy['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    if (-not $copy.Contains('activeLevel') -or [string]::IsNullOrWhiteSpace([string]$copy['activeLevel'])) {
+        if (-not $isEnabled) {
+            $copy['activeLevel'] = 'desktop'
+        } elseif ($copy.Contains('activeProfile') -and [string]$copy['activeProfile'] -ieq 'DedicatedAI') {
+            $copy['activeLevel'] = 'aggressive'
+        } else {
+            $copy['activeLevel'] = 'medium'
         }
-    } elseif ($phase -eq 'NormalDesktop_RebootPending') {
-        $restoredBoot = [string]$copy['restoredAtBootUtc']
-        if (-not [string]::IsNullOrWhiteSpace($restoredBoot) -and $restoredBoot -ne $CurrentBootIdUtc) {
-            $copy['phase'] = 'NormalDesktop'
-            $copy['enabled'] = $false
-            $copy['activeProfile'] = $null
-            $copy['bootTierApplied'] = $false
-            $copy['rebootPending'] = $false
-            $copy['rebootReasons'] = @()
-            $copy['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        }
+    }
+
+    # Reboot-safety invariant: after ANY reboot, runtime-only Server Mode cleanly resets to NormalDesktop/desktop.
+    if ($bootChanged -and $phase -eq 'NormalDesktop_RebootPending') {
+        $copy['phase'] = 'NormalDesktop'
+        $copy['enabled'] = $false
+        $copy['activeLevel'] = 'desktop'
+        $copy['activeProfile'] = $null
+        $copy['bootTierApplied'] = $false
+        $copy['rebootPending'] = $false
+        $copy['rebootReasons'] = @()
+        $copy['stoppedServices'] = @()
+        $copy['stoppedServiceCount'] = 0
+        $copy['servicesSuspendedCount'] = 0
+        $copy['autoReconciledReboot'] = $true
+        $copy['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    } elseif ($bootChanged -and ($isEnabled -or $phase -in @('ServerModeLow', 'ServerModeMedium', 'ServerModeAggressive', 'ServerModeSafe', 'ServerModeDedicatedAI_Active', 'ServerModeDedicatedAI_RebootPending'))) {
+        $copy['phase'] = 'NormalDesktop'
+        $copy['enabled'] = $false
+        $copy['activeLevel'] = 'desktop'
+        $copy['activeProfile'] = $null
+        $copy['bootTierApplied'] = $false
+        $copy['rebootPending'] = $false
+        $copy['rebootReasons'] = @()
+        $copy['failedModules'] = @()
+        $copy['stoppedServices'] = @()
+        $copy['stoppedServiceCount'] = 0
+        $copy['servicesSuspendedCount'] = 0
+        $copy['autoReconciledReboot'] = $true
+        $copy['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
 
     return $copy
@@ -1068,6 +1323,8 @@ Export-ModuleMember -Function @(
     'Read-JsonHashtable',
     'Get-FileSha256Hex',
     'Get-CurrentBootIdUtc',
+    'Resolve-ServerModeLevel',
+    'Get-ServerModeLevelPlan',
     'Get-DefaultServerModeConfig',
     'Test-SafeNamePattern',
     'Test-ValidDefenderPath',
@@ -1083,6 +1340,7 @@ Export-ModuleMember -Function @(
     'Parse-PowerCfgAcIndex',
     'Parse-NvidiaSmiXml',
     'Parse-NvidiaSmiVramUsedMb',
+    'Parse-NvidiaSmiGpuMetricsCsv',
     'Get-ActivePowerPlanName',
     'Get-SystemMetricsSnapshot',
     'New-ServerModeMetricsDelta',

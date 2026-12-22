@@ -27,7 +27,27 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 DEFAULT_CONFIG = Path(r"A:\qwen4-lora\config.json")
+LOCAL_BUFFER_MAX_ROWS = 4000
+HF_MAX_RETRIES = 2
+MAX_ROW_CHARS = 8000
+os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "10")
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "25")
 _CURSOR_LOCK = threading.Lock()
+_BUFFER_LOCK = threading.Lock()
+
+SOURCE_TO_PACK: Dict[str, str] = {
+    "magicoder": "coding",
+    "opencode_reasoning": "coding",
+    "openmath": "math",
+    "bespoke_stratos": "reasoning",
+    "gsm8k": "math",
+    "writingprompts": "literature",
+    "ultrafeedback_prose": "literature",
+    "ultrafeedback_code": "coding",
+    "ultrafeedback_general": "general",
+    "sciq": "general",
+    "smoltalk": "general",
+}
 
 # Disjoint per-source HF split bands so Train, Anchor (test_v2), Blind Audit (audit_test),
 # and Rotating Fresh Eval (fresh_eval) never overlap and never run past dataset split EOF.
@@ -242,7 +262,7 @@ def load_local_gold_examples(cfg: Dict[str, Any], exclude_hashes: Set[str]) -> L
 
 
 def read_local_inbox_examples(cfg: Dict[str, Any], exclude_hashes: Set[str], max_items: int = 32) -> Tuple[List[Dict[str, Any]], int]:
-    inbox_path = Path(cfg.get("inbox_dataset_path") or (Path.home() / "local-aide" / "state" / "training-inbox.jsonl"))
+    inbox_path = Path(cfg.get("inbox_dataset_path", r"~\\local-aide\state\training-inbox.jsonl"))
     if not inbox_path.is_file():
         return [], 0
     lines = [ln for ln in inbox_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
@@ -307,29 +327,172 @@ def fits_eval_length(
     return total_chars <= max_chars
 
 
+def resolve_local_buffer_dir(cfg: Dict[str, Any]) -> Path:
+    explicit = cfg.get("local_buffer_dir")
+    if explicit:
+        return Path(str(explicit))
+    train_p = cfg.get("dataset_train_path")
+    if train_p:
+        return Path(str(train_p)).parent / "local_buffer"
+    env_dir = (os.environ.get("OFLO_TRAINING_DIR") or os.environ.get("LOCAL_AIDE_TRAINING_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir) / "datasets" / "local_buffer"
+    return Path.home() / "oflo" / "training" / "datasets" / "local_buffer"
+
+
+def _row_char_len(row: Dict[str, Any]) -> int:
+    if isinstance(row.get("messages"), list):
+        return sum(len(str(m.get("content") or "")) for m in row["messages"] if isinstance(m, dict))
+    return sum(len(str(row.get(k) or "")) for k in ("prompt", "chosen", "rejected", "text", "response", "reference_solution"))
+
+
+def _is_valid_cached_row(row: Any, max_chars: int = MAX_ROW_CHARS) -> bool:
+    if not isinstance(row, dict):
+        return False
+    size = _row_char_len(row)
+    if size < 16 or size > max_chars:
+        return False
+    if isinstance(row.get("messages"), list):
+        return len(row["messages"]) >= 2
+    if row.get("prompt") and row.get("chosen") and row.get("rejected"):
+        return True
+    if isinstance(row.get("text"), str) and row["text"].strip():
+        return True
+    if row.get("prompt"):
+        return True
+    return False
+
+
+def append_to_local_buffer(
+    buffer_dir: Path,
+    pack_id: str,
+    rows: List[Dict[str, Any]],
+    max_rows: int = LOCAL_BUFFER_MAX_ROWS,
+) -> int:
+    """Persist curated rows opportunistically to ``local_buffer/<pack_id>.jsonl`` (deduped, capped)."""
+    if not rows:
+        return 0
+    clean_pack = re.sub(r"[^a-z0-9_-]+", "_", (pack_id or "general").strip().lower()) or "general"
+    buffer_dir.mkdir(parents=True, exist_ok=True)
+    buf_path = buffer_dir / f"{clean_pack}.jsonl"
+    cap = max(1, int(max_rows))
+    with _BUFFER_LOCK:
+        existing: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        if buf_path.is_file():
+            for ln in buf_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                if not _is_valid_cached_row(obj):
+                    continue
+                h = str(obj.get("prompt_hash") or obj.get("content_hash") or normalize_prompt_hash(json.dumps(obj, sort_keys=True)))
+                if h in seen:
+                    continue
+                seen.add(h)
+                existing.append(obj)
+        added = 0
+        for row in rows:
+            if not _is_valid_cached_row(row):
+                continue
+            h = str(row.get("prompt_hash") or row.get("content_hash") or normalize_prompt_hash(json.dumps(row, sort_keys=True)))
+            if h in seen:
+                continue
+            seen.add(h)
+            existing.append(row)
+            added += 1
+        if added > 0:
+            trimmed = existing[-cap:]
+            tmp = buf_path.with_suffix(".tmp")
+            with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+                for item in trimmed:
+                    fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+            os.replace(tmp, buf_path)
+        return added
+
+
+def load_local_buffer(
+    buffer_dir: Path,
+    pack_id: Optional[str] = None,
+    exclude_hashes: Optional[Set[str]] = None,
+    limit: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Load curated rows from ``local_buffer/<pack_id>.jsonl`` (or all packs when pack_id is None)."""
+    if not buffer_dir.is_dir():
+        return []
+    excl = exclude_hashes or set()
+    targets: List[Path]
+    if pack_id:
+        clean_pack = re.sub(r"[^a-z0-9_-]+", "_", pack_id.strip().lower()) or "general"
+        p = buffer_dir / f"{clean_pack}.jsonl"
+        targets = [p] if p.is_file() else []
+    else:
+        targets = sorted(buffer_dir.glob("*.jsonl"))
+    out: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for path in targets:
+        for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            if not _is_valid_cached_row(obj):
+                continue
+            ph = str(obj.get("prompt_hash") or "")
+            if ph and (ph in excl or ph in seen):
+                continue
+            if ph:
+                seen.add(ph)
+            out.append(obj)
+            if limit is not None and len(out) >= limit:
+                return out
+    return out
+
+
 def _is_network_abort_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror)):
+        return True
     msg = str(exc).lower()
+    cls = type(exc).__name__.lower()
+    if any(t in cls for t in ("localentrynotfound", "connecttimeout", "readtimeout", "connectionerror", "nameresolutionerror")):
+        return True
     return any(
         tok in msg
         for tok in (
             "getaddrinfo",
+            "errno 11001",
             "could not resolve",
             "failed to resolve",
             "nameresolutionerror",
             "temporary failure in name resolution",
             "connection timed out",
             "connecttimeout",
+            "connectionerror",
+            "connection refused",
+            "connection reset",
+            "network is unreachable",
+            "timeouterror",
+            "timed out",
+            "localentrynotfounderror",
+            "max retries exceeded",
         )
     )
 
 
-def _hf_reachable(timeout_sec: float = 5.0) -> bool:
-    """Fast DNS + TCP check so offline/DNS outages fail in <=5s instead of 6x20 HF retries."""
+def _hf_reachable(timeout_sec: float = 3.0) -> bool:
+    """Fast DNS + TCP check so offline/DNS outages fail in <=3s instead of 6x20 HF retries."""
     try:
         with socket.create_connection(("huggingface.co", 443), timeout=timeout_sec):
             return True
     except OSError as exc:
-        log(f"WARN: huggingface.co unreachable ({exc}); skipping HF stream sources cleanly.")
+        log(f"[offline-fallback] huggingface.co unreachable ({exc}); skipping HF stream sources cleanly.")
         return False
 
 
@@ -344,6 +507,7 @@ def _stream_from_hf(
     tokenizer: Any = None,
     max_eval_tokens: int = 960,
     max_eval_chars: int = 2400,
+    max_retries: int = HF_MAX_RETRIES,
 ) -> Tuple[List[Dict[str, Any]], int]:
     from datasets import load_dataset
 
@@ -353,30 +517,45 @@ def _stream_from_hf(
     src_id = src["id"]
     cat = src["category"]
 
-    ds = load_dataset(repo, config_name, split=split, streaming=True) if config_name else load_dataset(repo, split=split, streaming=True)
-    if offset > 0:
-        ds = ds.skip(offset)
+    retries = max(1, min(int(max_retries), HF_MAX_RETRIES))
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            ds = load_dataset(repo, config_name, split=split, streaming=True) if config_name else load_dataset(repo, split=split, streaming=True)
+            if offset > 0:
+                ds = ds.skip(offset)
 
-    collected: List[Dict[str, Any]] = []
-    scanned = 0
-    max_scan = max(count * (45 if eval_filter else 8), 320 if eval_filter else 80)
-    if max_offset is not None and max_offset > offset:
-        max_scan = min(max_scan, max_offset - offset)
-    for row in ds:
-        scanned += 1
-        ex = extract_example_from_hf_row(src_id, cat, row)
-        if ex is not None and ex["prompt_hash"] not in exclude_hashes:
-            if eval_filter and not fits_eval_length(ex, tokenizer=tokenizer, max_tokens=max_eval_tokens, max_chars=max_eval_chars):
+            collected: List[Dict[str, Any]] = []
+            scanned = 0
+            max_scan = max(count * (45 if eval_filter else 8), 320 if eval_filter else 80)
+            if max_offset is not None and max_offset > offset:
+                max_scan = min(max_scan, max_offset - offset)
+            for row in ds:
+                scanned += 1
+                if not isinstance(row, dict):
+                    if scanned >= max_scan:
+                        break
+                    continue
+                ex = extract_example_from_hf_row(src_id, cat, row)
+                if ex is not None and ex["prompt_hash"] not in exclude_hashes:
+                    if eval_filter and not fits_eval_length(ex, tokenizer=tokenizer, max_tokens=max_eval_tokens, max_chars=max_eval_chars):
+                        if scanned >= max_scan:
+                            break
+                        continue
+                    exclude_hashes.add(ex["prompt_hash"])
+                    collected.append(ex)
+                    if len(collected) >= count:
+                        break
                 if scanned >= max_scan:
                     break
-                continue
-            exclude_hashes.add(ex["prompt_hash"])
-            collected.append(ex)
-            if len(collected) >= count:
-                break
-        if scanned >= max_scan:
-            break
-    return collected, offset + scanned
+            return collected, offset + scanned
+        except Exception as exc:
+            last_exc = exc
+            if _is_network_abort_error(exc) or attempt + 1 >= retries:
+                raise
+            time.sleep(0.5)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _read_hashes_from_jsonl(path: Path) -> Set[str]:
@@ -722,8 +901,10 @@ def fetch_fresh_eval_slice(
     rows_out: List[Dict[str, Any]] = []
     breakdown: Counter = Counter()
     updated_offsets: Dict[str, int] = {}
+    buffer_dir = resolve_local_buffer_dir(cfg)
+    hf_failed_network = False
 
-    if _hf_reachable(5.0):
+    if _hf_reachable(3.0):
       for src_id, base_q in base_quotas:
         src = sources_by_id.get(src_id)
         if not src:
@@ -744,6 +925,7 @@ def fetch_fresh_eval_slice(
                 tokenizer=tokenizer,
                 max_eval_tokens=max_eval_tokens,
                 max_eval_chars=3000,
+                max_retries=HF_MAX_RETRIES,
             )
             if len(fetched) < q and next_off >= band["fresh_end"]:
                 wrap_rows, wrap_off = _stream_from_hf(
@@ -756,6 +938,7 @@ def fetch_fresh_eval_slice(
                     tokenizer=tokenizer,
                     max_eval_tokens=max_eval_tokens,
                     max_eval_chars=3000,
+                    max_retries=HF_MAX_RETRIES,
                 )
                 fetched.extend(wrap_rows)
                 next_off = wrap_off
@@ -765,8 +948,22 @@ def fetch_fresh_eval_slice(
         except Exception as exc:
             log(f"WARN: fresh eval stream {src_id} failed ({exc}); continuing")
             if _is_network_abort_error(exc):
-                log("WARN: network/DNS error in fresh eval stream; aborting remaining HF sources.")
+                hf_failed_network = True
+                log("[offline-fallback] network/DNS error in fresh eval stream; aborting remaining HF sources.")
                 break
+    else:
+        hf_failed_network = True
+
+    if hf_failed_network and len(rows_out) < target_count:
+        buf_rows = load_local_buffer(buffer_dir, pack_id=None, exclude_hashes=seen, limit=target_count - len(rows_out))
+        if buf_rows:
+            log(f"[offline-fallback] fresh eval drew {len(buf_rows)} disjoint rows from {buffer_dir}")
+            for r in buf_rows:
+                ph = r.get("prompt_hash")
+                if ph:
+                    seen.add(str(ph))
+                rows_out.append(r)
+                breakdown["local_buffer"] += 1
 
     rows_out = rows_out[:target_count]
     if not rows_out:
@@ -875,7 +1072,9 @@ def fetch_round_chunk(
     total_w = sum(float(s.get("weight", 0.1)) for s in sources) or 1.0
 
     updated_train_offsets: Dict[str, int] = {}
-    if _hf_reachable(5.0):
+    buffer_dir = resolve_local_buffer_dir(cfg)
+    hf_offline = False
+    if _hf_reachable(3.0):
       for src in sources:
         src_id = src["id"]
         band = _get_band(src_id)
@@ -890,6 +1089,7 @@ def fetch_round_chunk(
                 count=quota,
                 exclude_hashes=seen,
                 max_offset=band["train_end"],
+                max_retries=HF_MAX_RETRIES,
             )
             if len(fetched) == 0 and offset > band["train_start"]:
                 # Reached training band limit: wrap around cleanly after frozen test window
@@ -899,23 +1099,47 @@ def fetch_round_chunk(
                     count=quota,
                     exclude_hashes=seen,
                     max_offset=band["train_end"],
+                    max_retries=HF_MAX_RETRIES,
                 )
             if next_offset >= band["train_end"]:
                 next_offset = band["train_start"]
             updated_train_offsets[src_id] = next_offset
             round_rows.extend(fetched)
             source_counts[src_id] += len(fetched)
+            # Opportunistically populate local disk buffer for future offline resilience
+            if fetched:
+                pack_id = SOURCE_TO_PACK.get(src_id, str(src.get("category") or "general"))
+                append_to_local_buffer(buffer_dir, pack_id, fetched, max_rows=LOCAL_BUFFER_MAX_ROWS)
         except Exception as exc:
             log(f"WARN: stream source {src_id} failed ({exc}); continuing with other sources")
             if _is_network_abort_error(exc):
-                log("WARN: network/DNS error mid-stream; aborting remaining HF sources to avoid retry hang.")
+                hf_offline = True
+                log("[offline-fallback] network/DNS error mid-stream; aborting remaining HF sources and falling back to local buffer.")
                 break
+    else:
+        hf_offline = True
+
+    # Offline fallback: pull curated rows from persistent datasets/local_buffer/<pack_id>.jsonl
+    if hf_offline or len(round_rows) < target_total:
+        need_buf = max(0, target_total - len(round_rows))
+        if need_buf > 0:
+            buf_rows = load_local_buffer(buffer_dir, pack_id=None, exclude_hashes=seen, limit=need_buf)
+            if buf_rows:
+                log(f"[offline-fallback] loaded {len(buf_rows)} cached rows from {buffer_dir}")
+                for r in buf_rows:
+                    ph = r.get("prompt_hash")
+                    if ph:
+                        seen.add(str(ph))
+                    round_rows.append(r)
+                    source_counts["local_buffer"] += 1
 
     # Fallback top-up if HF had temporary throttle so round always has valid training rows
     if len(round_rows) < 32:
         fallback_gold = load_local_gold_examples(cfg, test_hashes | probe_hashes)
-        round_rows.extend(fallback_gold[: (32 - len(round_rows))])
-        source_counts["gold_fallback"] += len(fallback_gold[:32])
+        if fallback_gold:
+            added_gold = fallback_gold[: (32 - len(round_rows))]
+            round_rows.extend(added_gold)
+            source_counts["gold_fallback"] += len(added_gold)
 
     random.Random(round_num * 7919 + int(time.time())).shuffle(round_rows)
     round_rows = round_rows[:target_total]
@@ -963,7 +1187,7 @@ def cleanup_round_data(round_path: Optional[Path], cfg: Dict[str, Any]) -> int:
         cursor = _load_cursor(cfg)
         trim_n = int(cursor.pop("pending_inbox_trim", 0) or 0)
         if trim_n > 0:
-            inbox_path = Path(cfg.get("inbox_dataset_path") or (Path.home() / "local-aide" / "state" / "training-inbox.jsonl"))
+            inbox_path = Path(cfg.get("inbox_dataset_path", r"~\\local-aide\state\training-inbox.jsonl"))
             if inbox_path.is_file():
                 try:
                     all_lines = [ln for ln in inbox_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]

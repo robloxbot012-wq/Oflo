@@ -64,11 +64,12 @@ if ($Remove) {
     foreach ($r in @($baseline['firewallRulesAdded'])) { if ($r) { [void]$addedList.Add([string]$r) } }
 
     foreach ($port in $Ports) {
+        $proto = if ($port -eq 11437) { 'UDP' } else { 'TCP' }
         $ruleName = "$RulePrefix-$port"
         $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
         if ($existing) { continue }
         if ($simOnly) {
-            Write-Host "[DryRun] Would add Private TCP firewall rule $ruleName (port $port)" -ForegroundColor Cyan
+            Write-Host "[DryRun] Would add Private $proto firewall rule $ruleName (port $port)" -ForegroundColor Cyan
             $changes++
             continue
         }
@@ -76,11 +77,11 @@ if ($Remove) {
             New-NetFirewallRule `
                 -DisplayName $ruleName `
                 -Direction Inbound `
-                -Protocol TCP `
+                -Protocol $proto `
                 -LocalPort $port `
                 -Action Allow `
                 -Profile Private `
-                -Description "JStack Server Mode LAN access for TCP/$port" `
+                -Description "Offload Server Mode LAN access for $proto/$port" `
                 -ErrorAction Stop | Out-Null
             if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
             $changes++

@@ -508,160 +508,18 @@
             </StackPanel>
         </Border>
 
-        <!-- REVERSIBLE GPU SERVER MODE CARD -->
-        <Border x:Name="ServerModeCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
-            <StackPanel>
-                <DockPanel Margin="0,0,0,8">
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border x:Name="ServerModePhaseBadge"
-                                Background="{DynamicResource SurfaceControl}"
-                                BorderBrush="{DynamicResource BorderStrong}"
-                                BorderThickness="1"
-                                CornerRadius="0"
-                                Padding="7,2"
-                                Margin="0,0,6,0"
-                                VerticalAlignment="Center">
-                            <TextBlock x:Name="ServerModePhaseText"
-                                       Text="DESKTOP"
-                                       Style="{DynamicResource TypeCaption}"
-                                       Foreground="{DynamicResource TextPrimary}"/>
-                        </Border>
-                        <Button x:Name="ServerModeRefreshBtn"
-                                Content="[ ↻ ]"
-                                Style="{DynamicResource AppleSecondaryButton}"
-                                Padding="6,2"
-                                MinHeight="22"
-                                MinWidth="26"
-                                FontSize="10"
-                                ToolTip="Refresh GPU Server Mode metrics"
-                                motion:FluidBehaviors.PressScaleEnabled="True"
-                                Click="ServerModeRefresh_Click"/>
-                    </StackPanel>
-                    <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
-                        <TextBlock Text="[ REVERSIBLE GPU SERVER MODE ]"
-                                   Style="{DynamicResource TypeCaption}"/>
-                        <TextBlock x:Name="ServerModeSubtitleText"
-                                   Text="Reclaim idle Windows RAM, CPU, and VRAM for local AI inference — 100% reversible."
-                                   Style="{DynamicResource TypeCallout}"
-                                   FontSize="11"
-                                   Margin="0,2,0,0"
-                                   TextWrapping="Wrap"/>
-                    </StackPanel>
-                </DockPanel>
-
-                <!-- 4-Column Reclaimed Hardware Metrics Strip -->
-                <Grid Margin="0,0,0,8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="6"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="6"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="6"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-
-                    <Border Grid.Column="0"
-                            Background="{DynamicResource SurfaceWindow}"
-                            BorderBrush="{DynamicResource BorderHairline}"
-                            BorderThickness="1"
-                            CornerRadius="0"
-                            Padding="8,5">
-                        <StackPanel>
-                            <TextBlock Text="RAM RECLAIMED" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                            <TextBlock x:Name="SmRamReclaimedText"
-                                       Text="—"
-                                       Style="{DynamicResource TypeHeadline}"
-                                       Margin="0,2,0,0"/>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Grid.Column="2"
-                            Background="{DynamicResource SurfaceWindow}"
-                            BorderBrush="{DynamicResource BorderHairline}"
-                            BorderThickness="1"
-                            CornerRadius="0"
-                            Padding="8,5">
-                        <StackPanel>
-                            <TextBlock Text="CPU DELTA" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                            <TextBlock x:Name="SmCpuDeltaText"
-                                       Text="—"
-                                       Style="{DynamicResource TypeHeadline}"
-                                       Margin="0,2,0,0"/>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Grid.Column="4"
-                            Background="{DynamicResource SurfaceWindow}"
-                            BorderBrush="{DynamicResource BorderHairline}"
-                            BorderThickness="1"
-                            CornerRadius="0"
-                            Padding="8,5">
-                        <StackPanel>
-                            <TextBlock Text="VRAM FREED" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                            <TextBlock x:Name="SmVramFreedText"
-                                       Text="—"
-                                       Style="{DynamicResource TypeHeadline}"
-                                       Margin="0,2,0,0"/>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Grid.Column="6"
-                            Background="{DynamicResource SurfaceWindow}"
-                            BorderBrush="{DynamicResource BorderHairline}"
-                            BorderThickness="1"
-                            CornerRadius="0"
-                            Padding="8,5">
-                        <StackPanel>
-                            <TextBlock Text="PROCS / SVCS TRIMMED" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                            <TextBlock x:Name="SmTrimmedText"
-                                       Text="—"
-                                       Style="{DynamicResource TypeHeadline}"
-                                       Margin="0,2,0,0"/>
-                        </StackPanel>
-                    </Border>
-                </Grid>
-
-                <!-- Server Mode Control Buttons -->
-                <DockPanel>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="SmEnableSafeBtn"
-                                Content="[ ENABLE SERVER MODE ]"
-                                Style="{DynamicResource ApplePrimaryButton}"
-                                Padding="10,4"
-                                MinHeight="26"
-                                FontSize="10.5"
-                                Margin="0,0,6,0"
-                                motion:FluidBehaviors.PressScaleEnabled="True"
-                                Click="SmEnableSafe_Click"/>
-                        <Button x:Name="SmDedicatedAiBtn"
-                                Content="[ DEDICATED AI ]"
-                                Style="{DynamicResource AppleSecondaryButton}"
-                                Padding="10,4"
-                                MinHeight="26"
-                                FontSize="10.5"
-                                Margin="0,0,6,0"
-                                motion:FluidBehaviors.PressScaleEnabled="True"
-                                Click="SmDedicatedAi_Click"/>
-                        <Button x:Name="SmRestoreDesktopBtn"
-                                Content="[ RESTORE DESKTOP ]"
-                                Style="{DynamicResource AppleSecondaryButton}"
-                                Padding="10,4"
-                                MinHeight="26"
-                                FontSize="10.5"
-                                motion:FluidBehaviors.PressScaleEnabled="True"
-                                Click="SmRestoreDesktop_Click"/>
-                    </StackPanel>
-                    <TextBlock x:Name="SmActionNoteText"
-                               Text=""
-                               Style="{DynamicResource TypeCaption}"
-                               HorizontalAlignment="Right"
-                               VerticalAlignment="Center"
-                               TextTrimming="CharacterEllipsis"
-                               Margin="8,0,0,0"/>
-                </DockPanel>
-            </StackPanel>
-        </Border>
+        <!-- Subtle link to dedicated SERVER tab (visible on GPU Server or paired Client PC) -->
+        <Button x:Name="GoToServerTabBtn"
+                Content="[ CONFIGURE SERVER MODE &amp; METRICS → ]"
+                Style="{DynamicResource AppleSecondaryButton}"
+                HorizontalAlignment="Left"
+                Padding="10,4"
+                MinHeight="26"
+                FontSize="10.5"
+                Margin="0,0,0,8"
+                Visibility="Collapsed"
+                motion:FluidBehaviors.PressScaleEnabled="True"
+                Click="GoToServerTab_Click"/>
 
         <TextBlock x:Name="StatusText"
                    Text=""
