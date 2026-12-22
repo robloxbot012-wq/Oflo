@@ -1,0 +1,94 @@
+[CmdletBinding()]
+param(
+    [switch]$DebugBuild,
+    [switch]$InstallToLocalAide
+)
+
+$ErrorActionPreference = 'Stop'
+$RepoRoot           = Split-Path -Parent $PSScriptRoot
+$RustDir            = Join-Path $RepoRoot 'rust'
+$RustManifest       = Join-Path $RustDir 'Cargo.toml'
+$BinDir             = Join-Path $RustDir 'bin'
+$RustEngineDir      = Join-Path $RepoRoot 'local-aide\monitor\rust-engine'
+$RustEngineManifest = Join-Path $RustEngineDir 'Cargo.toml'
+$Profile            = if ($DebugBuild) { 'debug' } else { 'release' }
+$TargetProfileDir   = Join-Path (Join-Path $RustDir 'target') $Profile
+$RustEngineDll      = Join-Path (Join-Path (Join-Path $RustEngineDir 'target') $Profile) 'jstack_graph_engine.dll'
+
+function Copy-BinarySafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    $srcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Source).Hash
+    if (Test-Path -LiteralPath $Destination) {
+        try {
+            $dstHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Destination).Hash
+            if ($dstHash -eq $srcHash) {
+                $sizeKb = [Math]::Round((Get-Item -LiteralPath $Destination).Length / 1KB, 1)
+                Write-Host "[build-rust] Up-to-date ($Label): $Destination ($sizeKb KB, SHA-256 unchanged)" -ForegroundColor DarkGray
+                return
+            }
+        } catch {
+            Write-Warning "[build-rust] Could not hash existing $Destination (may be locked): $($_.Exception.Message)"
+        }
+    }
+
+    try {
+        Copy-Item -Force -LiteralPath $Source -Destination $Destination
+        $sizeKb = [Math]::Round((Get-Item -LiteralPath $Destination).Length / 1KB, 1)
+        Write-Host "[build-rust] $Label $Destination ($sizeKb KB)" -ForegroundColor Green
+    } catch {
+        Write-Warning "[build-rust] Skipping locked running binary $Destination (will refresh after host restart): $($_.Exception.Message)"
+    }
+}
+
+Write-Host "[build-rust] Building JStack / Oflo Rust workspace ($Profile): oflo-mcp, jstack-fast, jstack-router..." -ForegroundColor Cyan
+$cargoArgs = @('build', '--manifest-path', $RustManifest)
+if (-not $DebugBuild) {
+    $cargoArgs += '--release'
+}
+& cargo @cargoArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build failed for rust/Cargo.toml (exit $LASTEXITCODE)"
+}
+
+if (-not (Test-Path -LiteralPath $RustEngineManifest)) {
+    throw "Rust graph engine manifest not found at $RustEngineManifest"
+}
+
+Write-Host "[build-rust] Building native WPF graph & telemetry engine ($Profile): jstack_graph_engine.dll..." -ForegroundColor Cyan
+$engineArgs = @('build', '--manifest-path', $RustEngineManifest)
+if (-not $DebugBuild) {
+    $engineArgs += '--release'
+}
+& cargo @engineArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build failed for local-aide/monitor/rust-engine/Cargo.toml (exit $LASTEXITCODE)"
+}
+if (-not (Test-Path -LiteralPath $RustEngineDll)) {
+    throw "Expected native engine DLL not found at $RustEngineDll"
+}
+$dllKb = [Math]::Round((Get-Item -LiteralPath $RustEngineDll).Length / 1KB, 1)
+Write-Host "[build-rust] Built $RustEngineDll ($dllKb KB)" -ForegroundColor Green
+
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+$localBin = $null
+if ($InstallToLocalAide) {
+    $localBin = Join-Path $env:USERPROFILE 'local-aide\bin'
+    New-Item -ItemType Directory -Force -Path $localBin | Out-Null
+}
+
+$cliBins = @('oflo-mcp.exe', 'jstack-fast.exe', 'jstack-router.exe')
+foreach ($b in $cliBins) {
+    $src = Join-Path $TargetProfileDir $b
+    if (-not (Test-Path -LiteralPath $src)) {
+        throw "Expected Rust binary not found at $src"
+    }
+    Copy-BinarySafe -Source $src -Destination (Join-Path $BinDir $b) -Label 'Staged'
+    if ($InstallToLocalAide) {
+        Copy-BinarySafe -Source $src -Destination (Join-Path $localBin $b) -Label 'Installed'
+    }
+}

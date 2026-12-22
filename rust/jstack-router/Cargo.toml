@@ -1,0 +1,16 @@
+[package]
+name = "jstack-router"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oflo-core = { path = "../oflo-core" }
+axum = "0.8"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }

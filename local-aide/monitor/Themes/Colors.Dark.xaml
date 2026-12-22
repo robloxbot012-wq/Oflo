@@ -1,0 +1,90 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Monochrome Pixel-Terminal Surfaces (Dark Default) -->
+    <Color x:Key="SurfaceWindowColor">#080809</Color>
+    <Color x:Key="SurfaceSidebarColor">#0C0C0E</Color>
+    <Color x:Key="SurfaceCardColor">#101012</Color>
+    <Color x:Key="SurfaceCardElevatedColor">#17171A</Color>
+    <Color x:Key="SurfaceControlColor">#1D1D21</Color>
+    <Color x:Key="SurfaceControlHoverColor">#28282E</Color>
+    <Color x:Key="BorderHairlineColor">#33333A</Color>
+    <Color x:Key="BorderStrongColor">#666672</Color>
+    <Color x:Key="BorderActiveColor">#F4F4F2</Color>
+    <Color x:Key="ScrimModalColor">#CC000000</Color>
+
+    <SolidColorBrush x:Key="SurfaceWindow" Color="{StaticResource SurfaceWindowColor}"/>
+    <SolidColorBrush x:Key="SurfaceSidebar" Color="{StaticResource SurfaceSidebarColor}"/>
+    <SolidColorBrush x:Key="SurfaceCard" Color="{StaticResource SurfaceCardColor}"/>
+    <SolidColorBrush x:Key="SurfaceCardElevated" Color="{StaticResource SurfaceCardElevatedColor}"/>
+    <SolidColorBrush x:Key="SurfaceControl" Color="{StaticResource SurfaceControlColor}"/>
+    <SolidColorBrush x:Key="SurfaceControlHover" Color="{StaticResource SurfaceControlHoverColor}"/>
+    <SolidColorBrush x:Key="BorderHairline" Color="{StaticResource BorderHairlineColor}"/>
+    <SolidColorBrush x:Key="BorderStrong" Color="{StaticResource BorderStrongColor}"/>
+    <SolidColorBrush x:Key="BorderActive" Color="{StaticResource BorderActiveColor}"/>
+    <SolidColorBrush x:Key="ScrimModal" Color="{StaticResource ScrimModalColor}"/>
+
+    <!-- Opaque Monochrome Pixel Mini-Bar -->
+    <SolidColorBrush x:Key="MiniBarBackground" Color="#FA080809"/>
+    <SolidColorBrush x:Key="MiniBarHighlightBorder" Color="#F4F4F2"/>
+
+    <!-- Monochrome Foregrounds + Selective Restrained Signal Accents (All >= 5.60:1 across all 4 surfaces) -->
+    <SolidColorBrush x:Key="TextPrimary" Color="#F4F4F2"/>
+    <SolidColorBrush x:Key="TextSecondary" Color="#B8B8BE"/>
+    <SolidColorBrush x:Key="TextTertiary" Color="#909098"/>
+
+    <!-- Monochrome Primary Highlight & Inverted Terminal CTA -->
+    <SolidColorBrush x:Key="AccentPrimary" Color="#F0F0F2"/>
+    <SolidColorBrush x:Key="AccentButtonBg" Color="#F4F4F2"/>
+    <SolidColorBrush x:Key="OnAccentText" Color="#080809"/>
+    <SolidColorBrush x:Key="TerminalInvertBg" Color="#F4F4F2"/>
+    <SolidColorBrush x:Key="TerminalInvertFg" Color="#080809"/>
+
+    <SolidColorBrush x:Key="SignalLocal" Color="#3FE070"/>
+    <SolidColorBrush x:Key="SignalCloud" Color="#58B8FF"/>
+    <SolidColorBrush x:Key="SignalGemini" Color="#A8A6FF"/>
+    <SolidColorBrush x:Key="SignalGrok" Color="#F2A83B"/>
+    <SolidColorBrush x:Key="SignalCursor" Color="#4CC9F0"/>
+    <SolidColorBrush x:Key="SignalGitHub" Color="#C490FF"/>
+    <SolidColorBrush x:Key="SignalWarning" Color="#F2A83B"/>
+    <SolidColorBrush x:Key="SignalDanger" Color="#FF6B63"/>
+    <SolidColorBrush x:Key="FitHealthy" Color="#3FE070"/>
+    <SolidColorBrush x:Key="FitOverfit" Color="#FF6B63"/>
+    <SolidColorBrush x:Key="FitUnderfit" Color="#F2A83B"/>
+    <SolidColorBrush x:Key="FitPlateau" Color="#58B8FF"/>
+    <SolidColorBrush x:Key="FitWarming" Color="#A8A6FF"/>
+
+    <!-- Subtle Terminal Badge Tints -->
+    <SolidColorBrush x:Key="TintLocalBg" Color="#0D2414"/>
+    <SolidColorBrush x:Key="TintBlueBg" Color="#0D1E2E"/>
+    <SolidColorBrush x:Key="TintWarningBg" Color="#291E0B"/>
+    <SolidColorBrush x:Key="TintDangerBg" Color="#2C1111"/>
+    <SolidColorBrush x:Key="TintPurpleBg" Color="#1E142C"/>
+
+    <!-- Workflow Tree, Pixel Bars & Graphify Monochrome Tokens -->
+    <SolidColorBrush x:Key="TreeConnectorStroke" Color="#5A5A64"/>
+    <SolidColorBrush x:Key="TreeConnectorActive" Color="#F4F4F2"/>
+    <SolidColorBrush x:Key="PixelBlockFilled" Color="#E8E8EC"/>
+    <SolidColorBrush x:Key="PixelBlockEmpty" Color="#242429"/>
+    <SolidColorBrush x:Key="GraphNodeFill" Color="#101012"/>
+    <SolidColorBrush x:Key="GraphNodeStroke" Color="#72727E"/>
+    <SolidColorBrush x:Key="GraphNodeTouchedStroke" Color="#3FE070"/>
+    <SolidColorBrush x:Key="GraphEdgeStroke" Color="#3A3A44"/>
+    <SolidColorBrush x:Key="GraphEdgeTouchedStroke" Color="#F4F4F2"/>
+
+    <!-- Chart Grid & Scrollbar -->
+    <SolidColorBrush x:Key="ChartGridStroke" Color="#2CF4F4F2"/>
+    <SolidColorBrush x:Key="ChartCrosshairStroke" Color="#B0F4F4F2"/>
+    <SolidColorBrush x:Key="ScrollThumbIdle" Color="#3A3A42"/>
+    <SolidColorBrush x:Key="ScrollThumbHover" Color="#666672"/>
+    <SolidColorBrush x:Key="ScrollThumbDrag" Color="#F4F4F2"/>
+
+    <!-- Backward-Compatible Aliases -->
+    <SolidColorBrush x:Key="BgCanvas" Color="#080809"/>
+    <SolidColorBrush x:Key="BgCard" Color="#101012"/>
+    <SolidColorBrush x:Key="BgCardAlt" Color="#17171A"/>
+    <SolidColorBrush x:Key="AccentGreen" Color="#3FE070"/>
+    <SolidColorBrush x:Key="AccentBlue" Color="#58B8FF"/>
+    <SolidColorBrush x:Key="AccentAmber" Color="#F2A83B"/>
+    <SolidColorBrush x:Key="AccentRed" Color="#FF6B63"/>
+    <SolidColorBrush x:Key="AccentPurple" Color="#C490FF"/>
+</ResourceDictionary>

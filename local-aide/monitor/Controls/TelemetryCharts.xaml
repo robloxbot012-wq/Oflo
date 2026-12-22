@@ -1,0 +1,28 @@
+<UserControl x:Class="LocalAideMonitor.Controls.TelemetryCharts"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <Grid Grid.Row="0" Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="TitleText" Grid.Column="0" Text="ACTIVITY" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            <StackPanel x:Name="LegendPanel" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,8,0"/>
+            <TextBlock x:Name="HoverReadout" Grid.Column="2" Text="" Style="{DynamicResource TypeCaption}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+        </Grid>
+        <Canvas x:Name="PlotCanvas"
+                Grid.Row="1"
+                MinHeight="115"
+                Background="Transparent"
+                ClipToBounds="True"
+                SizeChanged="PlotCanvas_SizeChanged"
+                MouseMove="PlotCanvas_MouseMove"
+                MouseLeave="PlotCanvas_MouseLeave"/>
+    </Grid>
+</UserControl>

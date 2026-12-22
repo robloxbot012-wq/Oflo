@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>Oflo</AssemblyName>
+    <RootNamespace>LocalAideMonitor</RootNamespace>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="6.0.36" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="6.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Oflo.Tests" />
+  </ItemGroup>
+  <PropertyGroup>
+    <RustEngineDllPath>$(MSBuildThisFileDirectory)rust-engine\target\release\jstack_graph_engine.dll</RustEngineDllPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Tests\**;rust-engine\**" />
+    <Page Remove="Tests\**;rust-engine\**" />
+    <None Remove="Tests\**;rust-engine\**" />
+    <EmbeddedResource Remove="Tests\**;rust-engine\**" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\harnesses.json" Link="Assets\harnesses.json" />
+    <EmbeddedResource Include="..\..\rust\oflo-core\assets\pricing-baseline.json" Link="Assets\pricing-baseline.json" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('$(RustEngineDllPath)')">
+    <None Include="$(RustEngineDllPath)">
+      <Link>jstack_graph_engine.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+  <Target Name="IncludeRustNativeEngine"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          BeforeTargets="_ComputeFilesToBundle"
+          Condition="Exists('$(RustEngineDllPath)')">
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(RustEngineDllPath)">
+        <RelativePath>jstack_graph_engine.dll</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <AssetType>native</AssetType>
+        <ExcludeFromSingleFile>false</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+</Project>

@@ -1,0 +1,3717 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using LocalAideMonitor.Domain;
+using LocalAideMonitor.Models;
+
+namespace LocalAideMonitor.Services;
+
+public sealed class LanStatsServer : IDisposable
+{
+    public const int DefaultPort = 11435;
+    internal const int MaxRequestBytes = 512 * 1024;
+    internal const int MaxSampleBodyBytes = 64 * 1024;
+    private const string DefaultPrewarmModel = "qwen4-35b-a3b:iq4xs";
+
+    private readonly TelemetryStore _store;
+    private readonly int _port;
+    private readonly bool _enableBackgroundServices;
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(2) };
+    private readonly CancellationTokenSource _cts = new();
+    private TcpListener? _listener;
+    private readonly object _sampleWriteLock = new();
+
+    internal string? SampleInboxPathOverride { get; set; }
+    internal string? TrainingStatusPathOverride { get; set; }
+    internal string? LoraStateDirOverride { get; set; }
+    internal Func<int, bool>? ProcessAliveCheckOverride { get; set; }
+    internal Func<DateTimeOffset>? UtcNowOverride { get; set; }
+    internal Func<bool, bool, (string HttpStatus, string JsonBody)>? TrainStartHandlerOverride { get; set; }
+    internal Func<CancellationToken, Task<bool>>? RouterSlotsBusyProbeOverride { get; set; }
+    internal Func<IPAddress?, IPAddress?>? RemoteIpResolverOverride { get; set; }
+    internal Func<string, CancellationToken, Task<bool>>? EngineEnsureRunnerOverride { get; set; }
+    internal Func<string>? EngineModeOverride { get; set; }
+    internal Func<CancellationToken, Task<bool>>? InferenceHealthProbeOverride { get; set; }
+    internal string RouterHealthUrlOverride { get; set; } = "http://127.0.0.1:11434/router/health";
+    internal string EngineHealthUrlOverride { get; set; } = "http://127.0.0.1:11436/health";
+    internal string RouterStatusUrlOverride { get; set; } = "http://127.0.0.1:11434/router/status";
+    internal bool BackgroundServicesEnabled => _enableBackgroundServices;
+    internal int BoundPort => (Volatile.Read(ref _listener)?.LocalEndpoint as IPEndPoint)?.Port ?? _port;
+
+    public OfloConfigStore? OfloConfigStore { get; set; }
+    public LanPairingManager? PairingManager { get; set; }
+    public OllamaCatalogService? OllamaCatalog { get; set; }
+    public EngineOrchestratorService? EngineOrchestrator { get; set; }
+    public Func<OfloConfig, TrainingAdvisorRecommendation>? TrainingAdvisorOverride { get; set; }
+    public Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? TrainingApplyOverride { get; set; }
+
+    private GpuInfo _latestGpu = new();
+    private List<OllamaModelInfo> _latestModels = new();
+    private bool _ollamaOnline;
+
+    private readonly object _trainLock = new();
+    private readonly LossHistoryStore _lossHistory;
+    private int _launchedTrainPid;
+    private long _lastInferenceActivityUtcTicks = DateTimeOffset.MinValue.UtcTicks;
+    private ServerModeController _serverModeController = new();
+
+    private static readonly TimeSpan StaleLockGracePeriod = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan LlamaCrashLoopWindow = TimeSpan.FromMinutes(10);
+    private const int LlamaCrashLoopThreshold = 3;
+
+    private readonly object _watchdogLock = new();
+    private readonly Queue<DateTimeOffset> _llamaFailureTimestamps = new();
+    private int _consecutiveInferenceFailures;
+    private int _inferenceRecoveryInFlight;
+    private int _inferenceRecoveryAttempt;
+    private DateTimeOffset _nextInferenceRecoveryAllowedUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset? _staleLockFirstObservedUtc;
+    private Task? _lastAutoRecoveryTask;
+
+    private readonly object _recoveryErrorLock = new();
+    private string _lastRecoveryError = "";
+    private readonly List<string> _recentRecoveryErrors = new();
+
+    internal int ConsecutiveInferenceFailures => Volatile.Read(ref _consecutiveInferenceFailures);
+    internal Task? LastAutoRecoveryTask => Volatile.Read(ref _lastAutoRecoveryTask);
+    internal string LastRecoveryError
+    {
+        get { lock (_recoveryErrorLock) return _lastRecoveryError; }
+    }
+    internal IReadOnlyList<string> GetRecentRecoveryErrors()
+    {
+        lock (_recoveryErrorLock) return _recentRecoveryErrors.ToArray();
+    }
+    internal int RecentLlamaFailureCount
+    {
+        get
+        {
+            var now = UtcNow();
+            lock (_watchdogLock)
+            {
+                PruneLlamaFailureWindowLocked(now);
+                return _llamaFailureTimestamps.Count;
+            }
+        }
+    }
+
+    private DateTimeOffset GetLastInferenceActivityUtc()
+        => new DateTimeOffset(Interlocked.Read(ref _lastInferenceActivityUtcTicks), TimeSpan.Zero);
+
+    private void SetLastInferenceActivityUtc(DateTimeOffset utc)
+        => Interlocked.Exchange(ref _lastInferenceActivityUtcTicks, utc.UtcTicks);
+
+    private void RecordRecoveryError(string stage, Exception? ex, string? detail = null)
+    {
+        var msg = ex != null
+            ? $"[{UtcNow():o}] {stage}: {ex.GetType().Name}: {ex.Message}{(string.IsNullOrWhiteSpace(detail) ? "" : $" ({detail})")}"
+            : $"[{UtcNow():o}] {stage}: {detail ?? "unknown error"}";
+        lock (_recoveryErrorLock)
+        {
+            _lastRecoveryError = msg;
+            _recentRecoveryErrors.Add(msg);
+            if (_recentRecoveryErrors.Count > 20)
+                _recentRecoveryErrors.RemoveAt(0);
+        }
+        Trace.WriteLine($"[LanStatsServer] {msg}");
+    }
+
+    internal static void MoveFileAtomicWithRetry(string tmpPath, string destPath, int maxAttempts = 5)
+    {
+        int attempts = Math.Max(1, maxAttempts);
+        for (int attempt = 1; attempt <= attempts; attempt++)
+        {
+            try
+            {
+                File.Move(tmpPath, destPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (
+                (ex is IOException || ex is UnauthorizedAccessException)
+                && ex is not FileNotFoundException
+                && ex is not DirectoryNotFoundException
+                && attempt < attempts)
+            {
+                Thread.Sleep(40 * attempt);
+            }
+        }
+    }
+
+    private void DeleteFileWithRetry(string path, int maxAttempts = 5)
+    {
+        int attempts = Math.Max(1, maxAttempts);
+        for (int attempt = 1; attempt <= attempts; attempt++)
+        {
+            try
+            {
+                if (File.Exists(path))
+                    File.Delete(path);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < attempts)
+            {
+                Thread.Sleep(40 * attempt);
+            }
+            catch (Exception ex)
+            {
+                RecordRecoveryError($"DeleteFileWithRetry({Path.GetFileName(path)})", ex);
+                return;
+            }
+        }
+    }
+
+    private static void TryCleanupTempFile(string tmpPath)
+    {
+        try
+        {
+            if (File.Exists(tmpPath)) File.Delete(tmpPath);
+        }
+        catch { }
+    }
+
+    private bool IsHostOrStandaloneRole()
+    {
+        var cfg = OfloConfigStore?.Load();
+        if (cfg == null) return true;
+        return cfg.Role == OfloRole.Host || cfg.Role == OfloRole.Standalone;
+    }
+
+    private string ResolveTrainingRootDir()
+    {
+        if (OfloConfigStore != null)
+            return OfloConfigStore.ResolveTrainingDir();
+        string? env = Environment.GetEnvironmentVariable("OFLO_TRAINING_DIR")
+                   ?? Environment.GetEnvironmentVariable("LOCAL_AIDE_TRAINING_DIR");
+        if (!string.IsNullOrWhiteSpace(env)) return env;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "oflo", "training");
+    }
+
+    private string EffectiveTrainingStateDir => LoraStateDirOverride ?? Path.Combine(ResolveTrainingRootDir(), "state");
+    private string EffectiveTrainingStatusPath => TrainingStatusPathOverride ?? Path.Combine(EffectiveTrainingStateDir, "training-status.json");
+    private string EffectiveContinuousModePath => Path.Combine(EffectiveTrainingStateDir, "continuous-mode.json");
+    private string EffectiveContinuousMetricsPath => Path.Combine(EffectiveTrainingStateDir, "continuous-metrics.json");
+    private string EffectiveStopFlagPath => Path.Combine(EffectiveTrainingStateDir, "stop-requested.flag");
+    private string EffectiveActiveModelPath => Path.Combine(EffectiveTrainingStateDir, "active-model.json");
+    private string EffectiveRunLockPath => Path.Combine(EffectiveTrainingStateDir, "run-lock.json");
+    private string EffectivePauseForQueryPath => Path.Combine(EffectiveTrainingStateDir, "pause-for-query.json");
+    private string EffectiveTrainingScriptPath => Path.Combine(ResolveTrainingRootDir(), "run-training.ps1");
+    private string EffectiveTrainingWorkDir => ResolveTrainingRootDir();
+    private string EffectiveTrainingLogsDir => Path.Combine(ResolveTrainingRootDir(), "logs");
+    private string EffectiveIntelligenceReportPath => Path.Combine(ResolveTrainingRootDir(), "reports", "intelligence_latest.json");
+
+    private DateTimeOffset UtcNow() => UtcNowOverride?.Invoke() ?? DateTimeOffset.UtcNow;
+
+    internal readonly record struct TrainingLockState(
+        bool ActiveLocked,
+        bool PidAlive,
+        int LivePid,
+        bool PausedForQuery,
+        string Reason);
+
+    public LossHistoryStore LossHistory => _lossHistory;
+    internal ServerModeController ServerModeController
+    {
+        get => _serverModeController;
+        set => _serverModeController = value ?? new ServerModeController();
+    }
+    private static readonly JsonSerializerOptions _jsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        NumberHandling = JsonNumberHandling.AllowReadingFromString
+    };
+
+    public LanStatsServer(
+        TelemetryStore store,
+        int port = DefaultPort,
+        bool enableBackgroundServices = true,
+        LossHistoryStore? lossHistoryOverride = null,
+        OfloConfigStore? ofloConfigStore = null,
+        LanPairingManager? pairingManager = null,
+        OllamaCatalogService? ollamaCatalog = null,
+        EngineOrchestratorService? engineOrchestrator = null)
+    {
+        _store = store;
+        _port = port;
+        _enableBackgroundServices = enableBackgroundServices;
+        _lossHistory = lossHistoryOverride ?? new LossHistoryStore(isServerHost: true);
+        OfloConfigStore = ofloConfigStore;
+        PairingManager = pairingManager ?? (ofloConfigStore != null ? new LanPairingManager(ofloConfigStore) : null);
+        OllamaCatalog = ollamaCatalog;
+        EngineOrchestrator = engineOrchestrator;
+    }
+
+    public bool IsRunning => Volatile.Read(ref _listener) != null;
+
+    public void Start()
+    {
+        try
+        {
+            var listener = new TcpListener(IPAddress.Any, _port);
+            listener.Start();
+            Volatile.Write(ref _listener, listener);
+            _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        }
+        catch (Exception ex)
+        {
+            Volatile.Write(ref _listener, null);
+            RecordRecoveryError("Start(TcpListener)", ex);
+        }
+        if (_enableBackgroundServices)
+        {
+            _ = Task.Run(() => HardwarePollLoopAsync(_cts.Token));
+            _ = Task.Run(() => AutoResumeContinuousIfArmedAsync(_cts.Token));
+            _ = Task.Run(() => IdleResumeWatchdogLoopAsync(_cts.Token));
+        }
+    }
+
+    private (bool Enabled, string PauseReason) ReadContinuousModeState()
+    {
+        try
+        {
+            var path = EffectiveContinuousModePath;
+            if (!File.Exists(path)) return (false, "");
+            using var doc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(path, Encoding.UTF8)));
+            bool enabled = doc.RootElement.TryGetProperty("continuousEnabled", out var ce)
+                && (ce.ValueKind == JsonValueKind.True || ce.ValueKind == JsonValueKind.False)
+                && ce.GetBoolean();
+            string reason = doc.RootElement.TryGetProperty("pauseReason", out var pr) && pr.ValueKind == JsonValueKind.String
+                ? (pr.GetString() ?? "")
+                : "";
+            return (enabled, reason);
+        }
+        catch { }
+        return (false, "");
+    }
+
+    private bool ReadContinuousModeEnabled() => ReadContinuousModeState().Enabled;
+
+    private void WriteContinuousModeEnabled(bool enabled)
+    {
+        string? tmp = null;
+        try
+        {
+            var path = EffectiveContinuousModePath;
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var json = JsonSerializer.Serialize(new
+            {
+                continuousEnabled = enabled,
+                updatedUtc = UtcNow().ToString("o")
+            }, new JsonSerializerOptions { WriteIndented = true });
+            tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..8];
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            MoveFileAtomicWithRetry(tmp, path);
+        }
+        catch (Exception ex)
+        {
+            if (tmp != null) TryCleanupTempFile(tmp);
+            RecordRecoveryError("WriteContinuousModeEnabled", ex);
+        }
+    }
+
+    internal PauseForQueryState? ReadPauseForQueryState()
+    {
+        try
+        {
+            var path = EffectivePauseForQueryPath;
+            if (!File.Exists(path)) return null;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+            var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            return JsonSerializer.Deserialize<PauseForQueryState>(raw, _jsonOpts);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void WritePauseForQueryState(PauseForQueryState state)
+    {
+        var path = EffectivePauseForQueryPath;
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        var json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
+        var tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            MoveFileAtomicWithRetry(tmp, path);
+        }
+        catch
+        {
+            TryCleanupTempFile(tmp);
+            throw;
+        }
+    }
+
+    private void DeletePauseForQueryState()
+    {
+        try
+        {
+            var path = EffectivePauseForQueryPath;
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch { }
+    }
+
+    internal static DateTimeOffset ToShanghaiTime(DateTimeOffset utc)
+    {
+        try
+        {
+            var tz = TimeZoneInfo.FindSystemTimeZoneById("China Standard Time");
+            return TimeZoneInfo.ConvertTime(utc, tz);
+        }
+        catch
+        {
+            return utc.ToOffset(TimeSpan.FromHours(8));
+        }
+    }
+
+    internal static bool IsInNightlyTrainingWindow(DateTimeOffset utcNow)
+    {
+        var shanghai = ToShanghaiTime(utcNow);
+        int hm = shanghai.Hour * 100 + shanghai.Minute;
+        return hm >= 30 && hm < 550;
+    }
+
+    internal static bool IsBeforeNightlyWindowEnd(DateTimeOffset utcNow)
+    {
+        var shanghai = ToShanghaiTime(utcNow);
+        int hm = shanghai.Hour * 100 + shanghai.Minute;
+        return hm < 550;
+    }
+
+    private async Task AutoResumeContinuousIfArmedAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(4000, ct);
+            // Wait up to 30s for the configured training drive/directory to come online after Host reboot
+            for (int i = 0; i < 13 && !ct.IsCancellationRequested; i++)
+            {
+                if (File.Exists(EffectiveTrainingScriptPath)) break;
+                await Task.Delay(2000, ct);
+            }
+            if (ct.IsCancellationRequested) return;
+            var (contEnabled, pauseReason) = ReadContinuousModeState();
+            if (!contEnabled) return;
+            if (string.Equals(pauseReason, "max_consecutive_rejections", StringComparison.OrdinalIgnoreCase)) return;
+            if (File.Exists(EffectiveStopFlagPath)) return;
+            if (File.Exists(EffectivePauseForQueryPath)) return;
+            var cur = ReadTrainingStatus();
+            if (string.Equals(cur.State, "paused_rejections", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cur.LoopHealth, "paused_rejections", StringComparison.OrdinalIgnoreCase))
+                return;
+            var lockState = EvaluateTrainingLockState();
+            if (!lockState.PidAlive)
+            {
+                HandleTrainStart(autoResume: true);
+            }
+        }
+        catch { }
+    }
+
+    public StatsSnapshot GetSnapshot()
+    {
+        var trainingStatus = ReadTrainingStatus();
+        var lockState = EvaluateTrainingLockState();
+        bool isTrainingActive = lockState.ActiveLocked;
+        bool serverOnline = _ollamaOnline || isTrainingActive;
+        var snap = _store.BuildSnapshot("serverpc-host", Environment.MachineName, serverOnline, _latestGpu, _latestModels);
+        var ofloCfg = OfloConfigStore?.Load();
+        if (ofloCfg != null)
+        {
+            snap.ConfigVersion = ofloCfg.ConfigVersion;
+            snap.MaxSlots = Math.Clamp(ofloCfg.Slots.ResolvedCount, 1, 8);
+        }
+        else
+        {
+            snap.ConfigVersion = 0;
+        }
+        snap.QuietHours = false;
+        snap.ActiveLocked = lockState.ActiveLocked;
+        snap.PidAlive = lockState.PidAlive;
+        snap.PausedForQuery = lockState.PausedForQuery;
+        snap.TrainingStatus = trainingStatus;
+        snap.ServerMode = _serverModeController.ReadStatus();
+        _lossHistory.IngestTrainingStatus(snap.TrainingStatus);
+        return snap;
+    }
+
+    private TrainingStatus ReadTrainingStatus()
+    {
+        TrainingStatus status = new();
+        try
+        {
+            var statusPath = EffectiveTrainingStatusPath;
+            if (File.Exists(statusPath))
+            {
+                using var fs = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+                var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    status = ParseTrainingStatusTolerant(raw);
+                }
+            }
+        }
+        catch { }
+
+        NormalizeTrainingStatus(status);
+
+        bool isActiveState = string.Equals(status.State, "running", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status.State, "evaluating", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status.State, "stopping", StringComparison.OrdinalIgnoreCase);
+
+        bool hasPauseMarker = File.Exists(EffectivePauseForQueryPath);
+        int runLockLivePid = ReadLiveRunLockPid();
+
+        if (isActiveState)
+        {
+            int pid = status.Pid ?? 0;
+            bool pidLive = pid > 0 && CheckProcessAlive(pid);
+            if (!pidLive)
+            {
+                if (runLockLivePid > 0)
+                {
+                    status.Pid = runLockLivePid;
+                    pidLive = true;
+                }
+                else if (_launchedTrainPid > 0 && CheckProcessAlive(_launchedTrainPid))
+                {
+                    status.Pid = _launchedTrainPid;
+                    pidLive = true;
+                }
+                else
+                {
+                    status.State = hasPauseMarker ? "paused_for_query" : "stopped";
+                    status.Pid = 0;
+                    isActiveState = false;
+                }
+            }
+        }
+        else if (hasPauseMarker && runLockLivePid <= 0 && !(_launchedTrainPid > 0 && CheckProcessAlive(_launchedTrainPid)))
+        {
+            if (string.Equals(status.State, "stopped", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status.State, "idle", StringComparison.OrdinalIgnoreCase))
+            {
+                status.State = "paused_for_query";
+            }
+        }
+
+        if (isActiveState && !string.IsNullOrWhiteSpace(status.StartedUtc) &&
+            DateTimeOffset.TryParse(
+                status.StartedUtc,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var startedDto))
+        {
+            status.ElapsedSec = Math.Max(0, (int)(UtcNow() - startedDto).TotalSeconds);
+        }
+
+        if (LoraStateDirOverride == null && (isActiveState || status.LogTail.Count == 0))
+        {
+            var freshTail = ReadNewestTrainingLogTail(16);
+            if (freshTail.Count > 0) status.LogTail = freshTail;
+        }
+
+        // Hydrate Artificial Analysis Intelligence Index scores from latest report if absent in status file
+        if (LoraStateDirOverride == null && (!status.BaseIntelligenceScore.HasValue || !status.CurrentIntelligenceScore.HasValue))
+        {
+            HydrateIntelligenceScores(status);
+        }
+        // Hydrate cumulative batches/steps and latest candidate version from continuous-metrics.json if missing
+        try
+        {
+            var metricsPath = EffectiveContinuousMetricsPath;
+            if ((status.GlobalStep == 0 || status.CompletedRounds == 0 || status.HighestVersionNum == 0) && File.Exists(metricsPath))
+            {
+                using var doc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(metricsPath, Encoding.UTF8)));
+                var r = doc.RootElement;
+                if (status.GlobalStep == 0 && r.TryGetProperty("globalStep", out var gs) && gs.TryGetInt32(out var gsv)) status.GlobalStep = gsv;
+                if (status.CompletedRounds == 0 && r.TryGetProperty("round", out var rd) && rd.TryGetInt32(out var rdv)) status.CompletedRounds = rdv;
+                if (status.HighestVersionNum == 0 && r.TryGetProperty("highestVersionNum", out var hv) && hv.TryGetInt32(out var hvv)) status.HighestVersionNum = hvv;
+            }
+        }
+        catch { }
+
+        status.ContinuousEnabled = ReadContinuousModeEnabled();
+        status.StopRequested = File.Exists(EffectiveStopFlagPath);
+        var activeModelPath = EffectiveActiveModelPath;
+        if (File.Exists(activeModelPath))
+        {
+            try
+            {
+                using var amDoc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(activeModelPath, Encoding.UTF8)));
+                var r = amDoc.RootElement;
+                if (r.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString()))
+                    status.ActiveVersion = v.GetString()!;
+                if (r.TryGetProperty("digest", out var d) && d.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(d.GetString()))
+                    status.ActiveModelDigest = d.GetString()!;
+                if (!status.LiveTestingLoss.HasValue && r.TryGetProperty("testingLoss", out var tl) && tl.TryGetDouble(out var tlv) && double.IsFinite(tlv))
+                    status.LiveTestingLoss = tlv;
+            }
+            catch { }
+        }
+
+        return status;
+    }
+
+    private void HydrateIntelligenceScores(TrainingStatus status)
+    {
+        string intelPath = EffectiveIntelligenceReportPath;
+        try
+        {
+            if (!File.Exists(intelPath)) return;
+            using var doc = JsonDocument.Parse(File.ReadAllText(intelPath, Encoding.UTF8));
+            var root = doc.RootElement;
+            if (!status.BaseIntelligenceScore.HasValue && root.TryGetProperty("baseIntelligenceScore", out var b) && b.TryGetDouble(out var bv))
+                status.BaseIntelligenceScore = Math.Round(bv, 1);
+            if (!status.CurrentIntelligenceScore.HasValue && root.TryGetProperty("currentIntelligenceScore", out var c) && c.TryGetDouble(out var cv))
+                status.CurrentIntelligenceScore = Math.Round(cv, 1);
+            if (status.IntelligenceBreakdown == null && root.TryGetProperty("intelligenceBreakdown", out var br) && br.ValueKind == JsonValueKind.Object)
+            {
+                status.IntelligenceBreakdown = new IntelligenceBreakdown
+                {
+                    Coding = br.TryGetProperty("coding", out var c1) && c1.TryGetDouble(out var v1) ? Math.Round(v1, 1) : 0,
+                    KnowledgeWork = br.TryGetProperty("knowledgeWork", out var c2) && c2.TryGetDouble(out var v2) ? Math.Round(v2, 1) : 0,
+                    Science = br.TryGetProperty("science", out var c3) && c3.TryGetDouble(out var v3) ? Math.Round(v3, 1) : 0,
+                    General = br.TryGetProperty("general", out var c4) && c4.TryGetDouble(out var v4) ? Math.Round(v4, 1) : 0
+                };
+            }
+        }
+        catch { }
+    }
+
+    internal static TrainingStatus ParseTrainingStatusTolerant(string raw)
+    {
+        var s = new TrainingStatus();
+        using var doc = JsonDocument.Parse(raw);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object) return s;
+
+        bool TryProp(string name, out JsonElement el)
+        {
+            if (root.TryGetProperty(name, out el)) return true;
+            foreach (var p in root.EnumerateObject())
+            {
+                if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    el = p.Value;
+                    return true;
+                }
+            }
+            el = default;
+            return false;
+        }
+
+        string GetStr(string name, string def = "")
+        {
+            if (!TryProp(name, out var el) || el.ValueKind == JsonValueKind.Null) return def;
+            return el.ValueKind == JsonValueKind.String ? (el.GetString() ?? def) : el.ToString();
+        }
+
+        int? GetInt(string name)
+        {
+            if (!TryProp(name, out var el) || el.ValueKind == JsonValueKind.Null) return null;
+            if (el.ValueKind == JsonValueKind.Number)
+            {
+                if (el.TryGetInt32(out var iv)) return iv;
+                if (el.TryGetDouble(out var dv) && double.IsFinite(dv)) return (int)Math.Round(dv);
+            }
+            else if (el.ValueKind == JsonValueKind.String && double.TryParse(el.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sv) && double.IsFinite(sv))
+            {
+                return (int)Math.Round(sv);
+            }
+            return null;
+        }
+
+        double? GetDbl(string name)
+        {
+            if (!TryProp(name, out var el) || el.ValueKind == JsonValueKind.Null) return null;
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out var dv) && double.IsFinite(dv)) return dv;
+            if (el.ValueKind == JsonValueKind.String && double.TryParse(el.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sv) && double.IsFinite(sv)) return sv;
+            return null;
+        }
+
+        List<double> GetDblList(string name)
+        {
+            var list = new List<double>();
+            if (!TryProp(name, out var el) || el.ValueKind != JsonValueKind.Array) return list;
+            foreach (var item in el.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Number && item.TryGetDouble(out var d) && double.IsFinite(d))
+                    list.Add(d);
+            }
+            return list;
+        }
+
+        List<string> GetStrList(string name)
+        {
+            var list = new List<string>();
+            if (!TryProp(name, out var el) || el.ValueKind != JsonValueKind.Array) return list;
+            foreach (var item in el.EnumerateArray())
+            {
+                var txt = item.ValueKind == JsonValueKind.String ? item.GetString() : (item.ValueKind == JsonValueKind.Null ? null : item.ToString());
+                if (!string.IsNullOrWhiteSpace(txt)) list.Add(txt);
+            }
+            return list;
+        }
+
+        bool GetBool(string name, bool def = false)
+        {
+            if (!TryProp(name, out var el) || el.ValueKind == JsonValueKind.Null) return def;
+            if (el.ValueKind == JsonValueKind.True) return true;
+            if (el.ValueKind == JsonValueKind.False) return false;
+            if (el.ValueKind == JsonValueKind.String && bool.TryParse(el.GetString(), out var b)) return b;
+            return def;
+        }
+
+        List<int> GetIntList(string name)
+        {
+            var list = new List<int>();
+            if (!TryProp(name, out var el) || el.ValueKind != JsonValueKind.Array) return list;
+            foreach (var item in el.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var iv)) list.Add(iv);
+            }
+            return list;
+        }
+
+        s.State = GetStr("state", "idle");
+        s.Stage = GetStr("stage");
+        s.StageDetail = GetStr("stageDetail");
+        s.StageIndex = GetInt("stageIndex") ?? 0;
+        s.StageTotal = GetInt("stageTotal") ?? 5;
+        s.StartedUtc = GetStr("startedUtc");
+        s.UpdatedUtc = GetStr("updatedUtc");
+        s.ElapsedSec = GetInt("elapsedSec") ?? 0;
+        s.EtaSec = GetInt("etaSec");
+        s.Step = GetInt("step") ?? 0;
+        s.TotalSteps = GetInt("totalSteps") ?? 0;
+        s.Epoch = GetDbl("epoch") ?? 0;
+        s.TotalEpochs = GetDbl("totalEpochs") ?? 0;
+        s.ProgressPct = GetDbl("progressPct") ?? 0;
+        s.Loss = GetDbl("loss");
+        s.StartLoss = GetDbl("startLoss");
+        s.BestLoss = GetDbl("bestLoss");
+        s.EvalLoss = GetDbl("evalLoss");
+        s.LearningRate = GetDbl("learningRate");
+        s.GradNorm = GetDbl("gradNorm");
+        s.TrainTokensPerSec = GetDbl("trainTokensPerSec") ?? 0;
+        s.SamplesPerSec = GetDbl("samplesPerSec") ?? 0;
+        s.LossHistory = GetDblList("lossHistory");
+        s.EvalLossHistory = GetDblList("evalLossHistory");
+        s.DatasetRows = GetInt("datasetRows") ?? 0;
+        s.HoldoutRows = GetInt("holdoutRows") ?? 0;
+        s.AdapterVersion = GetStr("adapterVersion");
+        s.BaseModelLabel = GetStr("baseModelLabel");
+        s.LoraConfigSummary = GetStr("loraConfigSummary");
+        s.DownloadGb = GetDbl("downloadGb") ?? 0;
+        s.DownloadTotalGb = GetDbl("downloadTotalGb") ?? 0;
+        s.BaselineScore = GetDbl("baselineScore");
+        s.BaseIntelligenceScore = GetDbl("baseIntelligenceScore");
+        s.CurrentIntelligenceScore = GetDbl("currentIntelligenceScore");
+        if (TryProp("intelligenceBreakdown", out var ib) && ib.ValueKind == JsonValueKind.Object)
+        {
+            s.IntelligenceBreakdown = new IntelligenceBreakdown
+            {
+                Coding = ib.TryGetProperty("coding", out var c1) && c1.TryGetDouble(out var v1) ? Math.Round(v1, 1) : 0,
+                KnowledgeWork = ib.TryGetProperty("knowledgeWork", out var c2) && c2.TryGetDouble(out var v2) ? Math.Round(v2, 1) : 0,
+                Science = ib.TryGetProperty("science", out var c3) && c3.TryGetDouble(out var v3) ? Math.Round(v3, 1) : 0,
+                General = ib.TryGetProperty("general", out var c4) && c4.TryGetDouble(out var v4) ? Math.Round(v4, 1) : 0
+            };
+        }
+        s.LogTail = GetStrList("logTail");
+        s.LastResult = GetStr("lastResult");
+        s.LastScore = GetDbl("lastScore");
+        s.ActiveVersion = GetStr("activeVersion", "base");
+        s.Pid = GetInt("pid") ?? 0;
+        s.ContinuousEnabled = GetBool("continuousEnabled", false);
+        s.StopRequested = GetBool("stopRequested", false);
+        s.Round = GetInt("round") ?? 0;
+        s.PromotedCount = GetInt("promotedCount") ?? 0;
+        s.ImprovedSincePromote = GetInt("improvedSincePromote") ?? 0;
+        s.TestingLoss = GetDbl("testingLoss");
+        s.BaseTestingLoss = GetDbl("baseTestingLoss");
+        s.BestTestingLoss = GetDbl("bestTestingLoss");
+        s.LiveTestingLoss = GetDbl("liveTestingLoss");
+        s.FreshTestingLoss = GetDbl("freshTestingLoss");
+        s.MicroTestingLoss = GetDbl("microTestingLoss");
+        s.TestingLossCi95 = GetDbl("testingLossCi95");
+        s.TestingLossPairedSe = GetDbl("testingLossPairedSe");
+        s.TestingLossPairedZ = GetDbl("testingLossPairedZ");
+        s.AnchorFreshDrift = GetDbl("anchorFreshDrift");
+        s.AnchorFreshDriftEma = GetDbl("anchorFreshDriftEma");
+        s.AuditTestingLoss = GetDbl("auditTestingLoss");
+        s.LiveAuditTestingLoss = GetDbl("liveAuditTestingLoss");
+        s.AuditPairedSe = GetDbl("auditPairedSe");
+        s.AuditPairedZ = GetDbl("auditPairedZ");
+        s.EvalSchemaVersion = GetInt("evalSchemaVersion") ?? 1;
+        if (TryProp("testingLossCategories", out var catEl) && catEl.ValueKind == JsonValueKind.Object)
+        {
+            var catMap = new Dictionary<string, TestingLossCategoryModel>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in catEl.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                try
+                {
+                    var cm = JsonSerializer.Deserialize<TestingLossCategoryModel>(prop.Value.GetRawText());
+                    if (cm != null)
+                    {
+                        if (string.IsNullOrWhiteSpace(cm.Category)) cm.Category = prop.Name;
+                        catMap[prop.Name] = cm;
+                    }
+                }
+                catch { }
+            }
+            s.TestingLossCategories = catMap;
+        }
+        s.TestingLossHistory = GetDblList("testingLossHistory");
+        s.TestingLossStepIndices = GetIntList("testingLossStepIndices");
+        s.LossStepIndices = GetIntList("lossStepIndices");
+        s.LossHistoryStartStep = GetInt("lossHistoryStartStep") ?? 0;
+        s.GlobalStep = GetInt("globalStep") ?? 0;
+        s.CompletedRounds = GetInt("completedRounds") ?? 0;
+        s.HighestVersionNum = GetInt("highestVersionNum") ?? 0;
+        s.CandidateVersion = GetStr("candidateVersion");
+        s.ConsecutiveRejections = GetInt("consecutiveRejections") ?? 0;
+        s.MaxConsecutiveRejections = GetInt("maxConsecutiveRejections") ?? 3;
+        s.LoopHealth = GetStr("loopHealth");
+        if (TryProp("diskWarnings", out var dwEl) && dwEl.ValueKind == JsonValueKind.Array)
+        {
+            var dw = new List<string>();
+            foreach (var item in dwEl.EnumerateArray())
+                if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                    dw.Add(item.GetString()!);
+            s.DiskWarnings = dw;
+        }
+        if (TryProp("aaProbeDelta", out var aaEl) && aaEl.ValueKind == JsonValueKind.Object)
+        {
+            try { s.AaProbeDelta = JsonSerializer.Deserialize<AaProbeDeltaModel>(aaEl.GetRawText()); }
+            catch { s.AaProbeDelta = null; }
+        }
+        s.TestRows = GetInt("testRows") ?? 0;
+        s.DiskFreedGb = GetDbl("diskFreedGb") ?? 0;
+        s.OllamaQwenTags = GetInt("ollamaQwenTags") ?? 1;
+        s.ActiveModelDigest = GetStr("activeModelDigest");
+        s.WeightDecay = GetDbl("weightDecay");
+        s.RoundSteps = GetInt("roundSteps");
+        s.ReuseFraction = GetDbl("reuseFraction");
+        if (TryProp("fit", out var fitEl) && fitEl.ValueKind == JsonValueKind.Object)
+        {
+            try
+            {
+                s.Fit = JsonSerializer.Deserialize<FitStatusModel>(fitEl.GetRawText());
+            }
+            catch { s.Fit = null; }
+        }
+        if (TryProp("fitTimeline", out var ftEl) && ftEl.ValueKind == JsonValueKind.Array)
+        {
+            var list = new List<FitTimelinePointModel>();
+            foreach (var item in ftEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                try
+                {
+                    var pt = JsonSerializer.Deserialize<FitTimelinePointModel>(item.GetRawText());
+                    if (pt != null && !string.IsNullOrWhiteSpace(pt.State))
+                    {
+                        pt.Confidence = Math.Clamp(pt.Confidence, 0.0, 1.0);
+                        list.Add(pt);
+                    }
+                }
+                catch { }
+            }
+            s.FitTimeline = list;
+        }
+        s.Method = GetStr("method");
+        var dsList = GetStrList("datasets");
+        if (dsList.Count == 0) dsList = GetStrList("activeDatasetPacks");
+        s.Datasets = dsList;
+        s.BaseModelTag = GetStr("baseModelTag");
+        s.BaseModelDigest = GetStr("baseModelDigest");
+        s.GrpoMeanReward = GetDbl("grpoMeanReward") ?? GetDbl("rewardMean");
+        s.GrpoPassRate = GetDbl("grpoPassRate") ?? GetDbl("verifierPassRate");
+        s.GrpoKlDivergence = GetDbl("grpoKlDivergence") ?? GetDbl("klDivergence");
+        s.DpoRewardMargin = GetDbl("dpoRewardMargin") ?? GetDbl("dpoMargin");
+        s.DpoWinAccuracy = GetDbl("dpoWinAccuracy") ?? GetDbl("dpoPreferenceAcc");
+        return s;
+    }
+
+    internal static void NormalizeTrainingStatus(TrainingStatus status)
+    {
+        status.State ??= "idle";
+        status.Stage ??= "";
+        status.StageDetail ??= "";
+        if (status.StageTotal <= 0) status.StageTotal = 5;
+        status.StartedUtc ??= "";
+        status.UpdatedUtc ??= "";
+        status.AdapterVersion ??= "";
+        status.BaseModelLabel ??= "";
+        status.LoraConfigSummary ??= "";
+        status.LastResult ??= "";
+        status.ActiveVersion = string.IsNullOrWhiteSpace(status.ActiveVersion) ? "base" : status.ActiveVersion;
+        status.ActiveModelDigest ??= "";
+        status.Method ??= "";
+        status.Datasets ??= new List<string>();
+        status.BaseModelTag ??= "";
+        status.BaseModelDigest ??= "";
+        status.LossHistory ??= new List<double>();
+        status.EvalLossHistory ??= new List<double>();
+        status.TestingLossHistory ??= new List<double>();
+        status.TestingLossStepIndices ??= new List<int>();
+        status.TestingLossCategories ??= new Dictionary<string, TestingLossCategoryModel>();
+        status.LogTail ??= new List<string>();
+        status.FitTimeline ??= new List<FitTimelinePointModel>();
+        if (status.Fit != null)
+        {
+            status.Fit.State = string.IsNullOrWhiteSpace(status.Fit.State) ? "warming_up" : status.Fit.State;
+            status.Fit.Severity = string.IsNullOrWhiteSpace(status.Fit.Severity) ? "neutral" : status.Fit.Severity;
+            status.Fit.Explanation ??= "";
+            status.Fit.Confidence = Math.Clamp(status.Fit.Confidence, 0.0, 1.0);
+        }
+    }
+
+    private List<string> ReadNewestTrainingLogTail(int maxLines = 16)
+    {
+        var result = new List<string>();
+        try
+        {
+            string logsDir = EffectiveTrainingLogsDir;
+            if (!Directory.Exists(logsDir)) return result;
+
+            FileInfo? newest = null;
+            foreach (var path in Directory.EnumerateFiles(logsDir, "train-*.log"))
+            {
+                var fi = new FileInfo(path);
+                if (newest == null || fi.LastWriteTimeUtc > newest.LastWriteTimeUtc)
+                {
+                    newest = fi;
+                }
+            }
+
+            if (newest == null || newest.Length == 0) return result;
+
+            using var fs = new FileStream(newest.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            const long maxTailBytes = 32 * 1024;
+            bool seeked = fs.Length > maxTailBytes;
+            if (seeked)
+            {
+                fs.Seek(-maxTailBytes, SeekOrigin.End);
+            }
+
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: !seeked);
+            if (seeked)
+            {
+                _ = sr.ReadLine(); // Discard partial line after seek
+            }
+
+            var queue = new Queue<string>(maxLines + 1);
+            string? line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                var trimmed = line.TrimEnd('\r', '\n');
+                if (string.IsNullOrWhiteSpace(trimmed)) continue;
+                if (queue.Count >= maxLines) queue.Dequeue();
+                queue.Enqueue(trimmed);
+            }
+            result.AddRange(queue);
+        }
+        catch { }
+        return result;
+    }
+
+    private void SweepLingeringTrainingPython()
+    {
+        try
+        {
+            const string script =
+                "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | " +
+                "Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf('continuous_trainer.py', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf('train_lora.py', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } | " +
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+            var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            var psi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var p = Process.Start(psi);
+            if (p == null)
+            {
+                RecordRecoveryError("SweepLingeringTrainingPython", null, "Process.Start returned null");
+                return;
+            }
+            p.WaitForExit(5000);
+        }
+        catch (Exception ex)
+        {
+            RecordRecoveryError("SweepLingeringTrainingPython", ex);
+        }
+    }
+
+    private void WriteTrainingStatusFile(TrainingStatus status)
+    {
+        string? tmp = null;
+        try
+        {
+            var path = EffectiveTrainingStatusPath;
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var json = JsonSerializer.Serialize(status, new JsonSerializerOptions { WriteIndented = true });
+            tmp = path + ".monitor.tmp." + Guid.NewGuid().ToString("N")[..8];
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            MoveFileAtomicWithRetry(tmp, path);
+        }
+        catch (Exception ex)
+        {
+            if (tmp != null) TryCleanupTempFile(tmp);
+            RecordRecoveryError("WriteTrainingStatusFile", ex);
+        }
+    }
+
+    internal static bool IsProcessAlive(int pid)
+    {
+        if (pid <= 0) return false;
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool CheckProcessAlive(int pid)
+    {
+        if (pid <= 0) return false;
+        return ProcessAliveCheckOverride != null
+            ? ProcessAliveCheckOverride(pid)
+            : IsProcessAlive(pid);
+    }
+
+    private int ReadPidFromRunLockFile(string lockPath)
+    {
+        try
+        {
+            if (!File.Exists(lockPath)) return 0;
+            using var fs = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+            var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
+            if (string.IsNullOrWhiteSpace(raw)) return 0;
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return 0;
+            if (doc.RootElement.TryGetProperty("pid", out var pEl))
+            {
+                if (pEl.ValueKind == JsonValueKind.Number && pEl.TryGetInt32(out var iv)) return iv;
+                if (pEl.ValueKind == JsonValueKind.String && int.TryParse(pEl.GetString(), out var sv)) return sv;
+            }
+        }
+        catch { }
+        return 0;
+    }
+
+    private (string State, int Pid, int ChildPid) ReadRawTrainingStatusStateAndPids(string statusPath)
+    {
+        string state = "";
+        int statusPid = 0;
+        int childPid = 0;
+        try
+        {
+            if (!File.Exists(statusPath)) return (state, statusPid, childPid);
+            using var fs = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+            var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
+            if (string.IsNullOrWhiteSpace(raw)) return (state, statusPid, childPid);
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return (state, statusPid, childPid);
+            foreach (var prop in root.EnumerateObject())
+            {
+                if (prop.Name.Equals("state", StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    state = (prop.Value.GetString() ?? "").Trim();
+                }
+                else if (prop.Name.Equals("pid", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var iv))
+                        statusPid = iv;
+                    else if (prop.Value.ValueKind == JsonValueKind.String && int.TryParse(prop.Value.GetString(), out var sv))
+                        statusPid = sv;
+                }
+                else if (prop.Name.Equals("childPid", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var iv))
+                        childPid = iv;
+                    else if (prop.Value.ValueKind == JsonValueKind.String && int.TryParse(prop.Value.GetString(), out var sv))
+                        childPid = sv;
+                }
+            }
+        }
+        catch { }
+        return (state, statusPid, childPid);
+    }
+
+    private void PatchTrainingStatusRecoveredStaleLock(string statusPath, int deadPid, DateTimeOffset now)
+    {
+        string? tmp = null;
+        try
+        {
+            var dir = Path.GetDirectoryName(statusPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            JsonObject node;
+            if (File.Exists(statusPath))
+            {
+                try
+                {
+                    using var fs = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+                    var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
+                    node = (!string.IsNullOrWhiteSpace(raw) ? JsonNode.Parse(raw) as JsonObject : null) ?? new JsonObject();
+                }
+                catch
+                {
+                    node = new JsonObject();
+                }
+            }
+            else
+            {
+                node = new JsonObject();
+            }
+
+            string nowIso = now.ToString("o");
+            node["state"] = "failed";
+            node["stage"] = "recovered_stale_lock";
+            node["stageDetail"] = deadPid > 0
+                ? $"Recovered stale training lock (dead PID {deadPid})"
+                : "Recovered stale training lock (process no longer alive)";
+            node["pid"] = 0;
+            node["childPid"] = 0;
+            node["updatedUtc"] = nowIso;
+            node["lastResult"] = "Recovered from stale training lock";
+
+            tmp = statusPath + ".reap.tmp." + Guid.NewGuid().ToString("N")[..8];
+            File.WriteAllText(tmp, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+            MoveFileAtomicWithRetry(tmp, statusPath);
+        }
+        catch (Exception ex)
+        {
+            if (tmp != null) TryCleanupTempFile(tmp);
+            RecordRecoveryError("PatchTrainingStatusRecoveredStaleLock", ex);
+        }
+    }
+
+    internal bool ReapStaleTrainingLockIfDead()
+    {
+        bool reaped = false;
+        lock (_trainLock)
+        {
+            var now = UtcNow();
+            string runLockPath = EffectiveRunLockPath;
+            string statusPath = EffectiveTrainingStatusPath;
+
+            bool runLockExists = File.Exists(runLockPath);
+            int runLockPid = runLockExists ? ReadPidFromRunLockFile(runLockPath) : 0;
+
+            bool statusExists = File.Exists(statusPath);
+            var (rawState, statusPid, statusChildPid) = statusExists
+                ? ReadRawTrainingStatusStateAndPids(statusPath)
+                : ("", 0, 0);
+
+            bool statusClaimsActive = rawState.Equals("running", StringComparison.OrdinalIgnoreCase)
+                || rawState.Equals("evaluating", StringComparison.OrdinalIgnoreCase)
+                || rawState.Equals("training", StringComparison.OrdinalIgnoreCase);
+
+            if (!runLockExists && !statusClaimsActive)
+            {
+                _staleLockFirstObservedUtc = null;
+                return false;
+            }
+
+            bool anyPidAlive = (_launchedTrainPid > 0 && CheckProcessAlive(_launchedTrainPid))
+                || (runLockPid > 0 && CheckProcessAlive(runLockPid))
+                || (statusPid > 0 && CheckProcessAlive(statusPid))
+                || (statusChildPid > 0 && CheckProcessAlive(statusChildPid));
+
+            if (anyPidAlive)
+            {
+                _staleLockFirstObservedUtc = null;
+                return false;
+            }
+
+            if (!_staleLockFirstObservedUtc.HasValue || now < _staleLockFirstObservedUtc.Value)
+            {
+                _staleLockFirstObservedUtc = now;
+                return false;
+            }
+
+            if ((now - _staleLockFirstObservedUtc.Value) <= StaleLockGracePeriod)
+            {
+                return false;
+            }
+
+            int deadPid = runLockPid > 0
+                ? runLockPid
+                : (statusPid > 0 ? statusPid : (statusChildPid > 0 ? statusChildPid : _launchedTrainPid));
+
+            if (runLockExists)
+            {
+                DeleteFileWithRetry(runLockPath);
+            }
+
+            if (statusClaimsActive || !statusExists || string.IsNullOrWhiteSpace(rawState))
+            {
+                PatchTrainingStatusRecoveredStaleLock(statusPath, deadPid, now);
+            }
+
+            _launchedTrainPid = 0;
+            _staleLockFirstObservedUtc = null;
+            reaped = true;
+        }
+
+        if (reaped && IsHostOrStandaloneRole())
+        {
+            Volatile.Write(
+                ref _lastAutoRecoveryTask,
+                TryAutoRecoverInferenceAsync(_cts.Token, bypassBackoff: true, fromStaleLockReap: true));
+        }
+
+        return reaped;
+    }
+
+    private int ReadLiveRunLockPid()
+    {
+        int pid = ReadPidFromRunLockFile(EffectiveRunLockPath);
+        return pid > 0 && CheckProcessAlive(pid) ? pid : 0;
+    }
+
+    internal TrainingLockState EvaluateTrainingLockState()
+    {
+        bool hasPauseMarker = File.Exists(EffectivePauseForQueryPath);
+        int livePid = 0;
+        string state = "";
+
+        if (_launchedTrainPid > 0 && CheckProcessAlive(_launchedTrainPid))
+        {
+            livePid = _launchedTrainPid;
+        }
+
+        if (livePid <= 0)
+        {
+            livePid = ReadLiveRunLockPid();
+        }
+
+        try
+        {
+            var statusPath = EffectiveTrainingStatusPath;
+            if (File.Exists(statusPath))
+            {
+                using var fs = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var sr = new StreamReader(fs, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+                var raw = TelemetryStore.StripUtf8Bom(sr.ReadToEnd());
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    using var doc = JsonDocument.Parse(raw);
+                    var root = doc.RootElement;
+                    if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        int statusPid = 0;
+                        int childPid = 0;
+                        foreach (var prop in root.EnumerateObject())
+                        {
+                            if (prop.Name.Equals("state", StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.String)
+                            {
+                                state = (prop.Value.GetString() ?? "").Trim();
+                            }
+                            else if (prop.Name.Equals("pid", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var iv))
+                                    statusPid = iv;
+                                else if (prop.Value.ValueKind == JsonValueKind.String && int.TryParse(prop.Value.GetString(), out var sv))
+                                    statusPid = sv;
+                            }
+                            else if (prop.Name.Equals("childPid", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var iv))
+                                    childPid = iv;
+                                else if (prop.Value.ValueKind == JsonValueKind.String && int.TryParse(prop.Value.GetString(), out var sv))
+                                    childPid = sv;
+                            }
+                        }
+
+                        bool stateIsActive = state.Equals("running", StringComparison.OrdinalIgnoreCase)
+                            || state.Equals("evaluating", StringComparison.OrdinalIgnoreCase)
+                            || state.Equals("stopping", StringComparison.OrdinalIgnoreCase)
+                            || state.Equals("training", StringComparison.OrdinalIgnoreCase);
+
+                        if (livePid <= 0 && stateIsActive)
+                        {
+                            if (statusPid > 0 && CheckProcessAlive(statusPid))
+                                livePid = statusPid;
+                            else if (childPid > 0 && CheckProcessAlive(childPid))
+                                livePid = childPid;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        bool pidAlive = livePid > 0;
+        bool pausedForQuery = !pidAlive && (hasPauseMarker || state.Equals("paused_for_query", StringComparison.OrdinalIgnoreCase));
+        string reason = pidAlive
+            ? (hasPauseMarker ? "pausing_for_query" : "training_pid_alive")
+            : (pausedForQuery ? "paused_for_query" : "unlocked");
+
+        return new TrainingLockState(
+            ActiveLocked: pidAlive,
+            PidAlive: pidAlive,
+            LivePid: livePid,
+            PausedForQuery: pausedForQuery,
+            Reason: reason);
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleTrainStart(bool autoResume = false, bool? continuousOverride = null)
+    {
+        lock (_trainLock)
+        {
+            var current = ReadTrainingStatus();
+            var lockState = EvaluateTrainingLockState();
+            bool isRunning = lockState.PidAlive;
+            int existingPid = lockState.LivePid;
+            bool enableContinuous = continuousOverride ?? true;
+
+            if (isRunning)
+            {
+                if (enableContinuous) WriteContinuousModeEnabled(true);
+                return ("409 Conflict", JsonSerializer.Serialize(new { ok = false, error = "Training already running", pid = existingPid }));
+            }
+
+            if (TrainStartHandlerOverride != null)
+            {
+                DeletePauseForQueryState();
+                try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+                return TrainStartHandlerOverride(autoResume, enableContinuous);
+            }
+
+            string trainingScriptPath = EffectiveTrainingScriptPath;
+            if (!File.Exists(trainingScriptPath))
+            {
+                return ("404 Not Found", JsonSerializer.Serialize(new { ok = false, error = $"Training script not found: {trainingScriptPath}" }));
+            }
+
+            try
+            {
+                if (enableContinuous) WriteContinuousModeEnabled(true);
+                DeletePauseForQueryState();
+                try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+
+                if (!autoResume && File.Exists(EffectiveContinuousMetricsPath))
+                {
+                    try
+                    {
+                        using var mdoc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(EffectiveContinuousMetricsPath, Encoding.UTF8)));
+                        var mr = mdoc.RootElement;
+                        double? btl = mr.TryGetProperty("baseTestingLoss", out var p1) && p1.TryGetDouble(out var v1) ? v1 : current.BaseTestingLoss;
+                        double? ltl = mr.TryGetProperty("liveTestingLoss", out var p2) && p2.TryGetDouble(out var v2) ? v2 : current.LiveTestingLoss;
+                        int pc = mr.TryGetProperty("promotedCount", out var p3) && p3.TryGetInt32(out var v3) ? v3 : current.PromotedCount;
+                        double dfg = mr.TryGetProperty("diskFreedGb", out var p4) && p4.TryGetDouble(out var v4) ? v4 : current.DiskFreedGb;
+                        int esv = mr.TryGetProperty("evalSchemaVersion", out var p5) && p5.TryGetInt32(out var v5) ? v5 : current.EvalSchemaVersion;
+                        double? latl = mr.TryGetProperty("liveAuditTestingLoss", out var p6) && p6.TryGetDouble(out var v6) ? v6 : current.LiveAuditTestingLoss;
+                        object? lTaskLosses = mr.TryGetProperty("liveTaskLosses", out var p7) && p7.ValueKind == JsonValueKind.Object
+                            ? JsonSerializer.Deserialize<Dictionary<string, double>>(p7.GetRawText())
+                            : null;
+                        object? lAuditTaskLosses = mr.TryGetProperty("liveAuditTaskLosses", out var p8) && p8.ValueKind == JsonValueKind.Object
+                            ? JsonSerializer.Deserialize<Dictionary<string, double>>(p8.GetRawText())
+                            : null;
+                        var resetObj = new Dictionary<string, object?>
+                        {
+                            ["round"] = 0,
+                            ["globalStep"] = 0,
+                            ["evalSchemaVersion"] = esv,
+                            ["baseTestingLoss"] = btl,
+                            ["liveTestingLoss"] = ltl,
+                            ["bestTestingLoss"] = ltl,
+                            ["liveTaskLosses"] = lTaskLosses ?? new Dictionary<string, double>(),
+                            ["bestTaskLosses"] = lTaskLosses ?? new Dictionary<string, double>(),
+                            ["liveAuditTestingLoss"] = latl,
+                            ["auditTestingLoss"] = latl,
+                            ["liveAuditTaskLosses"] = lAuditTaskLosses ?? new Dictionary<string, double>(),
+                            ["improvedSincePromote"] = 0,
+                            ["worseStreak"] = 0,
+                            ["lossHistory"] = Array.Empty<double>(),
+                            ["testingLossHistory"] = Array.Empty<double>(),
+                            ["testingLossStepIndices"] = Array.Empty<int>(),
+                            ["promotedCount"] = pc,
+                            ["diskFreedGb"] = dfg,
+                            ["startLoss"] = null,
+                            ["bestTrainLoss"] = null,
+                            ["currentLr"] = null,
+                            ["currentWeightDecay"] = null,
+                            ["currentRoundSteps"] = null,
+                            ["currentReuseFraction"] = null,
+                            ["fit"] = null
+                        };
+                        var tmpM = EffectiveContinuousMetricsPath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
+                        try
+                        {
+                            File.WriteAllText(tmpM, JsonSerializer.Serialize(resetObj, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+                            MoveFileAtomicWithRetry(tmpM, EffectiveContinuousMetricsPath);
+                        }
+                        catch
+                        {
+                            TryCleanupTempFile(tmpM);
+                            throw;
+                        }
+                    }
+                    catch { }
+                }
+
+                var scriptArgs = enableContinuous
+                    ? $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -Force -Continuous"
+                    : $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -WindowEnd 05:50";
+
+                string trainingWorkDir = EffectiveTrainingWorkDir;
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = scriptArgs,
+                    WorkingDirectory = Directory.Exists(trainingWorkDir) ? trainingWorkDir : Environment.CurrentDirectory,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                var proc = Process.Start(psi);
+                if (proc == null)
+                {
+                    return ("500 Internal Server Error", "{\"ok\":false,\"error\":\"Failed to start training process\"}");
+                }
+
+                _launchedTrainPid = proc.Id;
+                var nowIso = UtcNow().ToString("o");
+                var next = new TrainingStatus
+                {
+                    State = "running",
+                    Stage = "starting",
+                    StageDetail = autoResume ? "Auto-resumed rsLoRA training pipeline..." : "Launching continuous rsLoRA pipeline...",
+                    StageIndex = 1,
+                    StageTotal = 5,
+                    StartedUtc = nowIso,
+                    UpdatedUtc = nowIso,
+                    ElapsedSec = 0,
+                    EtaSec = null,
+                    Step = 0,
+                    TotalSteps = 0,
+                    Epoch = 0,
+                    TotalEpochs = 0,
+                    ProgressPct = 0,
+                    Loss = null,
+                    StartLoss = null,
+                    BestLoss = null,
+                    EvalLoss = null,
+                    LearningRate = null,
+                    GradNorm = null,
+                    TrainTokensPerSec = 0,
+                    SamplesPerSec = 0,
+                    LossHistory = new List<double>(),
+                    EvalLossHistory = new List<double>(),
+                    TestingLoss = current.LiveTestingLoss ?? current.TestingLoss,
+                    BaseTestingLoss = current.BaseTestingLoss,
+                    BestTestingLoss = current.LiveTestingLoss ?? current.BestTestingLoss,
+                    LiveTestingLoss = current.LiveTestingLoss,
+                    FreshTestingLoss = current.FreshTestingLoss,
+                    MicroTestingLoss = current.MicroTestingLoss,
+                    TestingLossCi95 = current.TestingLossCi95,
+                    TestingLossPairedSe = current.TestingLossPairedSe,
+                    TestingLossPairedZ = current.TestingLossPairedZ,
+                    AnchorFreshDrift = current.AnchorFreshDrift,
+                    AnchorFreshDriftEma = current.AnchorFreshDriftEma,
+                    TestingLossCategories = current.TestingLossCategories ?? new Dictionary<string, TestingLossCategoryModel>(),
+                    AuditTestingLoss = current.AuditTestingLoss ?? current.LiveAuditTestingLoss,
+                    LiveAuditTestingLoss = current.LiveAuditTestingLoss,
+                    AuditPairedSe = current.AuditPairedSe,
+                    AuditPairedZ = current.AuditPairedZ,
+                    EvalSchemaVersion = current.EvalSchemaVersion,
+                    TestingLossHistory = new List<double>(),
+                    TestingLossStepIndices = new List<int>(),
+                    TestRows = current.TestRows,
+                    PromotedCount = current.PromotedCount,
+                    DiskFreedGb = current.DiskFreedGb,
+                    OllamaQwenTags = current.OllamaQwenTags > 0 ? current.OllamaQwenTags : 1,
+                    ActiveModelDigest = current.ActiveModelDigest ?? "",
+                    ContinuousEnabled = enableContinuous,
+                    StopRequested = false,
+                    DatasetRows = 0,
+                    HoldoutRows = current.HoldoutRows,
+                    AdapterVersion = "",
+                    BaseModelLabel = "",
+                    LoraConfigSummary = "",
+                    DownloadGb = 0,
+                    DownloadTotalGb = 0,
+                    BaselineScore = current.BaselineScore,
+                    BaseIntelligenceScore = current.BaseIntelligenceScore,
+                    CurrentIntelligenceScore = current.CurrentIntelligenceScore,
+                    IntelligenceBreakdown = current.IntelligenceBreakdown,
+                    LogTail = new List<string>(),
+                    LastResult = current.LastResult ?? "",
+                    LastScore = current.LastScore,
+                    ActiveVersion = string.IsNullOrWhiteSpace(current.ActiveVersion) ? "base" : current.ActiveVersion,
+                    Pid = proc.Id,
+                    Method = current.Method ?? "",
+                    Datasets = current.Datasets ?? new List<string>(),
+                    BaseModelTag = current.BaseModelTag ?? "",
+                    BaseModelDigest = current.BaseModelDigest ?? ""
+                };
+                WriteTrainingStatusFile(next);
+                return ("200 OK", JsonSerializer.Serialize(new { ok = true, pid = proc.Id, state = "running", continuousEnabled = enableContinuous, autoResume }));
+            }
+            catch (Exception ex)
+            {
+                return ("500 Internal Server Error", JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
+            }
+        }
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleTrainStop(bool force = false)
+    {
+        lock (_trainLock)
+        {
+            WriteContinuousModeEnabled(false);
+            DeletePauseForQueryState();
+
+            var current = ReadTrainingStatus();
+            var lockState = EvaluateTrainingLockState();
+            int pid = lockState.LivePid;
+
+            bool wasActiveState = string.Equals(current.State, "running", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(current.State, "evaluating", StringComparison.OrdinalIgnoreCase);
+
+            if (!force && pid > 0 && CheckProcessAlive(pid))
+            {
+                try
+                {
+                    var stopPath = EffectiveStopFlagPath;
+                    var dir = Path.GetDirectoryName(stopPath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    File.WriteAllText(stopPath, UtcNow().ToString("o"), new UTF8Encoding(false));
+                }
+                catch { }
+
+                current.ContinuousEnabled = false;
+                current.StopRequested = true;
+                current.Stage = "stopping";
+                current.StageDetail = "Stopping after current step & finalizing best adapter...";
+                current.UpdatedUtc = UtcNow().ToString("o");
+                WriteTrainingStatusFile(current);
+                return ("200 OK", JsonSerializer.Serialize(new { ok = true, graceful = true, state = "stopping", pid }));
+            }
+
+            if (pid <= 0 && !wasActiveState)
+            {
+                _launchedTrainPid = 0;
+                try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+                current.ContinuousEnabled = false;
+                current.StopRequested = false;
+                WriteTrainingStatusFile(current);
+                return ("200 OK", "{\"ok\":true,\"state\":\"stopped\",\"disarmed\":true}");
+            }
+
+            if (pid > 0)
+            {
+                try
+                {
+                    using var proc = Process.GetProcessById(pid);
+                    proc.Kill(entireProcessTree: true);
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                catch (Exception ex)
+                {
+                    SweepLingeringTrainingPython();
+                    return ("500 Internal Server Error", JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
+                }
+            }
+
+            SweepLingeringTrainingPython();
+            try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+
+            _launchedTrainPid = 0;
+            int finalElapsed = current.ElapsedSec;
+            if (!string.IsNullOrWhiteSpace(current.StartedUtc) &&
+                DateTimeOffset.TryParse(
+                    current.StartedUtc,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out var startedDto))
+            {
+                finalElapsed = Math.Max(finalElapsed, Math.Max(0, (int)(UtcNow() - startedDto).TotalSeconds));
+            }
+
+            var updated = new TrainingStatus
+            {
+                State = "stopped",
+                Stage = "stopped",
+                StageDetail = force ? "Force stopped by user" : "Stopped by user",
+                StageIndex = current.StageIndex,
+                StageTotal = current.StageTotal > 0 ? current.StageTotal : 5,
+                StartedUtc = current.StartedUtc ?? "",
+                UpdatedUtc = UtcNow().ToString("o"),
+                ElapsedSec = finalElapsed,
+                EtaSec = null,
+                Step = current.Step,
+                TotalSteps = current.TotalSteps,
+                Epoch = current.Epoch,
+                TotalEpochs = current.TotalEpochs,
+                ProgressPct = current.ProgressPct,
+                Loss = current.Loss,
+                StartLoss = current.StartLoss,
+                BestLoss = current.BestLoss,
+                EvalLoss = current.EvalLoss,
+                TestingLoss = current.TestingLoss,
+                BaseTestingLoss = current.BaseTestingLoss,
+                BestTestingLoss = current.BestTestingLoss,
+                LiveTestingLoss = current.LiveTestingLoss,
+                FreshTestingLoss = current.FreshTestingLoss,
+                MicroTestingLoss = current.MicroTestingLoss,
+                TestingLossCi95 = current.TestingLossCi95,
+                TestingLossPairedSe = current.TestingLossPairedSe,
+                TestingLossPairedZ = current.TestingLossPairedZ,
+                AnchorFreshDrift = current.AnchorFreshDrift,
+                AnchorFreshDriftEma = current.AnchorFreshDriftEma,
+                TestingLossCategories = current.TestingLossCategories ?? new Dictionary<string, TestingLossCategoryModel>(),
+                AuditTestingLoss = current.AuditTestingLoss,
+                LiveAuditTestingLoss = current.LiveAuditTestingLoss,
+                AuditPairedSe = current.AuditPairedSe,
+                AuditPairedZ = current.AuditPairedZ,
+                EvalSchemaVersion = current.EvalSchemaVersion,
+                TestingLossHistory = current.TestingLossHistory ?? new List<double>(),
+                TestingLossStepIndices = current.TestingLossStepIndices ?? new List<int>(),
+                TestRows = current.TestRows,
+                Round = current.Round,
+                PromotedCount = current.PromotedCount,
+                ImprovedSincePromote = current.ImprovedSincePromote,
+                DiskFreedGb = current.DiskFreedGb,
+                OllamaQwenTags = current.OllamaQwenTags,
+                ActiveModelDigest = current.ActiveModelDigest ?? "",
+                ContinuousEnabled = false,
+                StopRequested = false,
+                LearningRate = current.LearningRate,
+                WeightDecay = current.WeightDecay,
+                RoundSteps = current.RoundSteps,
+                ReuseFraction = current.ReuseFraction,
+                Fit = current.Fit,
+                FitTimeline = current.FitTimeline ?? new List<FitTimelinePointModel>(),
+                GradNorm = current.GradNorm,
+                TrainTokensPerSec = current.TrainTokensPerSec,
+                SamplesPerSec = current.SamplesPerSec,
+                LossHistory = current.LossHistory ?? new List<double>(),
+                EvalLossHistory = current.EvalLossHistory ?? new List<double>(),
+                DatasetRows = current.DatasetRows,
+                HoldoutRows = current.HoldoutRows,
+                AdapterVersion = current.AdapterVersion ?? "",
+                BaseModelLabel = current.BaseModelLabel ?? "",
+                LoraConfigSummary = current.LoraConfigSummary ?? "",
+                DownloadGb = current.DownloadGb,
+                DownloadTotalGb = current.DownloadTotalGb,
+                BaselineScore = current.BaselineScore,
+                BaseIntelligenceScore = current.BaseIntelligenceScore,
+                CurrentIntelligenceScore = current.CurrentIntelligenceScore,
+                IntelligenceBreakdown = current.IntelligenceBreakdown,
+                LogTail = current.LogTail ?? new List<string>(),
+                LastResult = force ? "Force stopped by user" : "Stopped by user",
+                LastScore = current.LastScore,
+                ActiveVersion = string.IsNullOrWhiteSpace(current.ActiveVersion) ? "base" : current.ActiveVersion,
+                Pid = 0,
+                Method = current.Method ?? "",
+                Datasets = current.Datasets ?? new List<string>(),
+                BaseModelTag = current.BaseModelTag ?? "",
+                BaseModelDigest = current.BaseModelDigest ?? "",
+                GrpoMeanReward = current.GrpoMeanReward,
+                GrpoPassRate = current.GrpoPassRate,
+                GrpoKlDivergence = current.GrpoKlDivergence,
+                DpoRewardMargin = current.DpoRewardMargin,
+                DpoWinAccuracy = current.DpoWinAccuracy
+            };
+            WriteTrainingStatusFile(updated);
+
+            if (_enableBackgroundServices)
+                _ = Task.Run(() => RecoverOllamaAfterStopAsync(_cts.Token));
+
+            return ("200 OK", JsonSerializer.Serialize(new { ok = true, stoppedPid = pid, state = "stopped" }));
+        }
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleTrainPauseForQuery(string body)
+    {
+        string reason = "query";
+        int idleResumeSecs = 120;
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (doc.RootElement.TryGetProperty("reason", out var rEl) && rEl.ValueKind == JsonValueKind.String)
+                    {
+                        var r = (rEl.GetString() ?? "").Trim();
+                        if (!string.IsNullOrWhiteSpace(r)) reason = r;
+                    }
+                    if (doc.RootElement.TryGetProperty("idleResumeSecs", out var iEl))
+                    {
+                        if (iEl.ValueKind == JsonValueKind.Number && iEl.TryGetInt32(out var iv) && iv > 0)
+                            idleResumeSecs = Math.Clamp(iv, 1, 3600);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        lock (_trainLock)
+        {
+            var now = UtcNow();
+            var nowIso = now.ToString("o");
+            SetLastInferenceActivityUtc(now);
+
+            var current = ReadTrainingStatus();
+            var lockState = EvaluateTrainingLockState();
+            var existingPause = ReadPauseForQueryState();
+
+            if (!lockState.PidAlive && existingPause == null)
+            {
+                return ("200 OK", JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    alreadyUnlocked = true,
+                    pausedForQuery = false,
+                    activeLocked = false,
+                    pidAlive = false,
+                    state = current.State
+                }));
+            }
+
+            bool wasContinuous = existingPause?.WasContinuous ?? ReadContinuousModeEnabled();
+            bool wasInNightlyWindow = existingPause?.WasInNightlyWindow ?? IsInNightlyTrainingWindow(now);
+            string pausedAtUtc = !string.IsNullOrWhiteSpace(existingPause?.PausedAtUtc) ? existingPause!.PausedAtUtc : nowIso;
+
+            var pauseState = new PauseForQueryState
+            {
+                PausedAtUtc = pausedAtUtc,
+                LastTouchUtc = nowIso,
+                Reason = reason,
+                IdleResumeSecs = idleResumeSecs,
+                WasContinuous = wasContinuous,
+                WasInNightlyWindow = wasInNightlyWindow
+            };
+            WritePauseForQueryState(pauseState);
+
+            if (lockState.PidAlive)
+            {
+                // Preserve continuousEnabled (NEVER flip continuous-mode.json to false!)
+                // Write graceful stop-requested.flag so run-training.ps1 checkpoints cleanly and enters paused_for_query.
+                try
+                {
+                    var stopPath = EffectiveStopFlagPath;
+                    var dir = Path.GetDirectoryName(stopPath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    File.WriteAllText(stopPath, nowIso, new UTF8Encoding(false));
+                }
+                catch { }
+
+                current.StopRequested = true;
+                current.Stage = "pausing_for_query";
+                current.StageDetail = "Pausing LoRA training cleanly for query (will auto-resume)...";
+                current.UpdatedUtc = nowIso;
+                WriteTrainingStatusFile(current);
+
+                return ("200 OK", JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    pausing = true,
+                    pausedForQuery = false,
+                    activeLocked = true,
+                    pidAlive = true,
+                    pid = lockState.LivePid,
+                    idleResumeSecs,
+                    wasContinuous,
+                    wasInNightlyWindow,
+                    lastTouchUtc = nowIso
+                }));
+            }
+
+            return ("200 OK", JsonSerializer.Serialize(new
+            {
+                ok = true,
+                alreadyPaused = true,
+                pausedForQuery = true,
+                activeLocked = false,
+                pidAlive = false,
+                idleResumeSecs,
+                wasContinuous,
+                wasInNightlyWindow,
+                lastTouchUtc = nowIso
+            }));
+        }
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleTrainTouchQuery(string body)
+    {
+        int? updatedIdleSecs = null;
+        string? updatedReason = null;
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (doc.RootElement.TryGetProperty("idleResumeSecs", out var iEl)
+                        && iEl.ValueKind == JsonValueKind.Number
+                        && iEl.TryGetInt32(out var iv) && iv > 0)
+                    {
+                        updatedIdleSecs = Math.Clamp(iv, 1, 3600);
+                    }
+                    if (doc.RootElement.TryGetProperty("reason", out var rEl) && rEl.ValueKind == JsonValueKind.String)
+                    {
+                        var r = (rEl.GetString() ?? "").Trim();
+                        if (!string.IsNullOrWhiteSpace(r)) updatedReason = r;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        lock (_trainLock)
+        {
+            var now = UtcNow();
+            var nowIso = now.ToString("o");
+            SetLastInferenceActivityUtc(now);
+
+            var existing = ReadPauseForQueryState();
+            if (existing != null)
+            {
+                existing.LastTouchUtc = nowIso;
+                if (updatedIdleSecs.HasValue) existing.IdleResumeSecs = updatedIdleSecs.Value;
+                if (!string.IsNullOrWhiteSpace(updatedReason)) existing.Reason = updatedReason!;
+                WritePauseForQueryState(existing);
+                return ("200 OK", JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    pausedForQuery = !EvaluateTrainingLockState().PidAlive,
+                    lastTouchUtc = nowIso,
+                    idleResumeSecs = existing.IdleResumeSecs
+                }));
+            }
+
+            return ("200 OK", JsonSerializer.Serialize(new
+            {
+                ok = true,
+                pausedForQuery = false,
+                lastTouchUtc = nowIso
+            }));
+        }
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleTrainResume()
+    {
+        lock (_trainLock)
+        {
+            var (_, pauseReason) = ReadContinuousModeState();
+            var current = ReadTrainingStatus();
+            if (string.Equals(pauseReason, "max_consecutive_rejections", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(current.State, "paused_rejections", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(current.LoopHealth, "paused_rejections", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("409 Conflict", JsonSerializer.Serialize(new
+                {
+                    ok = false,
+                    error = "Training paused due to consecutive rejections"
+                }));
+            }
+
+            var pause = ReadPauseForQueryState();
+            bool shouldBeContinuous = pause?.WasContinuous ?? true;
+            DeletePauseForQueryState();
+            try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+            return HandleTrainStart(autoResume: true, continuousOverride: shouldBeContinuous);
+        }
+    }
+
+    private async Task<bool> ProbeRouterBusySlotsAsync(CancellationToken ct)
+    {
+        if (RouterSlotsBusyProbeOverride != null)
+            return await RouterSlotsBusyProbeOverride(ct);
+
+        if (_store.ActiveJobCount > 0)
+            return true;
+
+        try
+        {
+            using var resp = await _http.GetAsync(RouterStatusUrlOverride, ct);
+            if (!resp.IsSuccessStatusCode) return false;
+            var json = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            if (root.TryGetProperty("queueDepth", out var qd) && qd.TryGetInt32(out var qv) && qv > 0)
+                return true;
+            if (root.TryGetProperty("slots", out var slots) && slots.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var s in slots.EnumerateArray())
+                {
+                    if (s.TryGetProperty("busy", out var b) && b.ValueKind == JsonValueKind.True)
+                        return true;
+                }
+            }
+            if (root.TryGetProperty("freeSlots", out var fsEl) && fsEl.TryGetInt32(out var freeSlots)
+                && root.TryGetProperty("totalSlots", out var tsEl) && tsEl.TryGetInt32(out var totalSlots)
+                && totalSlots > 0 && freeSlots < totalSlots)
+            {
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    internal async Task<bool> CheckIdleResumeOnceAsync(CancellationToken ct = default)
+    {
+        var pause = ReadPauseForQueryState();
+        if (pause == null) return false;
+
+        var now = UtcNow();
+        var lockState = EvaluateTrainingLockState();
+        if (lockState.PidAlive)
+        {
+            // Still draining/stopping previous training run; start idle countdown only once GPU is handed over.
+            SetLastInferenceActivityUtc(now);
+            return false;
+        }
+
+        var (_, pauseReason) = ReadContinuousModeState();
+        var current = ReadTrainingStatus();
+        if (string.Equals(pauseReason, "max_consecutive_rejections", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(current.State, "paused_rejections", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(current.LoopHealth, "paused_rejections", StringComparison.OrdinalIgnoreCase))
+        {
+            DeletePauseForQueryState();
+            return false;
+        }
+
+        bool eligibleWindow = pause.WasContinuous
+            || (pause.WasInNightlyWindow && IsBeforeNightlyWindowEnd(now))
+            || (!pause.WasInNightlyWindow && IsBeforeNightlyWindowEnd(now) && IsInNightlyTrainingWindow(now));
+        if (!eligibleWindow)
+        {
+            if (!pause.WasContinuous && !IsBeforeNightlyWindowEnd(now))
+            {
+                DeletePauseForQueryState();
+            }
+            return false;
+        }
+
+        bool inferenceBusy = await ProbeRouterBusySlotsAsync(ct);
+        if (inferenceBusy)
+        {
+            SetLastInferenceActivityUtc(now);
+            return false;
+        }
+
+        int thresholdSecs = Math.Max(1, pause.IdleResumeSecs > 0 ? pause.IdleResumeSecs : 120);
+
+        lock (_trainLock)
+        {
+            // Re-read inside lock in case /train/touch-query or /train/stop raced during async probe.
+            var freshPause = ReadPauseForQueryState();
+            if (freshPause == null) return false;
+
+            DateTimeOffset lastActivity = GetLastInferenceActivityUtc();
+            if (DateTimeOffset.TryParse(
+                    freshPause.LastTouchUtc,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out var touchDto) && touchDto > lastActivity)
+            {
+                lastActivity = touchDto;
+            }
+            if (DateTimeOffset.TryParse(
+                    freshPause.PausedAtUtc,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out var pausedDto) && pausedDto > lastActivity)
+            {
+                lastActivity = pausedDto;
+            }
+
+            if (lastActivity == DateTimeOffset.MinValue)
+                lastActivity = now;
+
+            double idleSecs = (now - lastActivity).TotalSeconds;
+            if (idleSecs < thresholdSecs)
+                return false;
+
+            DeletePauseForQueryState();
+            try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+            var (status, _) = HandleTrainStart(autoResume: true, continuousOverride: freshPause.WasContinuous);
+            return status.StartsWith("200", StringComparison.Ordinal);
+        }
+    }
+
+    private async Task IdleResumeWatchdogLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                if (ct.IsCancellationRequested) break;
+                await CheckIdleResumeOnceAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch { }
+        }
+    }
+
+    private int _ollamaRecoveryInFlight = 0;
+    private int _prewarmInFlight = 0;
+    private DateTime _lastRecoveryAttemptUtc = DateTime.MinValue;
+    private DateTime _lastPrewarmAttemptUtc = DateTime.MinValue;
+    private readonly HttpClient _prewarmHttp = new() { Timeout = TimeSpan.FromSeconds(90) };
+
+    internal static string ResolvePrewarmModelName(string? configPath = null)
+    {
+        try
+        {
+            var path = configPath ?? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "local-aide", "config.json");
+            if (File.Exists(path))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(path, Encoding.UTF8));
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("model", out var m) &&
+                    m.ValueKind == JsonValueKind.String)
+                {
+                    var val = (m.GetString() ?? "").Trim();
+                    if (!string.IsNullOrWhiteSpace(val)) return val;
+                }
+            }
+        }
+        catch { }
+        return DefaultPrewarmModel;
+    }
+
+    private bool IsTrainingLocked() => EvaluateTrainingLockState().ActiveLocked;
+
+    private async Task PrewarmQwen4Async(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested || IsTrainingLocked()) return;
+        if ((DateTime.UtcNow - _lastPrewarmAttemptUtc).TotalSeconds < 90) return;
+        if (Interlocked.CompareExchange(ref _prewarmInFlight, 1, 0) != 0) return;
+        _lastPrewarmAttemptUtc = DateTime.UtcNow;
+        try
+        {
+            var bodyJson = JsonSerializer.Serialize(new
+            {
+                model = ResolvePrewarmModelName(),
+                prompt = "",
+                keep_alive = "60m"
+            });
+            using var content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+            using var resp = await _prewarmHttp.PostAsync("http://127.0.0.1:11434/api/generate", content, ct);
+        }
+        catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _prewarmInFlight, 0);
+        }
+    }
+
+    private string _cachedEngineMode = "ollama";
+    private DateTimeOffset _engineModeReadUtc = DateTimeOffset.MinValue;
+    private int _loraDrainDoneForWindow = 0;
+
+    private string ResolveEngineConfigPath()
+    {
+        if (OfloConfigStore != null)
+        {
+            var fromStore = Path.Combine(OfloConfigStore.ResolveEngineDir(), "engine-config.json");
+            if (File.Exists(fromStore)) return fromStore;
+        }
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "local-aide", "engine", "engine-config.json");
+    }
+
+    private string ResolveSwitchEngineScriptPath()
+    {
+        if (OfloConfigStore != null)
+        {
+            var fromStore = Path.Combine(OfloConfigStore.ResolveEngineDir(), "switch-engine.mjs");
+            if (File.Exists(fromStore)) return fromStore;
+        }
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "local-aide", "engine", "switch-engine.mjs");
+    }
+
+    private string GetConfiguredEngineMode()
+    {
+        if (EngineModeOverride != null)
+        {
+            var overridden = (EngineModeOverride() ?? "ollama").Trim().ToLowerInvariant();
+            if (overridden is "ollama" or "llama-server" or "canary")
+                return overridden;
+            return "ollama";
+        }
+
+        var now = UtcNow();
+        if ((now - _engineModeReadUtc).TotalSeconds < 5)
+            return _cachedEngineMode;
+        _engineModeReadUtc = now;
+        try
+        {
+            var cfgPath = ResolveEngineConfigPath();
+            if (File.Exists(cfgPath))
+            {
+                using var doc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(cfgPath, Encoding.UTF8)));
+                if (doc.RootElement.TryGetProperty("mode", out var mProp) && mProp.ValueKind == JsonValueKind.String)
+                {
+                    var m = (mProp.GetString() ?? "ollama").Trim().ToLowerInvariant();
+                    if (m is "ollama" or "llama-server" or "canary")
+                    {
+                        _cachedEngineMode = m;
+                        return _cachedEngineMode;
+                    }
+                }
+            }
+        }
+        catch { }
+        _cachedEngineMode = "ollama";
+        return _cachedEngineMode;
+    }
+
+    private static string ResolveNodeExe()
+    {
+        var candidates = new[]
+        {
+            @"C:\Program Files\nodejs\node.exe",
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grok", "tools", "node-v22.22.0-win-x64", "node.exe"),
+        };
+        foreach (var c in candidates)
+            if (File.Exists(c)) return c;
+        return "node";
+    }
+
+    private async Task<bool> InvokeSwitchEngineAsync(string switchArgs, CancellationToken ct)
+    {
+        if (EngineEnsureRunnerOverride != null)
+        {
+            try
+            {
+                return await EngineEnsureRunnerOverride(switchArgs, ct);
+            }
+            catch (Exception ex)
+            {
+                RecordRecoveryError($"EngineEnsureRunnerOverride({switchArgs})", ex);
+                return false;
+            }
+        }
+
+        var scriptPath = ResolveSwitchEngineScriptPath();
+        if (!File.Exists(scriptPath))
+        {
+            RecordRecoveryError("InvokeSwitchEngineAsync", null, $"switch-engine.mjs not found at {scriptPath}");
+            return false;
+        }
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = ResolveNodeExe(),
+                Arguments = $"\"{scriptPath}\" {switchArgs}",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                RedirectStandardError = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                RecordRecoveryError("InvokeSwitchEngineAsync", null, $"Process.Start returned null for args: {switchArgs}");
+                return false;
+            }
+
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(110));
+            try
+            {
+                await proc.WaitForExitAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                RecordRecoveryError("InvokeSwitchEngineAsync", null, $"Timed out after 110s running switch-engine.mjs {switchArgs}");
+                return false;
+            }
+
+            string stderr = "";
+            try
+            {
+                var finished = await Task.WhenAny(stderrTask, Task.Delay(500, ct));
+                if (finished == stderrTask) stderr = (await stderrTask).Trim();
+            }
+            catch { }
+
+            if (proc.ExitCode != 0)
+            {
+                string trimmedErr = stderr.Length > 300 ? stderr[..300] : stderr;
+                RecordRecoveryError(
+                    "InvokeSwitchEngineAsync",
+                    null,
+                    $"switch-engine.mjs {switchArgs} exited with code {proc.ExitCode}{(string.IsNullOrEmpty(trimmedErr) ? "" : $": {trimmedErr}")}");
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RecordRecoveryError($"InvokeSwitchEngineAsync({switchArgs})", ex);
+            return false;
+        }
+    }
+
+    internal static TimeSpan ComputeRecoveryBackoff(int completedAttempt) => completedAttempt switch
+    {
+        <= 1 => TimeSpan.FromSeconds(10),
+        2 => TimeSpan.FromSeconds(30),
+        _ => TimeSpan.FromSeconds(60)
+    };
+
+    private void PruneLlamaFailureWindowLocked(DateTimeOffset now)
+    {
+        while (_llamaFailureTimestamps.Count > 0 && (now - _llamaFailureTimestamps.Peek()) > LlamaCrashLoopWindow)
+        {
+            _llamaFailureTimestamps.Dequeue();
+        }
+    }
+
+    private void RecordHealthyInferenceProbe()
+    {
+        Interlocked.Exchange(ref _consecutiveInferenceFailures, 0);
+        lock (_watchdogLock)
+        {
+            _inferenceRecoveryAttempt = 0;
+            _nextInferenceRecoveryAllowedUtc = DateTimeOffset.MinValue;
+        }
+    }
+
+    private int RecordFailedInferenceProbe()
+    {
+        return Interlocked.Increment(ref _consecutiveInferenceFailures);
+    }
+
+    private bool IsInferenceRecoveryBackoffElapsed(DateTimeOffset now)
+    {
+        lock (_watchdogLock)
+        {
+            return now >= _nextInferenceRecoveryAllowedUtc;
+        }
+    }
+
+    private async Task<bool> ProbeInferenceHealthAsync(string engineMode, CancellationToken ct)
+    {
+        if (InferenceHealthProbeOverride != null)
+        {
+            try { return await InferenceHealthProbeOverride(ct); }
+            catch { return false; }
+        }
+
+        if (engineMode == "llama-server")
+        {
+            try
+            {
+                return await ProbeLlamaServerHealthAsync(_livenessHttp, RouterHealthUrlOverride, EngineHealthUrlOverride, ct);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return _ollamaOnline;
+    }
+
+    internal async Task<bool> RunInferenceWatchdogTickAsync(bool probeHealthy, CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested || !IsHostOrStandaloneRole() || IsTrainingLocked())
+        {
+            Interlocked.Exchange(ref _consecutiveInferenceFailures, 0);
+            return false;
+        }
+
+        var engineMode = GetConfiguredEngineMode();
+        if (engineMode == "canary")
+            return false;
+
+        if (probeHealthy)
+        {
+            RecordHealthyInferenceProbe();
+            return false;
+        }
+
+        int consecutive = RecordFailedInferenceProbe();
+        if (consecutive >= 2)
+        {
+            return await TryAutoRecoverInferenceAsync(ct);
+        }
+        return false;
+    }
+
+    internal async Task<bool> TryAutoRecoverInferenceAsync(
+        CancellationToken ct,
+        bool bypassBackoff = false,
+        bool fromStaleLockReap = false)
+    {
+        if (ct.IsCancellationRequested || !IsHostOrStandaloneRole() || IsTrainingLocked())
+            return false;
+
+        var mode = GetConfiguredEngineMode();
+        if (mode == "canary")
+            return false;
+
+        if (!bypassBackoff && !IsInferenceRecoveryBackoffElapsed(UtcNow()))
+            return false;
+
+        if (Interlocked.CompareExchange(ref _inferenceRecoveryInFlight, 1, 0) != 0)
+            return false;
+
+        int attemptNumber = 1;
+        string switchArgs = "--ensure";
+        bool isFailoverToOllama = false;
+        try
+        {
+            lock (_watchdogLock)
+            {
+                var now = UtcNow();
+                if (!bypassBackoff && now < _nextInferenceRecoveryAllowedUtc)
+                    return false;
+
+                _inferenceRecoveryAttempt++;
+                attemptNumber = _inferenceRecoveryAttempt;
+
+                if (!fromStaleLockReap && mode == "llama-server")
+                {
+                    PruneLlamaFailureWindowLocked(now);
+                    _llamaFailureTimestamps.Enqueue(now);
+                    if (_llamaFailureTimestamps.Count >= LlamaCrashLoopThreshold)
+                    {
+                        switchArgs = "--engine ollama";
+                        isFailoverToOllama = true;
+                    }
+                }
+            }
+
+            _lastRecoveryAttemptUtc = DateTime.UtcNow;
+            bool ok = await InvokeSwitchEngineAsync(switchArgs, ct);
+            if (!ok && EngineEnsureRunnerOverride == null && mode == "ollama" && !isFailoverToOllama)
+            {
+                ok = await RecoverOllamaProcessDirectAsync(ct);
+            }
+
+            var doneNow = UtcNow();
+            lock (_watchdogLock)
+            {
+                if (isFailoverToOllama && ok)
+                {
+                    _llamaFailureTimestamps.Clear();
+                    _cachedEngineMode = "ollama";
+                    _engineModeReadUtc = doneNow;
+                    Interlocked.Exchange(ref _consecutiveInferenceFailures, 0);
+                }
+                _nextInferenceRecoveryAllowedUtc = doneNow + ComputeRecoveryBackoff(attemptNumber);
+            }
+
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            RecordRecoveryError("TryAutoRecoverInferenceAsync", ex);
+            return false;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _inferenceRecoveryInFlight, 0);
+        }
+    }
+
+    private async Task<bool> RecoverOllamaProcessDirectAsync(CancellationToken ct)
+    {
+        bool alreadyUp = false;
+        try
+        {
+            using var resp = await _http.GetAsync("http://127.0.0.1:11434/api/tags", ct);
+            alreadyUp = resp.IsSuccessStatusCode;
+        }
+        catch { }
+
+        if (!alreadyUp && !ct.IsCancellationRequested)
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var ollamaCliExe = Path.Combine(localAppData, "Programs", "Ollama", "ollama.exe");
+            var ollamaAppExe = Path.Combine(localAppData, "Programs", "Ollama", "ollama app.exe");
+
+            static ProcessStartInfo MakeServePsi(string fileName)
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = fileName,
+                    Arguments = "serve",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                psi.Environment["OLLAMA_HOST"] = "0.0.0.0:11434";
+                return psi;
+            }
+
+            try
+            {
+                string exeToStart = File.Exists(ollamaCliExe) ? ollamaCliExe : "ollama";
+                using var started = Process.Start(MakeServePsi(exeToStart));
+                if (started == null)
+                    RecordRecoveryError("RecoverOllamaProcessDirectAsync", null, $"Process.Start returned null for {exeToStart} serve");
+            }
+            catch (Exception ex)
+            {
+                RecordRecoveryError("RecoverOllamaProcessDirectAsync(ollama serve)", ex);
+            }
+
+            for (int i = 0; i < 10 && !ct.IsCancellationRequested; i++)
+            {
+                await Task.Delay(1000, ct);
+                try
+                {
+                    using var verifyResp = await _http.GetAsync("http://127.0.0.1:11434/api/tags", ct);
+                    if (verifyResp.IsSuccessStatusCode) { alreadyUp = true; break; }
+                }
+                catch { }
+            }
+
+            if (!alreadyUp && !ct.IsCancellationRequested && File.Exists(ollamaAppExe))
+            {
+                try
+                {
+                    using var startedApp = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = ollamaAppExe,
+                        WorkingDirectory = Path.GetDirectoryName(ollamaAppExe) ?? "",
+                        UseShellExecute = true
+                    });
+                    if (startedApp == null)
+                        RecordRecoveryError("RecoverOllamaProcessDirectAsync", null, $"Process.Start returned null for {ollamaAppExe}");
+                    for (int i = 0; i < 8 && !ct.IsCancellationRequested; i++)
+                    {
+                        await Task.Delay(1000, ct);
+                        try
+                        {
+                            using var verifyResp = await _http.GetAsync("http://127.0.0.1:11434/api/tags", ct);
+                            if (verifyResp.IsSuccessStatusCode) { alreadyUp = true; break; }
+                        }
+                        catch { }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    RecordRecoveryError("RecoverOllamaProcessDirectAsync(ollama app)", ex);
+                }
+            }
+        }
+
+        if (alreadyUp && !ct.IsCancellationRequested && !IsTrainingLocked())
+        {
+            _ = Task.Run(() => PrewarmQwen4Async(ct), ct);
+        }
+        return alreadyUp;
+    }
+
+    private async Task<bool> AnyLlamaSlotProcessingAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var resp = await _livenessHttp.GetAsync("http://127.0.0.1:11436/slots", ct);
+            if (!resp.IsSuccessStatusCode) return false;
+            var json = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return false;
+            foreach (var slot in doc.RootElement.EnumerateArray())
+            {
+                if (slot.TryGetProperty("is_processing", out var ip) && ip.ValueKind == JsonValueKind.True)
+                    return true;
+                if (slot.TryGetProperty("state", out var st) && st.ValueKind == JsonValueKind.Number && st.GetInt32() != 0)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private async Task RecoverOllamaAfterStopAsync(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested || !IsHostOrStandaloneRole() || IsTrainingLocked()) return;
+        var mode = GetConfiguredEngineMode();
+        if (mode == "canary") return;
+        if (Interlocked.CompareExchange(ref _ollamaRecoveryInFlight, 1, 0) != 0) return;
+        try
+        {
+            await TryAutoRecoverInferenceAsync(ct, bypassBackoff: true, fromStaleLockReap: true);
+        }
+        catch (Exception ex)
+        {
+            RecordRecoveryError("RecoverOllamaAfterStopAsync", ex);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _ollamaRecoveryInFlight, 0);
+        }
+    }
+
+    private GpuInfo _lastValidGpu = new();
+    private int _gpuMissStreak = 0;
+
+    private int _livenessInFlight = 0;
+    private int _livenessFailStreak = 0;
+    private DateTime _lastLivenessProbeUtc = DateTime.UtcNow;
+    private readonly HttpClient _livenessHttp = new() { Timeout = TimeSpan.FromSeconds(10) };
+
+    internal static async Task<bool> ProbeLlamaServerHealthAsync(
+        HttpClient http,
+        string routerHealthUrl,
+        string engineHealthUrl,
+        CancellationToken ct)
+    {
+        using var routerResp = await http.GetAsync(routerHealthUrl, ct);
+        if (!routerResp.IsSuccessStatusCode) return false;
+        using var engineResp = await http.GetAsync(engineHealthUrl, ct);
+        return engineResp.IsSuccessStatusCode;
+    }
+
+    private async Task CheckInferenceLivenessAsync(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested || IsTrainingLocked()) return;
+        var mode = GetConfiguredEngineMode();
+        if (mode == "canary") return;
+        if (!_ollamaOnline || _latestModels.Count == 0 || _latestGpu.UtilizationPct >= 5) return;
+        if (Interlocked.CompareExchange(ref _livenessInFlight, 1, 0) != 0) return;
+        _lastLivenessProbeUtc = DateTime.UtcNow;
+        try
+        {
+            if (mode == "llama-server")
+            {
+                // Zero-token health probe: NEVER POST /api/chat in llama-server mode (prevents Slot 0 KV-cache eviction).
+                if (await ProbeLlamaServerHealthAsync(_livenessHttp, RouterHealthUrlOverride, EngineHealthUrlOverride, ct))
+                {
+                    _livenessFailStreak = 0;
+                    return;
+                }
+                _livenessFailStreak++;
+            }
+            else
+            {
+                var bodyJson = JsonSerializer.Serialize(new
+                {
+                    model = ResolvePrewarmModelName(),
+                    messages = new[] { new { role = "user", content = "1" } },
+                    stream = false,
+                    think = false,
+                    keep_alive = "60m",
+                    options = new { num_predict = 1, temperature = 0 }
+                });
+                using var content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+                using var resp = await _livenessHttp.PostAsync("http://127.0.0.1:11434/api/chat", content, ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    _livenessFailStreak = 0;
+                    return;
+                }
+                _livenessFailStreak++;
+            }
+        }
+        catch
+        {
+            if (ct.IsCancellationRequested || IsTrainingLocked()) return;
+            if (_latestGpu.UtilizationPct < 5)
+                _livenessFailStreak++;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _livenessInFlight, 0);
+        }
+
+        if (_livenessFailStreak >= 2 && !IsTrainingLocked() && _latestGpu.UtilizationPct < 5 &&
+            (DateTime.UtcNow - _lastRecoveryAttemptUtc).TotalSeconds >= 60)
+        {
+            _livenessFailStreak = 0;
+            if (mode == "llama-server")
+            {
+                await TryAutoRecoverInferenceAsync(ct);
+                return;
+            }
+            try
+            {
+                foreach (var pname in new[] { "llama-server", "ollama" })
+                {
+                    foreach (var p in Process.GetProcessesByName(pname))
+                    {
+                        try { p.Kill(entireProcessTree: true); } catch { }
+                        finally { p.Dispose(); }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordRecoveryError("CheckInferenceLivenessAsync(kill)", ex);
+            }
+            await Task.Delay(1500, ct);
+            await TryAutoRecoverInferenceAsync(ct, bypassBackoff: true);
+        }
+    }
+
+    private async Task HardwarePollLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await RefreshHardwareOnceAsync(ct);
+                _store.SampleTick(_latestGpu);
+
+                if (IsHostOrStandaloneRole())
+                {
+                    ReapStaleTrainingLockIfDead();
+
+                    var engineMode = GetConfiguredEngineMode();
+                    if (!IsTrainingLocked())
+                    {
+                        Interlocked.Exchange(ref _loraDrainDoneForWindow, 0);
+                        if (engineMode != "canary")
+                        {
+                            bool inferenceHealthy = await ProbeInferenceHealthAsync(engineMode, ct);
+                            if (inferenceHealthy)
+                            {
+                                RecordHealthyInferenceProbe();
+                                if (engineMode == "ollama" && _latestModels.Count == 0 && _latestGpu.Available && _latestGpu.VramTotalMb >= 20000 &&
+                                    (DateTime.UtcNow - _lastPrewarmAttemptUtc).TotalSeconds >= 90)
+                                {
+                                    _ = Task.Run(() => PrewarmQwen4Async(ct), ct);
+                                }
+                                else if (_latestModels.Count > 0 && _latestGpu.UtilizationPct < 5 &&
+                                    (DateTime.UtcNow - _lastLivenessProbeUtc).TotalSeconds >= 60 &&
+                                    GetSnapshot().ActiveSlots == 0)
+                                {
+                                    _ = Task.Run(() => CheckInferenceLivenessAsync(ct), ct);
+                                }
+                            }
+                            else
+                            {
+                                _livenessFailStreak = 0;
+                                int consecutiveFails = RecordFailedInferenceProbe();
+                                if (consecutiveFails >= 2
+                                    && Volatile.Read(ref _inferenceRecoveryInFlight) == 0
+                                    && IsInferenceRecoveryBackoffElapsed(UtcNow()))
+                                {
+                                    Volatile.Write(
+                                        ref _lastAutoRecoveryTask,
+                                        Task.Run(() => TryAutoRecoverInferenceAsync(ct), ct));
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        Interlocked.Exchange(ref _consecutiveInferenceFailures, 0);
+                        _livenessFailStreak = 0;
+                        if (engineMode == "llama-server"
+                            && !File.Exists(EffectiveStopFlagPath)
+                            && !File.Exists(EffectivePauseForQueryPath)
+                            && Interlocked.CompareExchange(ref _loraDrainDoneForWindow, 1, 0) == 0)
+                        {
+                            _ = Task.Run(() => InvokeSwitchEngineAsync("--drain-for-lora", ct), ct);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordRecoveryError("HardwarePollLoopAsync", ex);
+            }
+            try { await Task.Delay(1000, ct); } catch { break; }
+        }
+    }
+
+    public Task RefreshHardwareOnceAsync() => RefreshHardwareOnceAsync(CancellationToken.None);
+
+    public async Task RefreshHardwareOnceAsync(CancellationToken ct)
+    {
+        try
+        {
+            var resp = await _http.GetStringAsync("http://127.0.0.1:11434/api/ps", ct);
+            _ollamaOnline = true;
+            _latestModels = ParseOllamaPs(resp);
+        }
+        catch
+        {
+            _ollamaOnline = false;
+            _latestModels = new();
+        }
+        var queried = QueryNvidiaSmi();
+        if (queried.Available)
+        {
+            _lastValidGpu = queried;
+            _gpuMissStreak = 0;
+            _latestGpu = queried;
+        }
+        else
+        {
+            _gpuMissStreak++;
+            _latestGpu = (_lastValidGpu.Available && _gpuMissStreak <= 3) ? _lastValidGpu : queried;
+        }
+    }
+
+    public static List<OllamaModelInfo> ParseOllamaPs(string json)
+    {
+        var list = new List<OllamaModelInfo>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("models", out var models) && models.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in models.EnumerateArray())
+                {
+                    var name = m.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                    long vramBytes = m.TryGetProperty("size_vram", out var sv) && sv.TryGetInt64(out var svVal) ? svVal : 0;
+                    int ctx = m.TryGetProperty("context_length", out var cl) && cl.TryGetInt32(out var clVal) ? clVal : 0;
+                    list.Add(new OllamaModelInfo { Name = name, SizeVramMb = vramBytes / (1024 * 1024), ContextLength = ctx });
+                }
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    private static GpuInfo QueryNvidiaSmi()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "nvidia-smi",
+                Arguments = "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null) return new GpuInfo();
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(2500))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { try { proc.Kill(); } catch { } }
+                return new GpuInfo();
+            }
+            var output = stdoutTask.Wait(500) ? stdoutTask.Result : "";
+            try { stderrTask.Wait(200); } catch { }
+            var line = output
+                .Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault()?.Trim();
+            if (string.IsNullOrWhiteSpace(line)) return new GpuInfo();
+            var parts = line.Split(',');
+            if (parts.Length < 5) return new GpuInfo();
+            return new GpuInfo
+            {
+                Available = true,
+                Name = parts[0].Trim(),
+                UtilizationPct = double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var u) ? (int)Math.Round(u) : 0,
+                VramUsedMb = double.TryParse(parts[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var vu) ? (int)Math.Round(vu) : 0,
+                VramTotalMb = double.TryParse(parts[3].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var vt) ? (int)Math.Round(vt) : 0,
+                TempC = double.TryParse(parts[4].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var t) ? Math.Round(t, 1) : 0.0
+            };
+        }
+        catch
+        {
+            return new GpuInfo();
+        }
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            var listener = Volatile.Read(ref _listener);
+            if (listener == null) break;
+            try
+            {
+                var client = await listener.AcceptTcpClientAsync(ct);
+                _ = Task.Run(() => HandleClientAsync(client), ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException) when (ct.IsCancellationRequested || Volatile.Read(ref _listener) == null)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                RecordRecoveryError("AcceptLoopAsync", ex);
+                if (Volatile.Read(ref _listener) == null || ct.IsCancellationRequested) break;
+                try { await Task.Delay(100, ct); } catch { break; }
+            }
+        }
+    }
+
+    internal enum HttpReadOutcome
+    {
+        Ok,
+        Empty,
+        PayloadTooLarge,
+        TimedOut
+    }
+
+    internal sealed record HttpReadResult(
+        HttpReadOutcome Outcome,
+        string Method,
+        string Path,
+        Dictionary<string, string> Headers,
+        string Body);
+
+    internal static bool IsLoopbackIp(IPAddress? ip)
+    {
+        if (ip == null) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        return IPAddress.IsLoopback(ip);
+    }
+
+    internal static bool IsTrustedLanOrLoopback(IPAddress? ip)
+        => Domain.LanAddressPolicy.IsTrustedLanOrLoopback(ip);
+
+    private static string? ReadGatewayToken(string? stateDirOverride = null)
+    {
+        try
+        {
+            var baseDir = !string.IsNullOrWhiteSpace(stateDirOverride)
+                ? stateDirOverride
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state");
+            var tokPath = Path.Combine(baseDir, "gateway-token.txt");
+            if (!File.Exists(tokPath)) return null;
+            var tok = File.ReadAllText(tokPath, Encoding.UTF8).Trim();
+            return tok.Length >= 24 ? tok : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private string? ResolveExpectedHostToken()
+    {
+        if (PairingManager != null)
+            return PairingManager.GetExpectedHostToken();
+
+        if (OfloConfigStore != null)
+        {
+            string fromStore = (OfloConfigStore.LoadSecrets().HostAuthToken ?? "").Trim();
+            if (fromStore.Length >= 24) return fromStore;
+            return ReadGatewayToken(OfloConfigStore.StateDir);
+        }
+
+        return ReadGatewayToken();
+    }
+
+    internal static (bool Allowed, string HttpStatus, string ErrorJson) AuthorizeLoopbackOnly(IPAddress? remoteIp)
+    {
+        if (!IsLoopbackIp(remoteIp))
+            return (false, "403 Forbidden", "{\"ok\":false,\"error\":\"loopback_only\"}");
+        return (true, "200 OK", "");
+    }
+
+    internal static (bool Allowed, string HttpStatus, string ErrorJson) AuthorizeStrictOfloRequest(
+        IPAddress? remoteIp,
+        IReadOnlyDictionary<string, string> headers,
+        string? expectedToken)
+    {
+        if (!IsTrustedLanOrLoopback(remoteIp))
+            return (false, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+        if (IsLoopbackIp(remoteIp))
+            return (true, "200 OK", "");
+
+        string? providedToken = null;
+        if (headers.TryGetValue("Authorization", out var authHeader) &&
+            authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            providedToken = authHeader["Bearer ".Length..].Trim();
+        }
+        else if (headers.TryGetValue("X-Local-Aide-Token", out var customToken))
+        {
+            providedToken = customToken.Trim();
+        }
+
+        bool hasExpectedToken = !string.IsNullOrWhiteSpace(expectedToken) && expectedToken.Length >= 24;
+        if (!hasExpectedToken)
+            return (false, "401 Unauthorized", "{\"ok\":false,\"error\":\"host_token_not_configured\"}");
+        if (string.IsNullOrWhiteSpace(providedToken))
+            return (false, "401 Unauthorized", "{\"ok\":false,\"error\":\"bearer_token_required\"}");
+        if (!ConstantTimeEquals(providedToken, expectedToken!))
+            return (false, "401 Unauthorized", "{\"ok\":false,\"error\":\"invalid_bearer_token\"}");
+
+        return (true, "200 OK", "");
+    }
+
+    internal OfloHostInfo BuildOfloHostInfo()
+    {
+        var cfg = OfloConfigStore?.Load();
+        string[] lanIps = LanAddressPolicy.GetLocalRfc1918Interfaces()
+            .Select(x => x.Address.ToString())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        string activeModel = !string.IsNullOrWhiteSpace(cfg?.ActiveModel.Tag)
+            ? cfg!.ActiveModel.Tag
+            : (_latestModels.FirstOrDefault()?.Name ?? "");
+        int slots = cfg != null ? Math.Clamp(cfg.Slots.ResolvedCount, 1, 8) : 5;
+
+        return new OfloHostInfo(
+            App: "Oflo",
+            HostName: string.IsNullOrWhiteSpace(cfg?.MachineName) ? Environment.MachineName : cfg!.MachineName,
+            Role: cfg?.Role ?? OfloRole.Host,
+            LanIps: lanIps,
+            RouterPort: 11434,
+            MonitorPort: BoundPort,
+            GpuName: _latestGpu.Available ? _latestGpu.Name : "Unavailable",
+            VramTotalMb: _latestGpu.VramTotalMb,
+            ActiveModel: activeModel,
+            Slots: slots,
+            PairingOpen: PairingManager?.IsPairingOpen ?? false,
+            ConfigVersion: cfg?.ConfigVersion ?? 0);
+    }
+
+    private (string HttpStatus, string JsonBody, Dictionary<string, string>? ExtraHeaders) HandlePairClaimBody(
+        IPAddress? remoteIp,
+        string body)
+    {
+        if (PairingManager == null)
+            return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"pairing_unavailable\"}", null);
+
+        PairClaimRequest? reqObj = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(body))
+                reqObj = JsonSerializer.Deserialize<PairClaimRequest>(body, _jsonOpts);
+        }
+        catch
+        {
+            return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_pair_claim_json\"}", null);
+        }
+
+        var claim = PairingManager.ClaimPin(
+            remoteIp,
+            reqObj?.Pin,
+            reqObj?.ClientName,
+            routerPort: 11434,
+            monitorPort: BoundPort);
+
+        if (claim.Outcome == PairClaimOutcome.Success && claim.Response != null)
+        {
+            return ("200 OK", JsonSerializer.Serialize(claim.Response), null);
+        }
+
+        Dictionary<string, string>? extra = null;
+        if (claim.RetryAfterSeconds.HasValue)
+        {
+            extra = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Retry-After"] = claim.RetryAfterSeconds.Value.ToString(CultureInfo.InvariantCulture)
+            };
+        }
+        string errJson = JsonSerializer.Serialize(new
+        {
+            ok = false,
+            error = claim.Error,
+            outcome = claim.Outcome.ToString(),
+            retryAfterSeconds = claim.RetryAfterSeconds
+        });
+        return (claim.HttpStatusText, errJson, extra);
+    }
+
+    private async Task<(string HttpStatus, string JsonBody)> HandleStrictOfloRouteAsync(
+        string method,
+        string cleanPath,
+        string bodyPart,
+        CancellationToken ct)
+    {
+        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/config")
+        {
+            if (OfloConfigStore == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"config_store_unavailable\"}");
+            return ("200 OK", JsonSerializer.Serialize(OfloConfigStore.Load()));
+        }
+
+        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models")
+        {
+            var catalog = OllamaCatalog ?? (OfloConfigStore != null ? new OllamaCatalogService(OfloConfigStore) : null);
+            if (catalog == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"ollama_catalog_unavailable\"}");
+            long vramMb = _latestGpu.VramTotalMb > 0 ? _latestGpu.VramTotalMb : 0;
+            var models = catalog.ScanInstalledModels(vramMb).ToList();
+            string activeTag = OfloConfigStore?.Load().ActiveModel.Tag ?? "";
+            return ("200 OK", JsonSerializer.Serialize(new OfloModelsResponse(models, activeTag, vramMb)));
+        }
+
+        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models/pull")
+        {
+            var catalog = OllamaCatalog;
+            if (catalog == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"ollama_catalog_unavailable\"}");
+
+            OfloModelPullRequest? pullReq = null;
+            try { pullReq = JsonSerializer.Deserialize<OfloModelPullRequest>(bodyPart, _jsonOpts); }
+            catch { }
+            if (pullReq == null || string.IsNullOrWhiteSpace(pullReq.Tag))
+                return ("400 Bad Request", "{\"ok\":false,\"error\":\"model_tag_required\"}");
+
+            bool started = catalog.TryStartPullModel(pullReq.Tag, out var pullErr);
+            var pullState = catalog.GetPullState();
+            if (!started)
+            {
+                string st = pullErr.StartsWith("Already pulling", StringComparison.OrdinalIgnoreCase)
+                    ? "409 Conflict"
+                    : "400 Bad Request";
+                return (st, JsonSerializer.Serialize(new OfloModelPullStartResponse(false, pullReq.Tag, pullErr, pullState)));
+            }
+            return ("200 OK", JsonSerializer.Serialize(new OfloModelPullStartResponse(true, pullReq.Tag, $"Started pull for {pullReq.Tag}.", pullState)));
+        }
+
+        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/models/pull-status")
+        {
+            var state = OllamaCatalog?.GetPullState()
+                ?? new ModelPullState(false, "", "Idle", null, null, UtcNow());
+            return ("200 OK", JsonSerializer.Serialize(state));
+        }
+
+        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/model")
+        {
+            if (EngineOrchestrator == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"engine_orchestrator_unavailable\"}");
+
+            OfloApplyModelRequest? modelReq = null;
+            try { modelReq = JsonSerializer.Deserialize<OfloApplyModelRequest>(bodyPart, _jsonOpts); }
+            catch { }
+            if (modelReq == null || string.IsNullOrWhiteSpace(modelReq.Tag))
+                return ("400 Bad Request", "{\"ok\":false,\"error\":\"model_tag_required\"}");
+
+            var res = await EngineOrchestrator.ApplyModelAndSlotsAsync(
+                modelTag: modelReq.Tag,
+                slotMode: modelReq.SlotMode,
+                manualSlots: modelReq.ManualSlots,
+                kvCacheType: modelReq.KvCacheType,
+                allowOllamaFallback: modelReq.AllowOllamaFallback,
+                restartEngine: modelReq.RestartEngine,
+                ct: ct);
+
+            string st = res.Ok
+                ? "200 OK"
+                : (string.Equals(res.ErrorDetail, "model_not_found", StringComparison.OrdinalIgnoreCase)
+                    ? "404 Not Found"
+                    : "500 Internal Server Error");
+            return (st, JsonSerializer.Serialize(res));
+        }
+
+        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/slots")
+        {
+            if (EngineOrchestrator == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"engine_orchestrator_unavailable\"}");
+
+            OfloApplySlotsRequest? slotsReq = null;
+            try { slotsReq = JsonSerializer.Deserialize<OfloApplySlotsRequest>(bodyPart, _jsonOpts); }
+            catch { }
+            if (slotsReq == null)
+                return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_slots_request\"}");
+
+            var res = await EngineOrchestrator.ApplyModelAndSlotsAsync(
+                modelTag: null,
+                slotMode: slotsReq.Mode,
+                manualSlots: slotsReq.ManualCount,
+                kvCacheType: slotsReq.KvCacheType,
+                allowOllamaFallback: true,
+                restartEngine: slotsReq.RestartEngine,
+                ct: ct);
+
+            return (res.Ok ? "200 OK" : "500 Internal Server Error", JsonSerializer.Serialize(res));
+        }
+
+        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/training/advisor")
+        {
+            if (TrainingAdvisorOverride == null)
+                return ("501 Not Implemented", "{\"ok\":false,\"error\":\"training_advisor_not_configured\"}");
+            var cfg = OfloConfigStore?.Load() ?? OfloConfig.Default;
+            var rec = TrainingAdvisorOverride(cfg);
+            return ("200 OK", JsonSerializer.Serialize(rec));
+        }
+
+        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/training/config")
+        {
+            TrainingSelectionConfig? trReq = null;
+            try { trReq = JsonSerializer.Deserialize<TrainingSelectionConfig>(bodyPart, _jsonOpts); }
+            catch { }
+            if (trReq == null)
+                return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_training_config\"}");
+
+            if (TrainingApplyOverride != null)
+            {
+                var (ok, message, updatedCfg) = TrainingApplyOverride(trReq);
+                return (ok ? "200 OK" : "400 Bad Request",
+                    JsonSerializer.Serialize(new OfloTrainingConfigResponse(ok, message, updatedCfg)));
+            }
+
+            if (OfloConfigStore == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"config_store_unavailable\"}");
+
+            var currentCfg = OfloConfigStore.Load();
+            var savedCfg = OfloConfigStore.Save(currentCfg with { Training = trReq }, projectCompatFiles: true);
+            return ("200 OK", JsonSerializer.Serialize(new OfloTrainingConfigResponse(true, "Training configuration saved.", savedCfg)));
+        }
+
+        return ("404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    }
+
+    private static bool ConstantTimeEquals(string a, string b)
+    {
+        var aBytes = Encoding.UTF8.GetBytes(a);
+        var bBytes = Encoding.UTF8.GetBytes(b);
+        return aBytes.Length == bBytes.Length && CryptographicOperations.FixedTimeEquals(aBytes, bBytes);
+    }
+
+    internal static (bool Allowed, string HttpStatus, string ErrorJson) AuthorizeMutatingRequest(
+        IPAddress? remoteIp,
+        IReadOnlyDictionary<string, string> headers,
+        string? expectedToken,
+        bool requireLanToken)
+    {
+        if (!IsTrustedLanOrLoopback(remoteIp))
+            return (false, "403 Forbidden", "{\"error\":\"forbidden\"}");
+
+        if (IsLoopbackIp(remoteIp))
+            return (true, "200 OK", "");
+
+        string? providedToken = null;
+        if (headers.TryGetValue("Authorization", out var authHeader) &&
+            authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            providedToken = authHeader["Bearer ".Length..].Trim();
+        }
+        else if (headers.TryGetValue("X-Local-Aide-Token", out var customToken))
+        {
+            providedToken = customToken.Trim();
+        }
+
+        bool hasExpectedToken = !string.IsNullOrWhiteSpace(expectedToken) && expectedToken.Length >= 24;
+        if (!string.IsNullOrEmpty(providedToken))
+        {
+            if (hasExpectedToken && !ConstantTimeEquals(providedToken, expectedToken!))
+                return (false, "401 Unauthorized", "{\"error\":\"unauthorized\"}");
+            return (true, "200 OK", "");
+        }
+
+        if (requireLanToken && hasExpectedToken)
+            return (false, "401 Unauthorized", "{\"error\":\"token required\"}");
+
+        return (true, "200 OK", "");
+    }
+
+    internal static (bool Allowed, string HttpStatus, string ErrorJson) AuthorizeServerModeMutation(
+        IPAddress? remoteIp,
+        IReadOnlyDictionary<string, string> headers,
+        string? expectedToken)
+    {
+        if (!IsTrustedLanOrLoopback(remoteIp))
+            return (false, "403 Forbidden", "{\"error\":\"forbidden\"}");
+        if (IsLoopbackIp(remoteIp))
+            return (true, "200 OK", "");
+        bool hasExpectedToken = !string.IsNullOrWhiteSpace(expectedToken) && expectedToken.Length >= 24;
+        if (!hasExpectedToken)
+            return (false, "401 Unauthorized", "{\"error\":\"lan token required for remote server-mode\"}");
+        return AuthorizeMutatingRequest(remoteIp, headers, expectedToken, requireLanToken: true);
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleTrainLossHistoryReset()
+    {
+        lock (_trainLock)
+        {
+            var snap = _lossHistory.Reset();
+            var statusPath = EffectiveTrainingStatusPath;
+            try
+            {
+                if (File.Exists(statusPath))
+                {
+                    var raw = File.ReadAllText(statusPath, Encoding.UTF8);
+                    var node = System.Text.Json.Nodes.JsonNode.Parse(raw) as System.Text.Json.Nodes.JsonObject;
+                    if (node != null)
+                    {
+                        var st = (node["state"]?.GetValue<string>() ?? "idle").Trim().ToLowerInvariant();
+                        if (st != "running" && st != "evaluating")
+                        {
+                            node["lossHistory"] = new System.Text.Json.Nodes.JsonArray();
+                            node["evalLossHistory"] = new System.Text.Json.Nodes.JsonArray();
+                            node["testingLossHistory"] = new System.Text.Json.Nodes.JsonArray();
+                            node["testingLossStepIndices"] = new System.Text.Json.Nodes.JsonArray();
+                            node["lossStepIndices"] = new System.Text.Json.Nodes.JsonArray();
+                            node["fitTimeline"] = new System.Text.Json.Nodes.JsonArray();
+                            node["loss"] = null;
+                            node["startLoss"] = null;
+                            node["bestLoss"] = null;
+                            node["evalLoss"] = null;
+                            node["updatedUtc"] = snap.ResetUtc;
+                            var tmp = statusPath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
+                            try
+                            {
+                                File.WriteAllText(tmp, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+                                MoveFileAtomicWithRetry(tmp, statusPath);
+                            }
+                            catch
+                            {
+                                TryCleanupTempFile(tmp);
+                                throw;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return ("200 OK", JsonSerializer.Serialize(new { ok = true, resetUtc = snap.ResetUtc }));
+        }
+    }
+
+    internal async Task<(string HttpStatus, string JsonBody)> HandleServerModeActionBodyAsync(string body, CancellationToken ct)
+    {
+        ServerModeActionRequest? reqObj = null;
+        try
+        {
+            reqObj = JsonSerializer.Deserialize<ServerModeActionRequest>(body, _jsonOpts);
+        }
+        catch { }
+
+        if (reqObj == null || !ServerModeController.TryParseAction(reqObj.Action, out var actionKind))
+            return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid server-mode action\"}");
+
+        var result = await _serverModeController.ExecuteActionAsync(actionKind, ct);
+        string status = result.ExitCode == 409 ? "409 Conflict" : (result.Ok ? "200 OK" : "500 Internal Server Error");
+        return (status, JsonSerializer.Serialize(result));
+    }
+
+    internal async Task<(string HttpStatus, string JsonBody)> HandleServerModeApplyBodyAsync(string body, CancellationToken ct)
+    {
+        var actionKind = ServerModeActionKind.ApplySafe;
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                var reqObj = JsonSerializer.Deserialize<ServerModeActionRequest>(body, _jsonOpts);
+                if (reqObj != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(reqObj.Action)
+                        && ServerModeController.TryParseAction(reqObj.Action, out var parsedAct)
+                        && (parsedAct == ServerModeActionKind.ApplySafe || parsedAct == ServerModeActionKind.ApplyDedicatedAI))
+                    {
+                        actionKind = parsedAct;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(reqObj.Profile)
+                        && reqObj.Profile.Trim().Equals("DedicatedAI", StringComparison.OrdinalIgnoreCase))
+                    {
+                        actionKind = ServerModeActionKind.ApplyDedicatedAI;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        var result = await _serverModeController.ExecuteActionAsync(actionKind, ct);
+        string status = result.ExitCode == 409 ? "409 Conflict" : (result.Ok ? "200 OK" : "500 Internal Server Error");
+        return (status, JsonSerializer.Serialize(result));
+    }
+
+    internal async Task<(string HttpStatus, string JsonBody)> HandleServerModeRestoreBodyAsync(string body, CancellationToken ct)
+    {
+        var actionKind = ServerModeActionKind.RestoreLive;
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                var reqObj = JsonSerializer.Deserialize<ServerModeActionRequest>(body, _jsonOpts);
+                if (reqObj != null)
+                {
+                    if (reqObj.RevertBootTier)
+                    {
+                        actionKind = ServerModeActionKind.RestoreFull;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(reqObj.Action)
+                        && ServerModeController.TryParseAction(reqObj.Action, out var parsedAct)
+                        && (parsedAct == ServerModeActionKind.RestoreLive || parsedAct == ServerModeActionKind.RestoreFull))
+                    {
+                        actionKind = parsedAct;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        var result = await _serverModeController.ExecuteActionAsync(actionKind, ct);
+        string status = result.ExitCode == 409 ? "409 Conflict" : (result.Ok ? "200 OK" : "500 Internal Server Error");
+        return (status, JsonSerializer.Serialize(result));
+    }
+
+    internal Task<ServerModeOperationResult> HandleServerModeActionAsync(ServerModeActionKind action, CancellationToken ct)
+        => _serverModeController.ExecuteActionAsync(action, ct);
+
+    internal static (bool Ok, string HttpStatus, string ErrorJson, string? CompactLine) ValidateAndCompactSampleJson(string body)
+    {
+        if (Encoding.UTF8.GetByteCount(body) > MaxSampleBodyBytes)
+            return (false, "413 Payload Too Large", "{\"error\":\"sample exceeds 64KB limit\"}", null);
+
+        if (string.IsNullOrWhiteSpace(body))
+            return (false, "400 Bad Request", "{\"error\":\"empty sample body\"}", null);
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return (false, "400 Bad Request", "{\"error\":\"sample must be a JSON object\"}", null);
+
+            var compact = JsonSerializer.Serialize(doc.RootElement);
+            if (compact.IndexOf('\n') >= 0 || compact.IndexOf('\r') >= 0)
+                return (false, "400 Bad Request", "{\"error\":\"invalid sample serialization\"}", null);
+
+            return (true, "200 OK", "", compact);
+        }
+        catch (JsonException)
+        {
+            return (false, "400 Bad Request", "{\"error\":\"invalid JSON object\"}", null);
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client)
+    {
+        using (client)
+        {
+            client.ReceiveTimeout = 5000;
+            client.SendTimeout = 2000;
+            try
+            {
+                using var stream = client.GetStream();
+                var req = await ReadHttpRequestAsync(stream, _cts.Token);
+                if (req.Outcome == HttpReadOutcome.PayloadTooLarge)
+                {
+                    await WriteResponseAsync(stream, "413 Payload Too Large", "{\"error\":\"payload too large\"}");
+                    return;
+                }
+                if (req.Outcome != HttpReadOutcome.Ok || string.IsNullOrEmpty(req.Method) || string.IsNullOrEmpty(req.Path))
+                    return;
+
+                var method = req.Method;
+                var path = req.Path;
+                var bodyPart = req.Body;
+                var rawRemoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                var remoteIp = RemoteIpResolverOverride != null ? RemoteIpResolverOverride(rawRemoteIp) : rawRemoteIp;
+
+                // Enforce strict LAN-only (RFC1918 + loopback) boundary on all routes (rejects Tailscale 100.64.0.0/10 & public IPs)
+                if (!IsTrustedLanOrLoopback(remoteIp))
+                {
+                    await WriteResponseAsync(stream, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+                    return;
+                }
+
+                int queryIdx = path.IndexOf('?');
+                string cleanPath = queryIdx >= 0 ? path[..queryIdx] : path;
+
+                // Oflo discovery & pairing routes
+                if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/info")
+                {
+                    var json = JsonSerializer.Serialize(BuildOfloHostInfo());
+                    await WriteResponseAsync(stream, "200 OK", json);
+                    return;
+                }
+                if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/pair/start")
+                {
+                    var (loopAllowed, errStatus, errJson) = AuthorizeLoopbackOnly(remoteIp);
+                    if (!loopAllowed)
+                    {
+                        await WriteResponseAsync(stream, errStatus, errJson);
+                        return;
+                    }
+                    if (PairingManager == null)
+                    {
+                        await WriteResponseAsync(stream, "503 Service Unavailable", "{\"ok\":false,\"error\":\"pairing_unavailable\"}");
+                        return;
+                    }
+                    var started = PairingManager.StartPairing(routerPort: 11434, monitorPort: BoundPort);
+                    await WriteResponseAsync(stream, "200 OK", JsonSerializer.Serialize(started));
+                    return;
+                }
+                if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/pair/claim")
+                {
+                    var (claimStatus, claimJson, extraHeaders) = HandlePairClaimBody(remoteIp, bodyPart);
+                    await WriteResponseAsync(stream, claimStatus, claimJson, extraHeaders);
+                    return;
+                }
+                if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/pair/revoke")
+                {
+                    var (loopAllowed, errStatus, errJson) = AuthorizeLoopbackOnly(remoteIp);
+                    if (!loopAllowed)
+                    {
+                        await WriteResponseAsync(stream, errStatus, errJson);
+                        return;
+                    }
+                    if (PairingManager != null)
+                    {
+                        int revoked = PairingManager.RevokeAllClients();
+                        await WriteResponseAsync(stream, "200 OK", JsonSerializer.Serialize(new OfloRevokeResponse(true, revoked, true)));
+                        return;
+                    }
+                    if (OfloConfigStore != null)
+                    {
+                        OfloConfigStore.RotateHostAuthToken();
+                        await WriteResponseAsync(stream, "200 OK", JsonSerializer.Serialize(new OfloRevokeResponse(true, 0, true)));
+                        return;
+                    }
+                    await WriteResponseAsync(stream, "503 Service Unavailable", "{\"ok\":false,\"error\":\"pairing_unavailable\"}");
+                    return;
+                }
+
+                // Strict Bearer-authenticated (or loopback) /oflo/* control-plane routes
+                if (cleanPath.StartsWith("/oflo/", StringComparison.OrdinalIgnoreCase))
+                {
+                    var (ofloAllowed, errStatus, errJson) = AuthorizeStrictOfloRequest(remoteIp, req.Headers, ResolveExpectedHostToken());
+                    if (!ofloAllowed)
+                    {
+                        await WriteResponseAsync(stream, errStatus, errJson);
+                        return;
+                    }
+                    if (!IsLoopbackIp(remoteIp))
+                    {
+                        PairingManager?.TouchClientLastSeen(remoteIp);
+                    }
+                    var (ofloStatus, ofloJson) = await HandleStrictOfloRouteAsync(method, cleanPath, bodyPart, _cts.Token);
+                    await WriteResponseAsync(stream, ofloStatus, ofloJson);
+                    return;
+                }
+
+                bool isServerModeEndpoint = path.StartsWith("/server-mode/", StringComparison.OrdinalIgnoreCase);
+                bool isMutating = method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                                  (path.StartsWith("/ingest/", StringComparison.OrdinalIgnoreCase) ||
+                                   path.StartsWith("/train/", StringComparison.OrdinalIgnoreCase));
+                if (isServerModeEndpoint)
+                {
+                    var (allowed, errStatus, errJson) = AuthorizeServerModeMutation(remoteIp, req.Headers, ResolveExpectedHostToken());
+                    if (!allowed)
+                    {
+                        await WriteResponseAsync(stream, errStatus, errJson);
+                        return;
+                    }
+                }
+                else if (isMutating)
+                {
+                    var requireTok = string.Equals(Environment.GetEnvironmentVariable("LOCAL_AIDE_REQUIRE_LAN_TOKEN"), "1", StringComparison.Ordinal);
+                    var (allowed, errStatus, errJson) = AuthorizeMutatingRequest(remoteIp, req.Headers, ResolveExpectedHostToken(), requireTok);
+                    if (!allowed)
+                    {
+                        await WriteResponseAsync(stream, errStatus, errJson);
+                        return;
+                    }
+                }
+
+                if (method == "GET" && (path == "/stats" || path == "/"))
+                {
+                    var json = JsonSerializer.Serialize(GetSnapshot());
+                    await WriteResponseAsync(stream, "200 OK", json);
+                }
+                else if (method == "GET" && path == "/train/loss-history")
+                {
+                    var json = JsonSerializer.Serialize(_lossHistory.GetSnapshot());
+                    await WriteResponseAsync(stream, "200 OK", json);
+                }
+                else if (method == "POST" && path == "/train/loss-history/reset")
+                {
+                    var (status, json) = HandleTrainLossHistoryReset();
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else if (method == "POST" && path == "/ingest/start")
+                {
+                    var ev = JsonSerializer.Deserialize<TelemetryEvent>(bodyPart);
+                    if (ev != null) _store.RecordStart(ev);
+                    await WriteResponseAsync(stream, "200 OK", "{\"ok\":true}");
+                }
+                else if (method == "POST" && path == "/ingest/sample")
+                {
+                    var (ok, errStatus, errJson, compactLine) = ValidateAndCompactSampleJson(bodyPart);
+                    if (!ok || compactLine == null)
+                    {
+                        await WriteResponseAsync(stream, errStatus, errJson);
+                        return;
+                    }
+                    try
+                    {
+                        var inboxPath = SampleInboxPathOverride ?? Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                            "local-aide", "state", "training-inbox.jsonl");
+                        var dir = Path.GetDirectoryName(inboxPath);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        lock (_sampleWriteLock)
+                        {
+                            File.AppendAllText(inboxPath, compactLine + "\n", new UTF8Encoding(false));
+                        }
+                    }
+                    catch
+                    {
+                        await WriteResponseAsync(stream, "500 Internal Server Error", "{\"error\":\"failed to persist sample\"}");
+                        return;
+                    }
+                    await WriteResponseAsync(stream, "200 OK", "{\"ok\":true}");
+                }
+                else if (method == "POST" && path == "/ingest/tick")
+                {
+                    var ev = JsonSerializer.Deserialize<TelemetryEvent>(bodyPart);
+                    if (ev != null) _store.RecordTick(ev);
+                    await WriteResponseAsync(stream, "200 OK", "{\"ok\":true}");
+                }
+                else if (method == "POST" && path == "/ingest/finish")
+                {
+                    var ev = JsonSerializer.Deserialize<TelemetryEvent>(bodyPart);
+                    if (ev != null) _store.RecordFinish(ev, persistToDisk: true);
+                    await WriteResponseAsync(stream, "200 OK", "{\"ok\":true}");
+                }
+                else if (method == "GET" && path == "/server-mode/status")
+                {
+                    var json = JsonSerializer.Serialize(_serverModeController.ReadStatus());
+                    await WriteResponseAsync(stream, "200 OK", json);
+                }
+                else if (method == "POST" && path == "/server-mode/apply")
+                {
+                    var (status, json) = await HandleServerModeApplyBodyAsync(bodyPart, _cts.Token);
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else if (method == "POST" && path == "/server-mode/restore")
+                {
+                    var (status, json) = await HandleServerModeRestoreBodyAsync(bodyPart, _cts.Token);
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else if (method == "POST" && path == "/server-mode/action")
+                {
+                    var (status, json) = await HandleServerModeActionBodyAsync(bodyPart, _cts.Token);
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else if (method == "POST" && path == "/train/start")
+                {
+                    var (status, json) = HandleTrainStart();
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else if (method == "POST" && path == "/train/pause-for-query")
+                {
+                    var (status, json) = HandleTrainPauseForQuery(bodyPart);
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else if (method == "POST" && path == "/train/touch-query")
+                {
+                    var (status, json) = HandleTrainTouchQuery(bodyPart);
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else if (method == "POST" && path == "/train/resume")
+                {
+                    var (status, json) = HandleTrainResume();
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else if (method == "POST" && path.StartsWith("/train/stop", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool force = path.Contains("force=1", StringComparison.OrdinalIgnoreCase)
+                                 || path.Contains("force=true", StringComparison.OrdinalIgnoreCase);
+                    var (status, json) = HandleTrainStop(force);
+                    await WriteResponseAsync(stream, status, json);
+                }
+                else
+                {
+                    await WriteResponseAsync(stream, "404 Not Found", "{\"error\":\"not found\"}");
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static readonly byte[] HeaderTerminator = { (byte)'\r', (byte)'\n', (byte)'\r', (byte)'\n' };
+
+    private static int FindHeaderTerminator(byte[] buffer, int length)
+        => new ReadOnlySpan<byte>(buffer, 0, length).IndexOf(HeaderTerminator);
+
+    internal static async Task<HttpReadResult> ReadHttpRequestAsync(
+        Stream stream,
+        CancellationToken serverCt,
+        TimeSpan? readTimeout = null)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+        timeoutCts.CancelAfter(readTimeout ?? TimeSpan.FromSeconds(5));
+
+        using var ms = new MemoryStream();
+        var buf = new byte[4096];
+        int headerEndByte = -1;
+        int contentLength = 0;
+        string method = "";
+        string path = "";
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        while (true)
+        {
+            int n;
+            try
+            {
+                n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!serverCt.IsCancellationRequested)
+            {
+                return new HttpReadResult(HttpReadOutcome.TimedOut, "", "", headers, "");
+            }
+
+            if (n <= 0) break;
+
+            if (ms.Length + n > MaxRequestBytes)
+                return new HttpReadResult(HttpReadOutcome.PayloadTooLarge, method, path, headers, "");
+
+            ms.Write(buf, 0, n);
+
+            if (headerEndByte < 0)
+            {
+                headerEndByte = FindHeaderTerminator(ms.GetBuffer(), (int)ms.Length);
+                if (headerEndByte >= 0)
+                {
+                    var headerText = Encoding.UTF8.GetString(ms.GetBuffer(), 0, headerEndByte);
+                    var lines = headerText.Split("\r\n");
+                    if (lines.Length > 0)
+                    {
+                        var firstParts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        if (firstParts.Length >= 2)
+                        {
+                            method = firstParts[0];
+                            path = firstParts[1];
+                        }
+                    }
+                    for (int i = 1; i < lines.Length; i++)
+                    {
+                        int colon = lines[i].IndexOf(':');
+                        if (colon > 0)
+                        {
+                            var k = lines[i][..colon].Trim();
+                            var v = lines[i][(colon + 1)..].Trim();
+                            headers[k] = v;
+                        }
+                    }
+                    if (headers.TryGetValue("Content-Length", out var clStr) && int.TryParse(clStr, out var cl) && cl > 0)
+                    {
+                        contentLength = cl;
+                    }
+                    if ((long)headerEndByte + 4L + contentLength > MaxRequestBytes)
+                        return new HttpReadResult(HttpReadOutcome.PayloadTooLarge, method, path, headers, "");
+                }
+            }
+
+            if (headerEndByte >= 0)
+            {
+                int bodyStart = headerEndByte + 4;
+                int receivedBodyBytes = (int)ms.Length - bodyStart;
+                if (receivedBodyBytes >= contentLength)
+                {
+                    int decodeLen = contentLength > 0 ? Math.Min(contentLength, receivedBodyBytes) : 0;
+                    var body = decodeLen > 0
+                        ? Encoding.UTF8.GetString(ms.GetBuffer(), bodyStart, decodeLen)
+                        : "";
+                    return new HttpReadResult(HttpReadOutcome.Ok, method, path, headers, body);
+                }
+            }
+        }
+
+        if (ms.Length == 0 || headerEndByte < 0)
+            return new HttpReadResult(HttpReadOutcome.Empty, method, path, headers, "");
+
+        int finalBodyStart = headerEndByte + 4;
+        int finalBodyLen = Math.Max(0, (int)ms.Length - finalBodyStart);
+        if (contentLength > 0 && finalBodyLen > contentLength)
+            finalBodyLen = contentLength;
+        var finalBody = finalBodyLen > 0
+            ? Encoding.UTF8.GetString(ms.GetBuffer(), finalBodyStart, finalBodyLen)
+            : "";
+        return new HttpReadResult(HttpReadOutcome.Ok, method, path, headers, finalBody);
+    }
+
+    private static async Task WriteResponseAsync(
+        NetworkStream stream,
+        string status,
+        string json,
+        IReadOnlyDictionary<string, string>? extraHeaders = null)
+    {
+        var bodyBytes = Encoding.UTF8.GetBytes(json);
+        var sb = new StringBuilder();
+        sb.Append("HTTP/1.1 ").Append(status).Append("\r\n");
+        sb.Append("Content-Type: application/json; charset=utf-8\r\n");
+        sb.Append("Content-Length: ").Append(bodyBytes.Length).Append("\r\n");
+        if (extraHeaders != null)
+        {
+            foreach (var kv in extraHeaders)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    sb.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
+            }
+        }
+        sb.Append("Connection: close\r\n\r\n");
+        var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
+        await stream.WriteAsync(headerBytes, 0, headerBytes.Length);
+        await stream.WriteAsync(bodyBytes, 0, bodyBytes.Length);
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        var listener = Interlocked.Exchange(ref _listener, null);
+        try { listener?.Stop(); } catch { }
+        _http.Dispose();
+        _prewarmHttp.Dispose();
+        _livenessHttp.Dispose();
+        _cts.Dispose();
+    }
+}

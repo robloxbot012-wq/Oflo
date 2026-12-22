@@ -1,0 +1,961 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
+using LocalAideMonitor.Domain;
+using LocalAideMonitor.Models;
+using LocalAideMonitor.Services;
+using LocalAideMonitor.Theming;
+
+namespace LocalAideMonitor.Views.Settings;
+
+public partial class TrainingSettingsPanel : UserControl
+{
+    private OfloConfigStore? _configStore;
+    private TrainingOrchestratorService? _orchestrator;
+    private OfloControlClient? _controlClient;
+    private readonly DispatcherTimer _statusTimer;
+
+    private TrainingMethod _selectedMethod = TrainingMethod.Sft;
+    private List<DatasetPackSelection> _currentDatasets = new(TrainingSelectionConfig.Default.Datasets);
+    private bool _autoDatasetPacks;
+    private string _autoPackRationale = "";
+    private TrainingAdvisorRecommendation? _lastRecommendation;
+    private bool _suppressEvents;
+    private bool _saveInFlight;
+    private bool _hasUnsavedEdits;
+
+    public event Action<OfloConfig>? ConfigUpdated;
+    public event Action? OpenFullDashboardRequested;
+
+    public TrainingSettingsPanel()
+    {
+        InitializeComponent();
+
+        _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        _statusTimer.Tick += (_, _) => UpdateLiveScheduleStatus();
+
+        Loaded += (_, _) =>
+        {
+            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+            ThemeManager.Instance.ThemeChanged += OnThemeChanged;
+            var store = ResolveConfigStore();
+            if (store != null)
+            {
+                store.ConfigChanged -= OnOfloConfigChanged;
+                store.ConfigChanged += OnOfloConfigChanged;
+            }
+            UpdateLiveScheduleStatus();
+            UpdateMethodVisuals();
+            RefreshAdvisorSummary();
+            if (!_statusTimer.IsEnabled)
+                _statusTimer.Start();
+        };
+
+        Unloaded += (_, _) =>
+        {
+            StopTimers();
+            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+            var store = ResolveConfigStore();
+            if (store != null)
+                store.ConfigChanged -= OnOfloConfigChanged;
+        };
+
+        UpdateLiveScheduleStatus();
+        UpdateMethodVisuals();
+        UpdatePackMixDisplay();
+        RefreshAdvisorSummary();
+    }
+
+    public void Configure(
+        OfloConfigStore configStore,
+        TrainingOrchestratorService? orchestrator = null,
+        OfloControlClient? controlClient = null)
+    {
+        if (_configStore != null)
+            _configStore.ConfigChanged -= OnOfloConfigChanged;
+
+        _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
+        _orchestrator = orchestrator ?? App.Instance?.TrainingOrchestrator ?? new TrainingOrchestratorService(_configStore);
+        _controlClient = controlClient ?? App.Instance?.OfloControlClient;
+
+        _configStore.ConfigChanged += OnOfloConfigChanged;
+        RefreshFromConfig();
+    }
+
+    public void StopTimers()
+    {
+        if (_statusTimer.IsEnabled)
+            _statusTimer.Stop();
+    }
+
+    public void RefreshFromConfig()
+    {
+        if (!IsInitialized) return;
+        var store = ResolveConfigStore();
+        var cfg = store?.Load() ?? OfloConfig.Default;
+        ApplyConfigToControls(cfg, clearFeedback: true);
+        if (IsLoaded && !_statusTimer.IsEnabled)
+            _statusTimer.Start();
+    }
+
+    /// <summary>
+    /// Commits valid pending local-mode edits if the user clicks [ DONE ] on SettingsSheet without
+    /// first clicking [ SAVE SCHEDULE ]. Never blocks UI on remote Client-mode HTTP calls.
+    /// </summary>
+    public void TryCommitPendingLocalChanges()
+    {
+        if (!IsInitialized || !_hasUnsavedEdits || _saveInFlight) return;
+        var store = ResolveConfigStore();
+        if (store == null) return;
+
+        var currentCfg = store.Load();
+        if (currentCfg.Role == OfloRole.Client
+            && OfloConfigStore.ResolveEngineTargetMode(currentCfg) == EngineTargetMode.ClientPaired)
+        {
+            return;
+        }
+
+        var sched = BuildCurrentScheduleConfig();
+        if (!ValidateSchedule(sched, out _))
+            return;
+
+        var selection = BuildCurrentSelection(currentCfg);
+        if (!TrainingOrchestratorService.TryValidateSelection(selection, out _))
+            return;
+
+        var orch = ResolveOrchestrator();
+        TrainingSelectionConfig finalSelection;
+        if (orch != null)
+        {
+            var preNorm = orch.NormalizeSelection(selection, currentCfg, advisorSnapshot: null);
+            var rec = orch.ComputeRecommendation(configOverride: currentCfg, datasetsOverride: preNorm.Datasets);
+            finalSelection = preNorm with { LastAdvisorSnapshot = rec };
+        }
+        else
+        {
+            finalSelection = selection with { LastAdvisorSnapshot = _lastRecommendation };
+        }
+
+        var candidate = currentCfg with { Training = finalSelection };
+        if (OfloConfigCanonicalizer.HasSemanticChanges(currentCfg, candidate))
+        {
+            var (savedCfg, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
+            _hasUnsavedEdits = false;
+            if (changed)
+                ConfigUpdated?.Invoke(savedCfg);
+        }
+        else
+        {
+            _hasUnsavedEdits = false;
+        }
+    }
+
+    private OfloConfigStore? ResolveConfigStore() => _configStore ?? App.Instance?.OfloConfigStore;
+    private TrainingOrchestratorService? ResolveOrchestrator() => _orchestrator ?? App.Instance?.TrainingOrchestrator;
+    private OfloControlClient? ResolveControlClient() => _controlClient ?? App.Instance?.OfloControlClient;
+
+    private void OnThemeChanged(AppAppearance _)
+    {
+        if (!IsInitialized) return;
+        UpdateTargetBadge(ResolveConfigStore()?.Load() ?? OfloConfig.Default);
+        UpdateLiveScheduleStatus();
+        UpdateMethodVisuals();
+        RefreshAdvisorSummary();
+    }
+
+    private void OnOfloConfigChanged(OfloConfig updated)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() => ApplyConfigToControls(updated, clearFeedback: false)));
+            return;
+        }
+        ApplyConfigToControls(updated, clearFeedback: false);
+    }
+
+    private void ApplyConfigToControls(OfloConfig cfg, bool clearFeedback)
+    {
+        if (!IsInitialized) return;
+
+        _suppressEvents = true;
+        try
+        {
+            var tr = cfg.Training ?? TrainingSelectionConfig.Default;
+            var sched = tr.EffectiveSchedule;
+
+            ScheduleEnableToggle.IsChecked = sched.Enabled;
+            ScheduleEnableToggle.Content = sched.Enabled
+                ? "[ ■ AUTO-TRAIN ON SCHEDULE: ON ]"
+                : "[ □ AUTO-TRAIN ON SCHEDULE: OFF ]";
+
+            if (!string.Equals(StartTimeBox.Text, sched.StartTimeLocal, StringComparison.Ordinal))
+                StartTimeBox.Text = sched.StartTimeLocal;
+            if (!string.Equals(EndTimeBox.Text, sched.EndTimeLocal, StringComparison.Ordinal))
+                EndTimeBox.Text = sched.EndTimeLocal;
+
+            var enabledDays = new HashSet<string>(
+                TrainingScheduleEvaluator.NormalizeDaysList(sched.DaysOfWeek),
+                StringComparer.OrdinalIgnoreCase);
+            DayMonChip.IsChecked = enabledDays.Contains("Mon");
+            DayTueChip.IsChecked = enabledDays.Contains("Tue");
+            DayWedChip.IsChecked = enabledDays.Contains("Wed");
+            DayThuChip.IsChecked = enabledDays.Contains("Thu");
+            DayFriChip.IsChecked = enabledDays.Contains("Fri");
+            DaySatChip.IsChecked = enabledDays.Contains("Sat");
+            DaySunChip.IsChecked = enabledDays.Contains("Sun");
+
+            PauseOnActiveQueryBox.IsChecked = sched.PauseOnActiveQuery;
+
+            _selectedMethod = tr.Method;
+            _currentDatasets = (tr.Datasets != null && tr.Datasets.Count > 0)
+                ? new List<DatasetPackSelection>(tr.Datasets)
+                : new List<DatasetPackSelection>(TrainingSelectionConfig.Default.Datasets);
+
+            _autoDatasetPacks = tr.AutoDatasetPacks;
+            _autoPackRationale = tr.AutoPackRationale ?? "";
+            AutoPacksToggle.IsChecked = _autoDatasetPacks;
+            AutoPacksToggle.Content = _autoDatasetPacks ? "[ AUTO ] DATASET PACKS: ON" : "[ AUTO ] DATASET PACKS: OFF";
+
+            if (_autoDatasetPacks && string.IsNullOrWhiteSpace(_autoPackRationale))
+            {
+                var orch = ResolveOrchestrator();
+                var autoRes = orch != null
+                    ? orch.ResolveAutoPacks()
+                    : AutoDatasetPackResolver.ResolveAutoPacks(null, null, 0);
+                _autoPackRationale = autoRes.Rationale;
+            }
+
+            string modelTag = !string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag)
+                ? cfg.ActiveModel.Tag
+                : (!string.IsNullOrWhiteSpace(tr.BaseModelTag) ? tr.BaseModelTag : "auto");
+            MethodModelLabel.Text = $"Base Model: {modelTag}";
+
+            _hasUnsavedEdits = false;
+            if (clearFeedback && ScheduleSaveFeedbackText != null)
+                ScheduleSaveFeedbackText.Text = "";
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+
+        UpdateTargetBadge(cfg);
+        UpdateLiveScheduleStatus();
+        UpdateMethodVisuals();
+        UpdatePackMixDisplay();
+        RefreshAdvisorSummary();
+    }
+
+    private void UpdateTargetBadge(OfloConfig cfg)
+    {
+        if (!IsInitialized || ScheduleTargetBadge == null || ScheduleTargetBadgeText == null) return;
+
+        var mode = OfloConfigStore.ResolveEngineTargetMode(cfg);
+        if (mode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
+        {
+            ScheduleTargetBadgeText.Text = $"PAIRED GPU SERVER ({cfg.LanHost.Ip})";
+            ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
+            ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
+        }
+        else if (mode == EngineTargetMode.ClientUnpaired)
+        {
+            ScheduleTargetBadgeText.Text = "CLIENT PC (UNPAIRED)";
+            ScheduleTargetBadge.Background = TryFindBrush("TintWarningBg", Brushes.Transparent);
+            ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalWarning", Brushes.Orange);
+            ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalWarning", Brushes.Orange);
+        }
+        else if (cfg.Role == OfloRole.Host)
+        {
+            ScheduleTargetBadgeText.Text = "GPU SERVER (LOCAL)";
+            ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
+            ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
+        }
+        else
+        {
+            ScheduleTargetBadgeText.Text = "THIS PC ONLY";
+            ScheduleTargetBadge.Background = TryFindBrush("SurfaceControl", Brushes.Transparent);
+            ScheduleTargetBadge.BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray);
+            ScheduleTargetBadgeText.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
+        }
+    }
+
+    // ── Schedule Event Handlers (all strictly guarded against InitializeComponent) ──
+
+    private void ScheduleEnableToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        bool on = ScheduleEnableToggle.IsChecked == true;
+        ScheduleEnableToggle.Content = on
+            ? "[ ■ AUTO-TRAIN ON SCHEDULE: ON ]"
+            : "[ □ AUTO-TRAIN ON SCHEDULE: OFF ]";
+        MarkDirtyAndRefresh();
+    }
+
+    private void ScheduleTime_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        MarkDirtyAndRefresh();
+    }
+
+    private void PresetWindow_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        if (sender is not FrameworkElement fe || fe.Tag is not string raw) return;
+        var parts = raw.Split('|');
+        if (parts.Length != 2) return;
+
+        _suppressEvents = true;
+        try
+        {
+            StartTimeBox.Text = parts[0].Trim();
+            EndTimeBox.Text = parts[1].Trim();
+            ScheduleEnableToggle.IsChecked = true;
+            ScheduleEnableToggle.Content = "[ ■ AUTO-TRAIN ON SCHEDULE: ON ]";
+
+            if (CollectCheckedDays().Count == 0)
+            {
+                DayMonChip.IsChecked = true;
+                DayTueChip.IsChecked = true;
+                DayWedChip.IsChecked = true;
+                DayThuChip.IsChecked = true;
+                DayFriChip.IsChecked = true;
+                DaySatChip.IsChecked = true;
+                DaySunChip.IsChecked = true;
+            }
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+
+        MarkDirtyAndRefresh();
+    }
+
+    private void DayChip_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        MarkDirtyAndRefresh();
+    }
+
+    private void PauseOnActiveQueryBox_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        MarkDirtyAndRefresh();
+    }
+
+    private void MarkDirtyAndRefresh()
+    {
+        _hasUnsavedEdits = true;
+        UpdateLiveScheduleStatus();
+        SetFeedback("Unsaved changes — click [ SAVE SCHEDULE ] to apply.", "SignalWarning");
+    }
+
+    // ── Method & Auto-Pack Event Handlers ────────────────────────────────────
+
+    private void MethodSftBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        SelectMethod(TrainingMethod.Sft);
+    }
+
+    private void MethodGrpoBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        SelectMethod(TrainingMethod.Grpo);
+    }
+
+    private void MethodDpoBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        SelectMethod(TrainingMethod.Dpo);
+    }
+
+    private void SelectMethod(TrainingMethod method)
+    {
+        _selectedMethod = method;
+        _hasUnsavedEdits = true;
+        UpdateMethodVisuals();
+        RefreshAdvisorSummary();
+        SetFeedback("Unsaved training method change — click [ SAVE SCHEDULE ] or [ SAVE METHOD & PACKS ].", "SignalWarning");
+    }
+
+    private void AutoPacksToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        bool enableAuto = AutoPacksToggle.IsChecked == true;
+        _autoDatasetPacks = enableAuto;
+        AutoPacksToggle.Content = enableAuto ? "[ AUTO ] DATASET PACKS: ON" : "[ AUTO ] DATASET PACKS: OFF";
+
+        if (enableAuto)
+        {
+            var orch = ResolveOrchestrator();
+            var resolved = orch != null
+                ? orch.ResolveAutoPacks()
+                : AutoDatasetPackResolver.ResolveAutoPacks(null, null, 0);
+            _currentDatasets = resolved.Packs.ToList();
+            _autoPackRationale = resolved.Rationale;
+        }
+        else
+        {
+            _autoPackRationale = "";
+        }
+
+        _hasUnsavedEdits = true;
+        UpdatePackMixDisplay();
+        RefreshAdvisorSummary();
+        SetFeedback("Unsaved dataset pack mode change — click [ SAVE METHOD & PACKS ] to persist.", "SignalWarning");
+    }
+
+    private void OpenDashboardBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        TryCommitPendingLocalChanges();
+        OpenFullDashboardRequested?.Invoke();
+    }
+
+    private async void SaveScheduleBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        await SaveTrainingAsync(labelKind: "schedule");
+    }
+
+    private async void SaveMethodBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        await SaveTrainingAsync(labelKind: "config");
+    }
+
+    // ── Schedule & Config Persistence (Idempotent, Zero config vN strings) ──
+
+    private async Task SaveTrainingAsync(string labelKind)
+    {
+        if (_saveInFlight) return;
+
+        var sched = BuildCurrentScheduleConfig();
+        if (!ValidateSchedule(sched, out string schedErr))
+        {
+            SetFeedback(schedErr, "SignalDanger");
+            return;
+        }
+
+        var cfgStore = ResolveConfigStore();
+        if (cfgStore == null)
+        {
+            SetFeedback("Training schedule preview updated (config store not attached).", "TextSecondary");
+            return;
+        }
+
+        var currentCfg = cfgStore.Load();
+        var selection = BuildCurrentSelection(currentCfg);
+        if (!TrainingOrchestratorService.TryValidateSelection(selection, out string valErr))
+        {
+            SetFeedback(valErr, "SignalDanger");
+            return;
+        }
+
+        string noun = labelKind == "schedule" ? "training schedule" : "training config";
+        string nounTitle = labelKind == "schedule" ? "Training schedule" : "Training config";
+
+        _saveInFlight = true;
+        SaveScheduleBtn.IsEnabled = false;
+        SaveMethodBtn.IsEnabled = false;
+        try
+        {
+            var orch = ResolveOrchestrator();
+            TrainingSelectionConfig finalSelection;
+            if (orch != null)
+            {
+                var preNorm = orch.NormalizeSelection(selection, currentCfg, advisorSnapshot: null);
+                var rec = orch.ComputeRecommendation(configOverride: currentCfg, datasetsOverride: preNorm.Datasets);
+                finalSelection = preNorm with { LastAdvisorSnapshot = rec };
+            }
+            else
+            {
+                finalSelection = selection with { LastAdvisorSnapshot = _lastRecommendation };
+            }
+
+            var candidate = currentCfg with { Training = finalSelection };
+            bool hasSemanticChange = OfloConfigCanonicalizer.HasSemanticChanges(currentCfg, candidate);
+
+            if (!hasSemanticChange)
+            {
+                var (unchangedCfg, changedCheck) = cfgStore.SaveConfig(candidate, projectCompatFiles: true);
+                _hasUnsavedEdits = false;
+                SetFeedback(
+                    changedCheck ? $"{nounTitle} saved" : $"No changes — {noun} unchanged",
+                    changedCheck ? "SignalLocal" : "TextSecondary");
+                if (changedCheck)
+                    ConfigUpdated?.Invoke(unchangedCfg);
+                UpdateLiveScheduleStatus();
+                RefreshAdvisorSummary();
+                return;
+            }
+
+            if (currentCfg.Role == OfloRole.Client
+                && OfloConfigStore.ResolveEngineTargetMode(currentCfg) == EngineTargetMode.ClientPaired)
+            {
+                bool remoteOk = false;
+                string remoteMsg = "";
+
+                if (orch?.RemoteApplyDelegate != null)
+                {
+                    (remoteOk, remoteMsg) = await orch.RemoteApplyDelegate(finalSelection, CancellationToken.None);
+                }
+                else
+                {
+                    var client = ResolveControlClient();
+                    if (client != null)
+                    {
+                        var res = await client.ApplyTrainingConfigAsync(finalSelection, ct: CancellationToken.None);
+                        remoteOk = res.Ok && (res.Data?.Ok ?? true);
+                        remoteMsg = res.Data?.Message ?? res.Error;
+                    }
+                }
+
+                if (!remoteOk)
+                {
+                    SetFeedback(
+                        string.IsNullOrWhiteSpace(remoteMsg)
+                            ? "ERROR: GPU Server rejected training schedule update."
+                            : $"ERROR: {remoteMsg}",
+                        "SignalDanger");
+                    return;
+                }
+
+                var (mirroredCfg, changed) = cfgStore.SaveConfig(candidate, projectCompatFiles: true);
+                _hasUnsavedEdits = false;
+                SetFeedback(
+                    changed ? $"{nounTitle} saved & synced to GPU Server" : $"No changes — {noun} unchanged",
+                    changed ? "SignalLocal" : "TextSecondary");
+                if (changed)
+                    ConfigUpdated?.Invoke(mirroredCfg);
+            }
+            else
+            {
+                var (savedCfg, changed) = cfgStore.SaveConfig(candidate, projectCompatFiles: true);
+                _hasUnsavedEdits = false;
+                if (!changed)
+                {
+                    SetFeedback($"No changes — {noun} unchanged", "TextSecondary");
+                }
+                else
+                {
+                    string msg = currentCfg.Role == OfloRole.Client
+                        ? $"{nounTitle} saved locally (pair GPU Server to sync)"
+                        : $"{nounTitle} saved";
+                    SetFeedback(msg, "SignalLocal");
+                    ConfigUpdated?.Invoke(savedCfg);
+                }
+            }
+
+            UpdateLiveScheduleStatus();
+            RefreshAdvisorSummary();
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"ERROR: {ex.Message}", "SignalDanger");
+        }
+        finally
+        {
+            _saveInFlight = false;
+            SaveScheduleBtn.IsEnabled = true;
+            SaveMethodBtn.IsEnabled = true;
+        }
+    }
+
+    private List<string> CollectCheckedDays()
+    {
+        var days = new List<string>(7);
+        if (DayMonChip?.IsChecked == true) days.Add("Mon");
+        if (DayTueChip?.IsChecked == true) days.Add("Tue");
+        if (DayWedChip?.IsChecked == true) days.Add("Wed");
+        if (DayThuChip?.IsChecked == true) days.Add("Thu");
+        if (DayFriChip?.IsChecked == true) days.Add("Fri");
+        if (DaySatChip?.IsChecked == true) days.Add("Sat");
+        if (DaySunChip?.IsChecked == true) days.Add("Sun");
+        return days;
+    }
+
+    private TrainingScheduleConfig BuildCurrentScheduleConfig()
+    {
+        return new TrainingScheduleConfig
+        {
+            Enabled = ScheduleEnableToggle?.IsChecked == true,
+            StartTimeLocal = (StartTimeBox?.Text ?? "08:00").Trim(),
+            EndTimeLocal = (EndTimeBox?.Text ?? "12:00").Trim(),
+            DaysOfWeek = CollectCheckedDays(),
+            PauseOnActiveQuery = PauseOnActiveQueryBox?.IsChecked == true
+        };
+    }
+
+    private static bool ValidateSchedule(TrainingScheduleConfig sched, out string error)
+    {
+        error = "";
+        if (!TrainingScheduleEvaluator.TryParseHhmm(sched.StartTimeLocal, out _, out _)
+            || !TrainingScheduleEvaluator.TryParseHhmm(sched.EndTimeLocal, out _, out _))
+        {
+            error = "Invalid schedule time — enter 24h HH:mm (e.g. 08:00 and 12:00, or 22:00 and 06:00).";
+            return false;
+        }
+        if (sched.Enabled && sched.DaysOfWeek.Count == 0)
+        {
+            error = "Select at least one weekday (MON–SUN) when Auto-Train on Schedule is ON.";
+            return false;
+        }
+        return true;
+    }
+
+    private TrainingSelectionConfig BuildCurrentSelection(OfloConfig currentCfg)
+    {
+        var datasets = (_currentDatasets != null && _currentDatasets.Count > 0)
+            ? new List<DatasetPackSelection>(_currentDatasets)
+            : new List<DatasetPackSelection>(TrainingSelectionConfig.Default.Datasets);
+
+        string baseTag = !string.IsNullOrWhiteSpace(currentCfg.ActiveModel.Tag)
+            ? currentCfg.ActiveModel.Tag
+            : (currentCfg.Training?.BaseModelTag ?? "");
+        string baseDigest = !string.IsNullOrWhiteSpace(currentCfg.ActiveModel.Digest)
+            ? currentCfg.ActiveModel.Digest
+            : (currentCfg.Training?.BaseModelDigest ?? "");
+
+        return new TrainingSelectionConfig(
+            Method: _selectedMethod,
+            Datasets: datasets,
+            BaseModelTag: baseTag,
+            BaseModelDigest: baseDigest,
+            LastAdvisorSnapshot: _lastRecommendation,
+            Schedule: BuildCurrentScheduleConfig(),
+            AutoDatasetPacks: _autoDatasetPacks,
+            AutoPackRationale: _autoDatasetPacks ? _autoPackRationale : "");
+    }
+
+    // ── Live Visual & Status Updates ─────────────────────────────────────────
+
+    private void UpdateLiveScheduleStatus()
+    {
+        if (!IsInitialized
+            || StartTimeBox == null
+            || EndTimeBox == null
+            || ScheduleEnableToggle == null
+            || ScheduleLiveStatusCard == null
+            || ScheduleLiveDot == null
+            || ScheduleLiveHeadline == null
+            || ScheduleLiveDetail == null
+            || WindowDurationText == null)
+        {
+            return;
+        }
+
+        var sched = BuildCurrentScheduleConfig();
+        bool startValid = TrainingScheduleEvaluator.TryParseHhmm(sched.StartTimeLocal, out int sh, out int sm);
+        bool endValid = TrainingScheduleEvaluator.TryParseHhmm(sched.EndTimeLocal, out int eh, out int em);
+
+        StartTimeBox.BorderBrush = TryFindBrush(startValid ? "BorderStrong" : "SignalDanger", Brushes.Gray);
+        EndTimeBox.BorderBrush = TryFindBrush(endValid ? "BorderStrong" : "SignalDanger", Brushes.Gray);
+        ScheduleEnableToggle.Content = sched.Enabled
+            ? "[ ■ AUTO-TRAIN ON SCHEDULE: ON ]"
+            : "[ □ AUTO-TRAIN ON SCHEDULE: OFF ]";
+
+        string normStart = startValid ? $"{sh:00}:{sm:00}" : sched.StartTimeLocal;
+        string normEnd = endValid ? $"{eh:00}:{em:00}" : sched.EndTimeLocal;
+
+        if (startValid && endValid)
+        {
+            int startMin = sh * 60 + sm;
+            int endMin = eh * 60 + em;
+            int durMin = startMin == endMin
+                ? 24 * 60
+                : (startMin < endMin ? (endMin - startMin) : ((24 * 60 - startMin) + endMin));
+            int dh = durMin / 60;
+            int dm = durMin % 60;
+            string spanKind = startMin == endMin ? "24h window" : (startMin < endMin ? "same-day" : "overnight");
+            WindowDurationText.Text = $"{dh}h {dm:00}m · {spanKind}";
+            WindowDurationText.Foreground = TryFindBrush("TextPrimary", Brushes.White);
+        }
+        else
+        {
+            WindowDurationText.Text = "Invalid HH:mm";
+            WindowDurationText.Foreground = TryFindBrush("SignalDanger", Brushes.Red);
+        }
+
+        UpdatePresetHighlights(normStart, normEnd);
+
+        var orch = ResolveOrchestrator();
+        var cfgStore = ResolveConfigStore();
+        TrainingScheduleStatus status;
+        if (orch != null)
+        {
+            var baseCfg = cfgStore?.Load() ?? OfloConfig.Default;
+            var previewCfg = baseCfg with { Training = baseCfg.Training with { Schedule = sched } };
+            status = orch.GetScheduleStatus(DateTime.Now, previewCfg);
+        }
+        else
+        {
+            status = TrainingScheduleEvaluator.EvaluateStatus(sched, DateTime.Now);
+        }
+
+        int dayCount = sched.DaysOfWeek.Count;
+        string daysShort = $"{dayCount} {(dayCount == 1 ? "day" : "days")}/wk";
+        string pauseNote = sched.PauseOnActiveQuery
+            ? "Auto-pauses on active harness query"
+            : "Runs uninterrupted during window";
+
+        if (!status.Enabled)
+        {
+            ScheduleLiveStatusCard.Background = TryFindBrush("SurfaceWindow", Brushes.Transparent);
+            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray);
+            ScheduleLiveDot.Fill = TryFindBrush("TextTertiary", Brushes.Gray);
+            ScheduleLiveHeadline.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
+            ScheduleLiveHeadline.Text = "AUTO-TRAINING SCHEDULE: OFF";
+            ScheduleLiveDetail.Text = startValid && endValid
+                ? $"Saved window: {normStart}–{normEnd} ({daysShort}) · Toggle ON above to arm automatic runs."
+                : "Toggle ON above and enter valid 24h start/end times to arm automatic runs.";
+        }
+        else if (!startValid || !endValid)
+        {
+            ScheduleLiveStatusCard.Background = TryFindBrush("TintDangerBg", Brushes.Transparent);
+            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("SignalDanger", Brushes.Red);
+            ScheduleLiveDot.Fill = TryFindBrush("SignalDanger", Brushes.Red);
+            ScheduleLiveHeadline.Foreground = TryFindBrush("SignalDanger", Brushes.Red);
+            ScheduleLiveHeadline.Text = "INVALID TIME FORMAT — USE 24H HH:MM";
+            ScheduleLiveDetail.Text = "Enter valid 24-hour local times (00:00–23:59), e.g. 08:00 to 12:00 or 22:00 to 06:00.";
+        }
+        else if (status.Active)
+        {
+            int remH = status.RemainingSeconds / 3600;
+            int remM = (status.RemainingSeconds % 3600) / 60;
+            ScheduleLiveStatusCard.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
+            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleLiveDot.Fill = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleLiveHeadline.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleLiveHeadline.Text = $"ACTIVE NOW · {remH:00}h {remM:00}m remaining";
+            ScheduleLiveDetail.Text = $"Window {normStart}–{normEnd} · {daysShort} · {pauseNote}";
+        }
+        else if (dayCount == 0 || status.NextStartLabel.Contains("No days", StringComparison.OrdinalIgnoreCase))
+        {
+            ScheduleLiveStatusCard.Background = TryFindBrush("TintWarningBg", Brushes.Transparent);
+            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("SignalWarning", Brushes.Orange);
+            ScheduleLiveDot.Fill = TryFindBrush("SignalWarning", Brushes.Orange);
+            ScheduleLiveHeadline.Foreground = TryFindBrush("SignalWarning", Brushes.Orange);
+            ScheduleLiveHeadline.Text = "NO WEEKDAYS SELECTED";
+            ScheduleLiveDetail.Text = "Enable at least one weekday chip (MON–SUN) above to schedule runs.";
+        }
+        else
+        {
+            string rawNext = status.NextStartLabel ?? "";
+            string core = rawNext.StartsWith("Next:", StringComparison.OrdinalIgnoreCase)
+                ? rawNext.Substring(5).Trim()
+                : rawNext.Trim();
+            int parenIdx = core.IndexOf(" (", StringComparison.Ordinal);
+            string whenPart = parenIdx > 0 ? core.Substring(0, parenIdx).Trim() : core;
+
+            ScheduleLiveStatusCard.Background = TryFindBrush("SurfaceWindow", Brushes.Transparent);
+            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("BorderActive", Brushes.White);
+            ScheduleLiveDot.Fill = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleLiveHeadline.Foreground = TryFindBrush("TextPrimary", Brushes.White);
+            ScheduleLiveHeadline.Text = $"NEXT SCHEDULED RUN: {whenPart} ({normStart}–{normEnd} · {daysShort})";
+            ScheduleLiveDetail.Text = $"{status.NextStartLabel} · {pauseNote}";
+        }
+    }
+
+    private void UpdatePresetHighlights(string normStart, string normEnd)
+    {
+        var presets = new[] { PresetMorningBtn, PresetAfternoonBtn, PresetOvernightBtn, PresetLateNightBtn };
+        string currentPair = $"{normStart}|{normEnd}";
+
+        var activeBg = TryFindBrush("TintLocalBg", Brushes.Transparent);
+        var activeBorder = TryFindBrush("SignalLocal", Brushes.LightGreen);
+        var activeFg = TryFindBrush("SignalLocal", Brushes.LightGreen);
+        var idleBg = TryFindBrush("SurfaceControl", Brushes.Transparent);
+        var idleBorder = TryFindBrush("BorderStrong", Brushes.Gray);
+        var idleFg = TryFindBrush("TextPrimary", Brushes.White);
+
+        foreach (var btn in presets)
+        {
+            if (btn == null) continue;
+            bool match = string.Equals(btn.Tag as string, currentPair, StringComparison.OrdinalIgnoreCase);
+            btn.Background = match ? activeBg : idleBg;
+            btn.BorderBrush = match ? activeBorder : idleBorder;
+            btn.Foreground = match ? activeFg : idleFg;
+        }
+    }
+
+    private void UpdateMethodVisuals()
+    {
+        if (!IsInitialized || MethodSftBtn == null || MethodGrpoBtn == null || MethodDpoBtn == null) return;
+
+        var activeBg = TryFindBrush("SurfaceCard", Brushes.Black);
+        var activeBorder = TryFindBrush("BorderActive", Brushes.White);
+        var activeFg = TryFindBrush("TextPrimary", Brushes.White);
+        var idleFg = TryFindBrush("TextSecondary", Brushes.Gray);
+
+        ApplyMethodSegment(MethodSftBtn, MethodSftLabel, _selectedMethod == TrainingMethod.Sft, activeBg, activeBorder, activeFg, idleFg);
+        ApplyMethodSegment(MethodGrpoBtn, MethodGrpoLabel, _selectedMethod == TrainingMethod.Grpo, activeBg, activeBorder, activeFg, idleFg);
+        ApplyMethodSegment(MethodDpoBtn, MethodDpoLabel, _selectedMethod == TrainingMethod.Dpo, activeBg, activeBorder, activeFg, idleFg);
+    }
+
+    private static void ApplyMethodSegment(
+        Button btn,
+        TextBlock label,
+        bool isSelected,
+        Brush activeBg,
+        Brush activeBorder,
+        Brush activeFg,
+        Brush idleFg)
+    {
+        btn.Background = isSelected ? activeBg : Brushes.Transparent;
+        btn.BorderBrush = isSelected ? activeBorder : Brushes.Transparent;
+        label.Foreground = isSelected ? activeFg : idleFg;
+        label.FontWeight = isSelected ? FontWeights.Bold : FontWeights.SemiBold;
+    }
+
+    private void UpdatePackMixDisplay()
+    {
+        if (!IsInitialized || PackMixSummaryText == null || AutoPackRationaleText == null) return;
+
+        var datasets = (_currentDatasets != null && _currentDatasets.Count > 0)
+            ? _currentDatasets
+            : TrainingSelectionConfig.Default.Datasets;
+        double sum = datasets.Sum(d => d.Weight > 0 ? d.Weight : 1.0);
+        if (sum <= 0) sum = 1.0;
+
+        PackMixSummaryText.Text = string.Join(" · ",
+            datasets.Select(d => $"{Math.Round(((d.Weight > 0 ? d.Weight : 1.0) / sum) * 100.0):0}% {d.PackId}"));
+
+        if (_autoDatasetPacks && !string.IsNullOrWhiteSpace(_autoPackRationale))
+        {
+            AutoPackRationaleText.Text = _autoPackRationale;
+            AutoPackRationaleText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            AutoPackRationaleText.Text = "";
+            AutoPackRationaleText.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void RefreshAdvisorSummary()
+    {
+        if (!IsInitialized || AdvisorBadgeText == null || AdvisorHeadlineText == null || AdvisorRationaleText == null)
+            return;
+
+        var datasets = (_currentDatasets != null && _currentDatasets.Count > 0)
+            ? _currentDatasets
+            : TrainingSelectionConfig.Default.Datasets;
+
+        TrainingAdvisorRecommendation rec;
+        var orch = ResolveOrchestrator();
+        var cfg = ResolveConfigStore()?.Load();
+        if (orch != null)
+        {
+            rec = orch.ComputeRecommendation(configOverride: cfg, datasetsOverride: datasets);
+        }
+        else
+        {
+            var modelInfo = TrainingAdvisorModelInfo.FromActiveModel(cfg?.ActiveModel, null);
+            rec = TrainingMethodAdvisor.Recommend(new TrainingAdvisorInput(modelInfo, datasets, 0.0, TrainingAdvisorHistorySummary.Empty));
+        }
+
+        _lastRecommendation = rec;
+
+        UpdateMethodPill(MethodSftPillBorder, MethodSftPillText, rec.MethodMatrix.TryGetValue("sft", out var sftF) ? sftF : null, MethodSftBtn);
+        UpdateMethodPill(MethodGrpoPillBorder, MethodGrpoPillText, rec.MethodMatrix.TryGetValue("grpo", out var grpoF) ? grpoF : null, MethodGrpoBtn);
+        UpdateMethodPill(MethodDpoPillBorder, MethodDpoPillText, rec.MethodMatrix.TryGetValue("dpo", out var dpoF) ? dpoF : null, MethodDpoBtn);
+
+        string recKey = TrainingMethodAdvisor.ToMethodKey(rec.RecommendedMethod).ToUpperInvariant();
+        int confPct = (int)Math.Round(Math.Clamp(rec.Confidence, 0.0, 1.0) * 100.0);
+        AdvisorBadgeText.Text = $"ADVISOR: {recKey} · {confPct}%";
+
+        (string fgKey, string bgKey) = rec.RecommendedMethod switch
+        {
+            TrainingMethod.Grpo => ("SignalLocal", "TintLocalBg"),
+            TrainingMethod.Dpo => ("SignalCloud", "TintBlueBg"),
+            _ => ("SignalGitHub", "TintPurpleBg")
+        };
+
+        var fg = TryFindBrush(fgKey, Brushes.LightGreen);
+        AdvisorBadgeBorder.Background = TryFindBrush(bgKey, Brushes.Transparent);
+        AdvisorBadgeBorder.BorderBrush = fg;
+        AdvisorBadgeDot.Fill = fg;
+        AdvisorBadgeText.Foreground = fg;
+
+        AdvisorHeadlineText.Text = rec.Headline;
+        AdvisorRationaleText.Text = rec.Rationale;
+    }
+
+    private void UpdateMethodPill(Border? pillBorder, TextBlock? pillText, MethodFeasibility? feas, Button? hostBtn)
+    {
+        if (pillBorder == null || pillText == null || hostBtn == null) return;
+
+        if (feas == null)
+        {
+            pillText.Text = "—";
+            pillText.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
+            pillBorder.BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray);
+            pillBorder.Background = TryFindBrush("SurfaceCardElevated", Brushes.Transparent);
+            return;
+        }
+
+        string estStr = string.Format(CultureInfo.InvariantCulture, "{0:0.0}G", feas.EstimatedVramGb);
+        string status;
+        string fgKey;
+        string bgKey;
+
+        if (!feas.FitsVram)
+        {
+            status = feas.Note.Contains("No GPU", StringComparison.OrdinalIgnoreCase) ? "NO GPU" : $"{estStr} OOM";
+            fgKey = "SignalDanger";
+            bgKey = "TintDangerBg";
+        }
+        else if (!feas.SupportedByPacks)
+        {
+            status = "NO PACK";
+            fgKey = "SignalWarning";
+            bgKey = "TintWarningBg";
+        }
+        else if (feas.Note.Contains("tight", StringComparison.OrdinalIgnoreCase))
+        {
+            status = $"{estStr} TIGHT";
+            fgKey = "SignalWarning";
+            bgKey = "TintWarningBg";
+        }
+        else
+        {
+            status = $"{estStr} OK";
+            fgKey = "SignalLocal";
+            bgKey = "TintLocalBg";
+        }
+
+        pillText.Text = status;
+        pillText.Foreground = TryFindBrush(fgKey, Brushes.LightGreen);
+        pillBorder.BorderBrush = TryFindBrush(fgKey, Brushes.LightGreen);
+        pillBorder.Background = TryFindBrush(bgKey, Brushes.Transparent);
+        hostBtn.ToolTip = feas.Note;
+    }
+
+    private void SetFeedback(string text, string brushKey)
+    {
+        if (ScheduleSaveFeedbackText == null) return;
+        ScheduleSaveFeedbackText.Text = text;
+        ScheduleSaveFeedbackText.Foreground = TryFindBrush(brushKey, Brushes.LightGreen);
+    }
+
+    private Brush TryFindBrush(string key, Brush fallback)
+    {
+        try
+        {
+            if (TryFindResource(key) is Brush b) return b;
+        }
+        catch { }
+        return fallback;
+    }
+}

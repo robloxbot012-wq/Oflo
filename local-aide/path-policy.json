@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "alwaysExemptSubtrees": [
+    "/local-aide/state/",
+    "/state/tool-cache/",
+    "/state/outputs/",
+    "/graphify-out/"
+  ],
+  "forceGuardPrefixes": [
+    "/.gemini/antigravity/scratch/",
+    "/local-aide/engine/",
+    "/local-aide/monitor/",
+    "/local-aide/scripts/",
+    "/local-aide/training-staging/"
+  ],
+  "exemptSubtrees": [
+    "/.gemini/config/",
+    "/.gemini/antigravity/brain/",
+    "/.gemini/antigravity/annotations/",
+    "/.gemini/antigravity/builtin/",
+    "/.gemini/antigravity/cache/",
+    "/.cursor/",
+    "/.claude/",
+    "/.codex/",
+    "/.agents/",
+    "/local-aide/state/",
+    "/state/tool-cache/",
+    "/state/outputs/",
+    "/graphify-out/",
+    "/brain/",
+    "/artifacts/",
+    "/skills/",
+    "/rules/",
+    "/agents/",
+    "/docs/",
+    "/references/",
+    "/notes/",
+    "/.github/"
+  ],
+  "exemptFilenames": [
+    "skill.md",
+    "agents.md",
+    "claude.md",
+    "readme.md",
+    "changelog.md",
+    "contributing.md",
+    "plan.md",
+    "walkthrough.md",
+    "task.md"
+  ],
+  "exemptFilenamePrefixes": [
+    "gates"
+  ],
+  "exemptExtensions": [
+    ".mdc"
+  ]
+}

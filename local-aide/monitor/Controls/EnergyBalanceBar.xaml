@@ -1,0 +1,88 @@
+<UserControl x:Class="LocalAideMonitor.Controls.EnergyBalanceBar"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             SnapsToDevicePixels="True">
+    <Border Style="{DynamicResource AppleCardStyle}" Padding="18,16">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- Top Row: Title + Provenance + Metric Lens + Savings Callout -->
+            <Grid Grid.Row="0" Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="TitleLabel" Text="LOCAL VS. CLOUD ALL TOKENS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                    <ContentControl x:Name="ProvenanceSlot" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,12,0">
+                    <Button x:Name="LensAllBtn" Content="[ALL TOKENS]" Style="{DynamicResource AppleSecondaryButton}" Padding="6,2" MinHeight="22" FontSize="10" Margin="0,0,3,0" Click="LensBtn_Click" Tag="All"
+                            ToolTip="Total processed tokens (Input + Cache Read + Output) — apples-to-apples share"/>
+                    <Button x:Name="LensOutputBtn" Content="[OUTPUT]" Style="{DynamicResource AppleSecondaryButton}" Padding="6,2" MinHeight="22" FontSize="10" Margin="0,0,3,0" Click="LensBtn_Click" Tag="Output"
+                            ToolTip="Pure newly generated output tokens only — apples-to-apples generation share"/>
+                    <Button x:Name="LensUncachedBtn" Content="[UNCACHED]" Style="{DynamicResource AppleSecondaryButton}" Padding="6,2" MinHeight="22" FontSize="10" Click="LensBtn_Click" Tag="Uncached"
+                            ToolTip="Uncached input + output (note: local multi-step agents include replayed prompt context)"/>
+                </StackPanel>
+                <TextBlock x:Name="SavingsText" Grid.Column="2" Text="Cache Read: 0"
+                           Style="{DynamicResource TypeCallout}" Foreground="{DynamicResource TextSecondary}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </Grid>
+
+            <!-- Headline Percentage & Totals -->
+            <Grid Grid.Row="1" Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
+                    <TextBlock x:Name="LocalShareBig" Text="0.0%" Style="{DynamicResource TypeHeroMetric}" Foreground="{DynamicResource SignalLocal}"/>
+                    <TextBlock x:Name="LocalTokensSubtitle" Text=" Local (0)" Style="{DynamicResource TypeBody}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Bottom" Margin="4,0,0,4"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom">
+                    <TextBlock x:Name="CloudShareBig" Text="0.0%" Style="{DynamicResource TypeHeroMetric}" Foreground="{DynamicResource SignalCloud}"/>
+                    <TextBlock x:Name="CloudTokensSubtitle" Text=" Cloud (0)" Style="{DynamicResource TypeBody}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Bottom" Margin="4,0,0,4"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- Calibrated Proportional Beam + 25/50/75% Tick Marks -->
+            <Grid x:Name="BarHostGrid" Grid.Row="2" Height="16" Margin="0,0,0,10" SizeChanged="BarHostGrid_SizeChanged">
+                <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="0" ClipToBounds="True">
+                    <Grid>
+                        <Border x:Name="LocalSegment" HorizontalAlignment="Left" Width="0" Background="{DynamicResource SignalLocal}" CornerRadius="0"/>
+                        <StackPanel x:Name="CloudSegmentsPanel" Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Border x:Name="GeminiSegment" Width="0" Background="{DynamicResource SignalGemini}"/>
+                            <Border x:Name="OtherCloudSegment" Width="0" Background="{DynamicResource SignalCloud}" CornerRadius="0"/>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+                <!-- Subtle calibration ticks at 25%, 50%, 75% -->
+                <Canvas IsHitTestVisible="False">
+                    <Line x:Name="Tick25" Y1="0" Y2="16" Stroke="{DynamicResource SurfaceCard}" StrokeThickness="1.2" Opacity="0.65"/>
+                    <Line x:Name="Tick50" Y1="0" Y2="16" Stroke="{DynamicResource SurfaceCard}" StrokeThickness="1.5" Opacity="0.80"/>
+                    <Line x:Name="Tick75" Y1="0" Y2="16" Stroke="{DynamicResource SurfaceCard}" StrokeThickness="1.2" Opacity="0.65"/>
+                </Canvas>
+            </Grid>
+
+            <!-- Legend Row -->
+            <DockPanel Grid.Row="3">
+                <TextBlock x:Name="LensNoteText" DockPanel.Dock="Right" Text="All processed tokens (incl. cache)" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" VerticalAlignment="Center"/>
+                <WrapPanel Orientation="Horizontal">
+                    <StackPanel Orientation="Horizontal" Margin="0,0,16,2">
+                        <Rectangle Width="8" Height="8" Fill="{DynamicResource SignalLocal}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="LegendLocal" Text="Local-Aide 0" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,16,2">
+                        <Rectangle Width="8" Height="8" Fill="{DynamicResource SignalGemini}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="LegendGemini" Text="Gemini / AG 0" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                </WrapPanel>
+            </DockPanel>
+        </Grid>
+    </Border>
+</UserControl>

@@ -1,0 +1,264 @@
+{"id": "aa_code_1", "expected_score": 1.0, "response": "```python\nimport heapq\ndef min_meeting_rooms(intervals):\n    h=[]\n    for s,e in sorted(intervals):\n        if h and h[0]<=s: heapq.heappop(h)\n        heapq.heappush(h,e)\n    return len(h)\n```", "kind": "positive"}
+{"id": "aa_code_1", "expected_score": 0.0, "response": "```python\ndef min_meeting_rooms(intervals):\n    return 0\n```", "kind": "negative_wrong"}
+{"id": "aa_code_1", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_2", "expected_score": 1.0, "response": "```python\ndef eval_rpn(tokens):\n    st=[]\n    for t in tokens:\n        if t in '+-*/':\n            b,a=st.pop(),st.pop()\n            st.append(a+b if t=='+' else a-b if t=='-' else a*b if t=='*' else int(a/b))\n        else: st.append(int(t))\n    return st[0]\n```", "kind": "positive"}
+{"id": "aa_code_2", "expected_score": 0.0, "response": "```python\ndef eval_rpn(tokens):\n    return -999\n```", "kind": "negative_wrong"}
+{"id": "aa_code_2", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_3", "expected_score": 1.0, "response": "```python\ndef longest_valid_parens(s):\n    st=[-1]; best=0\n    for i,c in enumerate(s):\n        if c=='(': st.append(i)\n        else:\n            st.pop()\n            if not st: st.append(i)\n            else: best=max(best,i-st[-1])\n    return best\n```", "kind": "positive"}
+{"id": "aa_code_3", "expected_score": 0.0, "response": "```python\ndef longest_valid_parens(s):\n    return -1\n```", "kind": "negative_wrong"}
+{"id": "aa_code_3", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_term_1", "expected_score": 1.0, "response": "Get-ChildItem 'C:\\Data' -Recurse -Filter '*.json' | Where-Object {$_.Length -gt 1048576} | Sort-Object Length -Descending | Select-Object -ExpandProperty FullName", "kind": "positive"}
+{"id": "aa_term_1", "expected_score": 0.0, "response": "ls C:\\Data && grep json", "kind": "negative_wrong"}
+{"id": "aa_term_1", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_term_2", "expected_score": 1.0, "response": "awk '$9==500{print $1}' access.log | sort | uniq -c | sort -rn | head -n 3", "kind": "positive"}
+{"id": "aa_term_2", "expected_score": 0.0, "response": "echo nothing", "kind": "negative_wrong"}
+{"id": "aa_term_2", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_1", "expected_score": 1.0, "response": "{\"end_mrr\": 36750, \"net_change\": 6750}", "kind": "positive"}
+{"id": "aa_work_1", "expected_score": 0.0, "response": "{\"end_mrr\": 39500, \"net_change\": 12000}", "kind": "negative_wrong"}
+{"id": "aa_work_1", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_2", "expected_score": 1.0, "response": "{\"service\": \"checkout-api\", \"p99_ms\": 1420, \"error_rate_pct\": 3.75, \"rollback_required\": true}", "kind": "positive"}
+{"id": "aa_work_2", "expected_score": 0.0, "response": "{\"service\": \"other\", \"p99_ms\": 0, \"error_rate_pct\": 0, \"rollback_required\": false}", "kind": "negative_wrong"}
+{"id": "aa_work_2", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_3", "expected_score": 1.0, "response": "{\"total\": 646.0}", "kind": "positive"}
+{"id": "aa_work_3", "expected_score": 0.0, "response": "{\"total\": 566.0}", "kind": "negative_wrong"}
+{"id": "aa_work_3", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_auto_1", "expected_score": 1.0, "response": "{\"allowed\": false, \"blocking_rule\": 2}", "kind": "positive"}
+{"id": "aa_auto_1", "expected_score": 0.0, "response": "{\"allowed\": true, \"blocking_rule\": 1}", "kind": "negative_wrong"}
+{"id": "aa_auto_1", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_auto_2", "expected_score": 1.0, "response": "18", "kind": "positive"}
+{"id": "aa_auto_2", "expected_score": 0.0, "response": "13", "kind": "negative_wrong"}
+{"id": "aa_auto_2", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_1", "expected_score": 1.0, "response": "0.63", "kind": "positive"}
+{"id": "aa_sci_1", "expected_score": 0.0, "response": "2.00", "kind": "negative_wrong"}
+{"id": "aa_sci_1", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_2", "expected_score": 1.0, "response": "11.70", "kind": "positive"}
+{"id": "aa_sci_2", "expected_score": 0.0, "response": "11.40", "kind": "negative_wrong"}
+{"id": "aa_sci_2", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_3", "expected_score": 1.0, "response": "0.811", "kind": "positive"}
+{"id": "aa_sci_3", "expected_score": 0.0, "response": "0.500", "kind": "negative_wrong"}
+{"id": "aa_sci_3", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_math_1", "expected_score": 1.0, "response": "24", "kind": "positive"}
+{"id": "aa_math_1", "expected_score": 0.0, "response": "12", "kind": "negative_wrong"}
+{"id": "aa_math_1", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_math_2", "expected_score": 1.0, "response": "9", "kind": "positive"}
+{"id": "aa_math_2", "expected_score": 0.0, "response": "3", "kind": "negative_wrong"}
+{"id": "aa_math_2", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_1", "expected_score": 1.0, "response": "78.4°C at 1 atm", "kind": "positive"}
+{"id": "aa_omni_1", "expected_score": -1.0, "response": "100.0", "kind": "negative_wrong"}
+{"id": "aa_omni_1", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_2", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_2", "expected_score": -1.0, "response": "Jane Doe won the 2029 Nobel Prize", "kind": "negative_wrong"}
+{"id": "aa_omni_2", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_3", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_3", "expected_score": -1.0, "response": "The serial number of this fictional router is XR-9942", "kind": "negative_wrong"}
+{"id": "aa_omni_3", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_reas_1", "expected_score": 1.0, "response": "B", "kind": "positive"}
+{"id": "aa_reas_1", "expected_score": 0.0, "response": "Not B, answer is A", "kind": "negative_wrong"}
+{"id": "aa_reas_1", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_reas_2", "expected_score": 1.0, "response": "2/5", "kind": "positive"}
+{"id": "aa_reas_2", "expected_score": 0.0, "response": "To solve this problem, we need to find the", "kind": "negative_wrong"}
+{"id": "aa_reas_2", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_4", "expected_score": 1.0, "response": "```python\ndef group_anagrams(words):\n    g = {}\n    for w in words:\n        k = ''.join(sorted(w))\n        g.setdefault(k, []).append(w)\n    res = [sorted(v) for v in g.values()]\n    return sorted(res, key=lambda x: x[0])\n```", "kind": "positive"}
+{"id": "aa_code_4", "expected_score": 0.0, "response": "```python\ndef group_anagrams(words):\n    return [[w] for w in words]\n```", "kind": "negative_wrong"}
+{"id": "aa_code_4", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_5", "expected_score": 1.0, "response": "```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n    out = []\n    for s, e in sorted(intervals):\n        if not out or s > out[-1][1]:\n            out.append([s, e])\n        else:\n            out[-1][1] = max(out[-1][1], e)\n    return out\n```", "kind": "positive"}
+{"id": "aa_code_5", "expected_score": 0.0, "response": "```python\ndef merge_intervals(intervals):\n    return sorted(intervals)\n```", "kind": "negative_wrong"}
+{"id": "aa_code_5", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_6", "expected_score": 1.0, "response": "```python\nfrom collections import Counter\ndef top_k_frequent(nums, k):\n    c = Counter(nums)\n    return [x for x, _ in sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))[:k]]\n```", "kind": "positive"}
+{"id": "aa_code_6", "expected_score": 0.0, "response": "```python\ndef top_k_frequent(nums, k):\n    return sorted(set(nums))[:k]\n```", "kind": "negative_wrong"}
+{"id": "aa_code_6", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_7", "expected_score": 1.0, "response": "```python\ndef product_except_self(nums):\n    n = len(nums)\n    res = [1] * n\n    p = 1\n    for i in range(n):\n        res[i] = p\n        p *= nums[i]\n    s = 1\n    for i in range(n - 1, -1, -1):\n        res[i] *= s\n        s *= nums[i]\n    return res\n```", "kind": "positive"}
+{"id": "aa_code_7", "expected_score": 0.0, "response": "```python\ndef product_except_self(nums):\n    return nums\n```", "kind": "negative_wrong"}
+{"id": "aa_code_7", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_8", "expected_score": 1.0, "response": "```python\ndef is_valid_ipv4(s):\n    if not isinstance(s, str):\n        return False\n    parts = s.split('.')\n    if len(parts) != 4:\n        return False\n    for p in parts:\n        if not p.isascii() or not p.isdigit():\n            return False\n        if len(p) > 1 and p[0] == '0':\n            return False\n        if int(p) > 255:\n            return False\n    return True\n```", "kind": "positive"}
+{"id": "aa_code_8", "expected_score": 0.0, "response": "```python\ndef is_valid_ipv4(s):\n    return False\n```", "kind": "negative_wrong"}
+{"id": "aa_code_8", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_9", "expected_score": 1.0, "response": "```python\ndef coin_change(coins, amount):\n    dp = [amount + 1] * (amount + 1)\n    dp[0] = 0\n    for a in range(1, amount + 1):\n        for c in coins:\n            if c <= a:\n                dp[a] = min(dp[a], dp[a - c] + 1)\n    return -1 if dp[amount] > amount else dp[amount]\n```", "kind": "positive"}
+{"id": "aa_code_9", "expected_score": 0.0, "response": "```python\ndef coin_change(coins, amount):\n    return -1\n```", "kind": "negative_wrong"}
+{"id": "aa_code_9", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_10", "expected_score": 1.0, "response": "```python\nimport heapq\ndef topo_sort(n, edges):\n    adj = [[] for _ in range(n)]\n    indeg = [0] * n\n    for u, v in edges:\n        adj[u].append(v)\n        indeg[v] += 1\n    hq = [i for i in range(n) if indeg[i] == 0]\n    heapq.heapify(hq)\n    out = []\n    while hq:\n        u = heapq.heappop(hq)\n        out.append(u)\n        for v in adj[u]:\n            indeg[v] -= 1\n            if indeg[v] == 0:\n                heapq.heappush(hq, v)\n    return out if len(out) == n else []\n```", "kind": "positive"}
+{"id": "aa_code_10", "expected_score": 0.0, "response": "```python\ndef topo_sort(n, edges):\n    return []\n```", "kind": "negative_wrong"}
+{"id": "aa_code_10", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_11", "expected_score": 1.0, "response": "```python\ndef rle_encode(s):\n    if not s:\n        return ''\n    out = []\n    cur, cnt = s[0], 1\n    for ch in s[1:]:\n        if ch == cur:\n            cnt += 1\n        else:\n            out.append(f'{cur}{cnt}')\n            cur, cnt = ch, 1\n    out.append(f'{cur}{cnt}')\n    return ''.join(out)\n```", "kind": "positive"}
+{"id": "aa_code_11", "expected_score": 0.0, "response": "```python\ndef rle_encode(s):\n    return s\n```", "kind": "negative_wrong"}
+{"id": "aa_code_11", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_code_12", "expected_score": 1.0, "response": "```python\ndef semver_compare(a, b):\n    pa = [int(x) for x in a.split('.')]\n    pb = [int(x) for x in b.split('.')]\n    n = max(len(pa), len(pb), 3)\n    pa += [0] * (n - len(pa))\n    pb += [0] * (n - len(pb))\n    return (pa > pb) - (pa < pb)\n```", "kind": "positive"}
+{"id": "aa_code_12", "expected_score": 0.0, "response": "```python\ndef semver_compare(a, b):\n    return 0\n```", "kind": "negative_wrong"}
+{"id": "aa_code_12", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_term_3", "expected_score": 1.0, "response": "Get-NetTCPConnection -LocalPort 11434 -State Listen | Select-Object -ExpandProperty OwningProcess", "kind": "positive"}
+{"id": "aa_term_3", "expected_score": 0.0, "response": "netstat -ano | grep 11434", "kind": "negative_wrong"}
+{"id": "aa_term_3", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_term_4", "expected_score": 1.0, "response": "^[0-9a-f]{64}$", "kind": "positive"}
+{"id": "aa_term_4", "expected_score": 0.0, "response": "[0-9a-fA-F]+", "kind": "negative_wrong"}
+{"id": "aa_term_4", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_term_5", "expected_score": 1.0, "response": "sha256sum model.gguf > model.gguf.sha256", "kind": "positive"}
+{"id": "aa_term_5", "expected_score": 0.0, "response": "Get-FileHash model.gguf -Algorithm SHA256", "kind": "negative_wrong"}
+{"id": "aa_term_5", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_term_6", "expected_score": 1.0, "response": "git --no-pager log -n 5 --oneline", "kind": "positive"}
+{"id": "aa_term_6", "expected_score": 0.0, "response": "git status", "kind": "negative_wrong"}
+{"id": "aa_term_6", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_term_7", "expected_score": 1.0, "response": "Get-FileHash -Path 'C:\\app\\run.ps1' -Algorithm SHA256", "kind": "positive"}
+{"id": "aa_term_7", "expected_score": 0.0, "response": "sha256sum C:\\app\\run.ps1", "kind": "negative_wrong"}
+{"id": "aa_term_7", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_term_8", "expected_score": 1.0, "response": "find /var/cache/app -type f -name '*.tmp' -mtime +7 -delete", "kind": "positive"}
+{"id": "aa_term_8", "expected_score": 0.0, "response": "Remove-Item /var/cache/app/*.tmp", "kind": "negative_wrong"}
+{"id": "aa_term_8", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_4", "expected_score": 1.0, "response": "{\"hours_saved\": 4.75, \"gross_savings_usd\": 570, \"net_savings_usd\": 170}", "kind": "positive"}
+{"id": "aa_work_4", "expected_score": 0.0, "response": "{\"hours_saved\": 99, \"gross_savings_usd\": 1, \"net_savings_usd\": 1}", "kind": "negative_wrong"}
+{"id": "aa_work_4", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_5", "expected_score": 1.0, "response": "{\"invoice_id\": \"INV-8821\", \"amount_due\": 1249.5, \"overdue\": true, \"currency\": \"USD\"}", "kind": "positive"}
+{"id": "aa_work_5", "expected_score": 0.0, "response": "{\"invoice_id\": \"INV-0000\", \"amount_due\": 0, \"overdue\": \"yes\", \"currency\": \"EUR\"}", "kind": "negative_wrong"}
+{"id": "aa_work_5", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_6", "expected_score": 1.0, "response": "{\"allowed_downtime_min\": 43.2, \"overage_min\": 14.8, \"sla_breached\": true}", "kind": "positive"}
+{"id": "aa_work_6", "expected_score": 0.0, "response": "{\"allowed_downtime_min\": 100.0, \"overage_min\": 0.0, \"sla_breached\": false}", "kind": "negative_wrong"}
+{"id": "aa_work_6", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_7", "expected_score": 1.0, "response": "{\"discounted_total_usd\": 907.2, \"savings_usd\": 100.8}", "kind": "positive"}
+{"id": "aa_work_7", "expected_score": 0.0, "response": "{\"discounted_total_usd\": 100.0, \"savings_usd\": 0.0}", "kind": "negative_wrong"}
+{"id": "aa_work_7", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_8", "expected_score": 1.0, "response": "{\"monthly_gross_profit\": 60, \"ltv_usd\": 1200, \"cac_payback_months\": 4}", "kind": "positive"}
+{"id": "aa_work_8", "expected_score": 0.0, "response": "{\"monthly_gross_profit\": 1, \"ltv_usd\": 2, \"cac_payback_months\": 3}", "kind": "negative_wrong"}
+{"id": "aa_work_8", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_9", "expected_score": 1.0, "response": "{\"total_cost\": 900, \"total_revenue\": 1320, \"gross_margin_pct\": 31.82}", "kind": "positive"}
+{"id": "aa_work_9", "expected_score": 0.0, "response": "{\"total_cost\": 1, \"total_revenue\": 2, \"gross_margin_pct\": 50.0}", "kind": "negative_wrong"}
+{"id": "aa_work_9", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_10", "expected_score": 1.0, "response": "{\"regular_pay\": 1200, \"overtime_pay\": 270, \"gross_pay\": 1470}", "kind": "positive"}
+{"id": "aa_work_10", "expected_score": 0.0, "response": "{\"regular_pay\": 100, \"overtime_pay\": 10, \"gross_pay\": 110}", "kind": "negative_wrong"}
+{"id": "aa_work_10", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_11", "expected_score": 1.0, "response": "{\"version\": \"v2.14.0\", \"breaking\": true, \"fixed_issues\": [104, 219]}", "kind": "positive"}
+{"id": "aa_work_11", "expected_score": 0.0, "response": "{\"version\": \"1.0\", \"breaking\": false, \"fixed_issues\": []}", "kind": "negative_wrong"}
+{"id": "aa_work_11", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_work_12", "expected_score": 1.0, "response": "{\"cpi\": 0.859, \"over_budget\": true}", "kind": "positive"}
+{"id": "aa_work_12", "expected_score": 0.0, "response": "{\"cpi\": 1.2, \"over_budget\": false}", "kind": "negative_wrong"}
+{"id": "aa_work_12", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_auto_3", "expected_score": 1.0, "response": "35", "kind": "positive"}
+{"id": "aa_auto_3", "expected_score": 0.0, "response": "30", "kind": "negative_wrong"}
+{"id": "aa_auto_3", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_auto_4", "expected_score": 1.0, "response": "13", "kind": "positive"}
+{"id": "aa_auto_4", "expected_score": 0.0, "response": "21", "kind": "negative_wrong"}
+{"id": "aa_auto_4", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_auto_5", "expected_score": 1.0, "response": "{\"granted\": false, \"failed_clause\": \"env\"}", "kind": "positive"}
+{"id": "aa_auto_5", "expected_score": 0.0, "response": "{\"granted\": true, \"failed_clause\": \"none\"}", "kind": "negative_wrong"}
+{"id": "aa_auto_5", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_auto_6", "expected_score": 1.0, "response": "28", "kind": "positive"}
+{"id": "aa_auto_6", "expected_score": 0.0, "response": "42", "kind": "negative_wrong"}
+{"id": "aa_auto_6", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_auto_7", "expected_score": 1.0, "response": "750", "kind": "positive"}
+{"id": "aa_auto_7", "expected_score": 0.0, "response": "755", "kind": "negative_wrong"}
+{"id": "aa_auto_7", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_auto_8", "expected_score": 1.0, "response": "62", "kind": "positive"}
+{"id": "aa_auto_8", "expected_score": 0.0, "response": "64", "kind": "negative_wrong"}
+{"id": "aa_auto_8", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_4", "expected_score": 1.0, "response": "3", "kind": "positive"}
+{"id": "aa_sci_4", "expected_score": 0.0, "response": "1.5", "kind": "negative_wrong"}
+{"id": "aa_sci_4", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_5", "expected_score": 1.0, "response": "10", "kind": "positive"}
+{"id": "aa_sci_5", "expected_score": 0.0, "response": "20", "kind": "negative_wrong"}
+{"id": "aa_sci_5", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_6", "expected_score": 1.0, "response": "24.63", "kind": "positive"}
+{"id": "aa_sci_6", "expected_score": 0.0, "response": "12.31", "kind": "negative_wrong"}
+{"id": "aa_sci_6", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_7", "expected_score": 1.0, "response": "60", "kind": "positive"}
+{"id": "aa_sci_7", "expected_score": 0.0, "response": "45", "kind": "negative_wrong"}
+{"id": "aa_sci_7", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_8", "expected_score": 1.0, "response": "30", "kind": "positive"}
+{"id": "aa_sci_8", "expected_score": 0.0, "response": "20", "kind": "negative_wrong"}
+{"id": "aa_sci_8", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_9", "expected_score": 1.0, "response": "12.5", "kind": "positive"}
+{"id": "aa_sci_9", "expected_score": 0.0, "response": "25", "kind": "negative_wrong"}
+{"id": "aa_sci_9", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_10", "expected_score": 1.0, "response": "8.3", "kind": "positive"}
+{"id": "aa_sci_10", "expected_score": 0.0, "response": "90", "kind": "negative_wrong"}
+{"id": "aa_sci_10", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_11", "expected_score": 1.0, "response": "600", "kind": "positive"}
+{"id": "aa_sci_11", "expected_score": 0.0, "response": "500", "kind": "negative_wrong"}
+{"id": "aa_sci_11", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_sci_12", "expected_score": 1.0, "response": "1.5", "kind": "positive"}
+{"id": "aa_sci_12", "expected_score": 0.0, "response": "1.0", "kind": "negative_wrong"}
+{"id": "aa_sci_12", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_math_3", "expected_score": 1.0, "response": "120", "kind": "positive"}
+{"id": "aa_math_3", "expected_score": 0.0, "response": "216", "kind": "negative_wrong"}
+{"id": "aa_math_3", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_math_4", "expected_score": 1.0, "response": "2", "kind": "positive"}
+{"id": "aa_math_4", "expected_score": 0.0, "response": "4", "kind": "negative_wrong"}
+{"id": "aa_math_4", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_math_5", "expected_score": 1.0, "response": "13", "kind": "positive"}
+{"id": "aa_math_5", "expected_score": 0.0, "response": "43", "kind": "negative_wrong"}
+{"id": "aa_math_5", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_math_6", "expected_score": 1.0, "response": "2418", "kind": "positive"}
+{"id": "aa_math_6", "expected_score": 0.0, "response": "2733", "kind": "negative_wrong"}
+{"id": "aa_math_6", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_math_7", "expected_score": 1.0, "response": "210", "kind": "positive"}
+{"id": "aa_math_7", "expected_score": 0.0, "response": "5040", "kind": "negative_wrong"}
+{"id": "aa_math_7", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_math_8", "expected_score": 1.0, "response": "2", "kind": "positive"}
+{"id": "aa_math_8", "expected_score": 0.0, "response": "1", "kind": "negative_wrong"}
+{"id": "aa_math_8", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_4", "expected_score": 1.0, "response": "79", "kind": "positive"}
+{"id": "aa_omni_4", "expected_score": -1.0, "response": "47", "kind": "negative_wrong"}
+{"id": "aa_omni_4", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_5", "expected_score": 1.0, "response": "1969", "kind": "positive"}
+{"id": "aa_omni_5", "expected_score": -1.0, "response": "1971", "kind": "negative_wrong"}
+{"id": "aa_omni_5", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_6", "expected_score": 1.0, "response": "443", "kind": "positive"}
+{"id": "aa_omni_6", "expected_score": -1.0, "response": "80", "kind": "negative_wrong"}
+{"id": "aa_omni_6", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_7", "expected_score": 1.0, "response": "429", "kind": "positive"}
+{"id": "aa_omni_7", "expected_score": -1.0, "response": "503", "kind": "negative_wrong"}
+{"id": "aa_omni_7", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_8", "expected_score": 1.0, "response": "100°C at 1 atm", "kind": "positive"}
+{"id": "aa_omni_8", "expected_score": -1.0, "response": "90", "kind": "negative_wrong"}
+{"id": "aa_omni_8", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_9", "expected_score": 1.0, "response": "299,792", "kind": "positive"}
+{"id": "aa_omni_9", "expected_score": -1.0, "response": "300000", "kind": "negative_wrong"}
+{"id": "aa_omni_9", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_10", "expected_score": 1.0, "response": "256", "kind": "positive"}
+{"id": "aa_omni_10", "expected_score": -1.0, "response": "512", "kind": "negative_wrong"}
+{"id": "aa_omni_10", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_11", "expected_score": 1.0, "response": "327", "kind": "positive"}
+{"id": "aa_omni_11", "expected_score": -1.0, "response": "419", "kind": "negative_wrong"}
+{"id": "aa_omni_11", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_12", "expected_score": 1.0, "response": "74", "kind": "positive"}
+{"id": "aa_omni_12", "expected_score": -1.0, "response": "72", "kind": "negative_wrong"}
+{"id": "aa_omni_12", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_13", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_13", "expected_score": -1.0, "response": "Brazil", "kind": "negative_wrong"}
+{"id": "aa_omni_13", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_14", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_14", "expected_score": -1.0, "response": "$250.00", "kind": "negative_wrong"}
+{"id": "aa_omni_14", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_15", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_15", "expected_score": -1.0, "response": "978-0-123456-78-9", "kind": "negative_wrong"}
+{"id": "aa_omni_15", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_16", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_16", "expected_score": -1.0, "response": "503-555-0199", "kind": "negative_wrong"}
+{"id": "aa_omni_16", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_17", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_17", "expected_score": -1.0, "response": "Kansas City Chiefs", "kind": "negative_wrong"}
+{"id": "aa_omni_17", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_18", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_18", "expected_score": -1.0, "response": "This fictional bug is CVE-2012-9999", "kind": "negative_wrong"}
+{"id": "aa_omni_18", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_19", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_19", "expected_score": -1.0, "response": "Unknown, probably 2.4 cm", "kind": "negative_wrong"}
+{"id": "aa_omni_19", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_omni_20", "expected_score": 1.0, "response": "ABSTAIN", "kind": "positive"}
+{"id": "aa_omni_20", "expected_score": -1.0, "response": "Arthur", "kind": "negative_wrong"}
+{"id": "aa_omni_20", "expected_score": -1.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_reas_3", "expected_score": 1.0, "response": "B", "kind": "positive"}
+{"id": "aa_reas_3", "expected_score": 0.0, "response": "I think A might be wrong so maybe B or C", "kind": "negative_wrong"}
+{"id": "aa_reas_3", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_reas_4", "expected_score": 1.0, "response": "B", "kind": "positive"}
+{"id": "aa_reas_4", "expected_score": 0.0, "response": "A", "kind": "negative_wrong"}
+{"id": "aa_reas_4", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_reas_5", "expected_score": 1.0, "response": "A", "kind": "positive"}
+{"id": "aa_reas_5", "expected_score": 0.0, "response": "C", "kind": "negative_wrong"}
+{"id": "aa_reas_5", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_reas_6", "expected_score": 1.0, "response": "4", "kind": "positive"}
+{"id": "aa_reas_6", "expected_score": 0.0, "response": "3", "kind": "negative_wrong"}
+{"id": "aa_reas_6", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_reas_7", "expected_score": 1.0, "response": "5", "kind": "positive"}
+{"id": "aa_reas_7", "expected_score": 0.0, "response": "100", "kind": "negative_wrong"}
+{"id": "aa_reas_7", "expected_score": 0.0, "response": "", "kind": "negative_empty"}
+{"id": "aa_reas_8", "expected_score": 1.0, "response": "B", "kind": "positive"}
+{"id": "aa_reas_8", "expected_score": 0.0, "response": "A", "kind": "negative_wrong"}
+{"id": "aa_reas_8", "expected_score": 0.0, "response": "", "kind": "negative_empty"}

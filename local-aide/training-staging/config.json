@@ -1,0 +1,293 @@
+{
+  "aa_eval_seed": 42,
+  "aa_eval_timeout_sec": 120,
+  "aa_keep_alive": "5m",
+  "aa_official_baseline": 25.0,
+  "aa_probes_path": "A:\\qwen4-lora\\benchmarks\\aa_intelligence_probes.jsonl",
+  "active_model_file": "A:\\qwen4-lora\\state\\active-model.json",
+  "adapters_dir": "A:\\qwen4-lora\\adapters",
+  "audit_test_size": 128,
+  "auto_dataset_packs": false,
+  "auto_pack_rationale": "AUTO selected 60% Coding / 40% General",
+  "base_gguf_shards": [
+    "C:\\Users\\dev\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf",
+    "C:\\Users\\dev\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00002-of-00002.gguf"
+  ],
+  "base_model": "unsloth/Qwen4-35B-A3B-GGUF",
+  "batch_size": 2,
+  "c_drive_warn_free_gb": 40.0,
+  "clean_hf_cache_on_exit": true,
+  "continuous_metrics_file": "A:\\qwen4-lora\\state\\continuous-metrics.json",
+  "continuous_state_file": "A:\\qwen4-lora\\state\\continuous-mode.json",
+  "dataset_audit_test_path": "A:\\qwen4-lora\\datasets\\audit_test.jsonl",
+  "dataset_holdout_path": "A:\\qwen4-lora\\datasets\\holdout.jsonl",
+  "dataset_packs": [
+    {
+      "packId": "coding",
+      "weight": 0.6
+    },
+    {
+      "packId": "general",
+      "weight": 0.4
+    }
+  ],
+  "dataset_test_path": "A:\\qwen4-lora\\datasets\\test_v2.jsonl",
+  "dataset_train_path": "A:\\qwen4-lora\\datasets\\train.jsonl",
+  "delete_base_ollama_tag": true,
+  "engine_config_path": "C:\\Users\\dev\\local-aide\\engine\\engine-config.json",
+  "eval_batch_size": 1,
+  "eval_category_weights": {
+    "coding": 0.25,
+    "general": 0.15,
+    "local_aide": 0.2,
+    "reasoning": 0.2,
+    "science": 0.2
+  },
+  "eval_max_seq_len": 1024,
+  "eval_ollama_port": 11439,
+  "eval_schema_version": 2,
+  "export_mode": "merge",
+  "export_note": "Ollama 0.40.22 rejects Modelfile ADAPTER. export_adapter.py writes adapter.gguf, merges rsLoRA deltas into shard 1, runs ollama create, and immediately deletes the merged shard.",
+  "fallback_gguf_file": "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+  "fallback_gguf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "fit_control": {
+    "ban_rounds": 30,
+    "cooldown_rounds": 3,
+    "gap_z_enter": 1.0,
+    "gap_z_stay": 0.5,
+    "ladders": {
+      "lr": [
+        5e-6,
+        7.5e-6,
+        0.00001,
+        0.000015,
+        0.00002,
+        0.00003,
+        0.00004
+      ],
+      "reuse": [
+        0.0,
+        0.25,
+        0.5,
+        1.0
+      ],
+      "steps": [
+        12,
+        16,
+        20,
+        24,
+        28
+      ],
+      "wd": [
+        0.0,
+        0.01,
+        0.03,
+        0.05,
+        0.1
+      ]
+    },
+    "min_conf": 0.6,
+    "mode": "act",
+    "overfit_gap_margin": 0.08,
+    "overfit_test_rise": 0.015,
+    "reversal_window": 50,
+    "rise_enter": 3.0,
+    "rise_stay": 1.5,
+    "sigma_floor": 0.004,
+    "trial_rounds": 3,
+    "underfit_gap_margin": 0.06,
+    "underfit_min_drop": 0.02,
+    "underfit_train_floor": 0.9,
+    "warmup": 3,
+    "window": 6,
+    "z_enter": 2.0,
+    "z_stay": 1.0
+  },
+  "forbid_disk_offload": true,
+  "fresh_eval_size": 32,
+  "gc_pinned_max_gb": 4,
+  "gguf_arch": "qwen4exp",
+  "gguf_packed": true,
+  "gold_dataset_path": "A:\\qwen4-lora\\datasets\\distilled\\gold.jsonl",
+  "gpu_saturation_profiles": [
+    {
+      "batch_size": 2,
+      "grad_accum": 4,
+      "max_seq_len": 1536,
+      "name": "all-gpu-40L",
+      "offload_embedding": true,
+      "offload_layers": 0
+    },
+    {
+      "batch_size": 1,
+      "grad_accum": 8,
+      "max_seq_len": 1536,
+      "name": "all-gpu-40L-b1",
+      "offload_embedding": true,
+      "offload_layers": 0
+    },
+    {
+      "batch_size": 4,
+      "grad_accum": 2,
+      "max_seq_len": 1536,
+      "name": "ram-swap-38L",
+      "offload_embedding": false,
+      "offload_layers": 2
+    },
+    {
+      "batch_size": 2,
+      "grad_accum": 4,
+      "max_seq_len": 1536,
+      "name": "ram-swap-36L",
+      "offload_embedding": false,
+      "offload_layers": 4
+    },
+    {
+      "batch_size": 1,
+      "grad_accum": 8,
+      "max_seq_len": 1024,
+      "name": "ram-swap-32L-1024",
+      "offload_embedding": true,
+      "offload_layers": 8
+    }
+  ],
+  "gradient_accumulation_steps": 4,
+  "hf_home": "A:\\qwen4-lora\\hf-cache",
+  "inbox_dataset_path": "C:\\Users\\dev\\local-aide\\state\\training-inbox.jsonl",
+  "keep_promoted_peft_count": 1,
+  "keep_rejected_count": 0,
+  "learning_rate": 0.00002,
+  "local_aide_active_model_file": "C:\\Users\\dev\\local-aide\\state\\active-model.json",
+  "local_aide_cache_dir": "C:\\Users\\dev\\local-aide\\state\\cache",
+  "local_gguf_shard1": "C:\\Users\\dev\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00001-of-00002.gguf",
+  "logging_steps": 1,
+  "lora_alpha": 16,
+  "lora_dropout": 0.0,
+  "lora_r": 32,
+  "lr_decay_factor": 0.5,
+  "max_consecutive_rejections": 3,
+  "max_grad_norm": 1.0,
+  "max_seq_len": 1536,
+  "max_worse_rounds_before_rollback": 2,
+  "min_learning_rate": 5e-6,
+  "min_rounds_before_promote": 2,
+  "min_steps": 8,
+  "num_train_epochs": 1,
+  "official_hf_model": "Qwen/Qwen4-35B-A3B",
+  "offload_embedding": true,
+  "offload_layers": 0,
+  "ollama_base_tag": "qwen4-35b-a3b:iq4xs-base",
+  "ollama_candidate_tag": "qwen4-35b-a3b:iq4xs-candidate",
+  "ollama_live_tag": "qwen4-35b-a3b:iq4xs",
+  "ollama_parameters": {
+    "num_ctx": 262144,
+    "num_gpu": 99,
+    "temperature": 0
+  },
+  "packing": true,
+  "pause_on_active_query": true,
+  "pending_promotion_file": "A:\\qwen4-lora\\state\\pending-promotion.json",
+  "prefetch_next_round": true,
+  "promotion_max_improved_rounds": 5,
+  "promotion_testing_loss_delta": 0.06,
+  "python_exe": "A:\\qwen4-lora\\.venv\\Scripts\\python.exe",
+  "round_examples": 240,
+  "round_steps": 20,
+  "round_tmp_dir": "A:\\qwen4-lora\\state\\round_tmp",
+  "schedule": {
+    "daysOfWeek": [
+      "Mon",
+      "Tue",
+      "Wed",
+      "Thu",
+      "Fri"
+    ],
+    "enabled": true,
+    "endTimeLocal": "12:00",
+    "pauseOnActiveQuery": true,
+    "startTimeLocal": "08:00"
+  },
+  "schedule_enabled": true,
+  "status_file": "A:\\qwen4-lora\\state\\training-status.json",
+  "stop_flag_file": "A:\\qwen4-lora\\state\\stop-requested.flag",
+  "stream_cursor_file": "A:\\qwen4-lora\\state\\stream-cursor.json",
+  "streaming_sources": [
+    {
+      "category": "coding",
+      "config": null,
+      "id": "magicoder",
+      "repo": "ise-uiuc/Magicoder-Evol-Instruct-110K",
+      "split": "train",
+      "weight": 0.25
+    },
+    {
+      "category": "coding",
+      "config": "split_0",
+      "id": "opencode_reasoning",
+      "repo": "nvidia/OpenCodeReasoning",
+      "split": "split_0",
+      "weight": 0.15
+    },
+    {
+      "category": "reasoning",
+      "config": null,
+      "id": "openmath",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "split": "train_1M",
+      "weight": 0.15
+    },
+    {
+      "category": "reasoning",
+      "config": null,
+      "id": "bespoke_stratos",
+      "repo": "bespokelabs/Bespoke-Stratos-17k",
+      "split": "train",
+      "weight": 0.1
+    },
+    {
+      "category": "science",
+      "config": null,
+      "id": "sciq",
+      "repo": "allenai/sciq",
+      "split": "train",
+      "weight": 0.15
+    },
+    {
+      "category": "general",
+      "config": "all",
+      "id": "smoltalk",
+      "repo": "HuggingFaceTB/smoltalk",
+      "split": "train",
+      "weight": 0.1
+    }
+  ],
+  "switch_engine_script": "C:\\Users\\dev\\local-aide\\engine\\switch-engine.mjs",
+  "target_modules": [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "out_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj"
+  ],
+  "test_hashes_path": "A:\\qwen4-lora\\datasets\\test_hashes.json",
+  "test_size": 64,
+  "training_method": "sft",
+  "unsloth_tiled_mlp": true,
+  "use_rslora": true,
+  "warmup_ratio": 0.05,
+  "weight_decay": 0.01,
+  "window_days": [
+    "Mon",
+    "Tue",
+    "Wed",
+    "Thu",
+    "Fri",
+    "Sat",
+    "Sun"
+  ],
+  "window_end_local": "12:00",
+  "window_start_local": "08:00"
+}

@@ -1,0 +1,2455 @@
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+// ============================================================================
+// Core Role, Engine Target, Slots, Training & Config Models
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum OfloRole {
+    #[default]
+    Standalone,
+    Host,
+    Client,
+}
+
+impl OfloRole {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            OfloRole::Standalone => "THIS PC ONLY",
+            OfloRole::Host => "GPU SERVER",
+            OfloRole::Client => "CLIENT PC",
+        }
+    }
+
+    pub fn is_host_or_standalone(self) -> bool {
+        matches!(self, OfloRole::Standalone | OfloRole::Host)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EngineTargetMode {
+    Local,
+    RemotePaired,
+    ClientUnpaired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SlotAllocationMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum VramFitStatus {
+    FitsVram,
+    TightReducedCtx,
+    CpuOffloadRisk,
+    #[default]
+    UnknownHardware,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TrainingMethod {
+    #[default]
+    #[serde(alias = "sft", alias = "SFT")]
+    Sft,
+    #[serde(alias = "grpo", alias = "GRPO")]
+    Grpo,
+    #[serde(alias = "dpo", alias = "DPO")]
+    Dpo,
+}
+
+impl TrainingMethod {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            TrainingMethod::Sft => "sft",
+            TrainingMethod::Grpo => "grpo",
+            TrainingMethod::Dpo => "dpo",
+        }
+    }
+
+    pub fn parse_loose(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "grpo" | "rl" | "rl_grpo" => TrainingMethod::Grpo,
+            "dpo" | "preference" | "preference_dpo" => TrainingMethod::Dpo,
+            _ => TrainingMethod::Sft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanHostBinding {
+    pub ip: String,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default = "default_router_port")]
+    pub router_port: u16,
+    #[serde(default = "default_monitor_port")]
+    pub monitor_port: u16,
+    #[serde(default = "Utc::now")]
+    pub paired_at_utc: DateTime<Utc>,
+}
+
+fn default_router_port() -> u16 {
+    11434
+}
+
+fn default_monitor_port() -> u16 {
+    11435
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapabilityFlags {
+    #[serde(default)]
+    pub supports_draft_mtp: bool,
+    #[serde(default = "default_true")]
+    pub supports_flash_attn: bool,
+    #[serde(default = "default_true")]
+    pub supports_unified_kv: bool,
+    #[serde(default = "default_true")]
+    pub can_stage_for_llama_server: bool,
+    #[serde(default = "default_true")]
+    pub is_instruct: bool,
+    #[serde(default)]
+    pub is_base_model: bool,
+    #[serde(default)]
+    pub is_moe: bool,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+}
+
+impl Default for ModelCapabilityFlags {
+    fn default() -> Self {
+        Self {
+            supports_draft_mtp: false,
+            supports_flash_attn: true,
+            supports_unified_kv: true,
+            can_stage_for_llama_server: true,
+            is_instruct: true,
+            is_base_model: false,
+            is_moe: false,
+            fallback_reason: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GgufHeaderInfo {
+    pub gguf_version: u32,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub quantization: String,
+    #[serde(default)]
+    pub block_count: i32,
+    #[serde(default)]
+    pub kv_layer_count: i32,
+    #[serde(default)]
+    pub head_count: i32,
+    #[serde(default)]
+    pub head_count_kv: i32,
+    #[serde(default)]
+    pub head_dim_k: i32,
+    #[serde(default)]
+    pub head_dim_v: i32,
+    #[serde(default)]
+    pub context_length: i32,
+    #[serde(default)]
+    pub expert_count: i32,
+    #[serde(default)]
+    pub expert_used_count: i32,
+    #[serde(default)]
+    pub has_mtp_tensors: bool,
+    #[serde(default)]
+    pub has_chat_template: bool,
+    #[serde(default)]
+    pub param_billions_est: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveModelSelection {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub digest: String,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub param_size: String,
+    #[serde(default)]
+    pub quant: String,
+    #[serde(default)]
+    pub size_bytes: i64,
+    #[serde(default)]
+    pub native_context_length: i32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub gguf_paths: Vec<String>,
+    #[serde(default)]
+    pub capabilities: ModelCapabilityFlags,
+    #[serde(default = "default_engine_mode")]
+    pub engine_mode: String,
+    #[serde(default)]
+    pub gguf: Option<GgufHeaderInfo>,
+}
+
+fn default_engine_mode() -> String {
+    "llama-server".to_string()
+}
+
+impl Default for ActiveModelSelection {
+    fn default() -> Self {
+        Self {
+            tag: String::new(),
+            digest: String::new(),
+            family: String::new(),
+            param_size: String::new(),
+            quant: String::new(),
+            size_bytes: 0,
+            native_context_length: 0,
+            gguf_paths: Vec::new(),
+            capabilities: ModelCapabilityFlags::default(),
+            engine_mode: default_engine_mode(),
+            gguf: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotConfig {
+    #[serde(default)]
+    pub mode: SlotAllocationMode,
+    #[serde(default = "default_slots_four")]
+    pub manual_count: i32,
+    #[serde(default = "default_slots_four")]
+    pub resolved_count: i32,
+    #[serde(default = "default_kv_per_slot")]
+    pub kv_per_slot_tokens: i32,
+    #[serde(default = "default_ctx_total")]
+    pub ctx_total_tokens: i32,
+    #[serde(default = "default_kv_cache_type")]
+    pub kv_cache_type: String,
+    #[serde(default)]
+    pub fit_status: VramFitStatus,
+    #[serde(default)]
+    pub rationale: String,
+}
+
+fn default_slots_four() -> i32 {
+    4
+}
+fn default_kv_per_slot() -> i32 {
+    32768
+}
+fn default_ctx_total() -> i32 {
+    131072
+}
+fn default_kv_cache_type() -> String {
+    "q8_0".to_string()
+}
+
+impl Default for SlotConfig {
+    fn default() -> Self {
+        Self {
+            mode: SlotAllocationMode::Auto,
+            manual_count: 4,
+            resolved_count: 4,
+            kv_per_slot_tokens: 32768,
+            ctx_total_tokens: 131072,
+            kv_cache_type: "q8_0".to_string(),
+            fit_status: VramFitStatus::UnknownHardware,
+            rationale: "Pending GPU VRAM probe".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotOptionPreview {
+    pub slots: i32,
+    pub kv_per_slot_tokens: i32,
+    pub ctx_total_tokens: i32,
+    pub estimated_total_vram_mb: i64,
+    pub fit_status: VramFitStatus,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaModelDescriptor {
+    pub tag: String,
+    pub digest: String,
+    pub family: String,
+    pub param_size: String,
+    pub quant: String,
+    pub size_bytes: i64,
+    pub native_context_length: i32,
+    #[serde(default)]
+    pub shard_paths: Vec<String>,
+    #[serde(default)]
+    pub shard_digests: Vec<String>,
+    pub capabilities: ModelCapabilityFlags,
+    pub gguf: Option<GgufHeaderInfo>,
+    pub auto_slot_preview: SlotConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPullState {
+    pub in_progress: bool,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub status_text: String,
+    #[serde(default)]
+    pub completed_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub progress_pct: f64,
+    #[serde(default)]
+    pub speed_mbps: f64,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub succeeded: Option<bool>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default = "Utc::now")]
+    pub updated_utc: DateTime<Utc>,
+}
+
+impl Default for ModelPullState {
+    fn default() -> Self {
+        Self {
+            in_progress: false,
+            tag: String::new(),
+            status_text: "Idle".to_string(),
+            completed_bytes: 0,
+            total_bytes: 0,
+            progress_pct: 0.0,
+            speed_mbps: 0.0,
+            phase: "idle".to_string(),
+            succeeded: None,
+            error: None,
+            updated_utc: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetPackSelection {
+    pub pack_id: String,
+    pub weight: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_hf_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_format: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MethodFeasibility {
+    pub supported_by_packs: bool,
+    pub fits_vram: bool,
+    pub estimated_vram_gb: f64,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainingAdvisorRecommendation {
+    pub recommended_method: TrainingMethod,
+    pub confidence: f64,
+    pub headline: String,
+    pub rationale: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub method_matrix: BTreeMap<String, MethodFeasibility>,
+    #[serde(default = "Utc::now")]
+    pub evaluated_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainingScheduleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_schedule_start")]
+    pub start_time_local: String,
+    #[serde(default = "default_schedule_end")]
+    pub end_time_local: String,
+    #[serde(default = "default_all_days")]
+    pub days_of_week: Vec<String>,
+    #[serde(default = "default_true")]
+    pub pause_on_active_query: bool,
+}
+
+fn default_schedule_start() -> String {
+    "08:00".to_string()
+}
+
+fn default_schedule_end() -> String {
+    "12:00".to_string()
+}
+
+fn default_all_days() -> Vec<String> {
+    vec![
+        "Mon".to_string(),
+        "Tue".to_string(),
+        "Wed".to_string(),
+        "Thu".to_string(),
+        "Fri".to_string(),
+        "Sat".to_string(),
+        "Sun".to_string(),
+    ]
+}
+
+impl Default for TrainingScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_time_local: default_schedule_start(),
+            end_time_local: default_schedule_end(),
+            days_of_week: default_all_days(),
+            pause_on_active_query: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainingScheduleStatus {
+    pub enabled: bool,
+    pub active: bool,
+    pub remaining_secs: i64,
+    pub next_start_label: String,
+    pub window_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainingSelectionConfig {
+    #[serde(default)]
+    pub method: TrainingMethod,
+    #[serde(default = "default_dataset_packs")]
+    pub datasets: Vec<DatasetPackSelection>,
+    #[serde(default)]
+    pub auto_dataset_packs: bool,
+    #[serde(default)]
+    pub auto_pack_rationale: String,
+    #[serde(default)]
+    pub schedule: TrainingScheduleConfig,
+    #[serde(default)]
+    pub base_model_tag: String,
+    #[serde(default)]
+    pub base_model_digest: String,
+    #[serde(default)]
+    pub last_advisor_snapshot: Option<TrainingAdvisorRecommendation>,
+}
+
+fn default_dataset_packs() -> Vec<DatasetPackSelection> {
+    vec![
+        DatasetPackSelection {
+            pack_id: "coding".to_string(),
+            weight: 0.6,
+            custom_path: None,
+            custom_hf_repo: None,
+            custom_format: None,
+        },
+        DatasetPackSelection {
+            pack_id: "general".to_string(),
+            weight: 0.4,
+            custom_path: None,
+            custom_hf_repo: None,
+            custom_format: None,
+        },
+    ]
+}
+
+impl Default for TrainingSelectionConfig {
+    fn default() -> Self {
+        Self {
+            method: TrainingMethod::Sft,
+            datasets: default_dataset_packs(),
+            auto_dataset_packs: false,
+            auto_pack_rationale: String::new(),
+            schedule: TrainingScheduleConfig::default(),
+            base_model_tag: String::new(),
+            base_model_digest: String::new(),
+            last_advisor_snapshot: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloConfig {
+    #[serde(default = "default_schema_v2")]
+    pub schema_version: u32,
+    #[serde(default = "default_config_version")]
+    pub config_version: u64,
+    #[serde(default)]
+    pub role: OfloRole,
+    #[serde(default = "default_machine_name")]
+    pub machine_name: String,
+    #[serde(default)]
+    pub lan_host: Option<LanHostBinding>,
+    #[serde(default)]
+    pub last_known_lan_host: Option<LanHostBinding>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub connected_harnesses: Vec<String>,
+    #[serde(default)]
+    pub active_model: ActiveModelSelection,
+    #[serde(default)]
+    pub slots: SlotConfig,
+    #[serde(default)]
+    pub training: TrainingSelectionConfig,
+    #[serde(default)]
+    pub ollama_models_dir: String,
+    #[serde(default)]
+    pub training_dir: String,
+    #[serde(default = "Utc::now")]
+    pub updated_utc: DateTime<Utc>,
+}
+
+fn default_schema_v2() -> u32 {
+    2
+}
+
+fn default_config_version() -> u64 {
+    1
+}
+
+fn default_machine_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "oflo-pc".to_string())
+}
+
+impl Default for OfloConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            config_version: 1,
+            role: OfloRole::Standalone,
+            machine_name: default_machine_name(),
+            lan_host: None,
+            last_known_lan_host: None,
+            connected_harnesses: Vec::new(),
+            active_model: ActiveModelSelection::default(),
+            slots: SlotConfig::default(),
+            training: TrainingSelectionConfig::default(),
+            ollama_models_dir: String::new(),
+            training_dir: String::new(),
+            updated_utc: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSaveResult {
+    pub config: OfloConfig,
+    pub changed: bool,
+}
+
+// ============================================================================
+// DPAPI Secrets
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloSecrets {
+    #[serde(default)]
+    pub host_auth_token: String,
+    #[serde(default)]
+    pub paired_host_token: String,
+    #[serde(default)]
+    pub anthropic_api_key: String,
+    #[serde(default)]
+    pub openai_api_key: String,
+    #[serde(default)]
+    pub gemini_api_key: String,
+    #[serde(default)]
+    pub xai_api_key: String,
+    #[serde(default)]
+    pub openrouter_api_key: String,
+    #[serde(default)]
+    pub deepseek_api_key: String,
+    #[serde(default)]
+    pub github_access_token: String,
+    #[serde(default)]
+    pub github_auth_mode: String,
+    #[serde(default)]
+    pub github_login: String,
+}
+
+// ============================================================================
+// LAN Discovery, Pairing & Control Plane Wire Models
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanBeaconPacket {
+    pub proto: String,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub lan_ip: String,
+    #[serde(default = "default_router_port")]
+    pub router_port: u16,
+    #[serde(default = "default_monitor_port")]
+    pub monitor_port: u16,
+    #[serde(default)]
+    pub gpu_name: String,
+    #[serde(default)]
+    pub vram_total_mb: i32,
+    #[serde(default)]
+    pub active_model: String,
+    #[serde(default)]
+    pub slots: i32,
+    #[serde(default)]
+    pub pairing_open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredLanHost {
+    pub host_name: String,
+    pub lan_ip: String,
+    pub router_port: u16,
+    pub monitor_port: u16,
+    pub gpu_name: String,
+    pub vram_total_mb: i32,
+    pub active_model: String,
+    pub slots: i32,
+    pub pairing_open: bool,
+    pub last_seen_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedClientRecord {
+    pub id: String,
+    pub client_name: String,
+    pub remote_ip: String,
+    pub paired_at_utc: DateTime<Utc>,
+    pub last_seen_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivePinInfo {
+    pub active: bool,
+    pub pin: String,
+    pub expires_at_utc: Option<DateTime<Utc>>,
+    pub remaining_attempts: u32,
+    pub lan_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairStartResponse {
+    pub pin: String,
+    pub expires_at_utc: DateTime<Utc>,
+    pub lan_ips: Vec<String>,
+    pub host_name: String,
+    pub monitor_port: u16,
+    pub router_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairClaimRequest {
+    pub pin: String,
+    #[serde(default)]
+    pub client_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairClaimResponse {
+    pub token: String,
+    pub host_name: String,
+    pub lan_ip: String,
+    pub router_port: u16,
+    pub monitor_port: u16,
+    pub paired_at_utc: DateTime<Utc>,
+    pub config: OfloConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloHostInfo {
+    pub app: String,
+    pub host_name: String,
+    pub role: OfloRole,
+    pub lan_ips: Vec<String>,
+    pub router_port: u16,
+    pub monitor_port: u16,
+    pub gpu_name: String,
+    pub vram_total_mb: i32,
+    pub active_model: String,
+    pub slots: i32,
+    pub pairing_open: bool,
+    pub config_version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloRevokeResponse {
+    pub ok: bool,
+    pub revoked_clients: usize,
+    pub token_rotated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloModelsResponse {
+    pub models: Vec<OllamaModelDescriptor>,
+    pub active_model_tag: String,
+    pub gpu_vram_total_mb: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloModelPullRequest {
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloModelPullStartResponse {
+    pub ok: bool,
+    pub tag: String,
+    pub message: String,
+    pub state: Option<ModelPullState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloApplyModelRequest {
+    pub tag: String,
+    #[serde(default)]
+    pub slot_mode: Option<SlotAllocationMode>,
+    #[serde(default)]
+    pub manual_slots: Option<i32>,
+    #[serde(default)]
+    pub kv_cache_type: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_ollama_fallback: bool,
+    #[serde(default = "default_true")]
+    pub restart_engine: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloApplySlotsRequest {
+    pub mode: SlotAllocationMode,
+    #[serde(default)]
+    pub manual_count: Option<i32>,
+    #[serde(default)]
+    pub kv_cache_type: Option<String>,
+    #[serde(default = "default_true")]
+    pub restart_engine: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineApplyResult {
+    pub ok: bool,
+    pub message: String,
+    pub config: OfloConfig,
+    #[serde(default)]
+    pub rolled_back: bool,
+    #[serde(default)]
+    pub error_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloTrainingConfigResponse {
+    pub ok: bool,
+    pub message: String,
+    pub config: Option<OfloConfig>,
+}
+
+// ============================================================================
+// Harnesses Registry v2
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessConfigTarget {
+    pub path: String,
+    #[serde(default = "default_json_format")]
+    pub format: String,
+    #[serde(default)]
+    pub pointer: String,
+    #[serde(default)]
+    pub entry_key: String,
+    #[serde(default)]
+    pub entry_shape: String,
+    #[serde(default)]
+    pub openai_provider_pointer: Option<String>,
+}
+
+fn default_json_format() -> String {
+    "json".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessSessionSource {
+    pub kind: String,
+    pub path: String,
+    #[serde(default)]
+    pub aux_path: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUsageSource {
+    pub kind: String,
+    pub path: String,
+    #[serde(default)]
+    pub aux_path: Option<String>,
+    #[serde(default)]
+    pub provenance: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessDescriptor {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub short_badge: String,
+    pub category: String,
+    pub connect_mode: String,
+    #[serde(default = "default_dark_accent")]
+    pub accent_color_dark: String,
+    #[serde(default = "default_light_accent")]
+    pub accent_color_light: String,
+    #[serde(default)]
+    pub detect_paths: Vec<String>,
+    #[serde(default)]
+    pub executables: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default = "default_mcp_key")]
+    pub mcp_server_key: String,
+    #[serde(default)]
+    pub openai_compatible: bool,
+    #[serde(default)]
+    pub cloud_usage_provider: String,
+    #[serde(default)]
+    pub config_targets: Vec<HarnessConfigTarget>,
+    /// Legacy v1 fallback
+    #[serde(default)]
+    pub config_target: Option<HarnessConfigTarget>,
+    #[serde(default)]
+    pub session_sources: Vec<HarnessSessionSource>,
+    #[serde(default)]
+    pub usage_sources: Vec<HarnessUsageSource>,
+}
+
+fn default_dark_accent() -> String {
+    "#4DA6FF".to_string()
+}
+fn default_light_accent() -> String {
+    "#0057B8".to_string()
+}
+fn default_mcp_key() -> String {
+    "local-aide".to_string()
+}
+
+impl HarnessDescriptor {
+    pub fn primary_config_target(&self) -> Option<&HarnessConfigTarget> {
+        self.config_targets
+            .first()
+            .or(self.config_target.as_ref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalHarnessTemplate {
+    pub openai_base_url_template: String,
+    pub api_key_placeholder: String,
+    pub mcp_server_name: String,
+    #[serde(default)]
+    pub mcp_binary_name: String,
+    pub mcp_script_rel_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessRegistryDocument {
+    pub schema_version: u32,
+    pub universal: UniversalHarnessTemplate,
+    pub harnesses: Vec<HarnessDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessStatus {
+    pub id: String,
+    pub display_name: String,
+    pub short_badge: String,
+    pub category: String,
+    pub connect_mode: String,
+    pub accent_color_dark: String,
+    pub accent_color_light: String,
+    pub installed: bool,
+    pub connected: bool,
+    pub detected_path: String,
+    pub resolved_config_path: String,
+    pub capabilities: Vec<String>,
+    pub status_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessActionResult {
+    pub ok: bool,
+    pub harness_id: String,
+    pub action: String,
+    pub message: String,
+    #[serde(default)]
+    pub backup_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalHarnessSnippet {
+    pub openai_base_url: String,
+    pub ollama_base_url: String,
+    pub api_key_placeholder: String,
+    pub active_model_tag: String,
+    pub mcp_json: String,
+    pub openai_env_snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAiEndpointTestResult {
+    pub ok: bool,
+    pub status_code: u16,
+    pub message: String,
+    pub models: Vec<String>,
+}
+
+// ============================================================================
+// Telemetry v3, ActiveJob, Pricing, StatsSnapshot & TrainingStatus
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PricingSource {
+    UserOverride,
+    LiteLlmCache,
+    EmbeddedBaseline,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PricingMatchKind {
+    Exact,
+    Normalized,
+    FamilyLatest,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRate {
+    #[serde(rename = "inputPer1MUsd", alias = "inputPer1mUsd")]
+    pub input_per_1m_usd: f64,
+    #[serde(rename = "outputPer1MUsd", alias = "outputPer1mUsd")]
+    pub output_per_1m_usd: f64,
+    #[serde(default, rename = "cacheReadPer1MUsd", alias = "cacheReadPer1mUsd")]
+    pub cache_read_per_1m_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PricingResolution {
+    pub requested_model: String,
+    pub matched_model: String,
+    pub rate: ModelRate,
+    pub source: PricingSource,
+    pub match_kind: PricingMatchKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryEvent {
+    #[serde(default)]
+    pub ts: String,
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub slot: i32,
+    #[serde(default)]
+    pub source_host: String,
+    #[serde(default)]
+    pub caller: String,
+    #[serde(default)]
+    pub caller_harness: String,
+    #[serde(default)]
+    pub caller_model: String,
+    #[serde(default)]
+    pub caller_chat_id: String,
+    #[serde(default)]
+    pub workspace_root: String,
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub prompt_tokens: i64,
+    #[serde(default)]
+    pub completion_tokens: i64,
+    #[serde(default)]
+    pub tokens_per_sec: f64,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default = "default_done_status")]
+    pub status: String,
+    #[serde(default = "default_telemetry_schema_v3")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_prompt_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_kv_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_context_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_cloud_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_cloud_tokens_saved: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "resolvedInputPer1M",
+        alias = "resolvedInputPer1m"
+    )]
+    pub resolved_input_per_1m: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "resolvedOutputPer1M",
+        alias = "resolvedOutputPer1m"
+    )]
+    pub resolved_output_per_1m: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "resolvedCacheReadPer1M",
+        alias = "resolvedCacheReadPer1m"
+    )]
+    pub resolved_cache_read_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_source: Option<PricingSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_match_kind: Option<PricingMatchKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoided_cloud_usd: Option<f64>,
+    #[serde(default)]
+    pub synthetic: bool,
+}
+
+fn default_mode() -> String {
+    "prompt".to_string()
+}
+fn default_done_status() -> String {
+    "done".to_string()
+}
+fn default_telemetry_schema_v3() -> u32 {
+    3
+}
+
+impl Default for TelemetryEvent {
+    fn default() -> Self {
+        Self {
+            ts: String::new(),
+            job_id: String::new(),
+            slot: 0,
+            source_host: String::new(),
+            caller: String::new(),
+            caller_harness: String::new(),
+            caller_model: String::new(),
+            caller_chat_id: String::new(),
+            workspace_root: String::new(),
+            target_host: String::new(),
+            model: String::new(),
+            mode: default_mode(),
+            summary: String::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_per_sec: 0.0,
+            duration_ms: 0,
+            cache_hit: false,
+            status: default_done_status(),
+            schema_version: 3,
+            tier: String::new(),
+            raw_prompt_tokens: None,
+            cached_kv_tokens: None,
+            unique_context_tokens: None,
+            returned_cloud_tokens: None,
+            net_cloud_tokens_saved: None,
+            resolved_input_per_1m: None,
+            resolved_output_per_1m: None,
+            resolved_cache_read_per_1m: None,
+            pricing_source: None,
+            pricing_match_kind: None,
+            avoided_cloud_usd: None,
+            synthetic: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveJob {
+    pub job_id: String,
+    pub slot: i32,
+    #[serde(default)]
+    pub source_host: String,
+    #[serde(default)]
+    pub caller: String,
+    #[serde(default)]
+    pub caller_model: String,
+    #[serde(default)]
+    pub caller_chat_id: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub summary: String,
+    pub started_utc: DateTime<Utc>,
+    #[serde(default)]
+    pub elapsed_sec: i64,
+    #[serde(default)]
+    pub live_tps: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuInfo {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default = "default_unavailable")]
+    pub name: String,
+    #[serde(default)]
+    pub utilization_pct: i32,
+    #[serde(default)]
+    pub vram_used_mb: i32,
+    #[serde(default)]
+    pub vram_total_mb: i32,
+    #[serde(default)]
+    pub temp_c: f64,
+}
+
+fn default_unavailable() -> String {
+    "Unavailable".to_string()
+}
+
+impl Default for GpuInfo {
+    fn default() -> Self {
+        Self {
+            available: false,
+            name: default_unavailable(),
+            utilization_pct: 0,
+            vram_used_mb: 0,
+            vram_total_mb: 0,
+            temp_c: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaModelInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size_vram_mb: i64,
+    #[serde(default)]
+    pub context_length: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeStat {
+    pub mode: String,
+    pub count: usize,
+    pub tokens_saved: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct IntelligenceBreakdown {
+    #[serde(default)]
+    pub coding: f64,
+    #[serde(default)]
+    pub knowledge_work: f64,
+    #[serde(default)]
+    pub science: f64,
+    #[serde(default)]
+    pub general: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TestingLossCategoryModel {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub count: i32,
+    #[serde(default)]
+    pub macro_loss: f64,
+    #[serde(default)]
+    pub micro_loss: f64,
+    #[serde(default)]
+    pub weight: f64,
+    #[serde(default)]
+    pub paired_delta: Option<f64>,
+    #[serde(default)]
+    pub paired_se: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FitStatusModel {
+    #[serde(default)]
+    pub round: i32,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub subtype: Option<String>,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainingStatus {
+    #[serde(default = "default_idle")]
+    pub state: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub stage_detail: String,
+    #[serde(default)]
+    pub stage_index: i32,
+    #[serde(default = "default_five")]
+    pub stage_total: i32,
+    #[serde(default)]
+    pub started_utc: String,
+    #[serde(default)]
+    pub updated_utc: String,
+    #[serde(default)]
+    pub elapsed_sec: i64,
+    #[serde(default)]
+    pub eta_sec: Option<i64>,
+    #[serde(default)]
+    pub step: i32,
+    #[serde(default)]
+    pub total_steps: i32,
+    #[serde(default)]
+    pub epoch: f64,
+    #[serde(default)]
+    pub total_epochs: f64,
+    #[serde(default)]
+    pub progress_pct: f64,
+    #[serde(default)]
+    pub loss: Option<f64>,
+    #[serde(default)]
+    pub start_loss: Option<f64>,
+    #[serde(default)]
+    pub best_loss: Option<f64>,
+    #[serde(default)]
+    pub eval_loss: Option<f64>,
+    #[serde(default)]
+    pub learning_rate: Option<f64>,
+    #[serde(default)]
+    pub grad_norm: Option<f64>,
+    #[serde(default)]
+    pub train_tokens_per_sec: f64,
+    #[serde(default)]
+    pub samples_per_sec: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub loss_history: Vec<f64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub eval_loss_history: Vec<f64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub testing_loss_history: Vec<f64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub testing_loss_step_indices: Vec<i32>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub loss_step_indices: Vec<i32>,
+    #[serde(default)]
+    pub dataset_rows: i32,
+    #[serde(default)]
+    pub holdout_rows: i32,
+    #[serde(default)]
+    pub adapter_version: String,
+    #[serde(default)]
+    pub base_model_label: String,
+    #[serde(default)]
+    pub lora_config_summary: String,
+    #[serde(default)]
+    pub base_intelligence_score: Option<f64>,
+    #[serde(default)]
+    pub current_intelligence_score: Option<f64>,
+    #[serde(default)]
+    pub intelligence_breakdown: Option<IntelligenceBreakdown>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub log_tail: Vec<String>,
+    #[serde(default)]
+    pub last_result: String,
+    #[serde(default = "default_base_ver")]
+    pub active_version: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub continuous_enabled: bool,
+    #[serde(default)]
+    pub stop_requested: bool,
+    #[serde(default)]
+    pub round: i32,
+    #[serde(default)]
+    pub promoted_count: i32,
+    #[serde(default)]
+    pub testing_loss: Option<f64>,
+    #[serde(default)]
+    pub base_testing_loss: Option<f64>,
+    #[serde(default)]
+    pub best_testing_loss: Option<f64>,
+    #[serde(default)]
+    pub live_testing_loss: Option<f64>,
+    #[serde(default)]
+    pub audit_testing_loss: Option<f64>,
+    #[serde(default)]
+    pub global_step: i32,
+    #[serde(default)]
+    pub completed_rounds: i32,
+    #[serde(default)]
+    pub highest_version_num: i32,
+    #[serde(default)]
+    pub consecutive_rejections: i32,
+    #[serde(default = "default_three")]
+    pub max_consecutive_rejections: i32,
+    #[serde(default)]
+    pub loop_health: String,
+    #[serde(default)]
+    pub active_model_digest: String,
+    #[serde(default)]
+    pub fit: Option<FitStatusModel>,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub datasets: Vec<String>,
+    #[serde(default)]
+    pub base_model_tag: String,
+    #[serde(default)]
+    pub base_model_digest: String,
+    #[serde(default)]
+    pub grpo_mean_reward: Option<f64>,
+    #[serde(default)]
+    pub grpo_pass_rate: Option<f64>,
+    #[serde(default)]
+    pub dpo_reward_margin: Option<f64>,
+    #[serde(default)]
+    pub dpo_win_accuracy: Option<f64>,
+}
+
+fn default_idle() -> String {
+    "idle".to_string()
+}
+fn default_five() -> i32 {
+    5
+}
+fn default_three() -> i32 {
+    3
+}
+fn default_base_ver() -> String {
+    "base".to_string()
+}
+
+impl Default for TrainingStatus {
+    fn default() -> Self {
+        Self {
+            state: default_idle(),
+            stage: String::new(),
+            stage_detail: String::new(),
+            stage_index: 0,
+            stage_total: 5,
+            started_utc: String::new(),
+            updated_utc: String::new(),
+            elapsed_sec: 0,
+            eta_sec: None,
+            step: 0,
+            total_steps: 0,
+            epoch: 0.0,
+            total_epochs: 0.0,
+            progress_pct: 0.0,
+            loss: None,
+            start_loss: None,
+            best_loss: None,
+            eval_loss: None,
+            learning_rate: None,
+            grad_norm: None,
+            train_tokens_per_sec: 0.0,
+            samples_per_sec: 0.0,
+            loss_history: Vec::new(),
+            eval_loss_history: Vec::new(),
+            testing_loss_history: Vec::new(),
+            testing_loss_step_indices: Vec::new(),
+            loss_step_indices: Vec::new(),
+            dataset_rows: 0,
+            holdout_rows: 0,
+            adapter_version: String::new(),
+            base_model_label: String::new(),
+            lora_config_summary: String::new(),
+            base_intelligence_score: None,
+            current_intelligence_score: None,
+            intelligence_breakdown: None,
+            log_tail: Vec::new(),
+            last_result: String::new(),
+            active_version: default_base_ver(),
+            pid: Some(0),
+            continuous_enabled: false,
+            stop_requested: false,
+            round: 0,
+            promoted_count: 0,
+            testing_loss: None,
+            base_testing_loss: None,
+            best_testing_loss: None,
+            live_testing_loss: None,
+            audit_testing_loss: None,
+            global_step: 0,
+            completed_rounds: 0,
+            highest_version_num: 0,
+            consecutive_rejections: 0,
+            max_consecutive_rejections: 3,
+            loop_health: String::new(),
+            active_model_digest: String::new(),
+            fit: None,
+            method: String::new(),
+            datasets: Vec::new(),
+            base_model_tag: String::new(),
+            base_model_digest: String::new(),
+            grpo_mean_reward: None,
+            grpo_pass_rate: None,
+            dpo_reward_margin: None,
+            dpo_win_accuracy: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterSlotInfo {
+    pub id: i32,
+    pub busy: bool,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub has_prefix: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterStatusSnapshot {
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub upstream: String,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub lock_reason: Option<String>,
+    #[serde(default = "default_five")]
+    pub max_slots: i32,
+    #[serde(default)]
+    pub queue_depth: i32,
+    #[serde(default)]
+    pub slots: Vec<RouterSlotInfo>,
+    #[serde(default)]
+    pub load_mode: String,
+    #[serde(default)]
+    pub cache_ram_mib: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PauseForQueryState {
+    pub paused_at_utc: String,
+    pub last_touch_utc: String,
+    #[serde(default = "default_query_reason")]
+    pub reason: String,
+    #[serde(default = "default_idle_resume_secs")]
+    pub idle_resume_secs: i32,
+    #[serde(default)]
+    pub was_continuous: bool,
+    #[serde(default)]
+    pub was_in_scheduled_window: bool,
+}
+
+fn default_query_reason() -> String {
+    "query".to_string()
+}
+fn default_idle_resume_secs() -> i32 {
+    120
+}
+
+// ============================================================================
+// Server Mode Models (with ReclaimedMetrics)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ServerModePhase {
+    #[default]
+    NotInstalled,
+    NormalDesktop,
+    Applying,
+    ServerModeSafe,
+    #[serde(rename = "ServerModeDedicatedAI_RebootPending")]
+    ServerModeDedicatedAiRebootPending,
+    #[serde(rename = "ServerModeDedicatedAI_Active")]
+    ServerModeDedicatedAiActive,
+    Restoring,
+    #[serde(rename = "NormalDesktop_RebootPending")]
+    NormalDesktopRebootPending,
+    Degraded,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ServerModeProfile {
+    Safe,
+    #[serde(rename = "DedicatedAI")]
+    DedicatedAi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ServerModeActionKind {
+    ApplySafe,
+    #[serde(rename = "ApplyDedicatedAI")]
+    ApplyDedicatedAi,
+    RestoreLive,
+    RestoreFull,
+    Reconcile,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReclaimedMetrics {
+    #[serde(default)]
+    pub before_ram_used_mb: f64,
+    #[serde(default)]
+    pub after_ram_used_mb: f64,
+    #[serde(default)]
+    pub ram_reclaimed_mb: f64,
+    #[serde(default)]
+    pub cpu_delta_pct: f64,
+    #[serde(default)]
+    pub gpu_vram_freed_mb: f64,
+    #[serde(default)]
+    pub processes_trimmed_count: i32,
+    #[serde(default)]
+    pub services_suspended_count: i32,
+    #[serde(default)]
+    pub active_power_plan: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModeSummary {
+    #[serde(default)]
+    pub ram_freed_mb: f64,
+    #[serde(default)]
+    pub services_modified: i32,
+    #[serde(default)]
+    pub tasks_disabled: i32,
+    #[serde(default)]
+    pub defender_exclusions_added: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModeSnapshot {
+    #[serde(default = "default_schema_v2")]
+    pub schema_version: u32,
+    #[serde(default = "default_not_installed")]
+    pub phase: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    #[serde(default)]
+    pub boot_tier_applied: bool,
+    #[serde(default)]
+    pub reboot_pending: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub reboot_reasons: Vec<String>,
+    #[serde(default)]
+    pub applied_at_utc: Option<String>,
+    #[serde(default)]
+    pub applied_at_boot_utc: Option<String>,
+    #[serde(default)]
+    pub restored_at_utc: Option<String>,
+    #[serde(default)]
+    pub restored_at_boot_utc: Option<String>,
+    #[serde(default)]
+    pub last_updated_utc: Option<String>,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default)]
+    pub helper_installed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub failed_modules: Vec<String>,
+    #[serde(default)]
+    pub summary: Option<ServerModeSummary>,
+    #[serde(default, alias = "metrics")]
+    pub reclaimed: Option<ReclaimedMetrics>,
+    // Flat metrics fields emitted by PowerShell ServerMode.Core.psm1 v2:
+    #[serde(default)]
+    pub before_ram_used_mb: Option<f64>,
+    #[serde(default)]
+    pub after_ram_used_mb: Option<f64>,
+    #[serde(default)]
+    pub ram_reclaimed_mb: Option<f64>,
+    #[serde(default)]
+    pub cpu_delta_pct: Option<f64>,
+    #[serde(default)]
+    pub gpu_vram_freed_mb: Option<f64>,
+    #[serde(default)]
+    pub processes_trimmed_count: Option<i32>,
+    #[serde(default)]
+    pub services_suspended_count: Option<i32>,
+    #[serde(default)]
+    pub active_power_plan: Option<String>,
+}
+
+fn default_not_installed() -> String {
+    "NotInstalled".to_string()
+}
+
+impl Default for ServerModeSnapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            phase: default_not_installed(),
+            enabled: false,
+            active_profile: None,
+            boot_tier_applied: false,
+            reboot_pending: false,
+            reboot_reasons: Vec::new(),
+            applied_at_utc: None,
+            applied_at_boot_utc: None,
+            restored_at_utc: None,
+            restored_at_boot_utc: None,
+            last_updated_utc: None,
+            machine_name: default_machine_name(),
+            helper_installed: false,
+            failed_modules: Vec::new(),
+            summary: None,
+            reclaimed: None,
+            before_ram_used_mb: None,
+            after_ram_used_mb: None,
+            ram_reclaimed_mb: None,
+            cpu_delta_pct: None,
+            gpu_vram_freed_mb: None,
+            processes_trimmed_count: None,
+            services_suspended_count: None,
+            active_power_plan: None,
+        }
+    }
+}
+
+impl ServerModeSnapshot {
+    pub fn parsed_phase(&self) -> ServerModePhase {
+        match self.phase.trim().to_ascii_lowercase().as_str() {
+            "notinstalled" => ServerModePhase::NotInstalled,
+            "normaldesktop" => ServerModePhase::NormalDesktop,
+            "applying" => ServerModePhase::Applying,
+            "servermodesafe" => ServerModePhase::ServerModeSafe,
+            "servermodededicatedai_rebootpending" => {
+                ServerModePhase::ServerModeDedicatedAiRebootPending
+            }
+            "servermodededicatedai_active" => ServerModePhase::ServerModeDedicatedAiActive,
+            "restoring" => ServerModePhase::Restoring,
+            "normaldesktop_rebootpending" => ServerModePhase::NormalDesktopRebootPending,
+            "degraded" => ServerModePhase::Degraded,
+            _ => ServerModePhase::Unknown,
+        }
+    }
+
+    pub fn effective_reclaimed(&self) -> ReclaimedMetrics {
+        if let Some(ref r) = self.reclaimed {
+            return r.clone();
+        }
+        ReclaimedMetrics {
+            before_ram_used_mb: self.before_ram_used_mb.unwrap_or(0.0),
+            after_ram_used_mb: self.after_ram_used_mb.unwrap_or(0.0),
+            ram_reclaimed_mb: self
+                .ram_reclaimed_mb
+                .or_else(|| self.summary.as_ref().map(|s| s.ram_freed_mb))
+                .unwrap_or(0.0),
+            cpu_delta_pct: self.cpu_delta_pct.unwrap_or(0.0),
+            gpu_vram_freed_mb: self.gpu_vram_freed_mb.unwrap_or(0.0),
+            processes_trimmed_count: self.processes_trimmed_count.unwrap_or(0),
+            services_suspended_count: self
+                .services_suspended_count
+                .or_else(|| self.summary.as_ref().map(|s| s.services_modified))
+                .unwrap_or(0),
+            active_power_plan: self.active_power_plan.clone().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModeOperationResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub operation_id: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub exit_code: i32,
+    #[serde(default)]
+    pub phase_after: String,
+    #[serde(default)]
+    pub reboot_pending: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub finished_utc: Option<String>,
+    #[serde(default)]
+    pub cancelled_by_user: bool,
+    #[serde(default, alias = "metrics")]
+    pub reclaimed: Option<ReclaimedMetrics>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModeActionRequest {
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsSnapshot {
+    pub generated_utc: DateTime<Utc>,
+    #[serde(default = "default_local")]
+    pub source: String,
+    #[serde(default)]
+    pub server_online: bool,
+    #[serde(default)]
+    pub quiet_hours: bool,
+    #[serde(default)]
+    pub active_locked: bool,
+    #[serde(default)]
+    pub pid_alive: bool,
+    #[serde(default)]
+    pub paused_for_query: bool,
+    #[serde(default)]
+    pub server_host: String,
+    #[serde(default = "default_five")]
+    pub max_slots: i32,
+    #[serde(default)]
+    pub active_slots: i32,
+    #[serde(default)]
+    pub current_tps: f64,
+    #[serde(default)]
+    pub avg_tps: f64,
+    #[serde(default)]
+    pub peak_tps: f64,
+    #[serde(default)]
+    pub tps_history: Vec<f64>,
+    #[serde(default)]
+    pub gpu_history: Vec<f64>,
+    #[serde(default)]
+    pub vram_history: Vec<f64>,
+    #[serde(default)]
+    pub total_calls: usize,
+    #[serde(default)]
+    pub cache_hits: usize,
+    #[serde(default)]
+    pub cache_hit_rate_pct: f64,
+    #[serde(default)]
+    pub today_tokens_saved: i64,
+    #[serde(default)]
+    pub total_tokens_saved: i64,
+    #[serde(default)]
+    pub total_avoided_cloud_usd: f64,
+    #[serde(default)]
+    pub gpu: GpuInfo,
+    #[serde(default)]
+    pub loaded_models: Vec<OllamaModelInfo>,
+    #[serde(default)]
+    pub active_jobs: Vec<ActiveJob>,
+    #[serde(default)]
+    pub mode_breakdown: Vec<ModeStat>,
+    #[serde(default)]
+    pub recent_jobs: Vec<TelemetryEvent>,
+    #[serde(default)]
+    pub training_status: TrainingStatus,
+    #[serde(default)]
+    pub server_mode: Option<ServerModeSnapshot>,
+    #[serde(default)]
+    pub router_status: Option<RouterStatusSnapshot>,
+    #[serde(default)]
+    pub config_version: u64,
+}
+
+fn default_local() -> String {
+    "local".to_string()
+}
+
+impl Default for StatsSnapshot {
+    fn default() -> Self {
+        Self {
+            generated_utc: Utc::now(),
+            source: default_local(),
+            server_online: false,
+            quiet_hours: false,
+            active_locked: false,
+            pid_alive: false,
+            paused_for_query: false,
+            server_host: String::new(),
+            max_slots: 5,
+            active_slots: 0,
+            current_tps: 0.0,
+            avg_tps: 0.0,
+            peak_tps: 0.0,
+            tps_history: Vec::new(),
+            gpu_history: Vec::new(),
+            vram_history: Vec::new(),
+            total_calls: 0,
+            cache_hits: 0,
+            cache_hit_rate_pct: 0.0,
+            today_tokens_saved: 0,
+            total_tokens_saved: 0,
+            total_avoided_cloud_usd: 0.0,
+            gpu: GpuInfo::default(),
+            loaded_models: Vec::new(),
+            active_jobs: Vec::new(),
+            mode_breakdown: Vec::new(),
+            recent_jobs: Vec::new(),
+            training_status: TrainingStatus::default(),
+            server_mode: None,
+            router_status: None,
+            config_version: 0,
+        }
+    }
+}
+
+// ============================================================================
+// Unified Usage, Cloud Dashboard & GitHub Models (Open String harness_id!)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TimeWindow {
+    Today,
+    Days7,
+    Days30,
+    AllTime,
+}
+
+impl TimeWindow {
+    pub const ALL: [TimeWindow; 4] = [
+        TimeWindow::Today,
+        TimeWindow::Days7,
+        TimeWindow::Days30,
+        TimeWindow::AllTime,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DataProvenance {
+    Exact,
+    Estimated,
+    Hybrid,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ModelFamily {
+    Local,
+    Gemini,
+    Grok,
+    Claude,
+    OpenAi,
+    DeepSeek,
+    Qwen,
+    #[default]
+    Other,
+}
+
+/// Canonical normalized usage event keyed by open `harness_id: String` (zero closed 5-tool enum!).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecord {
+    pub timestamp_utc: DateTime<Utc>,
+    pub harness_id: String,
+    pub family: ModelFamily,
+    pub raw_model_id: String,
+    pub canonical_model_name: String,
+    pub project_name: String,
+    pub uncached_input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub request_count: i32,
+    pub exact_cost_usd: Option<f64>,
+    pub estimated_cost_usd: f64,
+    pub avoided_cloud_usd: f64,
+    pub provenance: DataProvenance,
+    pub pricing_match_kind: PricingMatchKind,
+    pub source_id: String,
+}
+
+impl UsageRecord {
+    pub fn is_local(&self) -> bool {
+        self.harness_id.eq_ignore_ascii_case("local-aide") || self.family == ModelFamily::Local
+    }
+
+    pub fn main_tokens(&self) -> i64 {
+        self.uncached_input_tokens + self.output_tokens
+    }
+
+    pub fn total_input_tokens(&self) -> i64 {
+        self.uncached_input_tokens + self.cache_read_tokens
+    }
+
+    pub fn total_tokens(&self) -> i64 {
+        self.uncached_input_tokens + self.cache_read_tokens + self.output_tokens
+    }
+
+    pub fn effective_cost_usd(&self) -> f64 {
+        if self.is_local() {
+            0.0
+        } else {
+            self.exact_cost_usd.unwrap_or(self.estimated_cost_usd)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenTotals {
+    pub uncached_input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub request_count: i32,
+    pub effective_cost_usd: f64,
+    pub has_estimated_cost: bool,
+}
+
+impl TokenTotals {
+    pub fn main_tokens(&self) -> i64 {
+        self.uncached_input_tokens + self.output_tokens
+    }
+    pub fn total_input_tokens(&self) -> i64 {
+        self.uncached_input_tokens + self.cache_read_tokens
+    }
+    pub fn total_tokens(&self) -> i64 {
+        self.uncached_input_tokens + self.cache_read_tokens + self.output_tokens
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUsageSummary {
+    pub harness_id: String,
+    pub display_name: String,
+    pub short_badge: String,
+    pub totals: TokenTotals,
+    pub delegated_savings_usd: f64,
+    pub provenance: DataProvenance,
+    pub provenance_note: String,
+    pub is_available: bool,
+    pub last_activity_utc: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderboardEntry {
+    pub key: String,
+    pub display_name: String,
+    pub subtitle: String,
+    pub family: ModelFamily,
+    pub primary_harness_id: String,
+    pub total_tokens: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub request_count: i32,
+    pub effective_cost_usd: f64,
+    pub avoided_cloud_usd: f64,
+    pub share_pct: f64,
+    pub provenance: DataProvenance,
+    pub pricing_match_kind: PricingMatchKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyUsagePoint {
+    pub local_date: NaiveDate,
+    pub local_tokens: i64,
+    pub cloud_tokens: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+    pub avoided_cloud_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeakBucket {
+    pub label: String,
+    pub detail_label: String,
+    pub main_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub requests: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowAggregate {
+    pub window: TimeWindow,
+    pub local_totals: TokenTotals,
+    pub cloud_totals: TokenTotals,
+    pub estimated_cloud_savings_usd: f64,
+    pub harness_summaries: Vec<HarnessUsageSummary>,
+    pub top_models: Vec<LeaderboardEntry>,
+    pub top_harnesses: Vec<LeaderboardEntry>,
+    pub top_projects: Vec<LeaderboardEntry>,
+    pub daily_series: Vec<DailyUsagePoint>,
+    pub hourly_activity_24: Vec<i64>,
+    pub peak_hour_local: usize,
+    pub current_streak_days: i32,
+    pub longest_streak_days: i32,
+    pub overall_cloud_provenance: DataProvenance,
+    pub peak_series: Vec<PeakBucket>,
+    pub peak_title: String,
+    pub peak_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDashboardSnapshot {
+    pub generated_utc: DateTime<Utc>,
+    pub by_window: BTreeMap<TimeWindow, WindowAggregate>,
+    pub filtered_records_sample: Vec<UsageRecord>,
+    pub warnings: Vec<String>,
+    pub last_scan_duration_ms: u64,
+}
+
+impl Default for CloudDashboardSnapshot {
+    fn default() -> Self {
+        Self {
+            generated_utc: Utc::now(),
+            by_window: BTreeMap::new(),
+            filtered_records_sample: Vec::new(),
+            warnings: Vec::new(),
+            last_scan_duration_ms: 0,
+        }
+    }
+}
+
+// ============================================================================
+// GitHub Models
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum GitHubAuthMode {
+    #[default]
+    SignedOut,
+    GhCli,
+    DeviceFlow,
+    PersonalAccessToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubAuthState {
+    pub authenticated: bool,
+    pub mode: GitHubAuthMode,
+    pub login: String,
+    pub device_flow_available: bool,
+    pub gh_cli_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRepoStat {
+    pub name_with_owner: String,
+    pub commits: i32,
+    pub pushes: i32,
+    pub prs_opened: i32,
+    pub prs_merged: i32,
+    pub last_pushed_utc: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubPrItem {
+    pub repo_name: String,
+    pub number: i32,
+    pub title: String,
+    pub state: String,
+    pub created_utc: DateTime<Utc>,
+    pub merged_utc: Option<DateTime<Utc>>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubPushItem {
+    pub repo_name: String,
+    pub branch: String,
+    pub commit_count: i32,
+    pub head_message: String,
+    pub timestamp_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyGitHubPoint {
+    pub local_date: NaiveDate,
+    pub commits: i32,
+    pub pushes: i32,
+    pub prs_opened: i32,
+    pub prs_merged: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubWindowStats {
+    pub window: TimeWindow,
+    pub pushes: i32,
+    pub commits: i32,
+    pub prs_opened: i32,
+    pub prs_merged: i32,
+    pub top_repos: Vec<GitHubRepoStat>,
+    pub daily_cadence: Vec<DailyGitHubPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubCalendarDay {
+    pub date: NaiveDate,
+    pub count: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubSnapshot {
+    pub account_login: String,
+    pub last_refreshed_utc: Option<DateTime<Utc>>,
+    pub is_from_cache: bool,
+    pub error: Option<String>,
+    pub by_window: BTreeMap<TimeWindow, GitHubWindowStats>,
+    pub recent_prs: Vec<GitHubPrItem>,
+    pub recent_pushes: Vec<GitHubPushItem>,
+    pub contribution_calendar: Vec<GitHubCalendarDay>,
+    pub total_year_contributions: i32,
+}
+
+impl Default for GitHubSnapshot {
+    fn default() -> Self {
+        Self {
+            account_login: String::new(),
+            last_refreshed_utc: None,
+            is_from_cache: false,
+            error: None,
+            by_window: BTreeMap::new(),
+            recent_prs: Vec::new(),
+            recent_pushes: Vec::new(),
+            contribution_calendar: Vec::new(),
+            total_year_contributions: 0,
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Chat Workflow Graph Models (Zero Translator Tier!)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CorrelationConfidence {
+    ExactId,
+    RepoWindow,
+    RepoShared,
+    #[default]
+    FleetOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildSubagentNode {
+    pub conversation_id: String,
+    pub agent_name: String,
+    pub title: String,
+    pub model_id: String,
+    pub is_active: bool,
+    pub step_count: i32,
+    pub focus: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSession {
+    pub chat_id: String,
+    pub harness_id: String,
+    pub short_badge: String,
+    pub title: String,
+    pub preview: String,
+    pub workspace_root: String,
+    pub transcript_path: String,
+    pub model_id: String,
+    pub step_count: i32,
+    pub is_active: bool,
+    pub is_pinned: bool,
+    pub last_modified_utc: DateTime<Utc>,
+    pub provenance: DataProvenance,
+    pub provenance_note: String,
+    #[serde(default)]
+    pub child_subagents: Vec<ChildSubagentNode>,
+}
+
+impl ChatSession {
+    pub const FLEET_CHAT_ID: &'static str = "__all__";
+    pub fn is_fleet(&self) -> bool {
+        self.chat_id == Self::FLEET_CHAT_ID
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudLeadNode {
+    pub chat_id: String,
+    pub harness_id: String,
+    pub harness_display_name: String,
+    pub short_badge: String,
+    pub accent_color_dark: String,
+    pub accent_color_light: String,
+    pub title: String,
+    pub model_display: String,
+    pub raw_model_id: String,
+    pub current_focus: String,
+    pub current_step_title: String,
+    pub steps_done: u32,
+    pub steps_total: u32,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub turns: u32,
+    pub repo_label: String,
+    pub is_running: bool,
+    pub assigned_slot_numbers: Vec<usize>,
+    pub child_subagents: Vec<ChildSubagentNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSlotCardState {
+    pub slot_number: usize,
+    pub label: String,
+    pub status: String,
+    pub is_active: bool,
+    pub is_locked: bool,
+    pub lock_reason: String,
+    pub lane: String,
+    pub has_prefix_cache: bool,
+    pub agent_or_mode_name: String,
+    pub action_summary: String,
+    pub step: u32,
+    pub max_steps: u32,
+    pub progress_pct: f64,
+    pub live_tps: f64,
+    pub elapsed_sec: i64,
+    pub owner_harness_id: String,
+    pub owner_chat_id: String,
+    pub owner_accent_dark: String,
+    pub owner_accent_light: String,
+    pub confidence: CorrelationConfidence,
+    pub confidence_badge: String,
+    pub recent_actions: Vec<String>,
+    pub files_changed: Vec<String>,
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ZeroLlmToolsState {
+    pub parser_calls: u64,
+    pub parser_tokens_saved: u64,
+    pub skeleton_calls: u64,
+    pub repomap_calls: u64,
+    pub read_smart_zero_llm_calls: u64,
+    pub fast_direct_calls: u64,
+    pub triage_direct_calls: u64,
+    pub post_compress_calls: u64,
+    pub tool_cache_files: u64,
+    pub cache_hits: u64,
+    pub cache_hit_pct: f64,
+    pub graphify_queried_sessions: u64,
+    pub graphify_full_reads: u64,
+    pub hook_offloads: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReturnVerifyState {
+    pub status_text: String,
+    pub files_touched_count: usize,
+    pub local_tokens_saved: i64,
+    pub repo_root: String,
+    pub has_graphify_graph: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorAlertTrigger {
+    pub label: String,
+    pub detail: String,
+    pub severity: String,
+    pub target_tier: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorRailState {
+    pub total_hook_blocks: u64,
+    pub blocks_by_hook: BTreeMap<String, u64>,
+    pub last_hook_age_sec: i64,
+    pub local_aide_circuit_state: String,
+    pub training_lockout: bool,
+    pub server_online: bool,
+    pub server_host: String,
+    pub active_lora_version: String,
+    pub training_state: String,
+    pub rejection_streak: String,
+    pub gpu_summary: String,
+    pub router_queue_depth: i32,
+    pub tool_cache_files: u64,
+    pub active_alert: Option<SupervisorAlertTrigger>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowChatSnapshot {
+    pub tab: ChatSession,
+    pub supervisor: SupervisorRailState,
+    pub active_cloud_leads: Vec<CloudLeadNode>,
+    pub local_slots: Vec<LocalSlotCardState>,
+    pub zero_llm_tools: ZeroLlmToolsState,
+    pub verify_footer: ReturnVerifyState,
+    pub touched_files: Vec<crate::graph_engine::models::TouchedFileInput>,
+    pub session_logs: Vec<crate::graph_engine::models::TerminalLogDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowFleetSnapshot {
+    pub revision: u64,
+    pub generated_utc: DateTime<Utc>,
+    pub engine_available: bool,
+    pub engine_error: String,
+    pub supervisor: SupervisorRailState,
+    pub tabs: Vec<ChatSession>,
+    pub by_chat_id: BTreeMap<String, WorkflowChatSnapshot>,
+}
+
+impl Default for WorkflowFleetSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            generated_utc: Utc::now(),
+            engine_available: false,
+            engine_error: String::new(),
+            supervisor: SupervisorRailState::default(),
+            tabs: Vec::new(),
+            by_chat_id: BTreeMap::new(),
+        }
+    }
+}
+
+// ============================================================================
+// Environment Auto-Discovery Models
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DiscoveryStatus {
+    Verified,
+    AutoDetected,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredPathItem {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub status: DiscoveryStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentDiscoveryReport {
+    pub items: Vec<DiscoveredPathItem>,
+    pub harnesses: Vec<HarnessStatus>,
+}

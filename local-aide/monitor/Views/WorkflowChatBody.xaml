@@ -1,0 +1,79 @@
+<UserControl x:Class="LocalAideMonitor.Views.WorkflowChatBody"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="0.21*" MinHeight="104" MaxHeight="240"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Engine Unavailable Honest Banner -->
+        <Border x:Name="EngineWarningBanner" Grid.Row="0" Visibility="Collapsed"
+                Background="{DynamicResource TintDangerBg}" BorderBrush="{DynamicResource SignalDanger}" BorderThickness="1"
+                Padding="10,5" Margin="0,0,0,6">
+            <TextBlock x:Name="EngineWarningText" Text="" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalDanger}"/>
+        </Border>
+
+        <!-- Reference-Style Legend + View Mode Strip -->
+        <Border Grid.Row="1" Background="{DynamicResource SurfaceSidebar}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" Padding="10,4" Margin="0,0,0,6">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="ModeWorkflowBtn" Content="[WORKFLOW]" Style="{DynamicResource AppleSecondaryButton}" Padding="7,2" MinHeight="22" FontSize="10.5" Margin="0,0,4,0" Click="ModeBtn_Click" Tag="Workflow"/>
+                    <Button x:Name="ModeGraphifyBtn" Content="[GRAPHIFY]" Style="{DynamicResource AppleSecondaryButton}" Padding="7,2" MinHeight="22" FontSize="10.5" Margin="0,0,4,0" Click="ModeBtn_Click" Tag="Graphify"/>
+                    <Button x:Name="ModeSplitBtn" Content="[SPLIT]" Style="{DynamicResource AppleSecondaryButton}" Padding="7,2" MinHeight="22" FontSize="10.5" Click="ModeBtn_Click" Tag="Split"/>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="OFLO FLOW" Style="{DynamicResource TypeHeadline}" Margin="0,0,14,0"/>
+                    <Rectangle Width="7" Height="7" Fill="{DynamicResource SignalCloud}" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="cloud lead" Style="{DynamicResource TypeCaption}" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                    <Rectangle Width="7" Height="7" Fill="{DynamicResource SignalLocal}" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="local-aide" Style="{DynamicResource TypeCaption}" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                    <Rectangle Width="7" Height="7" Fill="{DynamicResource TextSecondary}" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="0-llm tools" Style="{DynamicResource TypeCaption}" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                    <Rectangle Width="7" Height="7" Fill="{DynamicResource SignalGitHub}" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="supervisor" Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Center Main Content Area: Workflow | Graphify | Split -->
+        <Grid Grid.Row="2" Margin="0,0,0,6">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="WorkflowPaneCol" Width="*"/>
+                <ColumnDefinition x:Name="GraphPaneCol" Width="0"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Workflow Pane: Left Supervisor Rail + Center Adaptive 4-Tier Tree -->
+            <Grid x:Name="WorkflowPane" Grid.Column="0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="SupervisorRailCol" Width="0.21*" MinWidth="206" MaxWidth="310"/>
+                    <ColumnDefinition Width="8"/>
+                    <ColumnDefinition Width="0.79*"/>
+                </Grid.ColumnDefinitions>
+                <controls:SupervisorRailControl x:Name="SupervisorRail" Grid.Column="0"/>
+                <controls:WorkflowTreeControl x:Name="WorkflowTree" Grid.Column="2"/>
+            </Grid>
+
+            <!-- Interactive Per-Chat Graphify Canvas -->
+            <controls:GraphifyCanvasControl x:Name="GraphifyCanvas" Grid.Column="1" Visibility="Collapsed"/>
+        </Grid>
+
+        <!-- Live Session Log Stream -->
+        <controls:TerminalLogStreamControl x:Name="LogStream" Grid.Row="3" Margin="0,0,0,6"/>
+
+        <!-- 2-Line Terminal Prompt Status Bar (Reference Screenshot Footer) -->
+        <Border Grid.Row="4" Background="{DynamicResource SurfaceSidebar}" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1" Padding="10,6">
+            <StackPanel>
+                <TextBlock x:Name="PromptCmdText" Text="oflo --fleet" Style="{DynamicResource TypeBody}" Foreground="{DynamicResource TextPrimary}"/>
+                <TextBlock x:Name="PromptStatusText" Text="local-aide [0/4 active]   0-llm [0]   gpu [n/a]" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" Margin="0,2,0,0"/>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

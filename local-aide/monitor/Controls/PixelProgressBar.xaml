@@ -1,0 +1,14 @@
+<UserControl x:Class="LocalAideMonitor.Controls.PixelProgressBar"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True"
+             RenderOptions.EdgeMode="Aliased"
+             SizeChanged="OnControlSizeChanged">
+    <Border Background="{DynamicResource SurfaceWindow}"
+            BorderBrush="{DynamicResource BorderHairline}"
+            BorderThickness="1"
+            Padding="2">
+        <Canvas x:Name="BarCanvas" Height="8" ClipToBounds="True" RenderOptions.EdgeMode="Aliased"/>
+    </Border>
+</UserControl>

@@ -1,0 +1,1279 @@
+use crate::config::{write_atomic, OfloConfigStore};
+use crate::lan_pairing::{constant_time_eq, LanPairingManager, PairClaimOutcome};
+use crate::lan_policy;
+use crate::models::{
+    EngineApplyResult, GpuInfo, ModelPullState, OfloApplyModelRequest, OfloApplySlotsRequest,
+    OfloHostInfo, OfloModelPullRequest, OfloModelPullStartResponse, OfloModelsResponse,
+    OfloRevokeResponse, OfloTrainingConfigResponse, OllamaModelInfo, PairClaimRequest,
+    PauseForQueryState, ServerModeActionRequest, StatsSnapshot, TelemetryEvent,
+    TrainingSelectionConfig, TrainingStatus,
+};
+use crate::ollama::OllamaCatalogService;
+use crate::schedule::{ScheduleAction, ScheduleSupervisor};
+use crate::server_mode::ServerModeController;
+use crate::slots;
+use crate::telemetry::TelemetryStore;
+use crate::training_advisor::{self, TrainingAdvisorInput, TrainingAdvisorModelInfo};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Duration, Local, NaiveDateTime, Utc};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub const DEFAULT_LAN_PORT: u16 = 11435;
+const MAX_SAMPLE_BODY_BYTES: usize = 64 * 1024;
+const STALE_LOCK_GRACE_SECS: i64 = 15;
+const LLAMA_CRASH_LOOP_WINDOW_SECS: i64 = 600;
+const LLAMA_CRASH_LOOP_THRESHOLD: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct TrainingLockState {
+    pub active_locked: bool,
+    pub pid_alive: bool,
+    pub live_pid: u32,
+    pub paused_for_query: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Default)]
+pub struct InferenceWatchdogState {
+    pub consecutive_failures: u32,
+    pub recovery_attempt: u32,
+    pub llama_failure_timestamps: VecDeque<DateTime<Utc>>,
+    pub next_recovery_allowed_utc: Option<DateTime<Utc>>,
+    pub last_action: String,
+    pub failed_over_to_ollama: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogRecoveryDecision {
+    Healthy,
+    WaitMoreFailures,
+    BackoffActive,
+    RecoverEnsure,
+    FailoverToOllama,
+}
+
+impl InferenceWatchdogState {
+    pub fn compute_backoff_secs(attempt: u32) -> i64 {
+        match attempt {
+            0 | 1 => 10,
+            2 => 30,
+            _ => 60,
+        }
+    }
+
+    pub fn tick(
+        &mut self,
+        engine_mode: &str,
+        probe_healthy: bool,
+        now: DateTime<Utc>,
+    ) -> WatchdogRecoveryDecision {
+        if probe_healthy {
+            self.consecutive_failures = 0;
+            self.recovery_attempt = 0;
+            self.next_recovery_allowed_utc = None;
+            return WatchdogRecoveryDecision::Healthy;
+        }
+        self.consecutive_failures += 1;
+        if self.consecutive_failures < 2 {
+            return WatchdogRecoveryDecision::WaitMoreFailures;
+        }
+        if self.next_recovery_allowed_utc.is_some_and(|next| now < next) {
+            return WatchdogRecoveryDecision::BackoffActive;
+        }
+
+        self.recovery_attempt += 1;
+        let backoff = Self::compute_backoff_secs(self.recovery_attempt);
+        self.next_recovery_allowed_utc = Some(now + Duration::seconds(backoff));
+
+        if engine_mode.eq_ignore_ascii_case("llama-server") {
+            let cutoff = now - Duration::seconds(LLAMA_CRASH_LOOP_WINDOW_SECS);
+            while let Some(&front) = self.llama_failure_timestamps.front() {
+                if front < cutoff {
+                    self.llama_failure_timestamps.pop_front();
+                } else {
+                    break;
+                }
+            }
+            self.llama_failure_timestamps.push_back(now);
+            if self.llama_failure_timestamps.len() >= LLAMA_CRASH_LOOP_THRESHOLD {
+                self.llama_failure_timestamps.clear();
+                self.failed_over_to_ollama = true;
+                self.consecutive_failures = 0;
+                self.last_action = "--engine ollama".to_string();
+                return WatchdogRecoveryDecision::FailoverToOllama;
+            }
+        }
+
+        self.last_action = "--ensure".to_string();
+        WatchdogRecoveryDecision::RecoverEnsure
+    }
+}
+
+pub struct LanServerState {
+    pub store: Arc<TelemetryStore>,
+    pub config_store: Arc<OfloConfigStore>,
+    pub pairing: Arc<LanPairingManager>,
+    pub catalog: Arc<OllamaCatalogService>,
+    pub server_mode: Arc<ServerModeController>,
+    pub bound_port: Mutex<u16>,
+    pub latest_gpu: Mutex<GpuInfo>,
+    pub latest_models: Mutex<Vec<OllamaModelInfo>>,
+    pub ollama_online: Mutex<bool>,
+    pub launched_train_pid: Mutex<u32>,
+    pub stale_lock_first_observed: Mutex<Option<DateTime<Utc>>>,
+    pub watchdog: Mutex<InferenceWatchdogState>,
+    pub schedule_supervisor: Mutex<ScheduleSupervisor>,
+    pub training_state_dir_override: Option<PathBuf>,
+    pub pid_alive_override: Option<Arc<dyn Fn(u32) -> bool + Send + Sync>>,
+}
+
+impl LanServerState {
+    pub fn new(
+        store: Arc<TelemetryStore>,
+        config_store: Arc<OfloConfigStore>,
+        pairing: Arc<LanPairingManager>,
+        catalog: Arc<OllamaCatalogService>,
+        server_mode: Arc<ServerModeController>,
+    ) -> Self {
+        Self {
+            store,
+            config_store,
+            pairing,
+            catalog,
+            server_mode,
+            bound_port: Mutex::new(DEFAULT_LAN_PORT),
+            latest_gpu: Mutex::new(GpuInfo::default()),
+            latest_models: Mutex::new(Vec::new()),
+            ollama_online: Mutex::new(false),
+            launched_train_pid: Mutex::new(0),
+            stale_lock_first_observed: Mutex::new(None),
+            watchdog: Mutex::new(InferenceWatchdogState::default()),
+            schedule_supervisor: Mutex::new(ScheduleSupervisor::new()),
+            training_state_dir_override: None,
+            pid_alive_override: None,
+        }
+    }
+
+    pub fn effective_training_state_dir(&self) -> PathBuf {
+        if let Some(ref ov) = self.training_state_dir_override {
+            return ov.clone();
+        }
+        let cfg = self.config_store.load();
+        self.config_store.resolve_training_dir(Some(&cfg)).join("state")
+    }
+
+    pub fn check_pid_alive(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if let Some(ref f) = self.pid_alive_override {
+            return f(pid);
+        }
+        is_process_alive(pid)
+    }
+
+    /// PID-verified stale lock reaper with 15s grace period.
+    pub fn reap_stale_training_lock_if_dead(&self, now: DateTime<Utc>) -> bool {
+        let state_dir = self.effective_training_state_dir();
+        let run_lock_path = state_dir.join("run-lock.json");
+        let status_path = state_dir.join("training-status.json");
+
+        let lock_exists = run_lock_path.is_file();
+        let lock_pid = if lock_exists {
+            read_pid_from_json(&run_lock_path)
+        } else {
+            0
+        };
+        let status = read_training_status(&status_path);
+        let status_active = matches!(
+            status.state.to_ascii_lowercase().as_str(),
+            "running" | "evaluating" | "training"
+        );
+
+        let mut first_obs = self
+            .stale_lock_first_observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !lock_exists && !status_active {
+            *first_obs = None;
+            return false;
+        }
+
+        let launched_pid = *self
+            .launched_train_pid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let status_pid = status.pid.unwrap_or(0);
+        if self.check_pid_alive(launched_pid)
+            || self.check_pid_alive(lock_pid)
+            || self.check_pid_alive(status_pid)
+        {
+            *first_obs = None;
+            return false;
+        }
+
+        let observed = match *first_obs {
+            Some(t) if now >= t => t,
+            _ => {
+                *first_obs = Some(now);
+                return false;
+            }
+        };
+
+        if now.signed_duration_since(observed).num_seconds() <= STALE_LOCK_GRACE_SECS {
+            return false;
+        }
+
+        if lock_exists {
+            let _ = fs::remove_file(&run_lock_path);
+        }
+        let mut recovered = status;
+        recovered.state = "failed".to_string();
+        recovered.stage = "recovered_stale_lock".to_string();
+        recovered.stage_detail = format!(
+            "Recovered stale training lock (dead PID {})",
+            if lock_pid > 0 { lock_pid } else { status_pid }
+        );
+        recovered.pid = Some(0);
+        recovered.updated_utc = now.to_rfc3339();
+        if let Ok(json) = serde_json::to_string_pretty(&recovered) {
+            let _ = write_atomic(&status_path, &(json + "\n"));
+        }
+        *self
+            .launched_train_pid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = 0;
+        *first_obs = None;
+        true
+    }
+
+    pub fn evaluate_training_lock_state(&self) -> TrainingLockState {
+        let state_dir = self.effective_training_state_dir();
+        let pause_exists = state_dir.join("pause-for-query.json").is_file();
+        let launched = *self
+            .launched_train_pid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut live_pid = if self.check_pid_alive(launched) {
+            launched
+        } else {
+            0
+        };
+        if live_pid == 0 {
+            let lock_pid = read_pid_from_json(&state_dir.join("run-lock.json"));
+            if self.check_pid_alive(lock_pid) {
+                live_pid = lock_pid;
+            }
+        }
+        let status = read_training_status(&state_dir.join("training-status.json"));
+        if live_pid == 0
+            && matches!(
+                status.state.to_ascii_lowercase().as_str(),
+                "running" | "evaluating" | "stopping" | "training"
+            )
+        {
+            if let Some(sp) = status.pid {
+                if self.check_pid_alive(sp) {
+                    live_pid = sp;
+                }
+            }
+        }
+
+        let pid_alive = live_pid > 0;
+        let paused_for_query = !pid_alive
+            && (pause_exists || status.state.eq_ignore_ascii_case("paused_for_query"));
+        let reason = if pid_alive {
+            if pause_exists {
+                "pausing_for_query"
+            } else {
+                "training_pid_alive"
+            }
+        } else if paused_for_query {
+            "paused_for_query"
+        } else {
+            "unlocked"
+        }
+        .to_string();
+
+        TrainingLockState {
+            active_locked: pid_alive,
+            pid_alive,
+            live_pid,
+            paused_for_query,
+            reason,
+        }
+    }
+
+    /// Evaluates the configurable **Training Schedule Window** supervisor tick!
+    pub fn run_schedule_supervisor_tick(&self, now_local: NaiveDateTime) -> ScheduleAction {
+        let cfg = self.config_store.load();
+        if !cfg.role.is_host_or_standalone() {
+            return ScheduleAction::Noop;
+        }
+        let lock_state = self.evaluate_training_lock_state();
+        let query_busy = self.store.active_job_count() > 0;
+        let mut sup = self
+            .schedule_supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sup.tick(&cfg.training.schedule, now_local, lock_state.pid_alive, query_busy)
+    }
+
+    pub fn build_stats_snapshot(&self) -> StatsSnapshot {
+        let lock_state = self.evaluate_training_lock_state();
+        let gpu = self
+            .latest_gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let models = self
+            .latest_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let online = *self.ollama_online.lock().unwrap_or_else(|e| e.into_inner())
+            || lock_state.active_locked;
+        let cfg = self.config_store.load();
+        let mut snap = self
+            .store
+            .build_snapshot("oflo-host", &cfg.machine_name, online, gpu, models);
+        snap.config_version = cfg.config_version;
+        snap.max_slots = cfg.slots.resolved_count.clamp(1, 8);
+        snap.active_locked = lock_state.active_locked;
+        snap.pid_alive = lock_state.pid_alive;
+        snap.paused_for_query = lock_state.paused_for_query;
+        snap.training_status =
+            read_training_status(&self.effective_training_state_dir().join("training-status.json"));
+        snap.server_mode = Some(self.server_mode.read_status());
+        snap
+    }
+
+    pub fn build_host_info(&self) -> OfloHostInfo {
+        let cfg = self.config_store.load();
+        let gpu = self
+            .latest_gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let models = self
+            .latest_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let port = *self.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+        let active_model = if !cfg.active_model.tag.trim().is_empty() {
+            cfg.active_model.tag.clone()
+        } else {
+            models.first().map(|m| m.name.clone()).unwrap_or_default()
+        };
+
+        OfloHostInfo {
+            app: "Oflo".to_string(),
+            host_name: cfg.machine_name,
+            role: cfg.role,
+            lan_ips: lan_policy::get_local_lan_ips(),
+            router_port: 11434,
+            monitor_port: port,
+            gpu_name: gpu.name,
+            vram_total_mb: gpu.vram_total_mb,
+            active_model,
+            slots: cfg.slots.resolved_count.clamp(1, 8),
+            pairing_open: self.pairing.is_pairing_open(),
+            config_version: cfg.config_version,
+        }
+    }
+}
+
+/// Builds the complete `axum` `:11435` LAN server router.
+pub fn build_lan_router(state: Arc<LanServerState>) -> Router {
+    Router::new()
+        .route("/", get(handle_stats))
+        .route("/stats", get(handle_stats))
+        .route("/oflo/info", get(handle_oflo_info))
+        .route("/pair/start", post(handle_pair_start))
+        .route("/pair/claim", post(handle_pair_claim))
+        .route("/oflo/pair/revoke", post(handle_pair_revoke))
+        .route("/oflo/config", get(handle_oflo_config))
+        .route("/oflo/models", get(handle_oflo_models))
+        .route("/oflo/models/pull", post(handle_oflo_model_pull))
+        .route("/oflo/models/pull-status", get(handle_oflo_pull_status))
+        .route("/oflo/model", post(handle_oflo_apply_model))
+        .route("/oflo/slots", post(handle_oflo_apply_slots))
+        .route("/oflo/training/advisor", get(handle_oflo_training_advisor))
+        .route("/oflo/training/config", post(handle_oflo_training_config))
+        .route("/server-mode/status", get(handle_server_mode_status))
+        .route("/server-mode/action", post(handle_server_mode_action))
+        .route("/train/start", post(handle_train_start))
+        .route("/train/stop", post(handle_train_stop))
+        .route("/train/pause-for-query", post(handle_train_pause_for_query))
+        .route("/train/touch-query", post(handle_train_touch_query))
+        .route("/train/resume", post(handle_train_resume))
+        .route("/ingest/start", post(handle_ingest_start))
+        .route("/ingest/tick", post(handle_ingest_tick))
+        .route("/ingest/finish", post(handle_ingest_finish))
+        .route("/ingest/sample", post(handle_ingest_sample))
+        .with_state(state)
+}
+
+/// Starts the `axum` LAN server on `0.0.0.0:<port>` (pass `0` for an OS-assigned test port).
+/// Returns `(bound_addr, shutdown_tx, join_handle)`.
+pub async fn start_lan_server(
+    state: Arc<LanServerState>,
+    port: u16,
+) -> std::io::Result<(
+    SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
+    let local_addr = listener.local_addr()?;
+    *state.bound_port.lock().unwrap_or_else(|e| e.into_inner()) = local_addr.port();
+
+    let app = build_lan_router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    Ok((local_addr, tx, handle))
+}
+
+// ============================================================================
+// Authorization Helpers (Strict RFC1918 + Loopback + Bearer Token)
+// ============================================================================
+
+/// Extracts effective remote IP (honoring `X-Oflo-Test-Remote-Ip` ONLY in tests or explicit
+/// override — Wait: in production we ONLY use `ConnectInfo<SocketAddr>` so clients can NEVER spoof!).
+fn remote_ip_from_conn(conn: ConnectInfo<SocketAddr>) -> IpAddr {
+    lan_policy::normalize_ip(conn.0.ip())
+}
+
+pub fn check_lan_boundary(remote_ip: IpAddr) -> Result<(), Response> {
+    if !lan_policy::is_trusted_lan_or_loopback(remote_ip) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "forbidden" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+pub fn check_loopback_only(remote_ip: IpAddr) -> Result<(), Response> {
+    if !lan_policy::is_loopback(remote_ip) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "loopback_only" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+pub fn check_strict_oflo_auth(
+    remote_ip: IpAddr,
+    headers: &HeaderMap,
+    expected_token: Option<&str>,
+) -> Result<(), Response> {
+    check_lan_boundary(remote_ip)?;
+    if lan_policy::is_loopback(remote_ip) {
+        return Ok(());
+    }
+    let expected = expected_token.unwrap_or("").trim();
+    if expected.len() < 24 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "host_token_not_configured" })),
+        )
+            .into_response());
+    }
+    let provided = extract_bearer_token(headers).unwrap_or_default();
+    if provided.is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "bearer_token_required" })),
+        )
+            .into_response());
+    }
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid_bearer_token" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+            return Some(tok.trim().to_string());
+        }
+    }
+    headers
+        .get("x-local-aide-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+}
+
+// ============================================================================
+// Route Handlers
+// ============================================================================
+
+async fn handle_stats(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    Json(st.build_stats_snapshot()).into_response()
+}
+
+async fn handle_oflo_info(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    Json(st.build_host_info()).into_response()
+}
+
+async fn handle_pair_start(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    if let Err(resp) = check_loopback_only(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    let port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+    Json(st.pairing.start_pairing(11434, port)).into_response()
+}
+
+async fn handle_pair_claim(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+    Json(req): Json<PairClaimRequest>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    if let Err(resp) = check_lan_boundary(ip) {
+        return resp;
+    }
+    let port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+    let claim = st
+        .pairing
+        .claim_pin(ip, &req.pin, &req.client_name, 11434, port);
+    if claim.outcome == PairClaimOutcome::Success {
+        if let Some(resp) = claim.response {
+            return (StatusCode::OK, Json(resp)).into_response();
+        }
+    }
+    let status = StatusCode::from_u16(claim.status_code).unwrap_or(StatusCode::UNAUTHORIZED);
+    let mut response = (
+        status,
+        Json(json!({
+            "ok": false,
+            "error": claim.error,
+            "outcome": format!("{:?}", claim.outcome),
+            "retryAfterSeconds": claim.retry_after_seconds
+        })),
+    )
+        .into_response();
+    if let Some(retry) = claim.retry_after_seconds {
+        if let Ok(val) = HeaderValue::from_str(&retry.to_string()) {
+            response.headers_mut().insert("Retry-After", val);
+        }
+    }
+    response
+}
+
+async fn handle_pair_revoke(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    if let Err(resp) = check_loopback_only(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    let revoked = st.pairing.revoke_all_clients();
+    Json(OfloRevokeResponse {
+        ok: true,
+        revoked_clients: revoked,
+        token_rotated: true,
+    })
+    .into_response()
+}
+
+async fn handle_oflo_config(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    if !lan_policy::is_loopback(ip) {
+        st.pairing.touch_client_last_seen(ip);
+    }
+    Json(st.config_store.load()).into_response()
+}
+
+async fn handle_oflo_models(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let vram_mb = st
+        .latest_gpu
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .vram_total_mb as i64;
+    let models = st.catalog.scan_installed_models(vram_mb, None);
+    let active_tag = st.config_store.load().active_model.tag;
+    Json(OfloModelsResponse {
+        models,
+        active_model_tag: active_tag,
+        gpu_vram_total_mb: vram_mb,
+    })
+    .into_response()
+}
+
+async fn handle_oflo_model_pull(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    Json(req): Json<OfloModelPullRequest>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    match st.catalog.try_start_pull_model(&req.tag) {
+        Ok(()) => Json(OfloModelPullStartResponse {
+            ok: true,
+            tag: req.tag.clone(),
+            message: format!("Started pull for {}.", req.tag),
+            state: Some(st.catalog.get_pull_state()),
+        })
+        .into_response(),
+        Err(err) => {
+            let status = if err.starts_with("Already pulling") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(OfloModelPullStartResponse {
+                    ok: false,
+                    tag: req.tag,
+                    message: err,
+                    state: Some(st.catalog.get_pull_state()),
+                }),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_oflo_pull_status(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let state: ModelPullState = st.catalog.get_pull_state();
+    Json(state).into_response()
+}
+
+async fn handle_oflo_apply_model(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    Json(req): Json<OfloApplyModelRequest>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let vram_mb = {
+        let g = st.latest_gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.vram_total_mb > 0 {
+            g.vram_total_mb as i64
+        } else {
+            slots::probe_local_gpu_total_vram_mb()
+        }
+    };
+    let prev = st.config_store.load();
+    let Some(found) = st.catalog.find_by_tag(&req.tag, vram_mb, None) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(EngineApplyResult {
+                ok: false,
+                message: format!("Model '{}' not found in local Ollama store.", req.tag),
+                config: prev,
+                rolled_back: false,
+                error_detail: Some("model_not_found".to_string()),
+            }),
+        )
+            .into_response();
+    };
+    let mode = req.slot_mode.unwrap_or(prev.slots.mode);
+    let manual = req.manual_slots.unwrap_or(prev.slots.manual_count).clamp(1, 8);
+    let kv = req
+        .kv_cache_type
+        .as_deref()
+        .unwrap_or(&prev.slots.kv_cache_type);
+    let computed_slots = slots::calculate_slots(
+        found.size_bytes,
+        found.gguf.as_ref(),
+        vram_mb,
+        0,
+        slots::probe_free_system_ram_mb(),
+        mode,
+        manual,
+        kv,
+    );
+    let mut next = prev;
+    next.active_model.tag = found.tag.clone();
+    next.active_model.digest = found.digest;
+    next.active_model.family = found.family;
+    next.active_model.param_size = found.param_size;
+    next.active_model.quant = found.quant;
+    next.active_model.size_bytes = found.size_bytes;
+    next.active_model.native_context_length = found.native_context_length;
+    next.active_model.gguf_paths = found.shard_paths;
+    next.active_model.capabilities = found.capabilities.clone();
+    next.active_model.engine_mode = if found.capabilities.can_stage_for_llama_server {
+        "llama-server".to_string()
+    } else if req.allow_ollama_fallback {
+        "ollama".to_string()
+    } else {
+        "llama-server".to_string()
+    };
+    next.active_model.gguf = found.gguf;
+    next.slots = computed_slots;
+
+    match st.config_store.save(next, true) {
+        Ok(saved) => Json(EngineApplyResult {
+            ok: true,
+            message: format!(
+                "Applied {} ({} slots).",
+                saved.config.active_model.tag, saved.config.slots.resolved_count
+            ),
+            config: saved.config,
+            rolled_back: false,
+            error_detail: None,
+        })
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_oflo_apply_slots(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    Json(req): Json<OfloApplySlotsRequest>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let prev = st.config_store.load();
+    let vram_mb = {
+        let g = st.latest_gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.vram_total_mb > 0 {
+            g.vram_total_mb as i64
+        } else {
+            slots::probe_local_gpu_total_vram_mb()
+        }
+    };
+    let manual = req.manual_count.unwrap_or(prev.slots.manual_count).clamp(1, 8);
+    let kv = req
+        .kv_cache_type
+        .as_deref()
+        .unwrap_or(&prev.slots.kv_cache_type);
+    let computed = slots::calculate_slots(
+        prev.active_model.size_bytes,
+        prev.active_model.gguf.as_ref(),
+        vram_mb,
+        0,
+        slots::probe_free_system_ram_mb(),
+        req.mode,
+        manual,
+        kv,
+    );
+    let mut next = prev;
+    next.slots = computed;
+    match st.config_store.save(next, true) {
+        Ok(saved) => Json(EngineApplyResult {
+            ok: true,
+            message: format!("Updated slots to {}.", saved.config.slots.resolved_count),
+            config: saved.config,
+            rolled_back: false,
+            error_detail: None,
+        })
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_oflo_training_advisor(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let cfg = st.config_store.load();
+    let vram_gb = st
+        .latest_gpu
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .vram_total_mb as f64
+        / 1024.0;
+    let model = TrainingAdvisorModelInfo::from_active_model(
+        Some(&cfg.active_model),
+        Some(&cfg.training.base_model_tag),
+    );
+    let input = TrainingAdvisorInput {
+        model,
+        datasets: cfg.training.datasets.clone(),
+        gpu_vram_gb: vram_gb,
+        history: None,
+    };
+    let cat = training_advisor::TrainingPacksCatalog::load_from_repo(Some(
+        &st.config_store.resolve_repo_root(),
+    ));
+    let rec = training_advisor::recommend(&input, Some(&cat));
+    Json(rec).into_response()
+}
+
+async fn handle_oflo_training_config(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    Json(tr): Json<TrainingSelectionConfig>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let mut cfg = st.config_store.load();
+    cfg.training = tr;
+    match st.config_store.save(cfg, true) {
+        Ok(saved) => Json(OfloTrainingConfigResponse {
+            ok: true,
+            message: if saved.changed {
+                "Training configuration saved.".to_string()
+            } else {
+                "Training configuration unchanged.".to_string()
+            },
+            config: Some(saved.config),
+        })
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(OfloTrainingConfigResponse {
+                ok: false,
+                message: e.to_string(),
+                config: None,
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_server_mode_status(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    Json(st.server_mode.read_status()).into_response()
+}
+
+async fn handle_server_mode_action(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    Json(req): Json<ServerModeActionRequest>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let Some(action) = ServerModeController::parse_action(&req.action) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid server-mode action" })),
+        )
+            .into_response();
+    };
+    let result = st.server_mode.execute_action(action).await;
+    let status = if result.exit_code == 409 {
+        StatusCode::CONFLICT
+    } else if result.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(result)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct StopQuery {
+    #[serde(default)]
+    force: Option<String>,
+}
+
+async fn handle_train_start(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let lock = st.evaluate_training_lock_state();
+    if lock.pid_alive {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Training already running", "pid": lock.live_pid })),
+        )
+            .into_response();
+    }
+    let cfg = st.config_store.load();
+    let train_dir = st.config_store.resolve_training_dir(Some(&cfg));
+    let script = train_dir.join("run-training.ps1");
+    if !script.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("Training script not found: {}", script.display()) })),
+        )
+            .into_response();
+    }
+    let state_dir = st.effective_training_state_dir();
+    let _ = fs::remove_file(state_dir.join("stop-requested.flag"));
+    let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
+
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        &script.to_string_lossy(),
+        "-Force",
+        "-Continuous",
+    ])
+    .current_dir(&train_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            *st.launched_train_pid.lock().unwrap_or_else(|e| e.into_inner()) = pid;
+            Json(json!({ "ok": true, "pid": pid, "state": "running" })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_train_stop(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<StopQuery>,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let state_dir = st.effective_training_state_dir();
+    let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
+    let stop_flag = state_dir.join("stop-requested.flag");
+    let _ = write_atomic(&stop_flag, &Utc::now().to_rfc3339());
+    let force = q
+        .force
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let lock = st.evaluate_training_lock_state();
+    Json(json!({
+        "ok": true,
+        "graceful": !force,
+        "state": if lock.pid_alive { "stopping" } else { "stopped" },
+        "pid": lock.live_pid
+    }))
+    .into_response()
+}
+
+async fn handle_train_pause_for_query(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    body: String,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let parsed = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+    let reason = parsed
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("query")
+        .to_string();
+    let idle_secs = parsed
+        .get("idleResumeSecs")
+        .and_then(Value::as_i64)
+        .unwrap_or(120)
+        .clamp(1, 3600) as i32;
+
+    let now_iso = Utc::now().to_rfc3339();
+    let cfg = st.config_store.load();
+    let in_sched = crate::schedule::is_within_window(&cfg.training.schedule, Local::now());
+    let pause = PauseForQueryState {
+        paused_at_utc: now_iso.clone(),
+        last_touch_utc: now_iso.clone(),
+        reason,
+        idle_resume_secs: idle_secs,
+        was_continuous: true,
+        was_in_scheduled_window: in_sched,
+    };
+    let state_dir = st.effective_training_state_dir();
+    if let Ok(json) = serde_json::to_string_pretty(&pause) {
+        let _ = write_atomic(&state_dir.join("pause-for-query.json"), &(json + "\n"));
+    }
+    let lock = st.evaluate_training_lock_state();
+    if lock.pid_alive {
+        let _ = write_atomic(&state_dir.join("stop-requested.flag"), &now_iso);
+    }
+    Json(json!({
+        "ok": true,
+        "pausing": lock.pid_alive,
+        "pausedForQuery": !lock.pid_alive,
+        "activeLocked": lock.active_locked,
+        "pidAlive": lock.pid_alive,
+        "idleResumeSecs": idle_secs,
+        "lastTouchUtc": now_iso
+    }))
+    .into_response()
+}
+
+async fn handle_train_touch_query(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let now_iso = Utc::now().to_rfc3339();
+    let pause_path = st.effective_training_state_dir().join("pause-for-query.json");
+    if let Ok(raw) = fs::read_to_string(&pause_path) {
+        if let Ok(mut p) = serde_json::from_str::<PauseForQueryState>(&raw) {
+            p.last_touch_utc = now_iso.clone();
+            if let Ok(json) = serde_json::to_string_pretty(&p) {
+                let _ = write_atomic(&pause_path, &(json + "\n"));
+            }
+        }
+    }
+    Json(json!({ "ok": true, "lastTouchUtc": now_iso })).into_response()
+}
+
+async fn handle_train_resume(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let state_dir = st.effective_training_state_dir();
+    let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
+    let _ = fs::remove_file(state_dir.join("stop-requested.flag"));
+    handle_train_start(ConnectInfo(addr), headers, State(st)).await
+}
+
+async fn handle_ingest_start(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+    Json(ev): Json<TelemetryEvent>,
+) -> Response {
+    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    st.store.record_start(ev);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn handle_ingest_tick(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+    Json(ev): Json<TelemetryEvent>,
+) -> Response {
+    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    st.store.record_tick(ev);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn handle_ingest_finish(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+    Json(ev): Json<TelemetryEvent>,
+) -> Response {
+    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    st.store.record_finish(ev, true);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn handle_ingest_sample(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<LanServerState>>,
+    body: String,
+) -> Response {
+    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+        return resp;
+    }
+    if body.len() > MAX_SAMPLE_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "sample exceeds 64KB limit" })),
+        )
+            .into_response();
+    }
+    let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "sample must be a valid JSON object" })),
+        )
+            .into_response();
+    };
+    let Ok(compact) = serde_json::to_string(&val) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid sample serialization" })),
+        )
+            .into_response();
+    };
+    let inbox_path = st.config_store.state_dir().join("training-inbox.jsonl");
+    if let Some(parent) = inbox_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&inbox_path) {
+        let _ = writeln!(f, "{compact}");
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn read_pid_from_json(path: &PathBuf) -> u32 {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return 0;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return 0;
+    };
+    v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32
+}
+
+fn read_training_status(path: &PathBuf) -> TrainingStatus {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && exit_code == STILL_ACTIVE as u32
+}
+
+#[cfg(not(windows))]
+pub fn is_process_alive(pid: u32) -> bool {
+    pid > 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+}

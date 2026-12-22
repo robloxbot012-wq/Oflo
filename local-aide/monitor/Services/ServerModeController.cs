@@ -1,0 +1,439 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using LocalAideMonitor.Models;
+
+namespace LocalAideMonitor.Services;
+
+public interface IServerModeExecutor
+{
+    Task<ServerModeOperationResult> ExecuteAsync(
+        ServerModeActionKind action,
+        string? toolkitRoot,
+        string stateDir,
+        bool helperInstalled,
+        CancellationToken ct);
+}
+
+public sealed class DefaultServerModeExecutor : IServerModeExecutor
+{
+    public async Task<ServerModeOperationResult> ExecuteAsync(
+        ServerModeActionKind action,
+        string? toolkitRoot,
+        string stateDir,
+        bool helperInstalled,
+        CancellationToken ct)
+    {
+        string taskName = ServerModeController.ResolveTaskName(action);
+        string lastOpPath = Path.Combine(stateDir, "last-operation.json");
+        DateTime beforeWriteUtc = File.Exists(lastOpPath) ? File.GetLastWriteTimeUtc(lastOpPath) : DateTime.MinValue;
+
+        if (helperInstalled)
+        {
+            var taskRun = await RunProcessAsync("schtasks.exe", $"/Run /TN \"\\LocalAideServerMode\\{taskName}\"", useShellExecute: false, verb: null, ct);
+            if (taskRun.ExitCode == 0)
+            {
+                var waited = await WaitForOperationResultAsync(lastOpPath, beforeWriteUtc, TimeSpan.FromSeconds(90), ct);
+                if (waited != null) return waited;
+                return new ServerModeOperationResult
+                {
+                    Ok = false,
+                    Action = action.ToString(),
+                    ExitCode = -1,
+                    Summary = $"Timed out waiting for scheduled task \\LocalAideServerMode\\{taskName} to finish."
+                };
+            }
+        }
+
+        // Clean single-prompt UAC runas fallback when helper tasks are not installed
+        if (string.IsNullOrWhiteSpace(toolkitRoot) || !File.Exists(Path.Combine(toolkitRoot, "server-mode.ps1")))
+        {
+            return new ServerModeOperationResult
+            {
+                Ok = false,
+                Action = action.ToString(),
+                ExitCode = 2,
+                Summary = "Server Mode toolkit is not installed on this machine."
+            };
+        }
+
+        string tempResult = Path.Combine(Path.GetTempPath(), $"server-mode-result-{Guid.NewGuid():N}.json");
+        string psArgs = ServerModeController.BuildFallbackPowerShellArgs(action, toolkitRoot, stateDir, tempResult);
+        try
+        {
+            var uacRun = await RunProcessAsync("powershell.exe", psArgs, useShellExecute: true, verb: "runas", ct);
+            if (File.Exists(tempResult))
+            {
+                try
+                {
+                    var raw = await File.ReadAllTextAsync(tempResult, Encoding.UTF8, ct);
+                    var parsed = ServerModeController.ParseOperationResultJson(raw);
+                    if (parsed != null) return parsed;
+                }
+                catch { }
+                finally { try { File.Delete(tempResult); } catch { } }
+            }
+            return new ServerModeOperationResult
+            {
+                Ok = uacRun.ExitCode == 0,
+                Action = action.ToString(),
+                ExitCode = uacRun.ExitCode,
+                Summary = uacRun.ExitCode == 0
+                    ? $"Server Mode action {action} completed."
+                    : $"Server Mode action {action} failed (exit {uacRun.ExitCode})."
+            };
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            return new ServerModeOperationResult
+            {
+                Ok = false,
+                Action = action.ToString(),
+                ExitCode = 1223,
+                CancelledByUser = true,
+                Summary = "Server Mode toggle cancelled (UAC prompt declined)."
+            };
+        }
+    }
+
+    private static async Task<(int ExitCode, string StdOut)> RunProcessAsync(
+        string fileName,
+        string arguments,
+        bool useShellExecute,
+        string? verb,
+        CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = fileName,
+            Arguments = arguments,
+            UseShellExecute = useShellExecute,
+            CreateNoWindow = !useShellExecute,
+            WindowStyle = ProcessWindowStyle.Hidden,
+            RedirectStandardOutput = !useShellExecute,
+            RedirectStandardError = !useShellExecute
+        };
+        if (!string.IsNullOrEmpty(verb)) psi.Verb = verb;
+
+        using var proc = Process.Start(psi);
+        if (proc == null) return (-1, "");
+        string stdout = "";
+        Task<string>? outTask = !useShellExecute ? proc.StandardOutput.ReadToEndAsync() : null;
+        await proc.WaitForExitAsync(ct);
+        if (outTask != null) stdout = await outTask;
+        return (proc.ExitCode, stdout);
+    }
+
+    private static async Task<ServerModeOperationResult?> WaitForOperationResultAsync(
+        string lastOpPath,
+        DateTime previousWriteUtc,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+        {
+            await Task.Delay(300, ct);
+            try
+            {
+                if (!File.Exists(lastOpPath)) continue;
+                var mtime = File.GetLastWriteTimeUtc(lastOpPath);
+                if (mtime <= previousWriteUtc) continue;
+                using var fs = new FileStream(lastOpPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var sr = new StreamReader(fs, Encoding.UTF8);
+                var raw = await sr.ReadToEndAsync();
+                var parsed = ServerModeController.ParseOperationResultJson(raw);
+                if (parsed != null) return parsed;
+            }
+            catch { }
+        }
+        return null;
+    }
+}
+
+public sealed class ServerModeController
+{
+    public const string ProgramDataRoot = @"C:\ProgramData\LocalAideServerMode";
+    private readonly IServerModeExecutor _executor;
+    private readonly string? _toolkitOverride;
+    private readonly string? _stateDirOverride;
+    private readonly SemaphoreSlim _singleFlight = new(1, 1);
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    public ServerModeController(
+        IServerModeExecutor? executor = null,
+        string? toolkitOverride = null,
+        string? stateDirOverride = null)
+    {
+        _executor = executor ?? new DefaultServerModeExecutor();
+        _toolkitOverride = toolkitOverride;
+        _stateDirOverride = stateDirOverride;
+    }
+
+    public bool IsTransitioning => _singleFlight.CurrentCount == 0;
+
+    public static string ResolveTaskName(ServerModeActionKind action) => action switch
+    {
+        ServerModeActionKind.ApplySafe        => "Apply-Safe",
+        ServerModeActionKind.ApplyDedicatedAI => "Apply-DedicatedAI",
+        ServerModeActionKind.RestoreLive      => "Restore-Live",
+        ServerModeActionKind.RestoreFull      => "Restore-Full",
+        ServerModeActionKind.Reconcile        => "Reconcile",
+        _ => throw new ArgumentOutOfRangeException(nameof(action), action, "Unsupported Server Mode action.")
+    };
+
+    public static bool TryParseAction(string? raw, out ServerModeActionKind action)
+    {
+        action = default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        return Enum.TryParse(raw.Trim(), ignoreCase: true, out action) && Enum.IsDefined(typeof(ServerModeActionKind), action);
+    }
+
+    public static string BuildFallbackPowerShellArgs(
+        ServerModeActionKind action,
+        string toolkitRoot,
+        string stateDir,
+        string resultFile)
+    {
+        string ctl = Path.Combine(toolkitRoot, "server-mode.ps1");
+        string actionFlags = action switch
+        {
+            ServerModeActionKind.ApplySafe        => "-Action Apply -Profile Safe",
+            ServerModeActionKind.ApplyDedicatedAI => "-Action Apply -Profile DedicatedAI",
+            ServerModeActionKind.RestoreLive      => "-Action Restore -Scope All",
+            ServerModeActionKind.RestoreFull      => "-Action Restore -Scope All -RevertBootTier",
+            ServerModeActionKind.Reconcile        => "-Action Reconcile",
+            _ => throw new ArgumentOutOfRangeException(nameof(action), action, null)
+        };
+        return $"-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{ctl}\" {actionFlags} -StateDir \"{stateDir}\" -ResultFile \"{resultFile}\"";
+    }
+
+    public (string? ToolkitRoot, string StateDir, bool HelperBinPresent) DiscoverPaths()
+    {
+        string progBin = Path.Combine(ProgramDataRoot, "bin");
+        string progState = Path.Combine(ProgramDataRoot, "state");
+        bool helperBinPresent = File.Exists(Path.Combine(progBin, "server-mode.ps1"));
+
+        if (!string.IsNullOrWhiteSpace(_stateDirOverride))
+        {
+            string? tk = !string.IsNullOrWhiteSpace(_toolkitOverride)
+                ? _toolkitOverride
+                : (helperBinPresent ? progBin : null);
+            return (tk, _stateDirOverride, helperBinPresent);
+        }
+
+        if (helperBinPresent)
+            return (progBin, progState, true);
+
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(_toolkitOverride)) candidates.Add(_toolkitOverride);
+        string? envRoot = Environment.GetEnvironmentVariable("SERVER_MODE_DIR");
+        if (!string.IsNullOrWhiteSpace(envRoot)) candidates.Add(envRoot);
+        string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        candidates.Add(Path.Combine(userHome, "local-aide-server"));
+        candidates.Add(Path.Combine(userHome, ".gemini", "antigravity", "scratch", "JStack", "server-mode"));
+
+        foreach (var c in candidates)
+        {
+            if (File.Exists(Path.Combine(c, "server-mode.ps1")))
+                return (c, Path.Combine(c, "state"), false);
+        }
+        return (null, progState, false);
+    }
+
+    public ServerModeSnapshot ReadStatus(DateTime? currentBootUtcOverride = null)
+    {
+        var (toolkitRoot, stateDir, helperBinPresent) = DiscoverPaths();
+        string statePath = Path.Combine(stateDir, "server-mode-state.json");
+        if (File.Exists(statePath))
+        {
+            try
+            {
+                using var fs = new FileStream(statePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var sr = new StreamReader(fs, Encoding.UTF8);
+                var raw = sr.ReadToEnd();
+                var snap = ParseStateJson(raw, currentBootUtcOverride);
+                if (helperBinPresent && !snap.HelperInstalled) snap.HelperInstalled = true;
+                return snap;
+            }
+            catch
+            {
+                return new ServerModeSnapshot
+                {
+                    Phase = nameof(ServerModePhase.Unknown),
+                    MachineName = Environment.MachineName,
+                    HelperInstalled = helperBinPresent,
+                    FailedModules = new List<string> { "Corrupt server-mode-state.json" }
+                };
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(toolkitRoot))
+        {
+            return new ServerModeSnapshot
+            {
+                Phase = nameof(ServerModePhase.NotInstalled),
+                MachineName = Environment.MachineName,
+                HelperInstalled = false
+            };
+        }
+
+        return new ServerModeSnapshot
+        {
+            Phase = nameof(ServerModePhase.NormalDesktop),
+            Enabled = false,
+            MachineName = Environment.MachineName,
+            HelperInstalled = helperBinPresent
+        };
+    }
+
+    public static ServerModeSnapshot ParseStateJson(string? json, DateTime? currentBootUtcOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return new ServerModeSnapshot { Phase = nameof(ServerModePhase.Unknown) };
+        }
+        try
+        {
+            var snap = JsonSerializer.Deserialize<ServerModeSnapshot>(json, JsonOpts);
+            if (snap == null || string.IsNullOrWhiteSpace(snap.Phase))
+                return new ServerModeSnapshot { Phase = nameof(ServerModePhase.Unknown) };
+
+            if (!Enum.TryParse<ServerModePhase>(snap.Phase, ignoreCase: true, out var phase))
+            {
+                snap.Phase = nameof(ServerModePhase.Unknown);
+                return snap;
+            }
+
+            // Reconcile stale RebootPending optimistically if boot time advanced (real verification runs via Reconcile task)
+            if (currentBootUtcOverride.HasValue)
+            {
+                if (phase == ServerModePhase.ServerModeDedicatedAI_RebootPending
+                    && DateTime.TryParse(snap.AppliedAtBootUtc, out var appBoot)
+                    && currentBootUtcOverride.Value > appBoot.ToUniversalTime().AddSeconds(5))
+                {
+                    snap.Phase = nameof(ServerModePhase.ServerModeDedicatedAI_Active);
+                    snap.RebootPending = false;
+                }
+                else if (phase == ServerModePhase.NormalDesktop_RebootPending
+                    && DateTime.TryParse(snap.RestoredAtBootUtc, out var resBoot)
+                    && currentBootUtcOverride.Value > resBoot.ToUniversalTime().AddSeconds(5))
+                {
+                    snap.Phase = nameof(ServerModePhase.NormalDesktop);
+                    snap.RebootPending = false;
+                    snap.BootTierApplied = false;
+                }
+            }
+            NormalizeReclaimedMetrics(snap);
+            return snap;
+        }
+        catch
+        {
+            return new ServerModeSnapshot
+            {
+                Phase = nameof(ServerModePhase.Unknown),
+                FailedModules = new List<string> { "Invalid JSON in server-mode-state.json" }
+            };
+        }
+    }
+
+    private static void NormalizeReclaimedMetrics(ServerModeSnapshot snap)
+    {
+        var m = snap.Metrics;
+        var s = snap.Summary;
+
+        double ramReclaimed = snap.RamReclaimedMb > 0 ? snap.RamReclaimedMb
+            : (m != null && m.RamReclaimedMb > 0 ? m.RamReclaimedMb
+            : (s != null && s.RamReclaimedMb > 0 ? s.RamReclaimedMb
+            : (s?.RamFreedMb ?? 0.0)));
+        double beforeRam = snap.BeforeRamUsedMb > 0 ? snap.BeforeRamUsedMb
+            : (m != null && m.BeforeRamUsedMb > 0 ? m.BeforeRamUsedMb : (s?.BeforeRamUsedMb ?? 0.0));
+        double afterRam = snap.AfterRamUsedMb > 0 ? snap.AfterRamUsedMb
+            : (m != null && m.AfterRamUsedMb > 0 ? m.AfterRamUsedMb : (s?.AfterRamUsedMb ?? 0.0));
+        if (ramReclaimed <= 0 && beforeRam > afterRam && afterRam > 0)
+            ramReclaimed = Math.Round(beforeRam - afterRam, 1);
+
+        double cpuDelta = Math.Abs(snap.CpuDeltaPct) > 0.001 ? snap.CpuDeltaPct
+            : (m != null && Math.Abs(m.CpuDeltaPct) > 0.001 ? m.CpuDeltaPct : (s?.CpuDeltaPct ?? 0.0));
+        double vramFreed = snap.GpuVramFreedMb > 0 ? snap.GpuVramFreedMb
+            : (m != null && m.GpuVramFreedMb > 0 ? m.GpuVramFreedMb : (s?.GpuVramFreedMb ?? 0.0));
+        int procsTrimmed = snap.ProcessesTrimmedCount > 0 ? snap.ProcessesTrimmedCount
+            : (m != null && m.ProcessesTrimmedCount > 0 ? m.ProcessesTrimmedCount : (s?.ProcessesTrimmedCount ?? 0));
+        int svcsSuspended = snap.ServicesSuspendedCount > 0 ? snap.ServicesSuspendedCount
+            : (m != null && m.ServicesSuspendedCount > 0 ? m.ServicesSuspendedCount
+            : (s != null && s.ServicesSuspendedCount > 0 ? s.ServicesSuspendedCount : (s?.ServicesModified ?? 0)));
+        string powerPlan = !string.IsNullOrWhiteSpace(snap.ActivePowerPlan) ? snap.ActivePowerPlan
+            : (!string.IsNullOrWhiteSpace(m?.ActivePowerPlan) ? m!.ActivePowerPlan : (s?.ActivePowerPlan ?? ""));
+
+        snap.RamReclaimedMb = ramReclaimed;
+        snap.BeforeRamUsedMb = beforeRam;
+        snap.AfterRamUsedMb = afterRam;
+        snap.CpuDeltaPct = cpuDelta;
+        snap.GpuVramFreedMb = vramFreed;
+        snap.ProcessesTrimmedCount = procsTrimmed;
+        snap.ServicesSuspendedCount = svcsSuspended;
+        snap.ActivePowerPlan = powerPlan;
+
+        snap.Summary ??= new ServerModeSummary();
+        snap.Summary.RamReclaimedMb = ramReclaimed;
+        if (snap.Summary.RamFreedMb <= 0) snap.Summary.RamFreedMb = ramReclaimed;
+        snap.Summary.BeforeRamUsedMb = beforeRam;
+        snap.Summary.AfterRamUsedMb = afterRam;
+        snap.Summary.CpuDeltaPct = cpuDelta;
+        snap.Summary.GpuVramFreedMb = vramFreed;
+        snap.Summary.ProcessesTrimmedCount = procsTrimmed;
+        snap.Summary.ServicesSuspendedCount = svcsSuspended;
+        snap.Summary.ActivePowerPlan = powerPlan;
+    }
+
+    public static ServerModeOperationResult? ParseOperationResultJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            var res = JsonSerializer.Deserialize<ServerModeOperationResult>(json, JsonOpts);
+            if (res == null) return null;
+            res.Ok = res.ExitCode == 0;
+            return res;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<ServerModeOperationResult> ExecuteActionAsync(ServerModeActionKind action, CancellationToken ct = default)
+    {
+        if (!await _singleFlight.WaitAsync(0, ct))
+        {
+            return new ServerModeOperationResult
+            {
+                Ok = false,
+                Action = action.ToString(),
+                ExitCode = 409,
+                Summary = "Another Server Mode transition is already in progress."
+            };
+        }
+        try
+        {
+            var (toolkitRoot, stateDir, helperBinPresent) = DiscoverPaths();
+            var current = ReadStatus();
+            bool useHelper = helperBinPresent || current.HelperInstalled;
+            return await _executor.ExecuteAsync(action, toolkitRoot, stateDir, useHelper, ct);
+        }
+        finally
+        {
+            _singleFlight.Release();
+        }
+    }
+}

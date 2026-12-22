@@ -1,0 +1,14 @@
+---
+description: Auto-Graphify shared knowledge graph and graph-first token optimization
+alwaysApply: true
+---
+
+# Auto-Graphify (Always-On)
+
+Shared AST graph at `graphify-out/graph.json` auto-refreshes on edits (zero LLM cost).
+CLI: `{CLI_PREFIX}` (apply in main chat and every subagent).
+
+1. Use injected `[Auto-Graphify Map]` first; in an existing chat without it run `auto seed`, and after branch switches run `auto delta`.
+2. Before broad `Read`, `Grep`, or `Glob`, run terse lookups: `def NAME`, `callers NAME`, `callees NAME`, `outline FILE`, `importers FILE`, `tests NAME`, `chain A B`, `query "Q"`, `path "A" "B"`, `section "H"` (or `local_analyze(mode="investigate")`).
+3. Read only targeted line ranges returned by Graphify instead of full source files.
+4. Never run full `/graphify` rebuilds unless semantic extraction on docs, PDFs, or images is explicitly needed.

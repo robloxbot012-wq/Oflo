@@ -1,0 +1,58 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Backwards-compatible setup entrypoint for JStack/server-mode.
+    Resolves all paths via $PSScriptRoot and delegates to server-mode.ps1.
+#>
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [ValidateSet('Safe', 'DedicatedAI')][string]$Profile = 'Safe',
+    [switch]$SkipPowerTune,
+    [switch]$SkipFirewall,
+    [switch]$SkipRamCleanup,
+    [switch]$NoTask,
+    [switch]$InstallHelper,
+    [switch]$DryRun,
+    [int[]]$FirewallPorts = @(11434, 11435),
+    [string]$ConfigPath,
+    [string]$StateDir
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$controller = Join-Path $PSScriptRoot 'server-mode.ps1'
+$simOnly = [bool]($DryRun -or $WhatIfPreference)
+
+if ($InstallHelper) {
+    Write-Host '=== Installing Admin-ACL Tray Helper Tasks ===' -ForegroundColor Cyan
+    $hArgs = @{ Action = 'InstallHelper' }
+    if ($ConfigPath) { $hArgs['ConfigPath'] = $ConfigPath }
+    if ($simOnly) { $hArgs['DryRun'] = $true }
+    & $controller @hArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+$applyArgs = @{
+    Action        = 'Apply'
+    Profile       = $Profile
+    FirewallPorts = $FirewallPorts
+}
+if ($SkipPowerTune) { $applyArgs['SkipPowerTune'] = $true }
+if ($SkipFirewall) { $applyArgs['SkipFirewall'] = $true }
+if ($SkipRamCleanup) { $applyArgs['SkipRamCleanup'] = $true }
+if ($NoTask) { $applyArgs['NoTask'] = $true }
+if ($simOnly) { $applyArgs['DryRun'] = $true }
+if ($ConfigPath) { $applyArgs['ConfigPath'] = $ConfigPath }
+if ($StateDir) { $applyArgs['StateDir'] = $StateDir }
+
+& $controller @applyArgs
+$applyCode = $LASTEXITCODE
+
+Write-Host ''
+$healthArgs = @{}
+if ($ConfigPath) { $healthArgs['ConfigPath'] = $ConfigPath }
+if ($StateDir) { $healthArgs['StateDir'] = $StateDir }
+& (Join-Path $PSScriptRoot 'scripts\server-health.ps1') @healthArgs
+
+exit $applyCode

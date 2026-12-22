@@ -1,0 +1,459 @@
+use crate::config::{write_atomic, OfloConfigStore};
+use crate::lan_policy;
+use crate::models::{ActivePinInfo, PairClaimResponse, PairStartResponse, PairedClientRecord};
+use chrono::{DateTime, Duration, Utc};
+use rand::Rng;
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
+use std::fs;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub const PIN_TTL_SECS: i64 = 300;
+pub const MAX_ATTEMPTS_PER_IP_PER_WINDOW: usize = 5;
+pub const RATE_LIMIT_WINDOW_SECS: i64 = 60;
+pub const MAX_TOTAL_FAILED_CLAIMS: u32 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairClaimOutcome {
+    Success,
+    ForbiddenIp,
+    RateLimited,
+    NoActivePin,
+    PinExpired,
+    InvalidPin,
+    PinRevoked,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairClaimResult {
+    pub outcome: PairClaimOutcome,
+    pub status_code: u16,
+    pub error: String,
+    pub response: Option<PairClaimResponse>,
+    pub paired_client: Option<PairedClientRecord>,
+    pub retry_after_seconds: Option<u64>,
+}
+
+struct PairingState {
+    active_pin: Option<String>,
+    pin_expires_at: Option<DateTime<Utc>>,
+    failed_claim_count: u32,
+    ip_attempt_windows: FxHashMap<String, VecDeque<DateTime<Utc>>>,
+    paired_clients: Vec<PairedClientRecord>,
+}
+
+/// Manages Host-side LAN pairing PIN lifecycle:
+/// - CSPRNG 6-digit PIN (`OsRng`)
+/// - 5-minute TTL
+/// - Constant-time byte comparison
+/// - Single-use immediate burn on success
+/// - Per-IP sliding window 5 attempts / 60s -> HTTP 429 (`Retry-After`)
+/// - 5 total failed attempts -> global PIN revocation
+/// - DPAPI-backed 256-bit Bearer token issuance & rotation
+pub struct LanPairingManager {
+    config_store: Arc<OfloConfigStore>,
+    paired_clients_path: PathBuf,
+    state: Mutex<PairingState>,
+}
+
+impl LanPairingManager {
+    pub fn new(config_store: Arc<OfloConfigStore>) -> Self {
+        let paired_clients_path = config_store.state_dir().join("paired-clients.json");
+        let paired_clients = load_paired_clients(&paired_clients_path);
+        Self {
+            config_store,
+            paired_clients_path,
+            state: Mutex::new(PairingState {
+                active_pin: None,
+                pin_expires_at: None,
+                failed_claim_count: 0,
+                ip_attempt_windows: FxHashMap::default(),
+                paired_clients,
+            }),
+        }
+    }
+
+    pub fn is_pairing_open(&self) -> bool {
+        self.is_pairing_open_at(Utc::now())
+    }
+
+    pub fn is_pairing_open_at(&self, now: DateTime<Utc>) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        expire_pin_if_needed(&mut st, now);
+        st.active_pin.is_some()
+    }
+
+    pub fn get_active_pin_info(&self) -> ActivePinInfo {
+        self.get_active_pin_info_at(Utc::now())
+    }
+
+    pub fn get_active_pin_info_at(&self, now: DateTime<Utc>) -> ActivePinInfo {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        expire_pin_if_needed(&mut st, now);
+        let lan_ips = lan_policy::get_local_lan_ips();
+        match &st.active_pin {
+            Some(pin) => ActivePinInfo {
+                active: true,
+                pin: pin.clone(),
+                expires_at_utc: st.pin_expires_at,
+                remaining_attempts: MAX_TOTAL_FAILED_CLAIMS.saturating_sub(st.failed_claim_count),
+                lan_ips,
+            },
+            None => ActivePinInfo {
+                active: false,
+                pin: String::new(),
+                expires_at_utc: None,
+                remaining_attempts: 0,
+                lan_ips,
+            },
+        }
+    }
+
+    pub fn start_pairing(&self, router_port: u16, monitor_port: u16) -> PairStartResponse {
+        self.start_pairing_at(router_port, monitor_port, Utc::now())
+    }
+
+    pub fn start_pairing_at(
+        &self,
+        router_port: u16,
+        monitor_port: u16,
+        now: DateTime<Utc>,
+    ) -> PairStartResponse {
+        let pin_num: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
+        let pin = format!("{pin_num:06}");
+        let expires_at = now + Duration::seconds(PIN_TTL_SECS);
+        let cfg = self.config_store.load();
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_pin = Some(pin.clone());
+            st.pin_expires_at = Some(expires_at);
+            st.failed_claim_count = 0;
+        }
+
+        PairStartResponse {
+            pin,
+            expires_at_utc: expires_at,
+            lan_ips: lan_policy::get_local_lan_ips(),
+            host_name: cfg.machine_name,
+            monitor_port: if monitor_port > 0 { monitor_port } else { 11435 },
+            router_port: if router_port > 0 { router_port } else { 11434 },
+        }
+    }
+
+    pub fn cancel_pairing(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_pin = None;
+        st.pin_expires_at = None;
+        st.failed_claim_count = 0;
+    }
+
+    pub fn claim_pin(
+        &self,
+        remote_ip: IpAddr,
+        submitted_pin: &str,
+        client_name: &str,
+        router_port: u16,
+        monitor_port: u16,
+    ) -> PairClaimResult {
+        self.claim_pin_at(
+            remote_ip,
+            submitted_pin,
+            client_name,
+            router_port,
+            monitor_port,
+            Utc::now(),
+        )
+    }
+
+    pub fn claim_pin_at(
+        &self,
+        remote_ip: IpAddr,
+        submitted_pin: &str,
+        client_name: &str,
+        router_port: u16,
+        monitor_port: u16,
+        now: DateTime<Utc>,
+    ) -> PairClaimResult {
+        let norm_ip = lan_policy::normalize_ip(remote_ip);
+        if !lan_policy::is_trusted_lan_or_loopback(norm_ip) {
+            return PairClaimResult {
+                outcome: PairClaimOutcome::ForbiddenIp,
+                status_code: 403,
+                error: "LAN-only pairing policy: remote address is outside private RFC1918 subnets."
+                    .to_string(),
+                response: None,
+                paired_client: None,
+                retry_after_seconds: None,
+            };
+        }
+
+        let ip_key = norm_ip.to_string();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Per-IP sliding window rate limit: max 5 attempts / 60s -> HTTP 429
+        let window_cutoff = now - Duration::seconds(RATE_LIMIT_WINDOW_SECS);
+        let attempts = st.ip_attempt_windows.entry(ip_key.clone()).or_default();
+        while let Some(&front) = attempts.front() {
+            if front <= window_cutoff {
+                attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if attempts.len() >= MAX_ATTEMPTS_PER_IP_PER_WINDOW {
+            let oldest = *attempts.front().expect("non-empty");
+            let retry_after = (oldest + Duration::seconds(RATE_LIMIT_WINDOW_SECS) - now)
+                .num_seconds()
+                .max(1) as u64;
+            return PairClaimResult {
+                outcome: PairClaimOutcome::RateLimited,
+                status_code: 429,
+                error: format!("Too many pairing attempts from {ip_key}. Try again in {retry_after}s."),
+                response: None,
+                paired_client: None,
+                retry_after_seconds: Some(retry_after),
+            };
+        }
+        attempts.push_back(now);
+
+        let Some(ref active_pin) = st.active_pin else {
+            return PairClaimResult {
+                outcome: PairClaimOutcome::NoActivePin,
+                status_code: 401,
+                error: "No active pairing PIN. Start pairing on the Host PC first.".to_string(),
+                response: None,
+                paired_client: None,
+                retry_after_seconds: None,
+            };
+        };
+
+        if st.pin_expires_at.is_some_and(|exp| now >= exp) {
+            st.active_pin = None;
+            st.pin_expires_at = None;
+            st.failed_claim_count = 0;
+            return PairClaimResult {
+                outcome: PairClaimOutcome::PinExpired,
+                status_code: 401,
+                error: "Pairing PIN expired. Generate a new 6-digit PIN on the Host PC.".to_string(),
+                response: None,
+                paired_client: None,
+                retry_after_seconds: None,
+            };
+        }
+
+        let candidate = submitted_pin.trim();
+        if !constant_time_eq(active_pin.as_bytes(), candidate.as_bytes()) {
+            st.failed_claim_count += 1;
+            if st.failed_claim_count >= MAX_TOTAL_FAILED_CLAIMS {
+                st.active_pin = None;
+                st.pin_expires_at = None;
+                st.failed_claim_count = 0;
+                return PairClaimResult {
+                    outcome: PairClaimOutcome::PinRevoked,
+                    status_code: 401,
+                    error: "Active pairing PIN revoked after 5 failed attempts.".to_string(),
+                    response: None,
+                    paired_client: None,
+                    retry_after_seconds: None,
+                };
+            }
+            let remaining = MAX_TOTAL_FAILED_CLAIMS.saturating_sub(st.failed_claim_count);
+            return PairClaimResult {
+                outcome: PairClaimOutcome::InvalidPin,
+                status_code: 401,
+                error: format!("Invalid pairing PIN ({remaining} attempts remaining)."),
+                response: None,
+                paired_client: None,
+                retry_after_seconds: None,
+            };
+        }
+
+        // Single-use burn immediately inside lock
+        st.active_pin = None;
+        st.pin_expires_at = None;
+        st.failed_claim_count = 0;
+
+        let mut token = self
+            .config_store
+            .ensure_host_auth_token()
+            .unwrap_or_default();
+        if token.len() < 64 {
+            token = self
+                .config_store
+                .rotate_host_auth_token()
+                .unwrap_or_default();
+        }
+
+        let mut norm_client = if client_name.trim().is_empty() {
+            ip_key.clone()
+        } else {
+            client_name.trim().to_string()
+        };
+        if norm_client.len() > 80 {
+            norm_client.truncate(80);
+        }
+
+        let record = upsert_paired_client(&mut st.paired_clients, &norm_client, &ip_key, now);
+        save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+
+        let host_lan_ip = resolve_host_lan_ip_for_client(norm_ip);
+        let cfg = self.config_store.load();
+        let resp = PairClaimResponse {
+            token,
+            host_name: cfg.machine_name.clone(),
+            lan_ip: host_lan_ip,
+            router_port: if router_port > 0 { router_port } else { 11434 },
+            monitor_port: if monitor_port > 0 { monitor_port } else { 11435 },
+            paired_at_utc: now,
+            config: cfg,
+        };
+
+        PairClaimResult {
+            outcome: PairClaimOutcome::Success,
+            status_code: 200,
+            error: String::new(),
+            response: Some(resp),
+            paired_client: Some(record),
+            retry_after_seconds: None,
+        }
+    }
+
+    pub fn get_expected_host_token(&self) -> Option<String> {
+        let sec = self.config_store.load_secrets();
+        if sec.host_auth_token.trim().len() >= 24 {
+            return Some(sec.host_auth_token.trim().to_string());
+        }
+        let gw = self.config_store.state_dir().join("gateway-token.txt");
+        if let Ok(raw) = fs::read_to_string(gw) {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 24 {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn validate_bearer_token(&self, provided: &str) -> bool {
+        let trimmed = provided.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(expected) = self.get_expected_host_token() else {
+            return false;
+        };
+        constant_time_eq(trimmed.as_bytes(), expected.as_bytes())
+    }
+
+    pub fn get_paired_clients(&self) -> Vec<PairedClientRecord> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = st.paired_clients.clone();
+        out.sort_by(|a, b| b.last_seen_utc.cmp(&a.last_seen_utc));
+        out
+    }
+
+    pub fn touch_client_last_seen(&self, remote_ip: IpAddr) {
+        let ip_str = lan_policy::normalize_ip(remote_ip).to_string();
+        let now = Utc::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut updated = false;
+        for client in &mut st.paired_clients {
+            if client.remote_ip.eq_ignore_ascii_case(&ip_str)
+                && now.signed_duration_since(client.last_seen_utc).num_seconds() >= 30
+            {
+                client.last_seen_utc = now;
+                updated = true;
+            }
+        }
+        if updated {
+            save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+        }
+    }
+
+    pub fn revoke_all_clients(&self) -> usize {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let revoked = st.paired_clients.len();
+        st.paired_clients.clear();
+        st.active_pin = None;
+        st.pin_expires_at = None;
+        st.failed_claim_count = 0;
+        let _ = self.config_store.rotate_host_auth_token();
+        save_paired_clients(&self.paired_clients_path, &st.paired_clients);
+        revoked
+    }
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn expire_pin_if_needed(st: &mut PairingState, now: DateTime<Utc>) {
+    if st.active_pin.is_some() && st.pin_expires_at.is_some_and(|exp| now >= exp) {
+        st.active_pin = None;
+        st.pin_expires_at = None;
+        st.failed_claim_count = 0;
+    }
+}
+
+fn upsert_paired_client(
+    clients: &mut Vec<PairedClientRecord>,
+    client_name: &str,
+    remote_ip: &str,
+    now: DateTime<Utc>,
+) -> PairedClientRecord {
+    if let Some(existing) = clients.iter_mut().find(|c| {
+        c.remote_ip.eq_ignore_ascii_case(remote_ip)
+            && c.client_name.eq_ignore_ascii_case(client_name)
+    }) {
+        existing.paired_at_utc = now;
+        existing.last_seen_utc = now;
+        return existing.clone();
+    }
+    let rec = PairedClientRecord {
+        id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+        client_name: client_name.to_string(),
+        remote_ip: remote_ip.to_string(),
+        paired_at_utc: now,
+        last_seen_utc: now,
+    };
+    clients.push(rec.clone());
+    rec
+}
+
+fn load_paired_clients(path: &PathBuf) -> Vec<PairedClientRecord> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+fn save_paired_clients(path: &PathBuf, clients: &[PairedClientRecord]) {
+    if let Ok(json) = serde_json::to_string_pretty(clients) {
+        let _ = write_atomic(path, &(json + "\n"));
+    }
+}
+
+fn resolve_host_lan_ip_for_client(client_ip: IpAddr) -> String {
+    if lan_policy::is_loopback(client_ip) {
+        let ips = lan_policy::get_local_lan_ips();
+        return ips
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+    }
+    let matched = lan_policy::select_matching_local_lan_ip(Some(client_ip));
+    if matched.is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        matched
+    }
+}

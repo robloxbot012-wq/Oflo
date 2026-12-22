@@ -1,0 +1,777 @@
+use crate::dpapi;
+use crate::lan_policy;
+use crate::models::{
+    ConfigSaveResult, EngineTargetMode, LanHostBinding, OfloConfig, OfloRole, OfloSecrets,
+};
+use chrono::Utc;
+use rand::RngCore;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Single authoritative configuration store for Oflo (`oflo-config.json` + DPAPI `oflo-secrets.bin`).
+///
+/// Implements:
+/// - **Bug 4 fix:** Canonical SHA-256 semantic hashing (`compute_semantic_hash`) so identical saves
+///   return `changed = false` and never bump `config_version` or churn compatibility files.
+/// - **Bug 1 fix (`LanRouteGuard`):** Preserves `last_known_lan_host`; when `role == Client` and
+///   `lan_host.is_none()`, NEVER overwrites existing valid RFC1918 LAN routes in
+///   `~/local-aide/config.json` or `jstack.local.json` and NEVER deletes `resolved-endpoint.json`.
+/// - **Bug 2 fix (`resolve_engine_target_mode`):** Explicitly returns `EngineTargetMode::ClientUnpaired`
+///   when `role == Client && lan_host.is_none()`.
+/// - Client-safe remote merge (`merge_remote_host_config`) preserving Client-local settings.
+pub struct OfloConfigStore {
+    gate: Mutex<()>,
+    state_dir: PathBuf,
+    config_path: PathBuf,
+    secrets_path: PathBuf,
+    repo_root_override: Option<PathBuf>,
+}
+
+impl OfloConfigStore {
+    pub fn new(state_dir: impl Into<PathBuf>, repo_root_override: Option<PathBuf>) -> Self {
+        let state_dir = state_dir.into();
+        let config_path = state_dir.join("oflo-config.json");
+        let secrets_path = state_dir.join("oflo-secrets.bin");
+        Self {
+            gate: Mutex::new(()),
+            state_dir,
+            config_path,
+            secrets_path,
+            repo_root_override,
+        }
+    }
+
+    pub fn default_state_dir() -> PathBuf {
+        if let Ok(env_dir) = std::env::var("LOCAL_AIDE_STATE_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("local-aide")
+            .join("state")
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    pub fn secrets_path(&self) -> &Path {
+        &self.secrets_path
+    }
+
+    pub fn resolve_repo_root(&self) -> PathBuf {
+        if let Some(ref ov) = self.repo_root_override {
+            if ov.is_dir() {
+                return ov.clone();
+            }
+        }
+        for key in ["OFLO_REPO_ROOT", "JSTACK_ROOT"] {
+            if let Ok(v) = std::env::var(key) {
+                let p = PathBuf::from(v.trim());
+                if p.is_dir() {
+                    return p;
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cur = exe.parent();
+            for _ in 0..8 {
+                if let Some(dir) = cur {
+                    if dir.join("harnesses.json").is_file() || dir.join("hosts.json").is_file() {
+                        return dir.to_path_buf();
+                    }
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    pub fn resolve_default_ollama_models_dir(&self, cfg: Option<&OfloConfig>) -> PathBuf {
+        if let Some(c) = cfg {
+            if !c.ollama_models_dir.trim().is_empty() {
+                return PathBuf::from(c.ollama_models_dir.trim());
+            }
+        }
+        if let Ok(env) = std::env::var("OLLAMA_MODELS") {
+            let trimmed = env.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".ollama")
+            .join("models")
+    }
+
+    pub fn resolve_training_dir(&self, cfg: Option<&OfloConfig>) -> PathBuf {
+        if let Some(c) = cfg {
+            if !c.training_dir.trim().is_empty() {
+                return PathBuf::from(c.training_dir.trim());
+            }
+        }
+        for key in ["OFLO_TRAINING_DIR", "LOCAL_AIDE_TRAINING_DIR"] {
+            if let Ok(env) = std::env::var(key) {
+                let trimmed = env.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed);
+                }
+            }
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("oflo")
+            .join("training")
+    }
+
+    pub fn resolve_engine_dir(&self) -> PathBuf {
+        if let Ok(env) = std::env::var("OFLO_ENGINE_DIR") {
+            let p = PathBuf::from(env.trim());
+            if p.is_dir() {
+                return p;
+            }
+        }
+        let user_engine = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("local-aide")
+            .join("engine");
+        if user_engine.is_dir() {
+            return user_engine;
+        }
+        self.resolve_repo_root().join("local-aide").join("engine")
+    }
+
+    pub fn load(&self) -> OfloConfig {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_unlocked().unwrap_or_else(|| self.bootstrap_default_config())
+    }
+
+    fn load_unlocked(&self) -> Option<OfloConfig> {
+        let raw = fs::read_to_string(&self.config_path).ok()?;
+        let cleaned = raw.trim_start_matches('\u{feff}');
+        let loaded: OfloConfig = serde_json::from_str(cleaned).ok()?;
+        Some(Self::sanitize(loaded, None))
+    }
+
+    fn bootstrap_default_config(&self) -> OfloConfig {
+        OfloConfig {
+            ollama_models_dir: self
+                .resolve_default_ollama_models_dir(None)
+                .to_string_lossy()
+                .to_string(),
+            training_dir: self
+                .resolve_training_dir(None)
+                .to_string_lossy()
+                .to_string(),
+            ..OfloConfig::default()
+        }
+    }
+
+    /// Saves `config` atomically, bumping `config_version` ONLY if canonical semantic content changed
+    /// (excluding `configVersion`, `updatedUtc`, and `evaluatedUtc`).
+    pub fn save(
+        &self,
+        config: OfloConfig,
+        project_compat_files: bool,
+    ) -> io::Result<ConfigSaveResult> {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self.load_unlocked();
+        let mut candidate = Self::sanitize(config, prev.as_ref());
+        candidate.schema_version = 2;
+
+        if let Some(ref prev_cfg) = prev {
+            let prev_hash = compute_semantic_hash(prev_cfg);
+            let next_hash = compute_semantic_hash(&candidate);
+            if prev_hash == next_hash {
+                return Ok(ConfigSaveResult {
+                    config: prev_cfg.clone(),
+                    changed: false,
+                });
+            }
+        }
+
+        let prev_ver = prev.as_ref().map(|p| p.config_version).unwrap_or(0);
+        let next_ver = candidate.config_version.max(prev_ver.saturating_add(1));
+        candidate.config_version = next_ver;
+        candidate.updated_utc = Utc::now();
+
+        fs::create_dir_all(&self.state_dir)?;
+        let json = serde_json::to_string_pretty(&candidate)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        write_atomic(&self.config_path, &(json + "\n"))?;
+
+        if project_compat_files {
+            self.project_compatibility_files_unlocked(&candidate);
+        }
+
+        Ok(ConfigSaveResult {
+            config: candidate,
+            changed: true,
+        })
+    }
+
+    pub fn load_secrets(&self) -> OfloSecrets {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        dpapi::load_secrets_file(&self.secrets_path)
+    }
+
+    pub fn save_secrets(&self, secrets: &OfloSecrets) -> io::Result<()> {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        dpapi::save_secrets_file(&self.secrets_path, secrets)?;
+        if !secrets.host_auth_token.trim().is_empty() {
+            let gw_path = self.state_dir.join("gateway-token.txt");
+            let _ = write_atomic(&gw_path, secrets.host_auth_token.trim());
+        }
+        Ok(())
+    }
+
+    pub fn ensure_host_auth_token(&self) -> io::Result<String> {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sec = dpapi::load_secrets_file(&self.secrets_path);
+        if sec.host_auth_token.trim().len() >= 32 {
+            return Ok(sec.host_auth_token.trim().to_string());
+        }
+        let gw_path = self.state_dir.join("gateway-token.txt");
+        if let Ok(raw) = fs::read_to_string(&gw_path) {
+            let existing = raw.trim();
+            if existing.len() >= 32 {
+                sec.host_auth_token = existing.to_string();
+                dpapi::save_secrets_file(&self.secrets_path, &sec)?;
+                return Ok(existing.to_string());
+            }
+        }
+        self.rotate_host_auth_token_unlocked()
+    }
+
+    pub fn rotate_host_auth_token(&self) -> io::Result<String> {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.rotate_host_auth_token_unlocked()
+    }
+
+    fn rotate_host_auth_token_unlocked(&self) -> io::Result<String> {
+        let mut raw = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut raw);
+        let token = hex::encode(raw);
+        let mut sec = dpapi::load_secrets_file(&self.secrets_path);
+        sec.host_auth_token = token.clone();
+        dpapi::save_secrets_file(&self.secrets_path, &sec)?;
+        let gw_path = self.state_dir.join("gateway-token.txt");
+        let _ = write_atomic(&gw_path, &token);
+        Ok(token)
+    }
+
+    pub fn project_compatibility_files(&self, cfg: &OfloConfig) {
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.project_compatibility_files_unlocked(cfg);
+    }
+
+    fn project_compatibility_files_unlocked(&self, cfg: &OfloConfig) {
+        let user_local_aide_root = self
+            .state_dir
+            .parent()
+            .unwrap_or(&self.state_dir)
+            .to_path_buf();
+        let repo_root = self.resolve_repo_root();
+
+        // Bug 1 fix (LanRouteGuard): When role == Client && lan_host.is_none(),
+        // NEVER clobber existing valid RFC1918 LAN routes and NEVER delete resolved-endpoint.json!
+        let unpaired_client_guard = cfg.role == OfloRole::Client && cfg.lan_host.is_none();
+
+        if !unpaired_client_guard {
+            let resolved_cache = self.state_dir.join("resolved-endpoint.json");
+            if resolved_cache.exists() {
+                let _ = fs::remove_file(&resolved_cache);
+            }
+        }
+
+        // 2. Project local-aide/config.json (LAN hosts + active model; never Tailscale)
+        {
+            let local_cfg_path = user_local_aide_root.join("config.json");
+            let mut obj = read_json_object_or_new(&local_cfg_path);
+            if !cfg.active_model.tag.trim().is_empty() {
+                obj.insert(
+                    "model".to_string(),
+                    Value::String(cfg.active_model.tag.clone()),
+                );
+            }
+
+            let preserve_existing_hosts =
+                unpaired_client_guard && json_array_has_valid_rfc1918(obj.get("hosts"));
+            if !preserve_existing_hosts {
+                let mut hosts = Vec::new();
+                if cfg.role == OfloRole::Client {
+                    if let Some(ref lh) = cfg.lan_host {
+                        if !lh.ip.trim().is_empty() {
+                            hosts.push(Value::String(lh.ip.clone()));
+                        }
+                    }
+                }
+                hosts.push(Value::String("127.0.0.1".to_string()));
+                obj.insert("hosts".to_string(), Value::Array(hosts));
+            }
+            obj.remove("tailscaleHost");
+            let _ = write_json_atomic(&local_cfg_path, &Value::Object(obj));
+        }
+
+        // 3. Project local-aide/swarm-config.json
+        for swarm_path in dedup_paths([
+            user_local_aide_root.join("swarm-config.json"),
+            repo_root.join("local-aide").join("swarm-config.json"),
+        ]) {
+            if !swarm_path.is_file() {
+                continue;
+            }
+            let mut obj = read_json_object_or_new(&swarm_path);
+            obj.insert(
+                "localAgentsFirst".to_string(),
+                Value::from(cfg.slots.resolved_count),
+            );
+            obj.insert(
+                "maxLocalSlots".to_string(),
+                Value::from(cfg.slots.resolved_count),
+            );
+            let _ = write_json_atomic(&swarm_path, &Value::Object(obj));
+        }
+
+        // 4. Surgical patch jstack.local.json if present in repo root
+        {
+            let jstack_local_path = repo_root.join("jstack.local.json");
+            if jstack_local_path.is_file() {
+                let mut root = read_json_object_or_new(&jstack_local_path);
+                let la_val = root
+                    .entry("localAide".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !la_val.is_object() {
+                    *la_val = Value::Object(Map::new());
+                }
+                if let Some(la) = la_val.as_object_mut() {
+                    if !cfg.active_model.tag.trim().is_empty() {
+                        la.insert(
+                            "model".to_string(),
+                            Value::String(cfg.active_model.tag.clone()),
+                        );
+                    }
+                    let preserve_existing =
+                        unpaired_client_guard && json_array_has_valid_rfc1918(la.get("lanHosts"));
+                    if !preserve_existing {
+                        let mut lan_hosts = Vec::new();
+                        if cfg.role == OfloRole::Client {
+                            if let Some(ref lh) = cfg.lan_host {
+                                if !lh.ip.trim().is_empty() {
+                                    lan_hosts.push(Value::String(lh.ip.clone()));
+                                }
+                            }
+                        }
+                        lan_hosts.push(Value::String("127.0.0.1".to_string()));
+                        la.insert("lanHosts".to_string(), Value::Array(lan_hosts));
+                    }
+                    la.remove("tailscaleHost");
+                }
+                let _ = write_json_atomic(&jstack_local_path, &Value::Object(root));
+            }
+        }
+
+        // 5. Project engine-config.json on Host or Standalone only
+        if cfg.role.is_host_or_standalone() {
+            let models_dir = self.resolve_default_ollama_models_dir(Some(cfg));
+            let blobs_dir = models_dir.join("blobs");
+            for eng_path in dedup_paths([
+                self.resolve_engine_dir().join("engine-config.json"),
+                repo_root
+                    .join("local-aide")
+                    .join("engine")
+                    .join("engine-config.json"),
+            ]) {
+                if !eng_path.is_file() {
+                    continue;
+                }
+                let mut obj = read_json_object_or_new(&eng_path);
+                if !cfg.active_model.tag.trim().is_empty() {
+                    obj.insert(
+                        "modelTag".to_string(),
+                        Value::String(cfg.active_model.tag.clone()),
+                    );
+                    obj.insert(
+                        "modelFamily".to_string(),
+                        Value::String(cfg.active_model.family.clone()),
+                    );
+                    obj.insert(
+                        "modelParamSize".to_string(),
+                        Value::String(cfg.active_model.param_size.clone()),
+                    );
+                    obj.insert(
+                        "modelQuant".to_string(),
+                        Value::String(cfg.active_model.quant.clone()),
+                    );
+                    obj.insert(
+                        "modelDigest".to_string(),
+                        Value::String(cfg.active_model.digest.clone()),
+                    );
+                    let mode = if cfg.active_model.engine_mode.trim().is_empty() {
+                        "llama-server".to_string()
+                    } else {
+                        cfg.active_model.engine_mode.clone()
+                    };
+                    obj.insert("mode".to_string(), Value::String(mode));
+                    obj.insert(
+                        "specType".to_string(),
+                        Value::String(
+                            if cfg.active_model.capabilities.supports_draft_mtp {
+                                "draft-mtp"
+                            } else {
+                                "none"
+                            }
+                            .to_string(),
+                        ),
+                    );
+                    if !cfg.active_model.gguf_paths.is_empty() {
+                        obj.insert(
+                            "modelShardPaths".to_string(),
+                            Value::Array(
+                                cfg.active_model
+                                    .gguf_paths
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                        );
+                    }
+                }
+                obj.insert(
+                    "nParallel".to_string(),
+                    Value::from(cfg.slots.resolved_count),
+                );
+                obj.insert(
+                    "ctxTotal".to_string(),
+                    Value::from(cfg.slots.ctx_total_tokens),
+                );
+                obj.insert(
+                    "kvUnifiedPerSlot".to_string(),
+                    Value::from(cfg.slots.kv_per_slot_tokens),
+                );
+                let kv = if cfg.slots.kv_cache_type.trim().is_empty() {
+                    "q8_0".to_string()
+                } else {
+                    cfg.slots.kv_cache_type.clone()
+                };
+                obj.insert("kvType".to_string(), Value::String(kv));
+                obj.insert(
+                    "ollamaModelsDir".to_string(),
+                    Value::String(models_dir.to_string_lossy().to_string()),
+                );
+                obj.insert(
+                    "ollamaBlobsDir".to_string(),
+                    Value::String(blobs_dir.to_string_lossy().to_string()),
+                );
+                let _ = write_json_atomic(&eng_path, &Value::Object(obj));
+            }
+        }
+
+        // 6. Project training config.json (including Training Schedule Window + auto_dataset_packs)
+        if cfg.role.is_host_or_standalone() {
+            let training_cfg_paths = dedup_paths([
+                self.resolve_training_dir(Some(cfg)).join("config.json"),
+                repo_root
+                    .join("local-aide")
+                    .join("training-staging")
+                    .join("config.json"),
+            ]);
+            for tr_path in training_cfg_paths {
+                if !tr_path.is_file() {
+                    continue;
+                }
+                let mut obj = read_json_object_or_new(&tr_path);
+                obj.insert(
+                    "training_method".to_string(),
+                    Value::String(cfg.training.method.as_key().to_string()),
+                );
+                if !cfg.training.base_model_tag.trim().is_empty() {
+                    obj.insert(
+                        "ollama_live_tag".to_string(),
+                        Value::String(cfg.training.base_model_tag.clone()),
+                    );
+                }
+                if !cfg.training.base_model_digest.trim().is_empty() {
+                    obj.insert(
+                        "base_model_digest".to_string(),
+                        Value::String(cfg.training.base_model_digest.clone()),
+                    );
+                }
+                obj.insert(
+                    "auto_dataset_packs".to_string(),
+                    Value::Bool(cfg.training.auto_dataset_packs),
+                );
+                obj.insert(
+                    "schedule_enabled".to_string(),
+                    Value::Bool(cfg.training.schedule.enabled),
+                );
+                obj.insert(
+                    "window_start_local".to_string(),
+                    Value::String(cfg.training.schedule.start_time_local.clone()),
+                );
+                obj.insert(
+                    "window_end_local".to_string(),
+                    Value::String(cfg.training.schedule.end_time_local.clone()),
+                );
+                obj.insert(
+                    "window_days".to_string(),
+                    Value::Array(
+                        cfg.training
+                            .schedule
+                            .days_of_week
+                            .iter()
+                            .cloned()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "pause_on_active_query".to_string(),
+                    Value::Bool(cfg.training.schedule.pause_on_active_query),
+                );
+
+                let packs_arr: Vec<Value> = cfg
+                    .training
+                    .datasets
+                    .iter()
+                    .map(|ds| {
+                        let mut item = Map::new();
+                        item.insert("packId".to_string(), Value::String(ds.pack_id.clone()));
+                        item.insert("weight".to_string(), Value::from(ds.weight));
+                        if let Some(ref cp) = ds.custom_path {
+                            if !cp.trim().is_empty() {
+                                item.insert("customPath".to_string(), Value::String(cp.clone()));
+                            }
+                        }
+                        if let Some(ref hf) = ds.custom_hf_repo {
+                            if !hf.trim().is_empty() {
+                                item.insert("customHfRepo".to_string(), Value::String(hf.clone()));
+                            }
+                        }
+                        if let Some(ref cf) = ds.custom_format {
+                            if !cf.trim().is_empty() {
+                                item.insert("customFormat".to_string(), Value::String(cf.clone()));
+                            }
+                        }
+                        Value::Object(item)
+                    })
+                    .collect();
+                obj.insert("dataset_packs".to_string(), Value::Array(packs_arr));
+                let _ = write_json_atomic(&tr_path, &Value::Object(obj));
+            }
+        }
+    }
+
+    fn sanitize(mut cfg: OfloConfig, prev: Option<&OfloConfig>) -> OfloConfig {
+        cfg.slots.manual_count = cfg.slots.manual_count.clamp(1, 8);
+        cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
+
+        if let Some(ref lh) = cfg.lan_host {
+            if lan_policy::validate_manual_lan_ip(&lh.ip).is_err() {
+                cfg.lan_host = None;
+            }
+        }
+        if let Some(ref lkh) = cfg.last_known_lan_host {
+            if lan_policy::validate_manual_lan_ip(&lkh.ip).is_err() {
+                cfg.last_known_lan_host = None;
+            }
+        }
+
+        // Preserve last_known_lan_host whenever lan_host is valid or transitions to None
+        if let Some(ref valid_host) = cfg.lan_host {
+            cfg.last_known_lan_host = Some(valid_host.clone());
+        } else if cfg.last_known_lan_host.is_none() {
+            if let Some(p) = prev {
+                cfg.last_known_lan_host = p
+                    .lan_host
+                    .clone()
+                    .or_else(|| p.last_known_lan_host.clone());
+            }
+        }
+
+        // Deduplicate & normalize connected_harnesses
+        let mut deduped = Vec::new();
+        for h in &cfg.connected_harnesses {
+            let norm = h.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !deduped.contains(&norm) {
+                deduped.push(norm);
+            }
+        }
+        cfg.connected_harnesses = deduped;
+        cfg
+    }
+}
+
+/// Bug 2 fix: Determines whether engine/model operations execute locally, remotely on a paired Host,
+/// or are gated because the machine is an unpaired Client PC.
+pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
+    match cfg.role {
+        OfloRole::Standalone | OfloRole::Host => EngineTargetMode::Local,
+        OfloRole::Client => match &cfg.lan_host {
+            Some(lh) if lan_policy::validate_manual_lan_ip(&lh.ip).is_ok() => {
+                EngineTargetMode::RemotePaired
+            }
+            _ => EngineTargetMode::ClientUnpaired,
+        },
+    }
+}
+
+/// Client-safe remote Host config merge: updates Host-authoritative fields (`active_model`, `slots`,
+/// `training`, `config_version`) WITHOUT clobbering Client-local `role`, `lan_host`,
+/// `last_known_lan_host`, `connected_harnesses`, or `machine_name`!
+pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> OfloConfig {
+    let mut merged = local.clone();
+    merged.active_model = remote.active_model.clone();
+    merged.slots = remote.slots.clone();
+    merged.training = remote.training.clone();
+    merged.config_version = local.config_version.max(remote.config_version);
+    merged
+}
+
+/// Computes a deterministic canonical SHA-256 hex digest of `OfloConfig` stripping volatile
+/// metadata fields (`configVersion`, `updatedUtc`, `evaluatedUtc`) recursively so identical saves
+/// never increment `config_version`.
+pub fn compute_semantic_hash(cfg: &OfloConfig) -> String {
+    let mut val = serde_json::to_value(cfg).unwrap_or(Value::Null);
+    strip_volatile_fields(&mut val);
+    let canonical = canonicalize_json(&val);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    hex::encode(digest)
+}
+
+fn strip_volatile_fields(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            map.remove("configVersion");
+            map.remove("updatedUtc");
+            map.remove("evaluatedUtc");
+            for val in map.values_mut() {
+                strip_volatile_fields(val);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_volatile_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonicalize_json(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, Value> = map
+                .iter()
+                .map(|(k, val)| (k, canonicalize_json(val)))
+                .collect();
+            let mut out = Map::new();
+            for (k, val) in sorted {
+                out.insert(k.clone(), val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn json_array_has_valid_rfc1918(val: Option<&Value>) -> bool {
+    let Some(Value::Array(arr)) = val else {
+        return false;
+    };
+    arr.iter().any(|item| {
+        item.as_str()
+            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+            .map(lan_policy::is_rfc1918_lan)
+            .unwrap_or(false)
+    })
+}
+
+fn read_json_object_or_new(path: &Path) -> Map<String, Value> {
+    if let Ok(raw) = fs::read_to_string(path) {
+        let clean = raw.trim_start_matches('\u{feff}');
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(clean) {
+            return map;
+        }
+    }
+    Map::new()
+}
+
+fn write_json_atomic(path: &Path, val: &Value) -> io::Result<()> {
+    let s = serde_json::to_string_pretty(val)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    write_atomic(path, &(s + "\n"))
+}
+
+pub(crate) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("oflo")
+    ));
+    fs::write(&tmp, content.as_bytes())?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn dedup_paths<const N: usize>(paths: [PathBuf; N]) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(N);
+    for p in paths {
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        if !out
+            .iter()
+            .any(|e: &PathBuf| e.to_string_lossy().to_ascii_lowercase() == lower)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Helper to create a validated `LanHostBinding`.
+pub fn build_lan_host_binding(
+    ip: &str,
+    host_name: &str,
+    router_port: u16,
+    monitor_port: u16,
+) -> Result<LanHostBinding, String> {
+    let norm = lan_policy::validate_manual_lan_ip(ip)?;
+    Ok(LanHostBinding {
+        ip: norm.clone(),
+        host_name: if host_name.trim().is_empty() {
+            norm
+        } else {
+            host_name.trim().to_string()
+        },
+        router_port: if router_port > 0 { router_port } else { 11434 },
+        monitor_port: if monitor_port > 0 {
+            monitor_port
+        } else {
+            11435
+        },
+        paired_at_utc: Utc::now(),
+    })
+}

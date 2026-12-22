@@ -1,0 +1,570 @@
+<UserControl x:Class="LocalAideMonitor.Views.Settings.TrainingSettingsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="ScheduleMasterToggleStyle" TargetType="ToggleButton">
+            <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="MinHeight" Value="36"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintLocalBg}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource SignalLocal}"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="WeekdayChipStyle" TargetType="ToggleButton">
+            <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="8,3"/>
+            <Setter Property="MinWidth" Value="54"/>
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Margin" Value="0,0,6,0"/>
+            <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+            <Setter Property="FontSize" Value="10.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintLocalBg}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource SignalLocal}"/>
+                                <Setter Property="FontWeight" Value="Bold"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="MethodSegmentButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,5"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="AutoPackChipStyle" TargetType="ToggleButton">
+            <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="MinHeight" Value="26"/>
+            <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Rectangle x:Name="Dot" Width="6" Height="6" Fill="{DynamicResource TextTertiary}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintLocalBg}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource SignalLocal}"/>
+                                <Setter Property="FontWeight" Value="Bold"/>
+                                <Setter TargetName="Dot" Property="Fill" Value="{DynamicResource SignalLocal}"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <!-- Card 1: DEDICATED TRAINING SCHEDULE WINDOW -->
+        <Border x:Name="ScheduleWindowCard"
+                Style="{DynamicResource AppleCardStyle}"
+                BorderBrush="{DynamicResource BorderActive}"
+                Margin="0,0,0,12">
+            <StackPanel>
+                <!-- Header + Target Badge -->
+                <DockPanel Margin="0,0,0,10">
+                    <Border x:Name="ScheduleTargetBadge"
+                            DockPanel.Dock="Right"
+                            Background="{DynamicResource SurfaceControl}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="8,2"
+                            VerticalAlignment="Center"
+                            Margin="10,0,0,0">
+                        <TextBlock x:Name="ScheduleTargetBadgeText"
+                                   Text="THIS PC ONLY"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextSecondary}"/>
+                    </Border>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="[ DEDICATED TRAINING SCHEDULE WINDOW ]"
+                                   Style="{DynamicResource TypeHeadline}"
+                                   FontSize="12.5"/>
+                        <TextBlock Text="Set the exact local time frame when Oflo automatically runs training and restores inference afterward."
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="11"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <!-- Master Enable Toggle Button -->
+                <ToggleButton x:Name="ScheduleEnableToggle"
+                              Content="[ □ AUTO-TRAIN ON SCHEDULE: OFF ]"
+                              Style="{StaticResource ScheduleMasterToggleStyle}"
+                              Margin="0,0,0,10"
+                              motion:FluidBehaviors.PressScaleEnabled="True"
+                              Click="ScheduleEnableToggle_Click"
+                              ToolTip="Enable or disable automatic daily training during your configured time frame"/>
+
+                <!-- Editable 24h Start -> End Time Frame -->
+                <Border Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="12,10"
+                        Margin="0,0,0,10">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="START TIME" Style="{DynamicResource TypeCaption}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="StartTimeBox"
+                                         Style="{StaticResource TerminalInputStyle}"
+                                         Text="08:00"
+                                         Width="96"
+                                         Padding="8,5"
+                                         FontSize="14"
+                                         FontWeight="Bold"
+                                         TextAlignment="Center"
+                                         VerticalContentAlignment="Center"
+                                         MaxLength="5"
+                                         ToolTip="24-hour local start time (HH:mm, e.g. 08:00 or 22:00)"
+                                         TextChanged="ScheduleTime_TextChanged"/>
+                            </StackPanel>
+
+                            <TextBlock Grid.Column="1"
+                                       Text="→"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="16"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource TextSecondary}"
+                                       VerticalAlignment="Bottom"
+                                       Margin="14,0,14,7"/>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="END TIME" Style="{DynamicResource TypeCaption}" Margin="0,0,0,4"/>
+                                <TextBox x:Name="EndTimeBox"
+                                         Style="{StaticResource TerminalInputStyle}"
+                                         Text="12:00"
+                                         Width="96"
+                                         Padding="8,5"
+                                         FontSize="14"
+                                         FontWeight="Bold"
+                                         TextAlignment="Center"
+                                         VerticalContentAlignment="Center"
+                                         MaxLength="5"
+                                         ToolTip="24-hour local end time (HH:mm; supports overnight wrap such as 22:00 to 06:00)"
+                                         TextChanged="ScheduleTime_TextChanged"/>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="3" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="14,0,0,4">
+                                <TextBlock Text="WINDOW DURATION" Style="{DynamicResource TypeCaption}" HorizontalAlignment="Right" Margin="0,0,0,2"/>
+                                <TextBlock x:Name="WindowDurationText"
+                                           Text="4h 00m · same-day"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           Foreground="{DynamicResource TextPrimary}"
+                                           HorizontalAlignment="Right"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <TextBlock Text="24h local time. Supports same-day (08:00–12:00) or overnight (22:00–06:00). Automatically trains during this window and restores inference when it ends."
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="11"
+                                   LineHeight="15"
+                                   TextWrapping="Wrap"
+                                   Margin="0,8,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Quick Preset Buttons -->
+                <DockPanel Margin="0,0,0,10">
+                    <TextBlock Text="QUICK PRESETS"
+                               Style="{DynamicResource TypeCaption}"
+                               VerticalAlignment="Center"
+                               Width="104"/>
+                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="PresetMorningBtn"
+                                Content="[ 08:00–12:00 ]"
+                                Tag="08:00|12:00"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                MinHeight="25"
+                                Padding="9,3"
+                                FontSize="10.5"
+                                Margin="0,0,6,0"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="PresetWindow_Click"/>
+                        <Button x:Name="PresetAfternoonBtn"
+                                Content="[ 13:00–17:00 ]"
+                                Tag="13:00|17:00"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                MinHeight="25"
+                                Padding="9,3"
+                                FontSize="10.5"
+                                Margin="0,0,6,0"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="PresetWindow_Click"/>
+                        <Button x:Name="PresetOvernightBtn"
+                                Content="[ 22:00–06:00 ]"
+                                Tag="22:00|06:00"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                MinHeight="25"
+                                Padding="9,3"
+                                FontSize="10.5"
+                                Margin="0,0,6,0"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="PresetWindow_Click"/>
+                        <Button x:Name="PresetLateNightBtn"
+                                Content="[ 00:00–06:00 ]"
+                                Tag="00:00|06:00"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                MinHeight="25"
+                                Padding="9,3"
+                                FontSize="10.5"
+                                Margin="0"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="PresetWindow_Click"/>
+                    </WrapPanel>
+                </DockPanel>
+
+                <!-- 7 Clickable Weekday Chips -->
+                <DockPanel Margin="0,0,0,10">
+                    <TextBlock Text="ACTIVE DAYS"
+                               Style="{DynamicResource TypeCaption}"
+                               VerticalAlignment="Center"
+                               Width="104"/>
+                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ToggleButton x:Name="DayMonChip" Content="MON" Tag="Mon" Style="{StaticResource WeekdayChipStyle}" IsChecked="True" Click="DayChip_Click" ToolTip="Monday"/>
+                        <ToggleButton x:Name="DayTueChip" Content="TUE" Tag="Tue" Style="{StaticResource WeekdayChipStyle}" IsChecked="True" Click="DayChip_Click" ToolTip="Tuesday"/>
+                        <ToggleButton x:Name="DayWedChip" Content="WED" Tag="Wed" Style="{StaticResource WeekdayChipStyle}" IsChecked="True" Click="DayChip_Click" ToolTip="Wednesday"/>
+                        <ToggleButton x:Name="DayThuChip" Content="THU" Tag="Thu" Style="{StaticResource WeekdayChipStyle}" IsChecked="True" Click="DayChip_Click" ToolTip="Thursday"/>
+                        <ToggleButton x:Name="DayFriChip" Content="FRI" Tag="Fri" Style="{StaticResource WeekdayChipStyle}" IsChecked="True" Click="DayChip_Click" ToolTip="Friday"/>
+                        <ToggleButton x:Name="DaySatChip" Content="SAT" Tag="Sat" Style="{StaticResource WeekdayChipStyle}" IsChecked="True" Click="DayChip_Click" ToolTip="Saturday"/>
+                        <ToggleButton x:Name="DaySunChip" Content="SUN" Tag="Sun" Style="{StaticResource WeekdayChipStyle}" IsChecked="True" Click="DayChip_Click" Margin="0" ToolTip="Sunday"/>
+                    </WrapPanel>
+                </DockPanel>
+
+                <!-- Pause on Active Query CheckBox -->
+                <CheckBox x:Name="PauseOnActiveQueryBox"
+                          Content="Pause training automatically when any connected AI harness sends an active query"
+                          IsChecked="True"
+                          Foreground="{DynamicResource TextPrimary}"
+                          FontFamily="{StaticResource MonoFontFamily}"
+                          FontSize="11.5"
+                          Margin="0,0,0,10"
+                          Click="PauseOnActiveQueryBox_Click"/>
+
+                <!-- Live Schedule Status Readout Card -->
+                <Border x:Name="ScheduleLiveStatusCard"
+                        Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="11,8"
+                        Margin="0,0,0,12">
+                    <DockPanel>
+                        <Rectangle x:Name="ScheduleLiveDot"
+                                   DockPanel.Dock="Left"
+                                   Width="8"
+                                   Height="8"
+                                   Fill="{DynamicResource TextTertiary}"
+                                   VerticalAlignment="Top"
+                                   Margin="0,4,10,0"/>
+                        <StackPanel>
+                            <TextBlock x:Name="ScheduleLiveHeadline"
+                                       Text="AUTO-TRAINING SCHEDULE: OFF"
+                                       Style="{DynamicResource TypeHeadline}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"/>
+                            <TextBlock x:Name="ScheduleLiveDetail"
+                                       Text="Toggle ON above to run automated training during your configured window."
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,2,0,0"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <!-- Save Schedule CTA + Idempotent Feedback -->
+                <DockPanel>
+                    <Button x:Name="SaveScheduleBtn"
+                            DockPanel.Dock="Right"
+                            Content="[ SAVE SCHEDULE ]"
+                            Style="{DynamicResource ApplePrimaryButton}"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="SaveScheduleBtn_Click"/>
+                    <TextBlock x:Name="ScheduleSaveFeedbackText"
+                               Text=""
+                               Style="{DynamicResource TypeCallout}"
+                               VerticalAlignment="Center"
+                               TextWrapping="Wrap"
+                               Margin="0,0,12,0"/>
+                </DockPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 2: TRAINING METHOD & AUTO DATASET PACKS -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,6">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,10">
+                    <Button x:Name="OpenDashboardBtn"
+                            DockPanel.Dock="Right"
+                            Content="[ OPEN FULL TRAINING DASHBOARD ↗ ]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Padding="9,3"
+                            MinHeight="25"
+                            FontSize="10.5"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="OpenDashboardBtn_Click"/>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock Text="[ TRAINING METHOD &amp; AUTO DATASET PACKS ]"
+                                   Style="{DynamicResource TypeCaption}"/>
+                        <TextBlock x:Name="MethodModelLabel"
+                                   Text="Base Model: auto"
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="11"
+                                   Margin="0,2,0,0"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <!-- Method Selector (SFT | GRPO | DPO) -->
+                <Border Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="3"
+                        Margin="0,0,0,10">
+                    <UniformGrid Columns="3">
+                        <Button x:Name="MethodSftBtn"
+                                Style="{StaticResource MethodSegmentButtonStyle}"
+                                Click="MethodSftBtn_Click"
+                                ToolTip="Supervised fine-tuning with rank-stabilized LoRA (lowest VRAM)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="MethodSftLabel" Text="SFT (rsLoRA)" VerticalAlignment="Center"/>
+                                <Border x:Name="MethodSftPillBorder" Margin="6,0,0,0" Padding="4,1" BorderThickness="1" CornerRadius="0" Background="{DynamicResource TintLocalBg}" BorderBrush="{DynamicResource SignalLocal}">
+                                    <TextBlock x:Name="MethodSftPillText" Text="OK" FontSize="9.5" FontWeight="Bold" Foreground="{DynamicResource SignalLocal}"/>
+                                </Border>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="MethodGrpoBtn"
+                                Style="{StaticResource MethodSegmentButtonStyle}"
+                                Margin="2,0,2,0"
+                                Click="MethodGrpoBtn_Click"
+                                ToolTip="Group Relative Policy Optimization with executable code/math verifiers">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="MethodGrpoLabel" Text="RL (GRPO)" VerticalAlignment="Center"/>
+                                <Border x:Name="MethodGrpoPillBorder" Margin="6,0,0,0" Padding="4,1" BorderThickness="1" CornerRadius="0" Background="{DynamicResource SurfaceCardElevated}" BorderBrush="{DynamicResource BorderHairline}">
+                                    <TextBlock x:Name="MethodGrpoPillText" Text="—" FontSize="9.5" FontWeight="Bold" Foreground="{DynamicResource TextSecondary}"/>
+                                </Border>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="MethodDpoBtn"
+                                Style="{StaticResource MethodSegmentButtonStyle}"
+                                Click="MethodDpoBtn_Click"
+                                ToolTip="Direct Preference Optimization (implicit PEFT reference)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="MethodDpoLabel" Text="PREFERENCE (DPO)" VerticalAlignment="Center"/>
+                                <Border x:Name="MethodDpoPillBorder" Margin="6,0,0,0" Padding="4,1" BorderThickness="1" CornerRadius="0" Background="{DynamicResource SurfaceCardElevated}" BorderBrush="{DynamicResource BorderHairline}">
+                                    <TextBlock x:Name="MethodDpoPillText" Text="—" FontSize="9.5" FontWeight="Bold" Foreground="{DynamicResource TextSecondary}"/>
+                                </Border>
+                            </StackPanel>
+                        </Button>
+                    </UniformGrid>
+                </Border>
+
+                <!-- AUTO Pack Toggle + Mix Summary -->
+                <DockPanel Margin="0,0,0,8">
+                    <ToggleButton x:Name="AutoPacksToggle"
+                                  DockPanel.Dock="Left"
+                                  Content="[ AUTO ] DATASET PACKS: OFF"
+                                  Style="{StaticResource AutoPackChipStyle}"
+                                  Click="AutoPacksToggle_Click"
+                                  ToolTip="Automatically resolve dataset packs from offload telemetry, workspace files, and training inbox"/>
+                    <Button x:Name="SaveMethodBtn"
+                            DockPanel.Dock="Right"
+                            Content="[ SAVE METHOD &amp; PACKS ]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Padding="9,3"
+                            MinHeight="26"
+                            FontSize="10.5"
+                            Margin="8,0,0,0"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="SaveMethodBtn_Click"/>
+                    <TextBlock x:Name="PackMixSummaryText"
+                               Text="60% coding · 40% general"
+                               Style="{DynamicResource TypeCaption}"
+                               Foreground="{DynamicResource TextSecondary}"
+                               VerticalAlignment="Center"
+                               HorizontalAlignment="Right"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="10,0,0,0"/>
+                </DockPanel>
+
+                <!-- Live Advisor & Auto-Pack Rationale Box -->
+                <Border Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="10,8">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,4">
+                            <Border x:Name="AdvisorBadgeBorder"
+                                    DockPanel.Dock="Left"
+                                    Background="{DynamicResource TintLocalBg}"
+                                    BorderBrush="{DynamicResource SignalLocal}"
+                                    BorderThickness="1"
+                                    CornerRadius="0"
+                                    Padding="6,2"
+                                    Margin="0,0,8,0"
+                                    VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Rectangle x:Name="AdvisorBadgeDot" Width="5" Height="5" Fill="{DynamicResource SignalLocal}" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="AdvisorBadgeText"
+                                               Text="ADVISOR: SFT"
+                                               FontFamily="{StaticResource MonoFontFamily}"
+                                               FontSize="10"
+                                               FontWeight="Bold"
+                                               Foreground="{DynamicResource SignalLocal}"/>
+                                </StackPanel>
+                            </Border>
+                            <TextBlock x:Name="AdvisorHeadlineText"
+                                       Text="Evaluating active model, dataset packs, and GPU VRAM..."
+                                       Style="{DynamicResource TypeBody}"
+                                       FontSize="11.5"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                        <TextBlock x:Name="AdvisorRationaleText"
+                                   Text="Deterministic training advisor updates live as you switch method or packs."
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="11"
+                                   TextWrapping="Wrap"/>
+                        <TextBlock x:Name="AutoPackRationaleText"
+                                   Text=""
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource SignalLocal}"
+                                   TextWrapping="Wrap"
+                                   Visibility="Collapsed"
+                                   Margin="0,4,0,0"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</UserControl>

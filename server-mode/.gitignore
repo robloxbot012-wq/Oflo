@@ -1,0 +1,9 @@
+# Server Mode runtime state, local overrides, logs, and benchmarks
+server-mode.local.json
+state/
+logs/
+benchmarks/
+*.log
+*.tmp
+disabled-startup-backup.json
+run-ram-optimizer.cmd

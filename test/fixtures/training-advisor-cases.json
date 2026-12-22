@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "base_model_coding_prefers_sft_first",
+      "input": {
+        "model": { "tag": "llama3.1:8b-base", "paramBillions": 8.0, "isInstruct": false, "isBaseModel": true, "architecture": "llama", "isMoe": false, "sizeGb": 4.9 },
+        "datasets": [{ "packId": "coding", "weight": 1.0 }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 0, "fitState": "none", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "sft", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "instruct_14b_coding_after_sft_prefers_grpo",
+      "input": {
+        "model": { "tag": "qwen2.5-coder:14b", "paramBillions": 14.8, "isInstruct": true, "isBaseModel": false, "architecture": "qwen2", "isMoe": false, "sizeGb": 8.5 },
+        "datasets": [{ "packId": "coding", "weight": 0.7 }, { "packId": "math", "weight": 0.3 }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 2, "fitState": "healthy", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "grpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "instruct_14b_fresh_coding_recommends_grpo",
+      "input": {
+        "model": { "tag": "qwen2.5-coder:14b", "paramBillions": 14.8, "isInstruct": true, "isBaseModel": false, "architecture": "qwen2", "isMoe": false, "sizeGb": 8.5 },
+        "datasets": [{ "packId": "coding", "weight": 1.0 }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 0, "fitState": "none", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "grpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "instruct_literature_prefers_dpo",
+      "input": {
+        "model": { "tag": "llama3.1:8b-instruct", "paramBillions": 8.0, "isInstruct": true, "isBaseModel": false, "architecture": "llama", "isMoe": false, "sizeGb": 4.9 },
+        "datasets": [{ "packId": "literature", "weight": 1.0 }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 1, "fitState": "healthy", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "dpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "instruct_general_cold_start_prefers_sft",
+      "input": {
+        "model": { "tag": "llama3.2:3b", "paramBillions": 3.2, "isInstruct": true, "isBaseModel": false, "architecture": "llama", "isMoe": false, "sizeGb": 2.0 },
+        "datasets": [{ "packId": "general", "weight": 1.0 }],
+        "gpuVramGb": 16.0,
+        "history": { "priorSftRounds": 0, "fitState": "none", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "sft", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "instruct_general_after_sft_prefers_dpo",
+      "input": {
+        "model": { "tag": "llama3.2:3b", "paramBillions": 3.2, "isInstruct": true, "isBaseModel": false, "architecture": "llama", "isMoe": false, "sizeGb": 2.0 },
+        "datasets": [{ "packId": "general", "weight": 1.0 }],
+        "gpuVramGb": 16.0,
+        "history": { "priorSftRounds": 2, "fitState": "healthy", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "dpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "tight_12gb_gpu_14b_coding_falls_back_to_sft",
+      "input": {
+        "model": { "tag": "qwen2.5-coder:14b", "paramBillions": 14.8, "isInstruct": true, "isBaseModel": false, "architecture": "qwen2", "isMoe": false, "sizeGb": 8.5 },
+        "datasets": [{ "packId": "coding", "weight": 1.0 }],
+        "gpuVramGb": 12.5,
+        "history": { "priorSftRounds": 3, "fitState": "plateau", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "sft", "sftFits": true, "grpoFits": false, "dpoFits": false }
+    },
+    {
+      "name": "qwen4_35b_moe_24gb_coding_plateau_grpo_with_tight_warning",
+      "input": {
+        "model": { "tag": "qwen4-35b-a3b:iq4xs", "paramBillions": 35.0, "isInstruct": true, "isBaseModel": false, "architecture": "qwen4exp", "isMoe": true, "sizeGb": 17.2 },
+        "datasets": [{ "packId": "coding", "weight": 0.6 }, { "packId": "math", "weight": 0.4 }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 4, "fitState": "plateau", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "grpo", "sftFits": true, "grpoFits": true, "dpoFits": true, "expectWarning": true }
+    },
+    {
+      "name": "qwen4_35b_moe_24gb_literature_dpo",
+      "input": {
+        "model": { "tag": "qwen4-35b-a3b:iq4xs", "paramBillions": 35.0, "isInstruct": true, "isBaseModel": false, "architecture": "qwen4exp", "isMoe": true, "sizeGb": 17.2 },
+        "datasets": [{ "packId": "literature", "weight": 0.8 }, { "packId": "general", "weight": 0.2 }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 2, "fitState": "healthy", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "dpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "overfitting_general_recovers_with_dpo",
+      "input": {
+        "model": { "tag": "qwen2.5:7b-instruct", "paramBillions": 7.6, "isInstruct": true, "isBaseModel": false, "architecture": "qwen2", "isMoe": false, "sizeGb": 4.7 },
+        "datasets": [{ "packId": "general", "weight": 0.6 }, { "packId": "literature", "weight": 0.4 }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 3, "fitState": "overfitting", "consecutiveRejections": 2 }
+      },
+      "expected": { "recommendedMethod": "dpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "custom_dpo_pairs_locks_dpo",
+      "input": {
+        "model": { "tag": "llama3.1:8b-instruct", "paramBillions": 8.0, "isInstruct": true, "isBaseModel": false, "architecture": "llama", "isMoe": false, "sizeGb": 4.9 },
+        "datasets": [{ "packId": "custom", "weight": 1.0, "customFormat": "dpo_pairs" }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 0, "fitState": "none", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "dpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "custom_grpo_verifiable_locks_grpo",
+      "input": {
+        "model": { "tag": "llama3.1:8b-instruct", "paramBillions": 8.0, "isInstruct": true, "isBaseModel": false, "architecture": "llama", "isMoe": false, "sizeGb": 4.9 },
+        "datasets": [{ "packId": "custom", "weight": 1.0, "customFormat": "grpo_verifiable" }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 0, "fitState": "none", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "grpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "custom_messages_defaults_sft",
+      "input": {
+        "model": { "tag": "llama3.1:8b-instruct", "paramBillions": 8.0, "isInstruct": true, "isBaseModel": false, "architecture": "llama", "isMoe": false, "sizeGb": 4.9 },
+        "datasets": [{ "packId": "custom", "weight": 1.0, "customFormat": "messages" }],
+        "gpuVramGb": 24.0,
+        "history": { "priorSftRounds": 1, "fitState": "healthy", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "sft", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "math_only_8gb_3b_recommends_grpo",
+      "input": {
+        "model": { "tag": "llama3.2:3b", "paramBillions": 3.2, "isInstruct": true, "isBaseModel": false, "architecture": "llama", "isMoe": false, "sizeGb": 2.0 },
+        "datasets": [{ "packId": "math", "weight": 1.0 }],
+        "gpuVramGb": 8.0,
+        "history": { "priorSftRounds": 1, "fitState": "healthy", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "grpo", "sftFits": true, "grpoFits": true, "dpoFits": true }
+    },
+    {
+      "name": "no_gpu_detected_warns_and_defaults_sft",
+      "input": {
+        "model": { "tag": "llama3.2:3b", "paramBillions": 3.2, "isInstruct": true, "isBaseModel": false, "architecture": "llama", "isMoe": false, "sizeGb": 2.0 },
+        "datasets": [{ "packId": "coding", "weight": 1.0 }],
+        "gpuVramGb": 0.0,
+        "history": { "priorSftRounds": 0, "fitState": "none", "consecutiveRejections": 0 }
+      },
+      "expected": { "recommendedMethod": "sft", "sftFits": false, "grpoFits": false, "dpoFits": false, "expectWarning": true }
+    }
+  ]
+}

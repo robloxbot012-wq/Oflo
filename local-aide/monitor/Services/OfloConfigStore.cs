@@ -1,0 +1,655 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LocalAideMonitor.Domain;
+using LocalAideMonitor.Models;
+
+namespace LocalAideMonitor.Services;
+
+public sealed class OfloSecrets
+{
+    public string HostAuthToken { get; set; } = "";
+    public string PairedHostToken { get; set; } = "";
+}
+
+/// <summary>
+/// Single authoritative config store for Oflo (oflo-config.json + DPAPI oflo-secrets.bin).
+/// Synchronously projects scoped compatibility slices to engine-config.json, local-aide/config.json,
+/// swarm-config.json, jstack.local.json, and training config.json so existing Node/Rust/Python
+/// executors stay 100% consistent with zero manual JSON editing.
+/// </summary>
+public sealed class OfloConfigStore
+{
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly object _gate = new();
+    private readonly string _stateDir;
+    private readonly string _configPath;
+    private readonly string _secretsPath;
+    private readonly string? _repoRootOverride;
+
+    public event Action<OfloConfig>? ConfigChanged;
+
+    public OfloConfigStore(string stateDir, string? repoRootOverride = null)
+    {
+        _stateDir = stateDir;
+        _configPath = Path.Combine(stateDir, "oflo-config.json");
+        _secretsPath = Path.Combine(stateDir, "oflo-secrets.bin");
+        _repoRootOverride = repoRootOverride;
+    }
+
+    public string StateDir => _stateDir;
+    public string ConfigPath => _configPath;
+
+    public string ResolveRepoRoot()
+    {
+        if (!string.IsNullOrWhiteSpace(_repoRootOverride) && Directory.Exists(_repoRootOverride))
+            return _repoRootOverride;
+
+        string? envRoot = Environment.GetEnvironmentVariable("OFLO_REPO_ROOT")
+                       ?? Environment.GetEnvironmentVariable("JSTACK_ROOT");
+        if (!string.IsNullOrWhiteSpace(envRoot) && Directory.Exists(envRoot))
+            return envRoot;
+
+        // Walk upward from AppContext.BaseDirectory looking for harnesses.json or hosts.json
+        try
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "harnesses.json"))
+                    || File.Exists(Path.Combine(dir.FullName, "hosts.json")))
+                    return dir.FullName;
+            }
+        }
+        catch { }
+
+        return Directory.GetCurrentDirectory();
+    }
+
+    public string ResolveDefaultOllamaModelsDir(OfloConfig? cfg = null)
+    {
+        if (!string.IsNullOrWhiteSpace(cfg?.OllamaModelsDir))
+            return cfg.OllamaModelsDir;
+        string? env = Environment.GetEnvironmentVariable("OLLAMA_MODELS");
+        if (!string.IsNullOrWhiteSpace(env)) return env;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ollama", "models");
+    }
+
+    public string ResolveTrainingDir(OfloConfig? cfg = null)
+    {
+        if (!string.IsNullOrWhiteSpace(cfg?.TrainingDir))
+            return cfg.TrainingDir;
+        string? env = Environment.GetEnvironmentVariable("OFLO_TRAINING_DIR")
+                   ?? Environment.GetEnvironmentVariable("LOCAL_AIDE_TRAINING_DIR");
+        if (!string.IsNullOrWhiteSpace(env)) return env;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "oflo", "training");
+    }
+
+    public string ResolveEngineDir()
+    {
+        string? env = Environment.GetEnvironmentVariable("OFLO_ENGINE_DIR");
+        if (!string.IsNullOrWhiteSpace(env) && Directory.Exists(env)) return env;
+        string localAideEngine = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "engine");
+        if (Directory.Exists(localAideEngine)) return localAideEngine;
+        return Path.Combine(ResolveRepoRoot(), "local-aide", "engine");
+    }
+
+    public OfloConfig Load()
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (File.Exists(_configPath))
+                {
+                    string raw = File.ReadAllText(_configPath);
+                    var loaded = JsonSerializer.Deserialize<OfloConfig>(raw, JsonOpts);
+                    if (loaded != null) return Sanitize(loaded);
+                }
+            }
+            catch { }
+
+            return BootstrapDefaultConfig();
+        }
+    }
+
+    public OfloConfig Save(OfloConfig config, bool projectCompatFiles = true)
+        => SaveConfig(config, projectCompatFiles).Config;
+
+    public (OfloConfig Config, bool Changed) SaveConfig(OfloConfig config, bool projectCompatFiles = true)
+    {
+        OfloConfig saved;
+        bool changed;
+        lock (_gate)
+        {
+            var prevRaw = File.Exists(_configPath) ? LoadUnsafe() : null;
+            var prev = prevRaw != null ? Sanitize(prevRaw) : null;
+
+            var candidate = Sanitize(PreserveLastKnownLanHost(config, prev));
+            changed = prev == null || OfloConfigCanonicalizer.HasSemanticChanges(prev, candidate);
+
+            if (!changed && prev != null)
+            {
+                long preservedVersion = Math.Max(prev.ConfigVersion, candidate.ConfigVersion);
+                saved = prev with { ConfigVersion = preservedVersion };
+                if (preservedVersion != prev.ConfigVersion)
+                {
+                    Directory.CreateDirectory(_stateDir);
+                    string tmp = _configPath + ".tmp";
+                    File.WriteAllText(tmp, JsonSerializer.Serialize(saved, JsonOpts));
+                    File.Move(tmp, _configPath, overwrite: true);
+                }
+                return (saved, false);
+            }
+
+            long nextVer = Math.Max(candidate.ConfigVersion, (prev?.ConfigVersion ?? 0) + 1);
+            saved = candidate with
+            {
+                SchemaVersion = Math.Max(2, candidate.SchemaVersion),
+                ConfigVersion = nextVer,
+                UpdatedUtc = DateTimeOffset.UtcNow
+            };
+
+            Directory.CreateDirectory(_stateDir);
+            string tmpPath = _configPath + ".tmp";
+            File.WriteAllText(tmpPath, JsonSerializer.Serialize(saved, JsonOpts));
+            File.Move(tmpPath, _configPath, overwrite: true);
+
+            if (projectCompatFiles)
+            {
+                ProjectCompatibilityFiles(saved);
+            }
+        }
+        ConfigChanged?.Invoke(saved);
+        return (saved, changed);
+    }
+
+    public static EngineTargetMode ResolveEngineTargetMode(OfloConfig? cfg)
+    {
+        if (cfg == null) return EngineTargetMode.LocalEngine;
+        if (cfg.Role == OfloRole.Client)
+        {
+            return cfg.LanHost != null
+                   && LanAddressPolicy.TryValidateManualLanIp(cfg.LanHost.Ip, out _, out _)
+                ? EngineTargetMode.ClientPaired
+                : EngineTargetMode.ClientUnpaired;
+        }
+        return EngineTargetMode.LocalEngine;
+    }
+
+    /// <summary>
+    /// Merges Host-authoritative model, slot, training, and version fields into a local Client config
+    /// without clobbering Client-local Role, LanHost, LastKnownLanHost, or ConnectedHarnesses.
+    /// </summary>
+    public static OfloConfig MergeRemoteHostConfig(OfloConfig local, OfloConfig remote)
+    {
+        if (local == null) throw new ArgumentNullException(nameof(local));
+        if (remote == null) return local;
+
+        return Sanitize(local with
+        {
+            SchemaVersion = Math.Max(2, Math.Max(local.SchemaVersion, remote.SchemaVersion)),
+            ConfigVersion = Math.Max(local.ConfigVersion, remote.ConfigVersion),
+            ActiveModel = remote.ActiveModel ?? local.ActiveModel,
+            Slots = remote.Slots ?? local.Slots,
+            Training = remote.Training ?? local.Training
+        });
+    }
+
+    public OfloConfig UnpairClient(bool projectCompatFiles = true)
+    {
+        var current = Load();
+        var preservedLast = current.LanHost ?? current.LastKnownLanHost;
+        var updated = current with
+        {
+            Role = OfloRole.Client,
+            LanHost = null,
+            LastKnownLanHost = preservedLast
+        };
+        var secrets = LoadSecrets();
+        if (!string.IsNullOrEmpty(secrets.PairedHostToken))
+        {
+            secrets.PairedHostToken = "";
+            SaveSecrets(secrets);
+        }
+        return SaveConfig(updated, projectCompatFiles).Config;
+    }
+
+    public OfloSecrets LoadSecrets()
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (!File.Exists(_secretsPath)) return new OfloSecrets();
+                byte[] encrypted = File.ReadAllBytes(_secretsPath);
+                byte[] plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
+                return JsonSerializer.Deserialize<OfloSecrets>(Encoding.UTF8.GetString(plain)) ?? new OfloSecrets();
+            }
+            catch
+            {
+                return new OfloSecrets();
+            }
+        }
+    }
+
+    public void SaveSecrets(OfloSecrets secrets)
+    {
+        lock (_gate)
+        {
+            Directory.CreateDirectory(_stateDir);
+            byte[] plain = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(secrets));
+            byte[] encrypted = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
+            string tmp = _secretsPath + ".tmp";
+            File.WriteAllBytes(tmp, encrypted);
+            File.Move(tmp, _secretsPath, overwrite: true);
+
+            // Keep gateway-token.txt synced on Host for legacy compatibility
+            if (!string.IsNullOrWhiteSpace(secrets.HostAuthToken))
+            {
+                try
+                {
+                    string gwPath = Path.Combine(_stateDir, "gateway-token.txt");
+                    string gwTmp = gwPath + ".tmp";
+                    File.WriteAllText(gwTmp, secrets.HostAuthToken.Trim());
+                    File.Move(gwTmp, gwPath, overwrite: true);
+                }
+                catch { }
+            }
+        }
+    }
+
+    public string EnsureHostAuthToken()
+    {
+        lock (_gate)
+        {
+            var sec = LoadSecrets();
+            if (!string.IsNullOrWhiteSpace(sec.HostAuthToken) && sec.HostAuthToken.Length >= 32)
+                return sec.HostAuthToken;
+
+            string gwPath = Path.Combine(_stateDir, "gateway-token.txt");
+            if (File.Exists(gwPath))
+            {
+                try
+                {
+                    string existing = File.ReadAllText(gwPath).Trim();
+                    if (existing.Length >= 32)
+                    {
+                        sec.HostAuthToken = existing;
+                        SaveSecrets(sec);
+                        return existing;
+                    }
+                }
+                catch { }
+            }
+
+            return RotateHostAuthToken();
+        }
+    }
+
+    public string RotateHostAuthToken()
+    {
+        lock (_gate)
+        {
+            byte[] raw = RandomNumberGenerator.GetBytes(32);
+            string token = Convert.ToHexString(raw).ToLowerInvariant();
+            var sec = LoadSecrets();
+            sec.HostAuthToken = token;
+            SaveSecrets(sec);
+            return token;
+        }
+    }
+
+    private OfloConfig? LoadUnsafe()
+    {
+        try
+        {
+            if (!File.Exists(_configPath)) return null;
+            return JsonSerializer.Deserialize<OfloConfig>(File.ReadAllText(_configPath), JsonOpts);
+        }
+        catch { return null; }
+    }
+
+    private OfloConfig BootstrapDefaultConfig()
+    {
+        // Clean machine-agnostic bootstrap (zero personal IPs or usernames)
+        return OfloConfig.Default with
+        {
+            MachineName = Environment.MachineName,
+            OllamaModelsDir = ResolveDefaultOllamaModelsDir(),
+            TrainingDir = ResolveTrainingDir()
+        };
+    }
+
+    private static OfloConfig PreserveLastKnownLanHost(OfloConfig next, OfloConfig? prev)
+    {
+        LanHostBinding? lastKnown = next.LanHost ?? next.LastKnownLanHost ?? prev?.LanHost ?? prev?.LastKnownLanHost;
+        return next with { LastKnownLanHost = lastKnown };
+    }
+
+    private static OfloConfig Sanitize(OfloConfig cfg)
+    {
+        int clampedManual = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
+        int clampedResolved = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
+        var cleanHost = cfg.LanHost;
+        if (cleanHost != null && !LanAddressPolicy.TryValidateManualLanIp(cleanHost.Ip, out _, out _))
+        {
+            cleanHost = null;
+        }
+        var cleanLastKnown = cfg.LastKnownLanHost ?? cleanHost;
+        if (cleanLastKnown != null && !LanAddressPolicy.TryValidateManualLanIp(cleanLastKnown.Ip, out _, out _))
+        {
+            cleanLastKnown = null;
+        }
+        var training = cfg.Training ?? TrainingSelectionConfig.Default;
+        var rawSched = training.Schedule ?? TrainingScheduleConfig.Default;
+        var cleanSched = rawSched with
+        {
+            StartTimeLocal = TrainingScheduleEvaluator.TryParseHhmm(rawSched.StartTimeLocal, out int sh, out int sm)
+                ? $"{sh:00}:{sm:00}" : "08:00",
+            EndTimeLocal = TrainingScheduleEvaluator.TryParseHhmm(rawSched.EndTimeLocal, out int eh, out int em)
+                ? $"{eh:00}:{em:00}" : "12:00",
+            DaysOfWeek = TrainingScheduleEvaluator.NormalizeDaysList(rawSched.DaysOfWeek)
+        };
+        var cleanHarnesses = (cfg.ConnectedHarnesses ?? new List<string>())
+            .Where(h => !string.IsNullOrWhiteSpace(h))
+            .Select(h => h.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(h => h, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return cfg with
+        {
+            SchemaVersion = Math.Max(2, cfg.SchemaVersion),
+            LanHost = cleanHost,
+            LastKnownLanHost = cleanLastKnown,
+            ConnectedHarnesses = cleanHarnesses,
+            Slots = cfg.Slots with
+            {
+                ManualCount = clampedManual,
+                ResolvedCount = clampedResolved
+            },
+            Training = training with
+            {
+                Schedule = cleanSched,
+                Datasets = training.Datasets ?? new List<DatasetPackSelection>(),
+                AutoPackRationale = training.AutoPackRationale ?? ""
+            }
+        };
+    }
+
+    /// <summary>
+    /// Extracts existing valid RFC1918 (non-loopback) LAN hosts from a JSON array so LanRouteGuard
+    /// never clobbers an already-working LAN route when a Client is unpaired.
+    /// </summary>
+    private static List<string> ExtractExistingRfc1918Hosts(JsonNode? hostsNode)
+    {
+        var preserved = new List<string>();
+        if (hostsNode is not JsonArray arr) return preserved;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in arr)
+        {
+            string? raw = item?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (LanAddressPolicy.TryValidateManualLanIp(raw, out string norm, out _)
+                && !string.Equals(norm, "127.0.0.1", StringComparison.Ordinal)
+                && seen.Add(norm))
+            {
+                preserved.Add(norm);
+            }
+        }
+        return preserved;
+    }
+
+    /// <summary>
+    /// Projects scoped slices into existing JStack runtime configs so Node/Rust/Python executors
+    /// always reflect the active Oflo model, LAN host, slots, and training settings.
+    /// Enforces LanRouteGuard: when Role == Client &amp;&amp; LanHost == null, NEVER wipes existing
+    /// RFC1918 hosts or deletes resolved-endpoint.json.
+    /// </summary>
+    public void ProjectCompatibilityFiles(OfloConfig cfg)
+    {
+        string userLocalAideRoot = Path.GetDirectoryName(_stateDir) ?? _stateDir;
+        string repoRoot = ResolveRepoRoot();
+        bool isUnpairedClient = ResolveEngineTargetMode(cfg) == EngineTargetMode.ClientUnpaired;
+
+        // 1. Delete stale 15s endpoint cache ONLY when NOT an unpaired client (LanRouteGuard)
+        if (!isUnpairedClient)
+        {
+            try
+            {
+                string resolvedCache = Path.Combine(_stateDir, "resolved-endpoint.json");
+                if (File.Exists(resolvedCache)) File.Delete(resolvedCache);
+            }
+            catch { }
+        }
+
+        // 2. Project local-aide/config.json (LAN hosts + active model; never Tailscale)
+        try
+        {
+            string localCfgPath = Path.Combine(userLocalAideRoot, "config.json");
+            var obj = ReadJsonObjectOrNew(localCfgPath);
+            if (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag))
+                obj["model"] = cfg.ActiveModel.Tag;
+
+            if (isUnpairedClient)
+            {
+                // LanRouteGuard: preserve any existing RFC1918 LAN hosts untouched
+                var existingRfc1918 = ExtractExistingRfc1918Hosts(obj["hosts"]);
+                if (existingRfc1918.Count > 0)
+                {
+                    var preservedArr = new JsonArray();
+                    foreach (var h in existingRfc1918) preservedArr.Add(h);
+                    preservedArr.Add("127.0.0.1");
+                    obj["hosts"] = preservedArr;
+                }
+            }
+            else
+            {
+                var hosts = new JsonArray();
+                if (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                    hosts.Add(cfg.LanHost.Ip);
+                hosts.Add("127.0.0.1");
+                obj["hosts"] = hosts;
+            }
+            obj.Remove("tailscaleHost");
+            WriteJsonAtomic(localCfgPath, obj);
+        }
+        catch { }
+
+        // 3. Project local-aide/swarm-config.json (localAgentsFirst = resolvedCount)
+        foreach (var swarmPath in new[]
+        {
+            Path.Combine(userLocalAideRoot, "swarm-config.json"),
+            Path.Combine(repoRoot, "local-aide", "swarm-config.json")
+        }.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (!File.Exists(swarmPath)) continue;
+                var obj = ReadJsonObjectOrNew(swarmPath);
+                obj["localAgentsFirst"] = cfg.Slots.ResolvedCount;
+                obj["maxLocalSlots"] = cfg.Slots.ResolvedCount;
+                WriteJsonAtomic(swarmPath, obj);
+            }
+            catch { }
+        }
+
+        // 4. Surgical patch jstack.local.json if present in repo root
+        try
+        {
+            string jstackLocalPath = Path.Combine(repoRoot, "jstack.local.json");
+            if (File.Exists(jstackLocalPath))
+            {
+                var root = ReadJsonObjectOrNew(jstackLocalPath);
+                if (root["localAide"] is not JsonObject la)
+                {
+                    la = new JsonObject();
+                    root["localAide"] = la;
+                }
+                if (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag))
+                    la["model"] = cfg.ActiveModel.Tag;
+
+                if (isUnpairedClient)
+                {
+                    // LanRouteGuard: preserve existing RFC1918 lanHosts untouched
+                    var existingRfc1918 = ExtractExistingRfc1918Hosts(la["lanHosts"]);
+                    if (existingRfc1918.Count > 0)
+                    {
+                        var preservedArr = new JsonArray();
+                        foreach (var h in existingRfc1918) preservedArr.Add(h);
+                        preservedArr.Add("127.0.0.1");
+                        la["lanHosts"] = preservedArr;
+                    }
+                }
+                else
+                {
+                    var lanHosts = new JsonArray();
+                    if (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                        lanHosts.Add(cfg.LanHost.Ip);
+                    lanHosts.Add("127.0.0.1");
+                    la["lanHosts"] = lanHosts;
+                }
+                la.Remove("tailscaleHost");
+                WriteJsonAtomic(jstackLocalPath, root);
+            }
+        }
+        catch { }
+
+        // 5. Project engine-config.json on Host or Standalone
+        if (cfg.Role != OfloRole.Client)
+        {
+            foreach (var engPath in new[]
+            {
+                Path.Combine(ResolveEngineDir(), "engine-config.json"),
+                Path.Combine(repoRoot, "local-aide", "engine", "engine-config.json")
+            }.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if (!File.Exists(engPath)) continue;
+                    var obj = ReadJsonObjectOrNew(engPath);
+                    if (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag))
+                    {
+                        obj["modelTag"] = cfg.ActiveModel.Tag;
+                        obj["modelFamily"] = cfg.ActiveModel.Family;
+                        obj["modelParamSize"] = cfg.ActiveModel.ParamSize;
+                        obj["modelQuant"] = cfg.ActiveModel.Quant;
+                        obj["modelDigest"] = cfg.ActiveModel.Digest;
+                        obj["mode"] = string.IsNullOrWhiteSpace(cfg.ActiveModel.EngineMode) ? "llama-server" : cfg.ActiveModel.EngineMode;
+                        obj["specType"] = cfg.ActiveModel.Capabilities.SupportsDraftMtp ? "draft-mtp" : "none";
+                        if (cfg.ActiveModel.GgufPaths.Length > 0)
+                        {
+                            var arr = new JsonArray();
+                            foreach (var p in cfg.ActiveModel.GgufPaths) arr.Add(p);
+                            obj["modelShardPaths"] = arr;
+                        }
+                    }
+                    obj["nParallel"] = cfg.Slots.ResolvedCount;
+                    obj["ctxTotal"] = cfg.Slots.CtxTotalTokens;
+                    obj["kvUnifiedPerSlot"] = cfg.Slots.KvPerSlotTokens;
+                    obj["kvType"] = string.IsNullOrWhiteSpace(cfg.Slots.KvCacheType) ? "q8_0" : cfg.Slots.KvCacheType;
+                    obj["ollamaModelsDir"] = ResolveDefaultOllamaModelsDir(cfg);
+                    obj["ollamaBlobsDir"] = Path.Combine(ResolveDefaultOllamaModelsDir(cfg), "blobs");
+                    WriteJsonAtomic(engPath, obj);
+                }
+                catch { }
+            }
+        }
+
+        // 6. Project training config.json (both live trainingDir and staging if present)
+        if (cfg.Role != OfloRole.Client)
+        {
+            foreach (var trPath in new[]
+            {
+                Path.Combine(ResolveTrainingDir(cfg), "config.json"),
+                Path.Combine(repoRoot, "local-aide", "training-staging", "config.json")
+            }.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if (!File.Exists(trPath)) continue;
+                    var obj = ReadJsonObjectOrNew(trPath);
+                    obj["training_method"] = cfg.Training.Method.ToString().ToLowerInvariant();
+                    if (!string.IsNullOrWhiteSpace(cfg.Training.BaseModelTag))
+                        obj["ollama_live_tag"] = cfg.Training.BaseModelTag;
+                    if (!string.IsNullOrWhiteSpace(cfg.Training.BaseModelDigest))
+                        obj["base_model_digest"] = cfg.Training.BaseModelDigest;
+                    var packsArr = new JsonArray();
+                    foreach (var ds in cfg.Training.Datasets)
+                    {
+                        var item = new JsonObject
+                        {
+                            ["packId"] = ds.PackId,
+                            ["weight"] = ds.Weight
+                        };
+                        if (!string.IsNullOrWhiteSpace(ds.CustomPath)) item["customPath"] = ds.CustomPath;
+                        if (!string.IsNullOrWhiteSpace(ds.CustomHfRepo)) item["customHfRepo"] = ds.CustomHfRepo;
+                        if (!string.IsNullOrWhiteSpace(ds.CustomFormat)) item["customFormat"] = ds.CustomFormat;
+                        packsArr.Add(item);
+                    }
+                    obj["dataset_packs"] = packsArr;
+                    var sched = cfg.Training.EffectiveSchedule;
+                    var daysArr = new JsonArray();
+                    var nestedDaysArr = new JsonArray();
+                    foreach (var d in TrainingScheduleEvaluator.NormalizeDaysList(sched.DaysOfWeek))
+                    {
+                        daysArr.Add(d);
+                        nestedDaysArr.Add(d);
+                    }
+                    obj["schedule_enabled"] = sched.Enabled;
+                    obj["window_start_local"] = sched.StartTimeLocal;
+                    obj["window_end_local"] = sched.EndTimeLocal;
+                    obj["window_days"] = daysArr;
+                    obj["pause_on_active_query"] = sched.PauseOnActiveQuery;
+                    obj["auto_dataset_packs"] = cfg.Training.AutoDatasetPacks;
+                    obj["auto_pack_rationale"] = cfg.Training.AutoPackRationale ?? "";
+                    obj["schedule"] = new JsonObject
+                    {
+                        ["enabled"] = sched.Enabled,
+                        ["startTimeLocal"] = sched.StartTimeLocal,
+                        ["endTimeLocal"] = sched.EndTimeLocal,
+                        ["daysOfWeek"] = nestedDaysArr,
+                        ["pauseOnActiveQuery"] = sched.PauseOnActiveQuery
+                    };
+                    WriteJsonAtomic(trPath, obj);
+                }
+                catch { }
+            }
+        }
+    }
+
+    private static JsonObject ReadJsonObjectOrNew(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                string raw = File.ReadAllText(path).TrimStart('\uFEFF');
+                if (JsonNode.Parse(raw) is JsonObject parsed) return parsed;
+            }
+        }
+        catch { }
+        return new JsonObject();
+    }
+
+    private static void WriteJsonAtomic(string path, JsonNode node)
+    {
+        string? dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
+        File.Move(tmp, path, overwrite: true);
+    }
+}

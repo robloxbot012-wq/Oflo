@@ -1,0 +1,287 @@
+<UserControl x:Class="LocalAideMonitor.Views.GitHubView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <ScrollViewer x:Name="GitHubScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid MinHeight="{Binding ViewportHeight, ElementName=GitHubScroll}" Margin="0,0,4,4">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="0.44*" MinHeight="185"/>
+                <RowDefinition Height="0.56*" MinHeight="195"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- Row 0: Account & Sync Status Banner -->
+            <Border Grid.Row="0" Style="{DynamicResource AppleCardStyle}" Padding="14,9" Margin="0,0,0,10">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="SyncGitHubButton"
+                                Content="Sync GitHub"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="RefreshGitHub_Click"/>
+                        <Button x:Name="SignOutGitHubButton"
+                                Content="[ Sign Out ]"
+                                Visibility="Collapsed"
+                                Margin="6,0,0,0"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="SignOutGitHub_Click"/>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="GhStatusPill" CornerRadius="0" BorderThickness="1" BorderBrush="{DynamicResource BorderHairline}" Padding="8,3" Background="{DynamicResource TintPurpleBg}" Margin="0,0,10,0">
+                            <TextBlock x:Name="GhStatusBadge" Text="● Live" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalGitHub}" FontWeight="SemiBold"/>
+                        </Border>
+                        <TextBlock x:Name="GhAccountText" Text="Not connected" Style="{DynamicResource TypeHeadline}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <Border x:Name="GhAuthSourcePill" Visibility="Collapsed" CornerRadius="0" BorderThickness="1" BorderBrush="{DynamicResource BorderHairline}" Padding="7,2" Background="{DynamicResource SurfaceControl}" Margin="0,0,10,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="GhAuthSourceText" Text="gh CLI" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" FontWeight="SemiBold"/>
+                        </Border>
+                        <TextBlock x:Name="GhSyncMetaText" Text="Waiting for sync..." Style="{DynamicResource TypeCallout}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- Row 1: Monochrome Sign-In Card (shown when signed out) -->
+            <Border x:Name="GitHubSignInCard"
+                    Grid.Row="1"
+                    Visibility="Collapsed"
+                    Style="{DynamicResource AppleCardStyle}"
+                    Padding="14,12"
+                    Margin="0,0,0,10">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="GhCliSignInButton"
+                                    Content="[ SIGN IN VIA GH CLI (WEB) ]"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    Padding="10,4"
+                                    MinHeight="26"
+                                    FontSize="11"
+                                    Click="GhCliSignIn_Click"/>
+                            <Button x:Name="DeviceFlowSignInButton"
+                                    Content="[ SIGN IN VIA DEVICE FLOW ]"
+                                    Visibility="Collapsed"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    Padding="10,4"
+                                    MinHeight="26"
+                                    FontSize="11"
+                                    Margin="6,0,0,0"
+                                    Click="DeviceFlowSignIn_Click"/>
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="[ SIGN IN WITH GITHUB ]" Style="{DynamicResource TypeHeadline}" FontWeight="Bold"/>
+                            <TextBlock Text="Sign in via GitHub CLI, OAuth Device Flow, or a DPAPI-encrypted Personal Access Token (zero gh.exe required)."
+                                       Style="{DynamicResource TypeCallout}"
+                                       Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <!-- Collapsible Device Flow Verification Strip -->
+                    <Border x:Name="DeviceFlowBanner"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource SurfaceWindow}"
+                            BorderBrush="{DynamicResource SignalLocal}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="10,8"
+                            Margin="0,0,0,8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="USER CODE: " Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="DeviceFlowCodeText"
+                                             Style="{DynamicResource SelectableReadOnlyText}"
+                                             Text="XXXX-XXXX"
+                                             FontSize="14"
+                                             FontWeight="Bold"
+                                             Foreground="{DynamicResource SignalLocal}"
+                                             VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <TextBlock x:Name="DeviceFlowPollText"
+                                           Text="Open GitHub verification URL and enter the code above..."
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource TextSecondary}"
+                                           Margin="0,3,0,0"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Content="[ COPY CODE ]"
+                                        Style="{DynamicResource AppleSecondaryButton}"
+                                        Padding="8,3" MinHeight="24" FontSize="10.5" Margin="0,0,6,0"
+                                        Click="CopyDeviceCode_Click"/>
+                                <Button x:Name="OpenDeviceUrlButton"
+                                        Content="[ OPEN GITHUB.COM/LOGIN/DEVICE ↗ ]"
+                                        Style="{DynamicResource ApplePrimaryButton}"
+                                        Padding="8,3" MinHeight="24" FontSize="10.5" Margin="0,0,6,0"
+                                        Click="OpenDeviceUrl_Click"/>
+                                <Button Content="[ CANCEL ]"
+                                        Style="{DynamicResource AppleSecondaryButton}"
+                                        Padding="8,3" MinHeight="24" FontSize="10.5"
+                                        Click="CancelDeviceFlow_Click"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- DPAPI Personal Access Token Input Row -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="PERSONAL ACCESS TOKEN (DPAPI)"
+                                   Style="{DynamicResource TypeCaption}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,10,0"/>
+                        <PasswordBox x:Name="PatPasswordBox"
+                                     Grid.Column="1"
+                                     Style="{DynamicResource TerminalPasswordStyle}"
+                                     FontSize="11.5"
+                                     Padding="8,4"
+                                     ToolTip="GitHub Personal Access Token (read:user, repo). Encrypted at rest with Windows DPAPI (CurrentUser)."/>
+                        <Button x:Name="SavePatSignInButton"
+                                Grid.Column="2"
+                                Content="[ SAVE &amp; SIGN IN ]"
+                                Style="{DynamicResource ApplePrimaryButton}"
+                                Padding="12,4"
+                                MinHeight="26"
+                                FontSize="11"
+                                Margin="8,0,0,0"
+                                Click="SavePatSignIn_Click"/>
+                    </Grid>
+
+                    <TextBlock x:Name="SignInStatusText"
+                               Style="{DynamicResource TypeCaption}"
+                               Visibility="Collapsed"
+                               TextWrapping="Wrap"
+                               Margin="0,6,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Row 2: 4 GitHub KPI Cards -->
+            <UniformGrid Grid.Row="2" Columns="4" Margin="0,0,0,10">
+                <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="PUSHES" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiPushes" Text="0" Style="{DynamicResource TypeHeroMetric}" Foreground="{DynamicResource SignalGitHub}" Margin="0,4,0,2"/>
+                        <TextBlock Text="Recent PushEvents" Style="{DynamicResource TypeCallout}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="COMMITS PUSHED" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiCommits" Text="0" Style="{DynamicResource TypeHeroMetric}" Margin="0,4,0,2"/>
+                        <TextBlock Text="Across repositories" Style="{DynamicResource TypeCallout}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="PRS OPENED" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiPrsOpened" Text="0" Style="{DynamicResource TypeHeroMetric}" Foreground="{DynamicResource AccentPrimary}" Margin="0,4,0,2"/>
+                        <TextBlock Text="Created in window" Style="{DynamicResource TypeCallout}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Margin="5,0,0,0">
+                    <StackPanel>
+                        <TextBlock Text="PRS MERGED" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiPrsMerged" Text="0" Style="{DynamicResource TypeHeroMetric}" Foreground="{DynamicResource SignalLocal}" Margin="0,4,0,2"/>
+                        <TextBlock x:Name="KpiMergeRate" Text="0% merge rate" Style="{DynamicResource TypeCallout}"/>
+                    </StackPanel>
+                </Border>
+            </UniformGrid>
+
+            <!-- Row 3: GitHub 52-Week Contributions Calendar Heatmap -->
+            <Border Grid.Row="3" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+                <controls:GitHubContributionCalendar x:Name="ContributionCalendar"/>
+            </Border>
+
+            <!-- Row 4: Adaptive Daily Cadence Chart -->
+            <Border Grid.Row="4" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+                <controls:TelemetryCharts x:Name="CadenceChart"/>
+            </Border>
+
+            <!-- Row 5: Adaptive Active Repositories + Recent PRs & Pushes -->
+            <Grid Grid.Row="5" Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="0.95*"/>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="1.05*"/>
+                </Grid.ColumnDefinitions>
+
+                <Border Grid.Column="0" Style="{DynamicResource AppleCardStyle}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Text="ACTIVE REPOSITORIES (LINKED WITH AI &amp; CURSOR)" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="ReposPanel"/>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+
+                <Border Grid.Column="2" Style="{DynamicResource AppleCardStyle}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Text="RECENT PULL REQUESTS &amp; PUSHES" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="RecentFeedPanel"/>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- Row 6: Bottom GitHub Annual & Streak Summary Strip -->
+            <UniformGrid Grid.Row="6" Columns="4">
+                <Border Style="{DynamicResource AppleCardStyle}" Padding="14,10" Margin="0,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="YEAR CONTRIBUTIONS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiYearContribs" Text="0" Style="{DynamicResource TypeKpiValue}" Foreground="{DynamicResource SignalLocal}" Margin="0,3,0,2"/>
+                        <TextBlock Text="Last 52 weeks on GitHub" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Padding="14,10" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="ACTIVE DAYS (YEAR)" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiActiveGhDays" Text="0" Style="{DynamicResource TypeKpiValue}" Foreground="{DynamicResource SignalGitHub}" Margin="0,3,0,2"/>
+                        <TextBlock Text="Days with >= 1 contribution" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Padding="14,10" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="GITHUB STREAK" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiGhStreak" Text="0 days" Style="{DynamicResource TypeKpiValue}" Foreground="{DynamicResource SignalWarning}" Margin="0,3,0,2"/>
+                        <TextBlock x:Name="KpiGhBestStreak" Text="Best: 0 days" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Padding="14,10" Margin="5,0,0,0">
+                    <StackPanel>
+                        <TextBlock Text="OPEN PRS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiOpenPrs" Text="0" Style="{DynamicResource TypeKpiValue}" Foreground="{DynamicResource AccentPrimary}" Margin="0,3,0,2"/>
+                        <TextBlock Text="Currently open pull requests" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                </Border>
+            </UniformGrid>
+        </Grid>
+    </ScrollViewer>
+</UserControl>

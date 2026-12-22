@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "methods": {
+    "sft": {
+      "displayName": "SFT (rsLoRA)",
+      "shortLabel": "SFT",
+      "trainer": "SFTTrainer",
+      "vramMultiplier": 1.08,
+      "vramOverheadGb": 2.4,
+      "requiresPreferencePairs": false,
+      "requiresVerifiableRewards": false,
+      "description": "Supervised fine-tuning with rank-stabilized LoRA. Lowest VRAM footprint; ideal for base models, new domains, and cold starts."
+    },
+    "grpo": {
+      "displayName": "RL — GRPO",
+      "shortLabel": "GRPO",
+      "trainer": "GRPOTrainer",
+      "vramMultiplier": 1.20,
+      "vramOverheadGb": 4.2,
+      "requiresPreferencePairs": false,
+      "requiresVerifiableRewards": true,
+      "description": "Group Relative Policy Optimization using real executable code tests and exact math verifiers as ground-truth RL rewards."
+    },
+    "dpo": {
+      "displayName": "Preference RL — DPO",
+      "shortLabel": "DPO",
+      "trainer": "DPOTrainer",
+      "vramMultiplier": 1.14,
+      "vramOverheadGb": 3.0,
+      "requiresPreferencePairs": true,
+      "requiresVerifiableRewards": false,
+      "description": "Direct Preference Optimization (implicit PEFT reference, ref_model=None) for prose, literature, style, and pairwise alignment."
+    }
+  },
+  "packs": [
+    {
+      "id": "coding",
+      "displayName": "Coding",
+      "description": "Multi-language coding tasks with executable unit tests and AST checks.",
+      "verifiability": "executable_tests",
+      "hasPreferencePairs": true,
+      "defaultRewardFn": "code_execution_reward",
+      "sources": [
+        { "id": "magicoder", "repo": "ise-uiuc/Magicoder-Evol-Instruct-110K", "split": "train", "category": "coding", "weight": 0.55 },
+        { "id": "opencode_reasoning", "repo": "nvidia/OpenCodeReasoning", "config": "split_0", "split": "split_0", "category": "coding", "weight": 0.45 }
+      ],
+      "dpoSource": { "id": "ultrafeedback_code", "repo": "HuggingFaceH4/ultrafeedback_binarized", "split": "train_prefs", "filterDomain": "code" }
+    },
+    {
+      "id": "literature",
+      "displayName": "Literature & Writing",
+      "description": "Prose composition, literary critique, editing, and stylistic preference pairs.",
+      "verifiability": "stylistic_rubric",
+      "hasPreferencePairs": true,
+      "defaultRewardFn": null,
+      "sources": [
+        { "id": "writingprompts", "repo": "euclaise/writingprompts", "split": "train", "category": "literature", "weight": 0.60 },
+        { "id": "ultrafeedback_prose", "repo": "HuggingFaceH4/ultrafeedback_binarized", "split": "train_prefs", "category": "literature", "weight": 0.40 }
+      ],
+      "dpoSource": { "id": "ultrafeedback_prose", "repo": "HuggingFaceH4/ultrafeedback_binarized", "split": "train_prefs", "filterDomain": "writing" }
+    },
+    {
+      "id": "math",
+      "displayName": "Math & Reasoning",
+      "description": "Step-by-step math and logic problems with exact verifiable answers.",
+      "verifiability": "symbolic_answer",
+      "hasPreferencePairs": false,
+      "defaultRewardFn": "math_exact_reward",
+      "sources": [
+        { "id": "openmath", "repo": "nvidia/OpenMathInstruct-2", "split": "train_1M", "category": "reasoning", "weight": 0.50 },
+        { "id": "bespoke_stratos", "repo": "bespokelabs/Bespoke-Stratos-17k", "split": "train", "category": "reasoning", "weight": 0.25 },
+        { "id": "gsm8k", "repo": "openai/gsm8k", "config": "main", "split": "train", "category": "reasoning", "weight": 0.25 }
+      ]
+    },
+    {
+      "id": "general",
+      "displayName": "General / Local Logs",
+      "description": "Balanced assistant dialogue, science QA, and redacted local offload logs.",
+      "verifiability": "mixed",
+      "hasPreferencePairs": true,
+      "defaultRewardFn": null,
+      "sources": [
+        { "id": "smoltalk", "repo": "HuggingFaceTB/smoltalk", "config": "all", "split": "train", "category": "general", "weight": 0.45 },
+        { "id": "sciq", "repo": "allenai/sciq", "split": "train", "category": "science", "weight": 0.25 },
+        { "id": "local_inbox", "repo": "local://training-inbox.jsonl", "split": "local", "category": "local_aide", "weight": 0.30 }
+      ],
+      "dpoSource": { "id": "ultrafeedback_general", "repo": "HuggingFaceH4/ultrafeedback_binarized", "split": "train_prefs", "filterDomain": "general" }
+    },
+    {
+      "id": "custom",
+      "displayName": "Custom (JSONL / HF)",
+      "description": "Your own local .jsonl file or HuggingFace dataset repo with auto schema detection.",
+      "verifiability": "auto_detect",
+      "hasPreferencePairs": false,
+      "defaultRewardFn": "auto_detect",
+      "sources": []
+    }
+  ],
+  "advisorPolicy": {
+    "verifiableWeightThreshold": 0.50,
+    "stylisticWeightThreshold": 0.50,
+    "preferenceWeightThreshold": 0.50,
+    "lowVerifiableCeilingForDpo": 0.30,
+    "moeOffloadBonusGb": 2.5,
+    "moeOffloadMinGpuGb": 20.0,
+    "vramSafetyMarginGb": 0.5,
+    "tightGrpoHeadroomGb": 2.5,
+    "consecutiveRejectionRecoveryCount": 2
+  }
+}

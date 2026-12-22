@@ -1,0 +1,169 @@
+<UserControl x:Class="LocalAideMonitor.Views.CloudView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <ScrollViewer x:Name="CloudScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid MinHeight="{Binding ViewportHeight, ElementName=CloudScroll}" Margin="0,0,4,4">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="0.44*" MinHeight="190"/>
+                <RowDefinition Height="0.56*" MinHeight="210"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- Row 0: Dynamic Per-Harness Tab Strip + Attribution Honesty Caption -->
+            <DockPanel Grid.Row="0" Margin="0,0,0,10">
+                <Border DockPanel.Dock="Left"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="2"
+                        MaxWidth="860"
+                        VerticalAlignment="Center">
+                    <ScrollViewer x:Name="HarnessTabScroll"
+                                  HorizontalScrollBarVisibility="Auto"
+                                  VerticalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="HarnessTabStrip" Orientation="Horizontal"/>
+                    </ScrollViewer>
+                </Border>
+                <TextBlock x:Name="FilterCaptionText"
+                           Text="All Connected Harnesses · equivalent API value across plans &amp; keys."
+                           Style="{DynamicResource TypeCallout}"
+                           VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="14,0,0,0"/>
+            </DockPanel>
+
+            <!-- Row 1: 4 Cloud KPI Cards -->
+            <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,0,10">
+                <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="CLOUD ALL-IN TOKENS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiCloudTotal" Text="0" Style="{DynamicResource TypeHeroMetric}" Foreground="{DynamicResource SignalCloud}" Margin="0,4,0,2"/>
+                        <TextBlock x:Name="KpiCloudReqs" Text="0 requests" Style="{DynamicResource TypeCallout}" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="UNCACHED IN / OUTPUT" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiInOut" Text="0 / 0" Style="{DynamicResource TypeHeroMetric}" Margin="0,4,0,2"/>
+                        <TextBlock x:Name="KpiOutRatio" Text="0.0% output ratio" Style="{DynamicResource TypeCallout}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="CACHE READ TOKENS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiCacheRead" Text="0" Style="{DynamicResource TypeHeroMetric}" Foreground="{DynamicResource SignalGemini}" Margin="0,4,0,2"/>
+                        <TextBlock x:Name="KpiCacheHitShare" Text="0.0% of input cached" Style="{DynamicResource TypeCallout}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Margin="5,0,0,0">
+                    <StackPanel>
+                        <TextBlock Text="EQUIVALENT API VALUE" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiCloudCost" Text="$0.00" Style="{DynamicResource TypeHeroMetric}" Foreground="{DynamicResource SignalWarning}" Margin="0,4,0,2"/>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,0,0">
+                            <ContentControl x:Name="OverallProvenanceSlot" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="KpiAvoidedCloudSub"
+                                       Text=""
+                                       Style="{DynamicResource TypeCaption}"
+                                       Foreground="{DynamicResource SignalLocal}"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis"
+                                       Margin="8,0,0,0"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </UniformGrid>
+
+            <!-- Row 2: Provider Provenance Cards -->
+            <UniformGrid x:Name="ProviderCardsGrid" Grid.Row="2" Columns="1" Margin="0,0,0,10"/>
+
+            <!-- Row 3: Adaptive Daily Token Breakdown Chart -->
+            <Border Grid.Row="3" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+                <controls:TelemetryCharts x:Name="DailyCloudChart"/>
+            </Border>
+
+            <!-- Row 4: Adaptive Favorite Models & Favorite Tools/Projects -->
+            <Grid Grid.Row="4" Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="1.15*"/>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="0.85*"/>
+                </Grid.ColumnDefinitions>
+
+                <Border Grid.Column="0" Style="{DynamicResource AppleCardStyle}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Text="FAVORITE CLOUD MODELS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="ModelsLeaderboardPanel"/>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+
+                <Border Grid.Column="2" Style="{DynamicResource AppleCardStyle}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0" Margin="0,0,0,10">
+                            <TextBlock Text="FAVORITE TOOLS &amp; PROJECTS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <controls:SegmentedControl x:Name="RightListToggle" HorizontalAlignment="Right"/>
+                        </Grid>
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="RightLeaderboardPanel"/>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- Row 5: Bottom Cloud Efficiency Strip (Anchored to Bottom Edge in Fullscreen) -->
+            <UniformGrid Grid.Row="5" Columns="4">
+                <Border Style="{DynamicResource AppleCardStyle}" Padding="14,10" Margin="0,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="AVG ALL-IN TOK / REQ" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiCloudAvgTok" Text="0" Style="{DynamicResource TypeKpiValue}" Foreground="{DynamicResource SignalCloud}" Margin="0,3,0,2"/>
+                        <TextBlock x:Name="KpiCloudAvgTokSub" Text="In + Cache + Out per call" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Padding="14,10" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="EQUIV. RATE / 1M TOK" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiCloudCostPer1M" Text="$0.00" Style="{DynamicResource TypeKpiValue}" Foreground="{DynamicResource SignalWarning}" Margin="0,3,0,2"/>
+                        <TextBlock Text="Blended API rate incl. cache reads" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Padding="14,10" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="TOP CLOUD MODEL" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiTopCloudModel" Text="—" Style="{DynamicResource TypeKpiValue}" Margin="0,3,0,2" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="KpiTopCloudModelSub" Text="No cloud usage" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{DynamicResource AppleCardStyle}" Padding="14,10" Margin="5,0,0,0">
+                    <StackPanel>
+                        <TextBlock Text="ACTIVE CLOUD PROJECTS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="KpiCloudProjects" Text="0" Style="{DynamicResource TypeKpiValue}" Foreground="{DynamicResource SignalGemini}" Margin="0,3,0,2"/>
+                        <TextBlock Text="Distinct workspaces in window" Style="{DynamicResource TypeCaption}"/>
+                    </StackPanel>
+                </Border>
+            </UniformGrid>
+        </Grid>
+    </ScrollViewer>
+</UserControl>

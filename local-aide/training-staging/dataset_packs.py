@@ -1,0 +1,1209 @@
+#!/usr/bin/env python3
+"""Multi-Pack Dataset Resolver, Auto-Schema Detector, Redactor & Train/Eval Mixer.
+
+Loads ``training-packs.json`` and builds train/eval datasets across all 5 packs:
+  - ``coding`` (executable tests + coding instructions)
+  - ``literature`` (prose composition + stylistic preference pairs)
+  - ``math`` (step-by-step math with exact verifiable answers)
+  - ``general`` (assistant dialogue, science QA, and redacted local offload logs)
+  - ``custom`` (local ``.jsonl`` file or HuggingFace dataset repo with auto-schema detection)
+
+Preserves secret redaction, disjoint HuggingFace ``SOURCE_BANDS``, exact train/eval
+content-hash exclusion, and proportional source/pack weighting. Works cleanly offline
+with local JSONL fixtures (no network required for unit tests).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import socket
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_PACKS_PATH = SCRIPT_DIR / "training-packs.json"
+
+SYSTEM_DEFAULT = (
+    "You are a concise and accurate coding, reasoning, writing, and engineering assistant. "
+    "Respond directly with verified facts, clean code, and exact answers."
+)
+
+# Disjoint HF split bands so train, anchor, blind audit, and rotating fresh eval never overlap.
+SOURCE_BANDS: Dict[str, Dict[str, int]] = {
+    "magicoder":            {"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 105000},
+    "opencode_reasoning":   {"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 200000},
+    "openmath":             {"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 200000},
+    "bespoke_stratos":      {"train_start": 250, "train_end": 9000,  "audit_start": 9500,  "fresh_start": 12000, "fresh_end": 16400},
+    "gsm8k":                {"train_start": 150, "train_end": 6000,  "audit_start": 6200,  "fresh_start": 6800,  "fresh_end": 7400},
+    "writingprompts":       {"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 100000},
+    "ultrafeedback_prose":  {"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 60000},
+    "ultrafeedback_code":   {"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 60000},
+    "ultrafeedback_general":{"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 60000},
+    "sciq":                 {"train_start": 250, "train_end": 7000,  "audit_start": 7200,  "fresh_start": 8600,  "fresh_end": 11500},
+    "smoltalk":             {"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 200000},
+}
+DEFAULT_BAND: Dict[str, int] = {"train_start": 250, "train_end": 24000, "audit_start": 25000, "fresh_start": 40000, "fresh_end": 100000}
+
+REDACT_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._-]{16,}"),
+    re.compile(r"(?i)\b(password|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
+]
+
+
+def load_packs_catalog(path: Optional[Path | str] = None) -> Dict[str, Any]:
+    target = Path(path) if path is not None else DEFAULT_PACKS_PATH
+    if not target.is_file():
+        raise FileNotFoundError(f"training-packs.json not found at {target}")
+    data = json.loads(target.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or "packs" not in data:
+        raise ValueError(f"Invalid training-packs.json schema at {target}")
+    return data
+
+
+def redact_secrets(text: str) -> str:
+    """Redact API keys, private keys, bearer tokens, and inline secrets."""
+    out = str(text or "")
+    for pat in REDACT_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def normalize_hash(text: str) -> str:
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+def _extract_message_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        parts: List[str] = []
+        for item in val:
+            if isinstance(item, dict):
+                role = str(item.get("role") or "").lower()
+                content = str(item.get("content") or "").strip()
+                if role == "assistant" and content:
+                    parts.append(content)
+                elif not role and content:
+                    parts.append(content)
+        if parts:
+            return parts[-1]
+        return "\n".join(str(x.get("content") or "") for x in val if isinstance(x, dict)).strip()
+    return str(val or "")
+
+
+def _extract_gsm8k_answer(raw_answer: str) -> str:
+    text = str(raw_answer or "")
+    if "####" in text:
+        return text.split("####")[-1].strip()
+    return text.strip()
+
+
+def _extract_prompt_and_response(row: Dict[str, Any]) -> Tuple[str, str, str]:
+    sys_msg = str(row.get("systemPrompt") or row.get("system_prompt") or row.get("system") or SYSTEM_DEFAULT).strip()
+
+    if isinstance(row.get("messages"), list):
+        msgs = [m for m in row["messages"] if isinstance(m, dict)]
+        sys_parts = [str(m.get("content") or "").strip() for m in msgs if str(m.get("role") or "").lower() == "system"]
+        user_parts = [str(m.get("content") or "").strip() for m in msgs if str(m.get("role") or "").lower() == "user"]
+        asst_parts = [str(m.get("content") or "").strip() for m in msgs if str(m.get("role") or "").lower() == "assistant"]
+        if sys_parts:
+            sys_msg = sys_parts[0]
+        return sys_msg, (user_parts[0] if user_parts else ""), (asst_parts[-1] if asst_parts else "")
+
+    if isinstance(row.get("conversations"), list):
+        u, a = "", ""
+        for turn in row["conversations"]:
+            if not isinstance(turn, dict):
+                continue
+            frm = str(turn.get("from") or turn.get("role") or "").lower()
+            val = str(turn.get("value") or turn.get("content") or "").strip()
+            if frm in ("human", "user") and not u:
+                u = val
+            elif frm in ("gpt", "assistant") and u and not a:
+                a = val
+                break
+        return sys_msg, u, a
+
+    # Science MCQ (sciq)
+    if row.get("question") and row.get("correct_answer"):
+        q = str(row["question"]).strip()
+        ans = str(row["correct_answer"]).strip()
+        sup = str(row.get("support") or "").strip()
+        opts = [str(row.get(k) or "").strip() for k in ("correct_answer", "distractor1", "distractor2", "distractor3")]
+        opts = [o for o in opts if o]
+        random.Random(q).shuffle(opts)
+        u = f"Science question: {q}"
+        if len(opts) >= 2:
+            u += "\nOptions: " + "; ".join(opts)
+        a = f"{sup}\n\nAnswer: {ans}" if sup else f"Answer: {ans}"
+        return sys_msg, u, a
+
+    # Math (openmath / gsm8k)
+    if row.get("problem"):
+        u = str(row["problem"]).strip()
+        sol = str(row.get("generated_solution") or row.get("solution") or row.get("completion") or row.get("response") or "").strip()
+        exp = str(row.get("expected_answer") or row.get("answer") or "").strip()
+        if sol:
+            a = sol if (not exp or exp in sol) else f"{sol}\n\nFinal Answer: \\boxed{{{exp}}}"
+        elif exp:
+            a = f"\\boxed{{{exp}}}"
+        else:
+            a = ""
+        return sys_msg, u, a
+
+    if row.get("question") and row.get("answer"):
+        u = str(row["question"]).strip()
+        a = str(row["answer"]).strip()
+        return sys_msg, u, a
+
+    # Literature (writingprompts)
+    if row.get("prompt") and row.get("story"):
+        return sys_msg, str(row["prompt"]).strip(), str(row["story"]).strip()
+
+    # DPO pairs fallback for SFT
+    if row.get("prompt") and row.get("chosen") and row.get("rejected"):
+        return sys_msg, str(row["prompt"]).strip(), _extract_message_text(row["chosen"]).strip()
+
+    # Standard prompt/completion or instruction/response
+    u = str(
+        row.get("prompt")
+        or row.get("userPrompt")
+        or row.get("instruction")
+        or row.get("input")
+        or row.get("question")
+        or ""
+    ).strip()
+    a = str(
+        row.get("completion")
+        or row.get("response")
+        or row.get("reply")
+        or row.get("solution")
+        or row.get("output")
+        or row.get("answer")
+        or ""
+    ).strip()
+    return sys_msg, u, a
+
+
+def detect_row_schema(row: Dict[str, Any]) -> str:
+    """Detect canonical schema of a single JSONL row."""
+    if not isinstance(row, dict):
+        return "unknown"
+    if ("chosen" in row and "rejected" in row) and (row.get("prompt") or row.get("instruction") or row.get("question")):
+        return "dpo_pairs"
+    if (row.get("tests") or row.get("unit_tests") or row.get("expected_answer")) and (
+        row.get("prompt") or row.get("problem") or row.get("instruction") or row.get("question")
+    ):
+        return "grpo_verifiable"
+    if isinstance(row.get("messages"), list) or isinstance(row.get("conversations"), list):
+        return "messages"
+    has_prompt = any(row.get(k) for k in ("prompt", "userPrompt", "instruction", "input", "question", "problem"))
+    has_comp = any(row.get(k) for k in ("completion", "response", "reply", "output", "solution", "answer", "story", "correct_answer"))
+    if has_prompt and has_comp:
+        return "prompt_completion"
+    if isinstance(row.get("text"), str) and row["text"].strip():
+        return "text"
+    return "unknown"
+
+
+def detect_jsonl_schema(source: Path | str | Sequence[Dict[str, Any]], sample_limit: int = 32) -> Dict[str, Any]:
+    """Auto-detect dataset schema from a local JSONL file or sequence of row dicts."""
+    rows: List[Dict[str, Any]] = []
+    if isinstance(source, (str, Path)):
+        p = Path(source)
+        if p.is_file():
+            with p.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                        if isinstance(obj, dict):
+                            rows.append(obj)
+                            if len(rows) >= sample_limit:
+                                break
+                    except json.JSONDecodeError:
+                        continue
+    else:
+        for item in source:
+            if isinstance(item, dict):
+                rows.append(item)
+                if len(rows) >= sample_limit:
+                    break
+
+    counts: Counter = Counter(detect_row_schema(r) for r in rows)
+    counts.pop("unknown", None)
+    top_schema = counts.most_common(1)[0][0] if counts else "unknown"
+
+    reward_type: Optional[str] = None
+    if top_schema == "grpo_verifiable":
+        has_tests = any(r.get("tests") or r.get("unit_tests") for r in rows)
+        has_math = any(r.get("expected_answer") is not None for r in rows)
+        reward_type = "code" if has_tests else ("math" if has_math else "format")
+
+    return {
+        "schema": top_schema,
+        "detectedFormat": top_schema,
+        "sampleCount": len(rows),
+        "schemaCounts": dict(counts),
+        "hasPreferencePairs": top_schema == "dpo_pairs",
+        "isVerifiable": top_schema == "grpo_verifiable",
+        "rewardType": reward_type,
+    }
+
+
+def content_hash_for_row(row: Dict[str, Any]) -> str:
+    """Compute a deterministic content hash used for exact train/eval exclusion."""
+    if row.get("content_hash"):
+        return str(row["content_hash"])
+    parts: List[str] = []
+    if isinstance(row.get("messages"), list):
+        for m in row["messages"]:
+            if isinstance(m, dict):
+                role = str(m.get("role") or "").lower()
+                if role in ("user", "assistant"):
+                    parts.append(f"{role}:{m.get('content', '')}")
+    elif row.get("prompt") and (row.get("chosen") or row.get("rejected")):
+        parts.append(str(row.get("prompt", "")))
+        parts.append(_extract_message_text(row.get("chosen", "")))
+        parts.append(_extract_message_text(row.get("rejected", "")))
+    elif row.get("prompt"):
+        parts.append(str(row.get("prompt", "")))
+        if row.get("completion"):
+            parts.append(str(row.get("completion", "")))
+        elif row.get("expected_answer"):
+            parts.append(str(row.get("expected_answer", "")))
+    elif row.get("text"):
+        parts.append(str(row.get("text", "")))
+    else:
+        parts.append(json.dumps(row, sort_keys=True, ensure_ascii=False))
+    return normalize_hash("\n".join(parts))
+
+
+def prompt_hash_for_row(row: Dict[str, Any]) -> str:
+    if row.get("prompt_hash"):
+        return str(row["prompt_hash"])
+    if isinstance(row.get("messages"), list):
+        users = [str(m.get("content") or "") for m in row["messages"] if isinstance(m, dict) and str(m.get("role") or "").lower() == "user"]
+        if users:
+            return normalize_hash(users[0])
+    if row.get("prompt"):
+        return normalize_hash(str(row["prompt"]))
+    if row.get("text"):
+        return normalize_hash(str(row["text"]))
+    return content_hash_for_row(row)
+
+
+def normalize_row(
+    raw: Dict[str, Any],
+    pack_id: str,
+    source_id: str,
+    *,
+    category: Optional[str] = None,
+    target_method: str = "sft",
+) -> Optional[Dict[str, Any]]:
+    """Normalize and redact a raw record for ``sft``, ``dpo``, or ``grpo``."""
+    if not isinstance(raw, dict):
+        return None
+    method = (target_method or "sft").strip().lower()
+    schema = detect_row_schema(raw)
+    cat = (category or raw.get("category") or pack_id or "general").strip().lower()
+
+    # DPO preference pairs
+    if method == "dpo":
+        prompt_raw = str(raw.get("prompt") or raw.get("instruction") or raw.get("question") or "").strip()
+        chosen_raw = _extract_message_text(raw.get("chosen")).strip()
+        rejected_raw = _extract_message_text(raw.get("rejected")).strip()
+        if not (prompt_raw and chosen_raw and rejected_raw):
+            return None
+        prompt = redact_secrets(prompt_raw)
+        chosen = redact_secrets(chosen_raw)
+        rejected = redact_secrets(rejected_raw)
+        if chosen == rejected:
+            return None
+        rec = {
+            "pack_id": pack_id,
+            "source": source_id,
+            "category": cat,
+            "schema": "dpo_pairs",
+            "prompt": prompt,
+            "chosen": chosen,
+            "rejected": rejected,
+            "prompt_hash": normalize_hash(prompt),
+        }
+        rec["content_hash"] = content_hash_for_row(rec)
+        return rec
+
+    # GRPO verifiable tasks
+    if method == "grpo":
+        sys_msg, u_raw, a_raw = _extract_prompt_and_response(raw)
+        prompt_raw = u_raw or str(raw.get("prompt") or raw.get("problem") or raw.get("question") or "").strip()
+        if not prompt_raw:
+            return None
+        prompt = redact_secrets(prompt_raw)
+        tests_raw = raw.get("tests") or raw.get("unit_tests")
+        tests: List[str] = []
+        if isinstance(tests_raw, list):
+            tests = [redact_secrets(str(t)) for t in tests_raw if str(t).strip()]
+        elif isinstance(tests_raw, str) and tests_raw.strip():
+            tests = [redact_secrets(tests_raw.strip())]
+
+        exp_ans = str(raw.get("expected_answer") or "").strip()
+        if not exp_ans and raw.get("answer") and (pack_id == "math" or "####" in str(raw.get("answer"))):
+            exp_ans = _extract_gsm8k_answer(str(raw["answer"]))
+        exp_ans = redact_secrets(exp_ans) if exp_ans else ""
+
+        reward_type = "code" if tests else ("math" if exp_ans else ("code" if pack_id == "coding" else ("math" if pack_id == "math" else "format")))
+        rec = {
+            "pack_id": pack_id,
+            "source": source_id,
+            "category": cat,
+            "schema": "grpo_verifiable" if (tests or exp_ans) else schema,
+            "prompt": prompt,
+            "system": redact_secrets(sys_msg),
+            "reward_type": reward_type,
+            "prompt_hash": normalize_hash(prompt),
+        }
+        if tests:
+            rec["tests"] = tests
+        if exp_ans:
+            rec["expected_answer"] = exp_ans
+        if a_raw:
+            rec["reference_solution"] = redact_secrets(a_raw)
+        rec["content_hash"] = content_hash_for_row(rec)
+        return rec
+
+    # SFT (default): handles messages, prompt/completion, dpo_pairs (using chosen), and raw text
+    if schema == "text":
+        txt = redact_secrets(str(raw.get("text") or "").strip())
+        if len(txt) < 16:
+            return None
+        rec = {
+            "pack_id": pack_id,
+            "source": source_id,
+            "category": cat,
+            "schema": "text",
+            "text": txt,
+            "prompt_hash": normalize_hash(txt),
+        }
+        rec["content_hash"] = normalize_hash(txt)
+        return rec
+
+    if schema == "messages" and isinstance(raw.get("messages"), list):
+        clean_msgs: List[Dict[str, str]] = []
+        for m in raw["messages"]:
+            if not isinstance(m, dict):
+                continue
+            r = str(m.get("role") or "").strip().lower()
+            c = redact_secrets(str(m.get("content") or "").strip())
+            if r in ("system", "user", "assistant") and c:
+                clean_msgs.append({"role": r, "content": c})
+        users = [m["content"] for m in clean_msgs if m["role"] == "user"]
+        assts = [m["content"] for m in clean_msgs if m["role"] == "assistant"]
+        if not (users and assts):
+            return None
+        rec = {
+            "pack_id": pack_id,
+            "source": source_id,
+            "category": cat,
+            "schema": "messages",
+            "messages": clean_msgs,
+            "prompt_hash": normalize_hash(users[0]),
+        }
+        rec["content_hash"] = content_hash_for_row(rec)
+        return rec
+
+    sys_msg, u_raw, a_raw = _extract_prompt_and_response(raw)
+    u = redact_secrets(u_raw)
+    a = redact_secrets(a_raw)
+    if not u or not a:
+        return None
+    rec = {
+        "pack_id": pack_id,
+        "source": source_id,
+        "category": cat,
+        "schema": schema if schema != "unknown" else "prompt_completion",
+        "messages": [
+            {"role": "system", "content": redact_secrets(sys_msg or SYSTEM_DEFAULT)},
+            {"role": "user", "content": u},
+            {"role": "assistant", "content": a},
+        ],
+        "prompt_hash": normalize_hash(u),
+    }
+    rec["content_hash"] = content_hash_for_row(rec)
+    return rec
+
+
+AUTO_PACK_ORDER: Tuple[str, ...] = ("coding", "math", "literature", "general")
+AUTO_COLD_START_PACKS: List[Dict[str, Any]] = [
+    {"packId": "coding", "weight": 0.6},
+    {"packId": "general", "weight": 0.4},
+]
+
+_TELEMETRY_CODING_MODES: Set[str] = {
+    "repomap", "skeleton", "diff", "search", "files", "read-smart", "local-agent",
+    "code", "coding", "refactor", "debug", "test", "lint", "build", "audit", "ast",
+    "graph", "implement", "fix", "patch", "review",
+}
+_TELEMETRY_MATH_MODES: Set[str] = {
+    "math", "reasoning", "proof", "solve", "calc", "symbolic", "theorem", "statistics", "quant",
+}
+_TELEMETRY_LITERATURE_MODES: Set[str] = {
+    "literature", "writing", "prose", "story", "essay", "editorial", "docs", "doc",
+    "markdown", "copyedit", "write-prose", "blog",
+}
+_TELEMETRY_GENERAL_MODES: Set[str] = {
+    "triage", "post-compress", "prompt", "chat", "general", "qa", "summarize", "summary", "explain", "analyze",
+}
+
+_WORKSPACE_CODING_EXTS: Set[str] = {
+    ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".go", ".java",
+    ".kt", ".c", ".h", ".cpp", ".hpp", ".cc", ".swift", ".rb", ".php", ".ps1", ".psm1",
+    ".sh", ".bash", ".zsh", ".sql", ".xaml", ".html", ".css", ".scss", ".vue", ".svelte",
+    ".dart", ".zig", ".lua", ".scala", ".ex", ".exs",
+}
+_WORKSPACE_MATH_EXTS: Set[str] = {
+    ".tex", ".sty", ".bib", ".ipynb", ".r", ".rmd", ".jl", ".m", ".mat", ".wl", ".nb",
+    ".lean", ".coq", ".v", ".smt2", ".sage",
+}
+_WORKSPACE_LITERATURE_EXTS: Set[str] = {
+    ".md", ".mdx", ".rst", ".txt", ".adoc", ".org", ".rtf", ".epub", ".docx", ".fountain", ".scriv",
+}
+_WORKSPACE_GENERAL_EXTS: Set[str] = {
+    ".json", ".jsonl", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".csv", ".tsv", ".env",
+}
+_WORKSPACE_SKIP_DIRS: Set[str] = {
+    ".git", "node_modules", "target", "bin", "obj", ".venv", "venv", "__pycache__",
+    "dist", "build", ".next", ".cache", ".pytest_cache", ".mypy_cache", ".idea", ".vs",
+}
+_PROSE_HINT_RE = re.compile(r"\.(?:md|mdx|txt|rst|tex|docx)\b|\b(?:prose|essay|story|poem|narrative|documentation)\b", re.IGNORECASE)
+_MATH_HINT_RE = re.compile(r"\.(?:tex|ipynb|lean)\b|\b(?:theorem|integral|equation|matrix|calculus|probability|algebra|proof)\b", re.IGNORECASE)
+
+
+def _classify_telemetry_event(event: Dict[str, Any]) -> str:
+    cat = str(event.get("category") or "").strip().lower()
+    if cat in ("coding", "code"):
+        return "coding"
+    if cat in ("math", "reasoning"):
+        return "math"
+    if cat in ("literature", "writing", "prose"):
+        return "literature"
+    if cat in ("general", "science", "local_aide"):
+        return "general"
+
+    mode = str(event.get("mode") or "").strip().lower()
+    summary = str(event.get("summary") or "")
+    if mode in _TELEMETRY_MATH_MODES:
+        return "math"
+    if mode in _TELEMETRY_LITERATURE_MODES:
+        return "literature"
+    if mode == "write":
+        if _PROSE_HINT_RE.search(summary):
+            return "literature"
+        return "coding"
+    if mode in _TELEMETRY_CODING_MODES:
+        return "coding"
+    if mode in _TELEMETRY_GENERAL_MODES:
+        if _MATH_HINT_RE.search(summary):
+            return "math"
+        return "general"
+    return "general"
+
+
+def _classify_workspace_extension(ext: str) -> Optional[str]:
+    low = (ext or "").strip().lower()
+    if not low:
+        return None
+    if not low.startswith("."):
+        low = "." + low
+    if low in _WORKSPACE_CODING_EXTS:
+        return "coding"
+    if low in _WORKSPACE_MATH_EXTS:
+        return "math"
+    if low in _WORKSPACE_LITERATURE_EXTS:
+        return "literature"
+    if low in _WORKSPACE_GENERAL_EXTS:
+        return "general"
+    return None
+
+
+def _read_recent_telemetry(path: Path, limit: int) -> List[Dict[str, Any]]:
+    if not path.is_file() or limit <= 0:
+        return []
+    rows: List[Dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        rows.append(obj)
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return []
+    return rows[-limit:] if len(rows) > limit else rows
+
+
+def _scan_workspace_extensions(roots: Sequence[Path], max_files: int) -> Counter:
+    counts: Counter = Counter()
+    scanned = 0
+    seen_roots: Set[str] = set()
+    for root in roots:
+        try:
+            r_resolved = root.resolve()
+        except OSError:
+            r_resolved = root
+        key = str(r_resolved).lower()
+        if key in seen_roots or not r_resolved.is_dir():
+            continue
+        seen_roots.add(key)
+        for dirpath, dirnames, filenames in os.walk(r_resolved):
+            dirnames[:] = sorted(d for d in dirnames if d.lower() not in _WORKSPACE_SKIP_DIRS)
+            for fname in sorted(filenames):
+                if scanned >= max_files:
+                    return counts
+                scanned += 1
+                ext = Path(fname).suffix.lower()
+                if ext:
+                    counts[ext] += 1
+    return counts
+
+
+def _normalize_bucket_counts(counts: Dict[str, float]) -> Optional[Dict[str, float]]:
+    total = sum(max(0.0, float(counts.get(k, 0.0))) for k in AUTO_PACK_ORDER)
+    if total <= 0.0:
+        return None
+    return {k: max(0.0, float(counts.get(k, 0.0))) / total for k in AUTO_PACK_ORDER}
+
+
+def _is_auto_packs_enabled(cfg: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    if bool(cfg.get("auto_dataset_packs") or cfg.get("autoDatasetPacks")):
+        return True
+    training_obj = cfg.get("training")
+    if isinstance(training_obj, dict) and bool(
+        training_obj.get("auto_dataset_packs") or training_obj.get("autoDatasetPacks")
+    ):
+        return True
+    return False
+
+
+def resolve_auto_packs(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    telemetry_path: Optional[Path | str] = None,
+    workspace_roots: Optional[Sequence[Path | str]] = None,
+    inbox_path: Optional[Path | str] = None,
+    telemetry_events: Optional[Sequence[Dict[str, Any]]] = None,
+    workspace_extensions: Optional[Dict[str, int]] = None,
+    inbox_count: Optional[int] = None,
+    max_telemetry_events: int = 500,
+    max_workspace_files: int = 4000,
+) -> Dict[str, Any]:
+    """Pure deterministic AUTO dataset pack solver matching oflo-core.
+
+    Combines 3 signals:
+      - 50% recent telemetry.jsonl offload modes
+      - 35% workspace code/math/prose/config file extensions
+      - 15% local inbox / general safety floor
+    Cold-start fallback (no telemetry, no workspace files, no inbox rows):
+      - 0.60 coding / 0.40 general
+    """
+    conf = cfg if isinstance(cfg, dict) else {}
+
+    # 1. Telemetry signal (50%)
+    if telemetry_events is not None:
+        events = [e for e in telemetry_events if isinstance(e, dict)][-max(1, int(max_telemetry_events)) :]
+    else:
+        t_path_val = (
+            telemetry_path
+            or conf.get("telemetry_path")
+            or conf.get("telemetryPath")
+            or (Path(os.environ["LOCAL_AIDE_STATE_DIR"]) / "telemetry.jsonl" if os.environ.get("LOCAL_AIDE_STATE_DIR") else None)
+            or (Path.home() / "local-aide" / "state" / "telemetry.jsonl")
+        )
+        events = _read_recent_telemetry(Path(t_path_val), max(1, int(max_telemetry_events)))
+
+    tel_counts: Dict[str, float] = {k: 0.0 for k in AUTO_PACK_ORDER}
+    discovered_ws: List[Path] = []
+    real_events = 0
+    for ev in events:
+        if bool(ev.get("synthetic", False)):
+            continue
+        real_events += 1
+        tel_counts[_classify_telemetry_event(ev)] += 1.0
+        ws_val = ev.get("workspaceRoot") or ev.get("workspace_root")
+        if isinstance(ws_val, str) and ws_val.strip():
+            discovered_ws.append(Path(ws_val.strip()))
+    tel_dist = _normalize_bucket_counts(tel_counts)
+
+    # 2. Workspace extension signal (35%)
+    ext_counter: Counter = Counter()
+    if workspace_extensions is not None:
+        for ext, cnt in workspace_extensions.items():
+            c_int = int(cnt or 0)
+            if c_int > 0:
+                ext_counter[str(ext).lower()] += c_int
+    else:
+        roots_to_scan: List[Path] = []
+        if workspace_roots is not None:
+            roots_to_scan.extend(Path(r) for r in workspace_roots if r)
+        else:
+            cfg_roots = conf.get("workspace_roots") or conf.get("workspaceRoots")
+            if isinstance(cfg_roots, list):
+                roots_to_scan.extend(Path(str(r)) for r in cfg_roots if r)
+            elif isinstance(conf.get("workspace_root"), str) and conf["workspace_root"].strip():
+                roots_to_scan.append(Path(conf["workspace_root"].strip()))
+            elif isinstance(conf.get("workspaceRoot"), str) and conf["workspaceRoot"].strip():
+                roots_to_scan.append(Path(conf["workspaceRoot"].strip()))
+            if not roots_to_scan and discovered_ws:
+                roots_to_scan.extend(discovered_ws[:4])
+        if roots_to_scan:
+            ext_counter = _scan_workspace_extensions(roots_to_scan, max(1, int(max_workspace_files)))
+
+    ws_counts: Dict[str, float] = {k: 0.0 for k in AUTO_PACK_ORDER}
+    classified_ws_files = 0
+    for ext, cnt in ext_counter.items():
+        bucket = _classify_workspace_extension(ext)
+        if bucket is not None and cnt > 0:
+            ws_counts[bucket] += float(cnt)
+            classified_ws_files += int(cnt)
+    ws_dist = _normalize_bucket_counts(ws_counts)
+
+    # 3. Inbox / safety floor signal (15%)
+    if inbox_count is not None:
+        inbox_rows = max(0, int(inbox_count))
+    else:
+        ib_val = (
+            inbox_path
+            or conf.get("inbox_dataset_path")
+            or conf.get("inboxPath")
+            or (Path(os.environ["LOCAL_AIDE_STATE_DIR"]) / "training-inbox.jsonl" if os.environ.get("LOCAL_AIDE_STATE_DIR") else None)
+            or (Path.home() / "local-aide" / "state" / "training-inbox.jsonl")
+        )
+        inbox_rows = len(_read_local_jsonl(Path(ib_val)))
+
+    # Cold-start fallback when neither telemetry nor workspace files exist (exact parity with oflo-core)
+    if tel_dist is None and ws_dist is None:
+        fallback = [dict(item) for item in AUTO_COLD_START_PACKS]
+        return {
+            "datasets": fallback,
+            "coldStart": True,
+            "rationale": "AUTO cold-start fallback (no telemetry or workspace files): 60% coding, 40% general.",
+            "signals": {
+                "telemetryEvents": 0,
+                "telemetryDistribution": None,
+                "workspaceFiles": 0,
+                "workspaceDistribution": None,
+                "inboxRows": inbox_rows,
+                "weightsUsed": {"telemetry": 0.0, "workspace": 0.0, "floor": 0.0},
+            },
+        }
+
+    # Combine active signals matching oflo-core:
+    # 50% telemetry + 35% workspace (rescaled to 0.85 if only one present) + fixed 15% inbox/general safety floor
+    raw_w_tel = 0.50 if tel_dist is not None else 0.0
+    raw_w_ws = 0.35 if ws_dist is not None else 0.0
+    active_signal_w = raw_w_tel + raw_w_ws
+    scale = (0.85 / active_signal_w) if active_signal_w > 0.0 else 0.0
+    w_tel = raw_w_tel * scale
+    w_ws = raw_w_ws * scale
+    w_floor = 0.15
+
+    raw_scores: Dict[str, float] = {}
+    for k in AUTO_PACK_ORDER:
+        raw_scores[k] = (
+            (w_tel * tel_dist[k] if tel_dist is not None else 0.0)
+            + (w_ws * ws_dist[k] if ws_dist is not None else 0.0)
+            + (w_floor if k == "general" else 0.0)
+        )
+
+    # Drop negligible packs (<5%), normalize strictly to 1.0, sort deterministically
+    kept = [(k, v) for k, v in raw_scores.items() if v >= 0.05]
+    if not kept:
+        kept = [("coding", 0.6), ("general", 0.4)]
+    total_kept = sum(v for _, v in kept)
+    order_idx = {k: i for i, k in enumerate(AUTO_PACK_ORDER)}
+    kept.sort(key=lambda pair: (-pair[1], order_idx[pair[0]]))
+
+    datasets: List[Dict[str, Any]] = []
+    rounded_sum = 0.0
+    for pid, val in kept:
+        w_norm = round(val / total_kept, 4)
+        datasets.append({"packId": pid, "weight": w_norm})
+        rounded_sum += w_norm
+    if datasets and abs(rounded_sum - 1.0) > 1e-9:
+        datasets[0]["weight"] = round(datasets[0]["weight"] + (1.0 - rounded_sum), 4)
+
+    mix_str = ", ".join(f"{int(round(d['weight'] * 100))}% {d['packId']}" for d in datasets)
+    rationale = (
+        f"AUTO pack mix ({mix_str}) from {real_events} telemetry events, "
+        f"{classified_ws_files} workspace files, and {inbox_rows} inbox rows (15% safety floor)."
+    )
+    return {
+        "datasets": datasets,
+        "coldStart": False,
+        "rationale": rationale,
+        "signals": {
+            "telemetryEvents": real_events,
+            "telemetryDistribution": {k: round(v, 4) for k, v in tel_dist.items()} if tel_dist else None,
+            "workspaceFiles": classified_ws_files,
+            "workspaceDistribution": {k: round(v, 4) for k, v in ws_dist.items()} if ws_dist else None,
+            "inboxRows": inbox_rows,
+            "weightsUsed": {
+                "telemetry": round(w_tel, 4),
+                "workspace": round(w_ws, 4),
+                "floor": round(w_floor, 4),
+            },
+        },
+    }
+
+
+def resolve_pack_selections(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Read dataset pack selections from config (honoring ``auto_dataset_packs``, ``datasets``, and ``dataset_packs``)."""
+    if _is_auto_packs_enabled(cfg):
+        raw = resolve_auto_packs(cfg)["datasets"]
+    else:
+        raw = cfg.get("datasets") or cfg.get("dataset_packs") or []
+    if not isinstance(raw, list) or not raw:
+        raw = [dict(item) for item in AUTO_COLD_START_PACKS]
+
+    items: List[Dict[str, Any]] = []
+    weights: List[float] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            entry = {"packId": entry, "weight": 1.0}
+        if not isinstance(entry, dict):
+            continue
+        pid = str(entry.get("packId") or entry.get("pack_id") or entry.get("id") or "").strip().lower()
+        if not pid:
+            continue
+        try:
+            w = max(0.0, float(entry.get("weight", 1.0)))
+        except (TypeError, ValueError):
+            w = 1.0
+        items.append(dict(entry, packId=pid))
+        weights.append(w)
+
+    if not items:
+        return [{"packId": "general", "weight": 1.0}]
+
+    total_w = sum(weights)
+    if total_w <= 0.0:
+        norm_w = [1.0 / len(items)] * len(items)
+    else:
+        norm_w = [w / total_w for w in weights]
+
+    out: List[Dict[str, Any]] = []
+    for item, w in zip(items, norm_w):
+        item["weight"] = round(w, 6)
+        out.append(item)
+    return out
+
+
+def _read_local_jsonl(path: Path, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if not path.is_file():
+        return rows
+    with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+                    if limit is not None and len(rows) >= limit:
+                        break
+            except json.JSONDecodeError:
+                continue
+    return rows
+
+
+def _hf_reachable(timeout_sec: float = 3.0) -> bool:
+    try:
+        with socket.create_connection(("huggingface.co", 443), timeout=timeout_sec):
+            return True
+    except OSError:
+        return False
+
+
+def _stream_hf_rows(
+    repo: str,
+    split: str,
+    config_name: Optional[str],
+    offset: int,
+    max_rows: int,
+) -> List[Dict[str, Any]]:
+    from datasets import load_dataset
+
+    ds = load_dataset(repo, config_name, split=split, streaming=True) if config_name else load_dataset(repo, split=split, streaming=True)
+    if offset > 0:
+        ds = ds.skip(offset)
+    collected: List[Dict[str, Any]] = []
+    for row in ds:
+        if isinstance(row, dict):
+            collected.append(row)
+        if len(collected) >= max_rows:
+            break
+    return collected
+
+
+def _allocate_weighted_quotas(weights: Sequence[float], total: int) -> List[int]:
+    if not weights or total <= 0:
+        return [0] * len(weights)
+    s = sum(max(0.0, float(w)) for w in weights)
+    if s <= 0.0:
+        norm = [1.0 / len(weights)] * len(weights)
+    else:
+        norm = [max(0.0, float(w)) / s for w in weights]
+    raw = [total * w for w in norm]
+    quotas = [int(x) for x in raw]
+    rem = total - sum(quotas)
+    remainders = sorted(range(len(weights)), key=lambda i: raw[i] - quotas[i], reverse=True)
+    for idx in remainders[:rem]:
+        quotas[idx] += 1
+    return quotas
+
+
+def _load_source_rows(
+    src: Dict[str, Any],
+    pack_id: str,
+    *,
+    method: str,
+    need_count: int,
+    band_slice: str,
+    local_source_overrides: Optional[Dict[str, Path]] = None,
+    inbox_path: Optional[Path] = None,
+    gold_path: Optional[Path] = None,
+    allow_hf_stream: bool = True,
+    hf_online: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    src_id = str(src.get("id") or pack_id)
+    repo = str(src.get("repo") or "")
+    category = str(src.get("category") or pack_id)
+    overrides = local_source_overrides or {}
+
+    raw_rows: List[Dict[str, Any]] = []
+
+    # 1. Explicit local fixture override (offline unit tests or air-gapped datasets)
+    if src_id in overrides and Path(overrides[src_id]).is_file():
+        raw_rows = _read_local_jsonl(Path(overrides[src_id]))
+    elif pack_id in overrides and Path(overrides[pack_id]).is_file():
+        raw_rows = _read_local_jsonl(Path(overrides[pack_id]))
+    # 2. Local inbox source (general pack)
+    elif repo.startswith("local://") or src_id == "local_inbox":
+        resolved_inbox = inbox_path or (Path.home() / "local-aide" / "state" / "training-inbox.jsonl")
+        if resolved_inbox.is_file():
+            raw_rows.extend(_read_local_jsonl(resolved_inbox))
+        if gold_path is not None and gold_path.is_file() and len(raw_rows) < need_count:
+            raw_rows.extend(_read_local_jsonl(gold_path))
+    # 3. Direct local file path
+    elif repo and Path(repo).is_file():
+        raw_rows = _read_local_jsonl(Path(repo))
+    # 4. Online HuggingFace stream using disjoint SOURCE_BANDS
+    elif repo and allow_hf_stream and (hf_online if hf_online is not None else _hf_reachable()):
+        band = SOURCE_BANDS.get(src_id, DEFAULT_BAND)
+        offset = band["fresh_start"] if band_slice == "eval" else band["train_start"]
+        try:
+            raw_rows = _stream_hf_rows(
+                repo=repo,
+                split=str(src.get("split") or "train"),
+                config_name=src.get("config"),
+                offset=offset,
+                max_rows=max(need_count * 4, 32),
+            )
+        except Exception:
+            raw_rows = []
+
+    normalized: List[Dict[str, Any]] = []
+    for raw in raw_rows:
+        norm = normalize_row(raw, pack_id=pack_id, source_id=src_id, category=category, target_method=method)
+        if norm is not None:
+            normalized.append(norm)
+    return normalized
+
+
+def build_pack_datasets(
+    selections: Sequence[Dict[str, Any]],
+    *,
+    method: str = "sft",
+    target_train_count: int = 160,
+    target_eval_count: int = 32,
+    exclude_hashes: Optional[Set[str]] = None,
+    local_source_overrides: Optional[Dict[str, Path | str]] = None,
+    inbox_path: Optional[Path | str] = None,
+    gold_path: Optional[Path | str] = None,
+    packs_cfg: Optional[Dict[str, Any]] = None,
+    allow_hf_stream: bool = True,
+    seed: int = 3407,
+) -> Dict[str, Any]:
+    """Build weighted, secret-redacted, content-hash-disjoint train & eval datasets across packs."""
+    catalog = packs_cfg if isinstance(packs_cfg, dict) else load_packs_catalog()
+    packs_by_id = {
+        str(p.get("id", "")).strip().lower(): p
+        for p in catalog.get("packs", [])
+        if isinstance(p, dict) and p.get("id")
+    }
+    norm_selections = resolve_pack_selections({"datasets": list(selections)})
+    clean_method = (method or "sft").strip().lower()
+    overrides = {k: Path(v) for k, v in (local_source_overrides or {}).items()}
+    inbox_p = Path(inbox_path) if inbox_path is not None else None
+    gold_p = Path(gold_path) if gold_path is not None else None
+
+    # Check HF connectivity at most once if streaming is allowed and needed
+    hf_online_cache: Optional[bool] = None
+
+    def _is_hf_online() -> bool:
+        nonlocal hf_online_cache
+        if not allow_hf_stream:
+            return False
+        if hf_online_cache is None:
+            hf_online_cache = _hf_reachable(3.0)
+        return hf_online_cache
+
+    pack_weights = [float(s["weight"]) for s in norm_selections]
+    pack_train_quotas = _allocate_weighted_quotas(pack_weights, max(0, int(target_train_count)))
+    pack_eval_quotas = _allocate_weighted_quotas(pack_weights, max(0, int(target_eval_count)))
+
+    rng = random.Random(int(seed))
+    global_excluded: Set[str] = set(str(h) for h in (exclude_hashes or set()) if h)
+    eval_rows: List[Dict[str, Any]] = []
+    train_rows: List[Dict[str, Any]] = []
+    eval_hashes: Set[str] = set()
+    train_hashes: Set[str] = set()
+    pack_counts: Counter = Counter()
+    source_counts: Counter = Counter()
+    detected_schemas: Dict[str, Dict[str, Any]] = {}
+
+    # Collect pools per pack and per source while respecting weights
+    pack_pools: List[Tuple[Dict[str, Any], int, int, List[Tuple[str, float, List[Dict[str, Any]]]]]] = []
+
+    for sel, t_quota, e_quota in zip(norm_selections, pack_train_quotas, pack_eval_quotas):
+        pid = sel["packId"]
+        need_total = t_quota + e_quota
+        source_entries: List[Tuple[str, float, List[Dict[str, Any]]]] = []
+
+        if pid == "custom":
+            cpath = sel.get("customPath") or sel.get("custom_path")
+            chf = sel.get("customHfRepo") or sel.get("custom_hf_repo")
+            raw_custom: List[Dict[str, Any]] = []
+            if cpath and Path(str(cpath)).is_file():
+                p_obj = Path(str(cpath))
+                detected_schemas["custom"] = detect_jsonl_schema(p_obj)
+                raw_custom = _read_local_jsonl(p_obj)
+            elif "custom" in overrides and overrides["custom"].is_file():
+                detected_schemas["custom"] = detect_jsonl_schema(overrides["custom"])
+                raw_custom = _read_local_jsonl(overrides["custom"])
+            elif chf and _is_hf_online():
+                try:
+                    raw_custom = _stream_hf_rows(str(chf), split="train", config_name=None, offset=0, max_rows=max(need_total * 4, 64))
+                    detected_schemas["custom"] = detect_jsonl_schema(raw_custom)
+                except Exception:
+                    raw_custom = []
+
+            norm_custom: List[Dict[str, Any]] = []
+            for raw in raw_custom:
+                nr = normalize_row(raw, pack_id="custom", source_id="custom", category="custom", target_method=clean_method)
+                if nr is not None:
+                    norm_custom.append(nr)
+            source_entries.append(("custom", 1.0, norm_custom))
+        else:
+            pdef = packs_by_id.get(pid, {})
+            sources_list: List[Dict[str, Any]] = []
+            if clean_method == "dpo" and isinstance(pdef.get("dpoSource"), dict):
+                dsrc = dict(pdef["dpoSource"])
+                dsrc.setdefault("weight", 1.0)
+                dsrc.setdefault("category", pid)
+                sources_list = [dsrc]
+            else:
+                sources_list = list(pdef.get("sources") or [])
+
+            if not sources_list:
+                sources_list = [{"id": pid, "repo": "", "weight": 1.0, "category": pid}]
+
+            for src in sources_list:
+                src_id = str(src.get("id") or pid)
+                src_w = float(src.get("weight", 1.0))
+                need_src = max(4, int(round(need_total * src_w)) + 2)
+                rows_for_src = _load_source_rows(
+                    src,
+                    pack_id=pid,
+                    method=clean_method,
+                    need_count=need_src,
+                    band_slice="train",
+                    local_source_overrides=overrides,
+                    inbox_path=inbox_p,
+                    gold_path=gold_p,
+                    allow_hf_stream=allow_hf_stream,
+                    hf_online=_is_hf_online() if allow_hf_stream else False,
+                )
+                source_entries.append((src_id, src_w, rows_for_src))
+
+        pack_pools.append((sel, t_quota, e_quota, source_entries))
+
+    # Pass 1: Allocate EVAL rows first so their exact content & prompt hashes are permanently locked out of TRAIN
+    for sel, _t_quota, e_quota, source_entries in pack_pools:
+        if e_quota <= 0:
+            continue
+        pid = sel["packId"]
+        src_weights = [w for _, w, _ in source_entries]
+        src_eval_quotas = _allocate_weighted_quotas(src_weights, e_quota)
+        pack_eval_added = 0
+
+        for (src_id, _w, pool), sq in zip(source_entries, src_eval_quotas):
+            shuffled = list(pool)
+            rng.shuffle(shuffled)
+            taken = 0
+            for row in shuffled:
+                if taken >= sq:
+                    break
+                ch = content_hash_for_row(row)
+                ph = prompt_hash_for_row(row)
+                if ch in global_excluded or ph in global_excluded or ch in eval_hashes or ph in eval_hashes:
+                    continue
+                eval_hashes.add(ch)
+                eval_hashes.add(ph)
+                eval_rows.append(row)
+                taken += 1
+                pack_eval_added += 1
+
+        # Top up from remaining pack sources if one source was short
+        if pack_eval_added < e_quota:
+            for src_id, _w, pool in source_entries:
+                for row in pool:
+                    if pack_eval_added >= e_quota:
+                        break
+                    ch = content_hash_for_row(row)
+                    ph = prompt_hash_for_row(row)
+                    if ch in global_excluded or ph in global_excluded or ch in eval_hashes or ph in eval_hashes:
+                        continue
+                    eval_hashes.add(ch)
+                    eval_hashes.add(ph)
+                    eval_rows.append(row)
+                    pack_eval_added += 1
+
+    # Pass 2: Allocate TRAIN rows strictly excluding ALL eval_hashes + global_excluded + duplicates
+    blocked_for_train = global_excluded | eval_hashes
+    for sel, t_quota, _e_quota, source_entries in pack_pools:
+        if t_quota <= 0:
+            continue
+        pid = sel["packId"]
+        src_weights = [w for _, w, _ in source_entries]
+        src_train_quotas = _allocate_weighted_quotas(src_weights, t_quota)
+        pack_train_added = 0
+
+        for (src_id, _w, pool), sq in zip(source_entries, src_train_quotas):
+            shuffled = list(pool)
+            rng.shuffle(shuffled)
+            taken = 0
+            for row in shuffled:
+                if taken >= sq:
+                    break
+                ch = content_hash_for_row(row)
+                ph = prompt_hash_for_row(row)
+                if ch in blocked_for_train or ph in blocked_for_train or ch in train_hashes or ph in train_hashes:
+                    continue
+                train_hashes.add(ch)
+                train_hashes.add(ph)
+                train_rows.append(row)
+                pack_counts[pid] += 1
+                source_counts[src_id] += 1
+                taken += 1
+                pack_train_added += 1
+
+        # Top up from sibling sources in the same pack if one source had fewer rows
+        if pack_train_added < t_quota:
+            for src_id, _w, pool in source_entries:
+                for row in pool:
+                    if pack_train_added >= t_quota:
+                        break
+                    ch = content_hash_for_row(row)
+                    ph = prompt_hash_for_row(row)
+                    if ch in blocked_for_train or ph in blocked_for_train or ch in train_hashes or ph in train_hashes:
+                        continue
+                    train_hashes.add(ch)
+                    train_hashes.add(ph)
+                    train_rows.append(row)
+                    pack_counts[pid] += 1
+                    source_counts[src_id] += 1
+                    pack_train_added += 1
+
+    rng.shuffle(train_rows)
+    return {
+        "method": clean_method,
+        "train": train_rows,
+        "eval": eval_rows,
+        "trainHashes": sorted({content_hash_for_row(r) for r in train_rows}),
+        "evalHashes": sorted({content_hash_for_row(r) for r in eval_rows}),
+        "packBreakdown": dict(pack_counts),
+        "sourceBreakdown": dict(source_counts),
+        "detectedSchemas": detected_schemas,
+    }
+
+
+def write_jsonl(path: Path | str, rows: Sequence[Dict[str, Any]]) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8", newline="\n") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return out
+
+
+def fetch_pack_round_files(
+    cfg: Dict[str, Any],
+    round_num: int,
+    *,
+    method: Optional[str] = None,
+    exclude_hashes: Optional[Set[str]] = None,
+    local_source_overrides: Optional[Dict[str, Path | str]] = None,
+    allow_hf_stream: bool = True,
+) -> Tuple[Path, int, Dict[str, int], Optional[Path], int]:
+    """Write a temporary pack-mixed train JSONL and optional fresh eval JSONL for a round."""
+    training_root = Path(cfg.get("round_tmp_dir") or (Path.home() / "oflo" / "training" / "state" / "round_tmp"))
+    training_root.mkdir(parents=True, exist_ok=True)
+    clean_method = str(method or cfg.get("method") or cfg.get("training_method") or "sft").strip().lower()
+    selections = resolve_pack_selections(cfg)
+    target_train = int(cfg.get("round_examples", 160))
+    target_eval = int(cfg.get("fresh_eval_size", 32))
+    inbox_path = Path(cfg["inbox_dataset_path"]) if cfg.get("inbox_dataset_path") else None
+    gold_path = Path(cfg["gold_dataset_path"]) if cfg.get("gold_dataset_path") else None
+
+    built = build_pack_datasets(
+        selections,
+        method=clean_method,
+        target_train_count=target_train,
+        target_eval_count=target_eval,
+        exclude_hashes=exclude_hashes,
+        local_source_overrides=local_source_overrides,
+        inbox_path=inbox_path,
+        gold_path=gold_path,
+        allow_hf_stream=allow_hf_stream,
+        seed=3407 + int(round_num),
+    )
+    ts = int(time.time())
+    train_path = write_jsonl(training_root / f"round_{clean_method}_{round_num}_{ts}.jsonl", built["train"])
+    eval_path: Optional[Path] = None
+    if built["eval"]:
+        eval_path = write_jsonl(training_root / f"fresh_{clean_method}_{round_num}_{ts}.jsonl", built["eval"])
+    return train_path, len(built["train"]), built["sourceBreakdown"], eval_path, len(built["eval"])

@@ -1,0 +1,497 @@
+<UserControl x:Class="LocalAideMonitor.Views.Settings.EngineSettingsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="TerminalComboBoxItemStyle" TargetType="ComboBoxItem">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+            <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Padding" Value="8,6"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="Transparent"
+                                BorderThickness="1"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControl}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="TerminalComboBoxStyle" TargetType="ComboBox">
+            <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="ItemContainerStyle" Value="{StaticResource TerminalComboBoxItemStyle}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton x:Name="ToggleButton"
+                                          Focusable="False"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                          ClickMode="Press">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="Bd"
+                                                Background="{DynamicResource SurfaceWindow}"
+                                                BorderBrush="{DynamicResource BorderStrong}"
+                                                BorderThickness="1"
+                                                CornerRadius="0"
+                                                SnapsToDevicePixels="True">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="26"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="1"
+                                                           Text="▼"
+                                                           FontFamily="{StaticResource MonoFontFamily}"
+                                                           FontSize="9.5"
+                                                           Foreground="{DynamicResource TextSecondary}"
+                                                           HorizontalAlignment="Center"
+                                                           VerticalAlignment="Center"/>
+                                            </Grid>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControl}"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+
+                            <ContentPresenter x:Name="ContentSite"
+                                              IsHitTestVisible="False"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="9,5,28,5"
+                                              VerticalAlignment="Center"
+                                              HorizontalAlignment="Left"/>
+
+                            <Popup x:Name="Popup"
+                                   Placement="Bottom"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True"
+                                   Focusable="False"
+                                   PopupAnimation="None">
+                                <Border x:Name="DropDownBorder"
+                                        MinWidth="{TemplateBinding ActualWidth}"
+                                        MaxHeight="260"
+                                        Background="{DynamicResource SurfaceCardElevated}"
+                                        BorderBrush="{DynamicResource BorderActive}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        SnapsToDevicePixels="True">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="TerminalProgressBarStyle" TargetType="ProgressBar">
+            <Setter Property="Height" Value="10"/>
+            <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="{DynamicResource SignalLocal}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ProgressBar">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                SnapsToDevicePixels="True">
+                            <Grid x:Name="PART_Track">
+                                <Rectangle x:Name="PART_Indicator"
+                                           HorizontalAlignment="Left"
+                                           Fill="{TemplateBinding Foreground}"/>
+                            </Grid>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <!-- Unpaired CLIENT PC Monochrome Gate Card (Bug 2: blocks local PC Ollama/GPU scan when Client is unpaired) -->
+        <Border x:Name="UnpairedClientGateCard"
+                Style="{DynamicResource AppleCardStyle}"
+                BorderBrush="{DynamicResource BorderActive}"
+                Padding="24,26"
+                Margin="0,8,0,12"
+                Visibility="Collapsed">
+            <StackPanel HorizontalAlignment="Center" MaxWidth="520">
+                <Border Background="{DynamicResource TintWarningBg}"
+                        BorderBrush="{DynamicResource SignalWarning}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="9,3"
+                        HorizontalAlignment="Center"
+                        Margin="0,0,0,12">
+                    <TextBlock Text="[ CLIENT PC · NOT PAIRED ]"
+                               Style="{DynamicResource TypeCaption}"
+                               Foreground="{DynamicResource SignalWarning}"/>
+                </Border>
+
+                <TextBlock Text="NOT PAIRED TO GPU SERVER"
+                           Style="{DynamicResource TypeLargeTitle}"
+                           HorizontalAlignment="Center"
+                           TextAlignment="Center"
+                           Margin="0,0,0,8"/>
+
+                <TextBlock Text="Local PC Ollama models and GPU slots are hidden while this PC is configured as a CLIENT PC so you never accidentally edit the wrong computer. Pair your GPU Server over private LAN to browse, pull, and configure its models &amp; slots."
+                           Style="{DynamicResource TypeCallout}"
+                           TextAlignment="Center"
+                           TextWrapping="Wrap"
+                           LineHeight="17"/>
+
+                <Border x:Name="UnpairedLastHostBox"
+                        Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="10,6"
+                        Margin="0,12,0,0"
+                        HorizontalAlignment="Center"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="UnpairedLastHostText"
+                               Text=""
+                               Style="{DynamicResource TypeCaption}"
+                               Foreground="{DynamicResource TextSecondary}"
+                               TextAlignment="Center"/>
+                </Border>
+
+                <StackPanel Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            Margin="0,16,0,0">
+                    <Button x:Name="GoToConnectTabBtn"
+                            Content="[ GO TO CONNECT TAB ]"
+                            Style="{DynamicResource ApplePrimaryButton}"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="GoToConnectTab_Click"/>
+                    <Button x:Name="ReconnectLastHostGateBtn"
+                            Content="[ RECONNECT LAST HOST ]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Margin="8,0,0,0"
+                            Visibility="Collapsed"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ReconnectLastHostGate_Click"/>
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Active Local or Paired GPU Server Engine Controls -->
+        <StackPanel x:Name="EngineControlsPanel">
+            <!-- Ollama Model Picker Card -->
+            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border x:Name="EngineTargetBadge"
+                                    Background="{DynamicResource SurfaceControl}"
+                                    BorderBrush="{DynamicResource BorderHairline}"
+                                    BorderThickness="1"
+                                    CornerRadius="0"
+                                    Padding="7,2"
+                                    Margin="0,0,8,0"
+                                    VerticalAlignment="Center">
+                                <TextBlock x:Name="EngineTargetBadgeText"
+                                           Text="THIS PC ONLY"
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource TextSecondary}"/>
+                            </Border>
+                            <Button x:Name="RefreshModelsBtn"
+                                    Content="[ REFRESH ]"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    Padding="9,3"
+                                    MinHeight="24"
+                                    FontSize="10.5"
+                                    motion:FluidBehaviors.PressScaleEnabled="True"
+                                    Click="RefreshModels_Click"/>
+                        </StackPanel>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="[ OLLAMA MODEL PICKER — NATIVE C++ ENGINE ]"
+                                       Style="{DynamicResource TypeCaption}"/>
+                            <TextBlock x:Name="GpuVramHeaderText"
+                                       Text="Probing GPU VRAM &amp; installed Ollama manifests..."
+                                       Style="{DynamicResource TypeCallout}"
+                                       Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <ComboBox x:Name="ModelComboBox"
+                              Style="{StaticResource TerminalComboBoxStyle}"
+                              SelectionChanged="ModelComboBox_SelectionChanged"
+                              Margin="0,0,0,8"/>
+
+                    <!-- Selected Model Spec & Fit Strip -->
+                    <Border x:Name="SelectedModelSpecBox"
+                            Background="{DynamicResource SurfaceWindow}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="10,8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock x:Name="SelectedModelTitle"
+                                           Text="No Ollama model selected"
+                                           Style="{DynamicResource TypeHeadline}"/>
+                                <TextBlock x:Name="SelectedModelMeta"
+                                           Text="Install or pull a model below to stage on llama-server + jstack-router."
+                                           Style="{DynamicResource TypeCaption}"
+                                           Margin="0,2,0,0"
+                                           TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <Border x:Name="SelectedModelFitBadge"
+                                    Grid.Column="1"
+                                    Background="{DynamicResource SurfaceControl}"
+                                    BorderBrush="{DynamicResource BorderStrong}"
+                                    BorderThickness="1"
+                                    CornerRadius="0"
+                                    Padding="8,3"
+                                    VerticalAlignment="Center"
+                                    Margin="10,0,0,0">
+                                <TextBlock x:Name="SelectedModelFitText"
+                                           Text="PENDING"
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource TextPrimary}"/>
+                            </Border>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- Non-Disruptive Model Pull Card -->
+            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="[ PULL NEW OLLAMA MODEL — ISOLATED CPU PORT :11440 ]"
+                               Style="{DynamicResource TypeCaption}"
+                               Margin="0,0,0,4"/>
+                    <TextBlock Text="Streams native HTTP /api/pull NDJSON via ephemeral CPU-only daemon on 127.0.0.1:11440 without interrupting live :11434 inference."
+                               Style="{DynamicResource TypeCallout}"
+                               Margin="0,0,0,8"
+                               TextWrapping="Wrap"/>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="PullTagBox"
+                                 Grid.Column="0"
+                                 Style="{StaticResource TerminalInputStyle}"
+                                 ToolTip="Example: qwen2.5-coder:14b or llama3.2:3b"/>
+                        <Button x:Name="PullModelBtn"
+                                Grid.Column="2"
+                                Content="[ PULL MODEL ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="PullModel_Click"/>
+                    </Grid>
+
+                    <!-- Byte-Accurate Live Pull Progress Strip -->
+                    <Border x:Name="PullProgressPanel"
+                            Background="{DynamicResource SurfaceWindow}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="10,8"
+                            Visibility="Collapsed"
+                            Margin="0,8,0,0">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,5">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border x:Name="PullPhaseBadge"
+                                            Background="{DynamicResource SurfaceControl}"
+                                            BorderBrush="{DynamicResource BorderStrong}"
+                                            BorderThickness="1"
+                                            CornerRadius="0"
+                                            Padding="5,1"
+                                            Margin="0,0,6,0"
+                                            VerticalAlignment="Center">
+                                        <TextBlock x:Name="PullPhaseText"
+                                                   Text="STARTING"
+                                                   Style="{DynamicResource TypeCaption}"
+                                                   FontSize="9.5"
+                                                   Foreground="{DynamicResource TextPrimary}"/>
+                                    </Border>
+                                    <TextBlock x:Name="PullPctText"
+                                               Text="0.0%"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TextPrimary}"
+                                               VerticalAlignment="Center"/>
+                                    <Button x:Name="CancelPullBtn"
+                                            Content="[ CANCEL PULL ]"
+                                            Style="{DynamicResource AppleSecondaryButton}"
+                                            BorderBrush="{DynamicResource SignalDanger}"
+                                            Foreground="{DynamicResource SignalDanger}"
+                                            Padding="7,1"
+                                            MinHeight="20"
+                                            FontSize="9.5"
+                                            Margin="8,0,0,0"
+                                            motion:FluidBehaviors.PressScaleEnabled="True"
+                                            Click="CancelPull_Click"/>
+                                </StackPanel>
+                                <TextBlock x:Name="PullStatusText"
+                                           Text="Starting isolated pull..."
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource TextSecondary}"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"
+                                           Margin="0,0,8,0"/>
+                            </DockPanel>
+
+                            <ProgressBar x:Name="PullProgressBar"
+                                         Style="{StaticResource TerminalProgressBarStyle}"
+                                         Minimum="0"
+                                         Maximum="100"
+                                         Value="0"/>
+
+                            <DockPanel Margin="0,4,0,0">
+                                <TextBlock x:Name="PullSpeedText"
+                                           DockPanel.Dock="Right"
+                                           Text=""
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource SignalLocal}"/>
+                                <TextBlock x:Name="PullBytesText"
+                                           Text="0 MB / 0 MB"
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource TextSecondary}"/>
+                            </DockPanel>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- Subagent Slots & KV Cache Card -->
+            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="[ SUBAGENT SLOTS (1..8) &amp; KV CACHE ]"
+                               Style="{DynamicResource TypeCaption}"
+                               Margin="0,0,0,10"/>
+
+                    <!-- Allocation Mode Toggle -->
+                    <DockPanel Margin="0,0,0,10">
+                        <TextBlock Text="Slot Sizing Mode" Style="{DynamicResource TypeBody}" VerticalAlignment="Center"/>
+                        <controls:SegmentedControl x:Name="SlotModeSegmented" HorizontalAlignment="Right" MinWidth="220"/>
+                    </DockPanel>
+
+                    <!-- Manual 1..8 Selector -->
+                    <DockPanel x:Name="ManualSlotsRow" Margin="0,0,0,10">
+                        <TextBlock x:Name="ManualSlotsLabel"
+                                   Text="Manual Slot Count (1..8)"
+                                   Style="{DynamicResource TypeBody}"
+                                   VerticalAlignment="Center"/>
+                        <controls:SegmentedControl x:Name="ManualSlotsSegmented" HorizontalAlignment="Right" MinWidth="320"/>
+                    </DockPanel>
+
+                    <!-- KV Cache Type Selector -->
+                    <DockPanel Margin="0,0,0,10">
+                        <TextBlock Text="KV Cache Type" Style="{DynamicResource TypeBody}" VerticalAlignment="Center"/>
+                        <controls:SegmentedControl x:Name="KvTypeSegmented" HorizontalAlignment="Right" MinWidth="240"/>
+                    </DockPanel>
+
+                    <!-- Live VRAM Equation Breakdown -->
+                    <Border Background="{DynamicResource SurfaceWindow}"
+                            BorderBrush="{DynamicResource BorderStrong}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="10,8">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <TextBlock x:Name="VramSummaryFitText"
+                                           DockPanel.Dock="Right"
+                                           Text="[ FITS VRAM ]"
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource SignalLocal}"/>
+                                <TextBlock x:Name="VramSummaryHeaderText"
+                                           Text="4 SLOTS · 32k CTX/SLOT · 128k TOTAL · q8_0"
+                                           Style="{DynamicResource TypeHeadline}"/>
+                            </DockPanel>
+                            <TextBlock x:Name="VramEquationText"
+                                       Text="Select a model to compute exact GQA / hybrid-layer VRAM &amp; KV budget."
+                                       Style="{DynamicResource TypeCallout}"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- Apply & Rollback Status Banner -->
+            <DockPanel Margin="0,0,0,8">
+                <Button x:Name="ApplyEngineBtn"
+                        DockPanel.Dock="Right"
+                        Content="[ APPLY &amp; RESTART ENGINE ]"
+                        Style="{DynamicResource ApplePrimaryButton}"
+                        motion:FluidBehaviors.PressScaleEnabled="True"
+                        Click="ApplyEngine_Click"/>
+                <TextBlock Text="Atomic switch with automatic .bak rollback if :11434 health probe fails."
+                           Style="{DynamicResource TypeCaption}"
+                           VerticalAlignment="Center"
+                           TextWrapping="Wrap"
+                           Margin="0,0,12,0"/>
+            </DockPanel>
+
+            <Border x:Name="ApplyBanner"
+                    BorderThickness="1"
+                    CornerRadius="0"
+                    Padding="10,8"
+                    Visibility="Collapsed"
+                    Margin="0,0,0,4">
+                <StackPanel>
+                    <TextBlock x:Name="ApplyBannerHeadline"
+                               Text=""
+                               Style="{DynamicResource TypeHeadline}"/>
+                    <TextBlock x:Name="ApplyBannerDetail"
+                               Text=""
+                               Style="{DynamicResource TypeCallout}"
+                               TextWrapping="Wrap"
+                               Margin="0,2,0,0"/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </StackPanel>
+</UserControl>

@@ -1,0 +1,406 @@
+using System;
+using System.Collections.Generic;
+using System.Text.Json.Serialization;
+
+namespace LocalAideMonitor.Models;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum OfloRole
+{
+    Standalone,
+    Host,
+    Client
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum EngineTargetMode
+{
+    LocalEngine,
+    ClientPaired,
+    ClientUnpaired
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum SlotAllocationMode
+{
+    Auto,
+    Manual
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum VramFitStatus
+{
+    FitsVram,
+    TightReducedCtx,
+    CpuOffloadRisk,
+    UnknownHardware
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum TrainingMethod
+{
+    Sft,
+    Grpo,
+    Dpo
+}
+
+public sealed record OfloConfig
+{
+    [JsonPropertyName("schemaVersion")] public int SchemaVersion { get; init; } = 2;
+    [JsonPropertyName("configVersion")] public long ConfigVersion { get; init; } = 1;
+    [JsonPropertyName("role")] public OfloRole Role { get; init; } = OfloRole.Standalone;
+    [JsonPropertyName("machineName")] public string MachineName { get; init; } = Environment.MachineName;
+    [JsonPropertyName("lanHost")] public LanHostBinding? LanHost { get; init; }
+    [JsonPropertyName("lastKnownLanHost")] public LanHostBinding? LastKnownLanHost { get; init; }
+    [JsonPropertyName("activeModel")] public ActiveModelSelection ActiveModel { get; init; } = ActiveModelSelection.Empty;
+    [JsonPropertyName("slots")] public SlotConfig Slots { get; init; } = SlotConfig.DefaultAuto;
+    [JsonPropertyName("training")] public TrainingSelectionConfig Training { get; init; } = TrainingSelectionConfig.Default;
+    [JsonPropertyName("ollamaModelsDir")] public string OllamaModelsDir { get; init; } = "";
+    [JsonPropertyName("trainingDir")] public string TrainingDir { get; init; } = "";
+    [JsonPropertyName("connectedHarnesses")] public List<string> ConnectedHarnesses { get; init; } = new();
+    [JsonPropertyName("updatedUtc")] public DateTimeOffset UpdatedUtc { get; init; } = DateTimeOffset.UtcNow;
+
+    public static OfloConfig Default { get; } = new();
+}
+
+public sealed record LanHostBinding(
+    [property: JsonPropertyName("ip")] string Ip,
+    [property: JsonPropertyName("hostName")] string HostName,
+    [property: JsonPropertyName("routerPort")] int RouterPort,
+    [property: JsonPropertyName("monitorPort")] int MonitorPort,
+    [property: JsonPropertyName("pairedAtUtc")] DateTimeOffset PairedAtUtc
+);
+
+public sealed record ModelCapabilityFlags(
+    [property: JsonPropertyName("supportsDraftMtp")] bool SupportsDraftMtp,
+    [property: JsonPropertyName("supportsFlashAttn")] bool SupportsFlashAttn,
+    [property: JsonPropertyName("supportsUnifiedKv")] bool SupportsUnifiedKv,
+    [property: JsonPropertyName("canStageForLlamaServer")] bool CanStageForLlamaServer,
+    [property: JsonPropertyName("isInstruct")] bool IsInstruct,
+    [property: JsonPropertyName("isBaseModel")] bool IsBaseModel,
+    [property: JsonPropertyName("isMoe")] bool IsMoe,
+    [property: JsonPropertyName("fallbackReason")] string? FallbackReason
+)
+{
+    public static ModelCapabilityFlags SafeDefault { get; } = new(false, true, true, true, true, false, false, null);
+}
+
+public sealed record GgufHeaderInfo(
+    [property: JsonPropertyName("ggufVersion")] uint GgufVersion,
+    [property: JsonPropertyName("architecture")] string Architecture,
+    [property: JsonPropertyName("quantization")] string Quantization,
+    [property: JsonPropertyName("blockCount")] int BlockCount,
+    [property: JsonPropertyName("kvLayerCount")] int KvLayerCount,
+    [property: JsonPropertyName("headCount")] int HeadCount,
+    [property: JsonPropertyName("headCountKv")] int HeadCountKv,
+    [property: JsonPropertyName("headDimK")] int HeadDimK,
+    [property: JsonPropertyName("headDimV")] int HeadDimV,
+    [property: JsonPropertyName("contextLength")] int ContextLength,
+    [property: JsonPropertyName("expertCount")] int ExpertCount,
+    [property: JsonPropertyName("expertUsedCount")] int ExpertUsedCount,
+    [property: JsonPropertyName("hasMtpTensors")] bool HasMtpTensors,
+    [property: JsonPropertyName("hasChatTemplate")] bool HasChatTemplate,
+    [property: JsonPropertyName("paramBillionsEst")] double ParamBillionsEst
+);
+
+public sealed record ActiveModelSelection(
+    [property: JsonPropertyName("tag")] string Tag,
+    [property: JsonPropertyName("digest")] string Digest,
+    [property: JsonPropertyName("family")] string Family,
+    [property: JsonPropertyName("paramSize")] string ParamSize,
+    [property: JsonPropertyName("quant")] string Quant,
+    [property: JsonPropertyName("sizeBytes")] long SizeBytes,
+    [property: JsonPropertyName("nativeContextLength")] int NativeContextLength,
+    [property: JsonPropertyName("ggufPaths")] string[] GgufPaths,
+    [property: JsonPropertyName("capabilities")] ModelCapabilityFlags Capabilities,
+    [property: JsonPropertyName("engineMode")] string EngineMode = "llama-server",
+    [property: JsonPropertyName("gguf")] GgufHeaderInfo? Gguf = null
+)
+{
+    public static ActiveModelSelection Empty { get; } = new(
+        "", "", "", "", "", 0, 0, Array.Empty<string>(), ModelCapabilityFlags.SafeDefault, "llama-server", null);
+}
+
+public sealed record SlotConfig(
+    [property: JsonPropertyName("mode")] SlotAllocationMode Mode,
+    [property: JsonPropertyName("manualCount")] int ManualCount,
+    [property: JsonPropertyName("resolvedCount")] int ResolvedCount,
+    [property: JsonPropertyName("kvPerSlotTokens")] int KvPerSlotTokens,
+    [property: JsonPropertyName("ctxTotalTokens")] int CtxTotalTokens,
+    [property: JsonPropertyName("kvCacheType")] string KvCacheType,
+    [property: JsonPropertyName("fitStatus")] VramFitStatus FitStatus,
+    [property: JsonPropertyName("rationale")] string Rationale
+)
+{
+    public static SlotConfig DefaultAuto { get; } = new(
+        SlotAllocationMode.Auto, 4, 4, 32768, 131072, "q8_0", VramFitStatus.UnknownHardware, "Pending GPU VRAM probe");
+}
+
+public sealed record SlotOptionPreview(
+    [property: JsonPropertyName("slots")] int Slots,
+    [property: JsonPropertyName("kvPerSlotTokens")] int KvPerSlotTokens,
+    [property: JsonPropertyName("ctxTotalTokens")] int CtxTotalTokens,
+    [property: JsonPropertyName("estimatedTotalVramMb")] long EstimatedTotalVramMb,
+    [property: JsonPropertyName("fitStatus")] VramFitStatus FitStatus,
+    [property: JsonPropertyName("rationale")] string Rationale
+);
+
+public sealed record OllamaModelDescriptor(
+    [property: JsonPropertyName("tag")] string Tag,
+    [property: JsonPropertyName("digest")] string Digest,
+    [property: JsonPropertyName("family")] string Family,
+    [property: JsonPropertyName("paramSize")] string ParamSize,
+    [property: JsonPropertyName("quant")] string Quant,
+    [property: JsonPropertyName("sizeBytes")] long SizeBytes,
+    [property: JsonPropertyName("nativeContextLength")] int NativeContextLength,
+    [property: JsonPropertyName("shardPaths")] string[] ShardPaths,
+    [property: JsonPropertyName("shardDigests")] string[] ShardDigests,
+    [property: JsonPropertyName("capabilities")] ModelCapabilityFlags Capabilities,
+    [property: JsonPropertyName("gguf")] GgufHeaderInfo? Gguf,
+    [property: JsonPropertyName("autoSlotPreview")] SlotConfig AutoSlotPreview
+);
+
+public sealed record DatasetPackSelection(
+    [property: JsonPropertyName("packId")] string PackId,
+    [property: JsonPropertyName("weight")] double Weight,
+    [property: JsonPropertyName("customPath")] string? CustomPath = null,
+    [property: JsonPropertyName("customHfRepo")] string? CustomHfRepo = null,
+    [property: JsonPropertyName("customFormat")] string? CustomFormat = null
+);
+
+public sealed record MethodFeasibility(
+    [property: JsonPropertyName("supportedByPacks")] bool SupportedByPacks,
+    [property: JsonPropertyName("fitsVram")] bool FitsVram,
+    [property: JsonPropertyName("estimatedVramGb")] double EstimatedVramGb,
+    [property: JsonPropertyName("note")] string Note
+);
+
+public sealed record TrainingAdvisorRecommendation(
+    [property: JsonPropertyName("recommendedMethod")] TrainingMethod RecommendedMethod,
+    [property: JsonPropertyName("confidence")] double Confidence,
+    [property: JsonPropertyName("headline")] string Headline,
+    [property: JsonPropertyName("rationale")] string Rationale,
+    [property: JsonPropertyName("warnings")] string[] Warnings,
+    [property: JsonPropertyName("methodMatrix")] Dictionary<string, MethodFeasibility> MethodMatrix,
+    [property: JsonPropertyName("evaluatedUtc")] DateTimeOffset EvaluatedUtc
+);
+
+public sealed record TrainingScheduleConfig
+{
+    [JsonPropertyName("enabled")] public bool Enabled { get; init; } = false;
+    [JsonPropertyName("startTimeLocal")] public string StartTimeLocal { get; init; } = "08:00";
+    [JsonPropertyName("endTimeLocal")] public string EndTimeLocal { get; init; } = "12:00";
+    [JsonPropertyName("daysOfWeek")] public List<string> DaysOfWeek { get; init; } = new()
+    {
+        "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
+    };
+    [JsonPropertyName("pauseOnActiveQuery")] public bool PauseOnActiveQuery { get; init; } = true;
+
+    public static TrainingScheduleConfig Default { get; } = new();
+}
+
+public sealed record TrainingScheduleStatus(
+    [property: JsonPropertyName("enabled")] bool Enabled,
+    [property: JsonPropertyName("active")] bool Active,
+    [property: JsonPropertyName("remainingSeconds")] int RemainingSeconds,
+    [property: JsonPropertyName("nextStartLabel")] string NextStartLabel,
+    [property: JsonPropertyName("windowLabel")] string WindowLabel
+);
+
+public sealed record TrainingSelectionConfig(
+    [property: JsonPropertyName("method")] TrainingMethod Method,
+    [property: JsonPropertyName("datasets")] List<DatasetPackSelection> Datasets,
+    [property: JsonPropertyName("baseModelTag")] string BaseModelTag,
+    [property: JsonPropertyName("baseModelDigest")] string BaseModelDigest,
+    [property: JsonPropertyName("lastAdvisorSnapshot")] TrainingAdvisorRecommendation? LastAdvisorSnapshot,
+    [property: JsonPropertyName("schedule")] TrainingScheduleConfig? Schedule = null,
+    [property: JsonPropertyName("autoDatasetPacks")] bool AutoDatasetPacks = false,
+    [property: JsonPropertyName("autoPackRationale")] string AutoPackRationale = ""
+)
+{
+    [JsonIgnore]
+    public TrainingScheduleConfig EffectiveSchedule => Schedule ?? TrainingScheduleConfig.Default;
+
+    public static TrainingSelectionConfig Default { get; } = new(
+        TrainingMethod.Sft,
+        new List<DatasetPackSelection>
+        {
+            new("coding", 0.6),
+            new("general", 0.4)
+        },
+        "",
+        "",
+        null,
+        TrainingScheduleConfig.Default,
+        false,
+        "");
+}
+
+public sealed record LanBeaconPacket(
+    [property: JsonPropertyName("proto")] string Proto,
+    [property: JsonPropertyName("hostName")] string HostName,
+    [property: JsonPropertyName("lanIp")] string LanIp,
+    [property: JsonPropertyName("routerPort")] int RouterPort,
+    [property: JsonPropertyName("monitorPort")] int MonitorPort,
+    [property: JsonPropertyName("gpuName")] string GpuName,
+    [property: JsonPropertyName("vramTotalMb")] int VramTotalMb,
+    [property: JsonPropertyName("activeModel")] string ActiveModel,
+    [property: JsonPropertyName("slots")] int Slots,
+    [property: JsonPropertyName("pairingOpen")] bool PairingOpen
+);
+
+public sealed record DiscoveredLanHost(
+    [property: JsonPropertyName("hostName")] string HostName,
+    [property: JsonPropertyName("lanIp")] string LanIp,
+    [property: JsonPropertyName("routerPort")] int RouterPort,
+    [property: JsonPropertyName("monitorPort")] int MonitorPort,
+    [property: JsonPropertyName("gpuName")] string GpuName,
+    [property: JsonPropertyName("vramTotalMb")] int VramTotalMb,
+    [property: JsonPropertyName("activeModel")] string ActiveModel,
+    [property: JsonPropertyName("slots")] int Slots,
+    [property: JsonPropertyName("pairingOpen")] bool PairingOpen,
+    [property: JsonPropertyName("lastSeenUtc")] DateTimeOffset LastSeenUtc
+);
+
+public sealed record PairStartResponse(
+    [property: JsonPropertyName("pin")] string Pin,
+    [property: JsonPropertyName("expiresAtUtc")] DateTimeOffset ExpiresAtUtc,
+    [property: JsonPropertyName("lanIps")] string[] LanIps,
+    [property: JsonPropertyName("hostName")] string HostName,
+    [property: JsonPropertyName("monitorPort")] int MonitorPort,
+    [property: JsonPropertyName("routerPort")] int RouterPort
+);
+
+public sealed record PairClaimRequest(
+    [property: JsonPropertyName("pin")] string Pin,
+    [property: JsonPropertyName("clientName")] string ClientName
+);
+
+public sealed record PairClaimResponse(
+    [property: JsonPropertyName("token")] string Token,
+    [property: JsonPropertyName("hostName")] string HostName,
+    [property: JsonPropertyName("lanIp")] string LanIp,
+    [property: JsonPropertyName("routerPort")] int RouterPort,
+    [property: JsonPropertyName("monitorPort")] int MonitorPort,
+    [property: JsonPropertyName("pairedAtUtc")] DateTimeOffset PairedAtUtc,
+    [property: JsonPropertyName("config")] OfloConfig Config
+);
+
+public sealed record HarnessConfigTarget(
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("pointer")] string Pointer,
+    [property: JsonPropertyName("entryKey")] string EntryKey,
+    [property: JsonPropertyName("entryShape")] string EntryShape,
+    [property: JsonPropertyName("openaiProviderPointer")] string? OpenaiProviderPointer = null,
+    [property: JsonPropertyName("format")] string Format = "json"
+);
+
+public sealed record HarnessSessionSource(
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("auxPath")] string? AuxPath = null,
+    [property: JsonPropertyName("note")] string? Note = null
+);
+
+public sealed record HarnessUsageSource(
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("auxPath")] string? AuxPath = null,
+    [property: JsonPropertyName("provenance")] string Provenance = "estimated",
+    [property: JsonPropertyName("note")] string? Note = null
+);
+
+public sealed record HarnessDescriptor(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("displayName")] string DisplayName,
+    [property: JsonPropertyName("category")] string Category,
+    [property: JsonPropertyName("connectMode")] string ConnectMode,
+    [property: JsonPropertyName("detectPaths")] string[] DetectPaths,
+    [property: JsonPropertyName("executables")] string[] Executables,
+    [property: JsonPropertyName("capabilities")] string[] Capabilities,
+    [property: JsonPropertyName("configTarget")] HarnessConfigTarget? ConfigTarget = null,
+    [property: JsonPropertyName("configTargets")] List<HarnessConfigTarget>? ConfigTargets = null,
+    [property: JsonPropertyName("shortBadge")] string ShortBadge = "",
+    [property: JsonPropertyName("accentColorDark")] string AccentColorDark = "#60A5FA",
+    [property: JsonPropertyName("accentColorLight")] string AccentColorLight = "#1D4ED8",
+    [property: JsonPropertyName("mcpServerKey")] string McpServerKey = "local-aide",
+    [property: JsonPropertyName("openaiCompatible")] bool OpenaiCompatible = false,
+    [property: JsonPropertyName("cloudUsageProvider")] string CloudUsageProvider = "multi",
+    [property: JsonPropertyName("sessionSources")] List<HarnessSessionSource>? SessionSources = null,
+    [property: JsonPropertyName("usageSources")] List<HarnessUsageSource>? UsageSources = null
+)
+{
+    [JsonIgnore]
+    public HarnessConfigTarget PrimaryConfigTarget =>
+        (ConfigTargets is { Count: > 0 } ? ConfigTargets[0] : ConfigTarget)
+        ?? new HarnessConfigTarget("", "/mcpServers", string.IsNullOrWhiteSpace(McpServerKey) ? "local-aide" : McpServerKey, "standard-stdio");
+
+    [JsonIgnore]
+    public IReadOnlyList<HarnessConfigTarget> AllConfigTargets =>
+        ConfigTargets is { Count: > 0 }
+            ? ConfigTargets
+            : (ConfigTarget != null ? new[] { ConfigTarget } : Array.Empty<HarnessConfigTarget>());
+}
+
+public sealed record UniversalHarnessTemplate(
+    [property: JsonPropertyName("openaiBaseUrlTemplate")] string OpenaiBaseUrlTemplate,
+    [property: JsonPropertyName("apiKeyPlaceholder")] string ApiKeyPlaceholder,
+    [property: JsonPropertyName("mcpServerName")] string McpServerName,
+    [property: JsonPropertyName("mcpScriptRelPath")] string McpScriptRelPath,
+    [property: JsonPropertyName("mcpBinaryName")] string McpBinaryName = "oflo-mcp.exe"
+);
+
+public sealed record HarnessRegistryDocument(
+    [property: JsonPropertyName("schemaVersion")] int SchemaVersion,
+    [property: JsonPropertyName("universal")] UniversalHarnessTemplate Universal,
+    [property: JsonPropertyName("harnesses")] List<HarnessDescriptor> Harnesses
+);
+
+public sealed record HarnessStatus(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("displayName")] string DisplayName,
+    [property: JsonPropertyName("category")] string Category,
+    [property: JsonPropertyName("connectMode")] string ConnectMode,
+    [property: JsonPropertyName("installed")] bool Installed,
+    [property: JsonPropertyName("connected")] bool Connected,
+    [property: JsonPropertyName("detectedPath")] string DetectedPath,
+    [property: JsonPropertyName("resolvedConfigPath")] string ResolvedConfigPath,
+    [property: JsonPropertyName("capabilities")] string[] Capabilities,
+    [property: JsonPropertyName("statusNote")] string StatusNote,
+    [property: JsonPropertyName("shortBadge")] string ShortBadge = "",
+    [property: JsonPropertyName("accentColorDark")] string AccentColorDark = "#60A5FA",
+    [property: JsonPropertyName("accentColorLight")] string AccentColorLight = "#1D4ED8",
+    [property: JsonPropertyName("openaiCompatible")] bool OpenaiCompatible = false,
+    [property: JsonPropertyName("cloudUsageProvider")] string CloudUsageProvider = "multi"
+);
+
+public sealed record HarnessActionResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("harnessId")] string HarnessId,
+    [property: JsonPropertyName("action")] string Action,
+    [property: JsonPropertyName("message")] string Message,
+    [property: JsonPropertyName("backupPath")] string? BackupPath = null
+);
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum DiscoveryStatus
+{
+    Verified,
+    AutoDetected,
+    NotFound
+}
+
+public sealed record DiscoveredPathItem(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("label")] string Label,
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("status")] DiscoveryStatus Status,
+    [property: JsonPropertyName("detail")] string Detail
+);
+
+public sealed record EnvironmentDiscoveryReport(
+    [property: JsonPropertyName("generatedUtc")] DateTimeOffset GeneratedUtc,
+    [property: JsonPropertyName("items")] IReadOnlyList<DiscoveredPathItem> Items,
+    [property: JsonPropertyName("detectedHarnessesCount")] int DetectedHarnessesCount,
+    [property: JsonPropertyName("connectedHarnessesCount")] int ConnectedHarnessesCount
+);

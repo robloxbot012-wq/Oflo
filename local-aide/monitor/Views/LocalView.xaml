@@ -1,0 +1,86 @@
+<UserControl x:Class="LocalAideMonitor.Views.LocalView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
+             xmlns:views="clr-namespace:LocalAideMonitor.Views"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Sub-Header: Status + Sub-View Segmented Control + Training Controls -->
+        <Grid Grid.Row="0" Margin="0,0,0,14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border x:Name="StatusPill" CornerRadius="0" BorderThickness="1" BorderBrush="{DynamicResource BorderHairline}" Padding="10,4" Background="{DynamicResource TintLocalBg}" VerticalAlignment="Center" Margin="0,0,8,2">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Rectangle x:Name="StatusDot" Width="8" Height="8" Fill="{DynamicResource SignalLocal}" Margin="0,0,6,0"/>
+                            <TextBlock x:Name="StatusLabel" Text="Host Online" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SignalLocal}"/>
+                        </StackPanel>
+                    </Border>
+                    <Button x:Name="ServerModeToggleBtn"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Margin="0,0,8,2"
+                            Padding="10,4"
+                            MinHeight="26"
+                            FontSize="11"
+                            VerticalAlignment="Center"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ServerModeToggleBtn_Click"
+                            ToolTip="Toggle reversible GPU Server Mode (reclaims RAM/CPU/VRAM for local AI; restores desktop cleanly)">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Rectangle x:Name="ServerModeDot" Width="7" Height="7" Fill="{DynamicResource TextTertiary}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="ServerModeLabel" Text="SERVER MODE: OFF" FontFamily="{StaticResource MonoFontFamily}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="SchedulePillBtn"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Margin="0,0,8,2"
+                            Padding="10,4"
+                            MinHeight="26"
+                            FontSize="11"
+                            VerticalAlignment="Center"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="SchedulePillBtn_Click"
+                            ToolTip="Configure dedicated daily training schedule window (Settings -> TRAINING)">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Rectangle x:Name="SchedulePillDot" Width="7" Height="7" Fill="{DynamicResource TextTertiary}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="SchedulePillLabel" Text="[ SET TRAIN WINDOW ]" FontFamily="{StaticResource MonoFontFamily}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}"/>
+                        </StackPanel>
+                    </Button>
+                    <Border x:Name="TrainingStagePill" Visibility="Collapsed" Margin="0,0,8,2" CornerRadius="0" BorderThickness="1" BorderBrush="{DynamicResource BorderHairline}" Padding="10,4" Background="{DynamicResource TintBlueBg}" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Rectangle x:Name="TrainingStageDot" Width="7" Height="7" Fill="{DynamicResource AccentPrimary}" Margin="0,0,6,0"/>
+                            <TextBlock x:Name="TrainingStageLabel" Text="Training" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimary}" MaxWidth="180" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                    </Border>
+                </WrapPanel>
+                <TextBox x:Name="SubtitleText" Style="{DynamicResource SelectableReadOnlyText}" Text="Local GPU inference slots, scheduled multi-method training (SFT / GRPO / DPO) &amp; saved loss history" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,4,0,0"/>
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <controls:SegmentedControl x:Name="SubViewSegmented" Margin="0,0,10,0"/>
+                <Button x:Name="TrainNowButton"
+                        Content="Train Now"
+                        Style="{DynamicResource AppleSecondaryButton}"
+                        motion:FluidBehaviors.PressScaleEnabled="True"
+                        Click="TrainNowButton_Click"
+                        FontWeight="SemiBold"/>
+            </StackPanel>
+        </Grid>
+
+        <!-- Sub-View Content Host -->
+        <Grid Grid.Row="1">
+            <views:LocalInferenceView x:Name="InferencePanel" Visibility="Visible"/>
+            <views:LocalTrainingView x:Name="TrainingPanel" Visibility="Collapsed"/>
+            <controls:LossHistoryView x:Name="EmbeddedLossView" ShowPopOutButton="True" Visibility="Collapsed"/>
+        </Grid>
+    </Grid>
+</UserControl>

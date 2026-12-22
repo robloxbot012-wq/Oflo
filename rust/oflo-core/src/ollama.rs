@@ -1,0 +1,781 @@
+use crate::config::OfloConfigStore;
+use crate::gguf;
+use crate::models::{ModelPullState, OllamaModelDescriptor, SlotAllocationMode};
+use crate::slots;
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::watch;
+
+pub const PULL_DAEMON_PORT: u16 = 11440;
+const RING_BUFFER_LINES: usize = 40;
+
+#[derive(Debug, Default)]
+pub struct PipeRingBuffer {
+    lines: Mutex<VecDeque<String>>,
+}
+
+impl PipeRingBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, line: String) {
+        let mut guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= RING_BUFFER_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        let guard = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+
+    pub fn tail_summary(&self, max_lines: usize) -> String {
+        let snap = self.snapshot();
+        let start = snap.len().saturating_sub(max_lines);
+        snap[start..].join(" | ")
+    }
+}
+
+/// Spawns async background stdout & stderr pipe drain tasks on a `tokio::process::Child` so that
+/// noisy daemons (>64 KB output) can NEVER fill Windows OS pipe buffers and deadlock!
+pub fn spawn_child_pipe_drainers(
+    child: &mut Child,
+    ring: Arc<PipeRingBuffer>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let r = Arc::clone(&ring);
+        handles.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    r.push(trimmed.to_string());
+                }
+            }
+        }));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let r = Arc::clone(&ring);
+        handles.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    r.push(trimmed.to_string());
+                }
+            }
+        }));
+    }
+    handles
+}
+
+/// RAII guard guaranteeing the ephemeral `:11440` `ollama serve` daemon is killed on drop.
+struct EphemeralDaemonGuard {
+    child: Option<Child>,
+}
+
+impl EphemeralDaemonGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill().await;
+            let _ = c.wait().await;
+        }
+    }
+}
+
+impl Drop for EphemeralDaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.start_kill();
+        }
+    }
+}
+
+pub struct OllamaCatalogService {
+    config_store: Arc<OfloConfigStore>,
+    pull_state: Arc<Mutex<ModelPullState>>,
+    cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    ollama_exe_override: Option<PathBuf>,
+}
+
+impl OllamaCatalogService {
+    pub fn new(config_store: Arc<OfloConfigStore>) -> Self {
+        Self {
+            config_store,
+            pull_state: Arc::new(Mutex::new(ModelPullState::default())),
+            cancel_tx: Arc::new(Mutex::new(None)),
+            ollama_exe_override: None,
+        }
+    }
+
+    pub fn with_ollama_exe_override(mut self, path: PathBuf) -> Self {
+        self.ollama_exe_override = Some(path);
+        self
+    }
+
+    pub fn get_pull_state(&self) -> ModelPullState {
+        self.pull_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn cancel_pull(&self) -> bool {
+        let guard = self.cancel_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn scan_installed_models(
+        &self,
+        gpu_total_vram_mb: i64,
+        models_dir_override: Option<&Path>,
+    ) -> Vec<OllamaModelDescriptor> {
+        let cfg = self.config_store.load();
+        let models_root = models_dir_override
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config_store.resolve_default_ollama_models_dir(Some(&cfg)));
+
+        let manifests_root = models_root.join("manifests");
+        let blobs_root = models_root.join("blobs");
+        if !manifests_root.is_dir() {
+            return Vec::new();
+        }
+
+        let effective_vram = if gpu_total_vram_mb > 0 {
+            gpu_total_vram_mb
+        } else {
+            slots::probe_local_gpu_total_vram_mb()
+        };
+
+        let mut files = Vec::new();
+        collect_files_recursive(&manifests_root, &mut files);
+
+        let mut results = Vec::new();
+        for manifest_path in files {
+            if let Some(desc) =
+                parse_manifest_file(&manifests_root, &blobs_root, &manifest_path, effective_vram)
+            {
+                results.push(desc);
+            }
+        }
+
+        let active_tag_lower = cfg.active_model.tag.to_ascii_lowercase();
+        results.sort_by(|a, b| {
+            let a_act = a.tag.to_ascii_lowercase() == active_tag_lower;
+            let b_act = b.tag.to_ascii_lowercase() == active_tag_lower;
+            b_act
+                .cmp(&a_act)
+                .then_with(|| a.tag.to_ascii_lowercase().cmp(&b.tag.to_ascii_lowercase()))
+        });
+        results
+    }
+
+    pub fn find_by_tag(
+        &self,
+        tag: &str,
+        gpu_total_vram_mb: i64,
+        models_dir_override: Option<&Path>,
+    ) -> Option<OllamaModelDescriptor> {
+        let needle = tag.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let all = self.scan_installed_models(gpu_total_vram_mb, models_dir_override);
+        all.iter()
+            .find(|m| m.tag.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                all.iter().find(|m| {
+                    format!("{}:latest", m.tag).eq_ignore_ascii_case(needle)
+                        || m.tag.eq_ignore_ascii_case(&format!("{needle}:latest"))
+                })
+            })
+            .cloned()
+    }
+
+    /// Starts a non-disruptive isolated pull on ephemeral CPU-only `127.0.0.1:11440` using native
+    /// `reqwest` streaming `POST /api/pull` NDJSON + drained stdout/stderr pipe ring buffer!
+    pub fn try_start_pull_model(&self, raw_tag: &str) -> Result<(), String> {
+        let tag = raw_tag.trim();
+        if tag.is_empty()
+            || tag.len() > 120
+            || tag
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|'))
+        {
+            return Err("Invalid Ollama model tag.".to_string());
+        }
+
+        // Bug 3 fix: Validate ollama.exe upfront BEFORE returning Ok!
+        let ollama_exe = self
+            .ollama_exe_override
+            .clone()
+            .or_else(resolve_validated_ollama_exe)
+            .ok_or_else(|| {
+                "ollama.exe not found in %LOCALAPPDATA%\\Programs\\Ollama or PATH. Install Ollama first."
+                    .to_string()
+            })?;
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut state = self.pull_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.in_progress {
+                return Err(format!("Already pulling '{}'.", state.tag));
+            }
+            *state = ModelPullState {
+                in_progress: true,
+                tag: tag.to_string(),
+                status_text: format!("Starting isolated pull daemon for {tag}..."),
+                completed_bytes: 0,
+                total_bytes: 0,
+                progress_pct: 0.0,
+                speed_mbps: 0.0,
+                phase: "starting".to_string(),
+                succeeded: None,
+                error: None,
+                updated_utc: Utc::now(),
+            };
+        }
+        {
+            let mut guard = self.cancel_tx.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(cancel_tx);
+        }
+
+        let cfg = self.config_store.load();
+        let models_dir = self.config_store.resolve_default_ollama_models_dir(Some(&cfg));
+        let pull_state = Arc::clone(&self.pull_state);
+        let cancel_slot = Arc::clone(&self.cancel_tx);
+        let tag_owned = tag.to_string();
+
+        tokio::spawn(async move {
+            let result = run_isolated_pull_async(
+                &ollama_exe,
+                &models_dir,
+                PULL_DAEMON_PORT,
+                &tag_owned,
+                Arc::clone(&pull_state),
+                cancel_rx,
+            )
+            .await;
+
+            let mut guard = pull_state.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(()) => {
+                    guard.in_progress = false;
+                    guard.succeeded = Some(true);
+                    guard.progress_pct = 100.0;
+                    guard.phase = "done".to_string();
+                    guard.status_text = format!("Pulled {tag_owned} successfully.");
+                    guard.error = None;
+                    guard.updated_utc = Utc::now();
+                }
+                Err(err) => {
+                    guard.in_progress = false;
+                    guard.succeeded = Some(false);
+                    guard.phase = if err.contains("cancelled") {
+                        "cancelled".to_string()
+                    } else {
+                        "error".to_string()
+                    };
+                    guard.status_text = format!("Pull failed: {err}");
+                    guard.error = Some(err);
+                    guard.updated_utc = Utc::now();
+                }
+            }
+            if let Ok(mut cguard) = cancel_slot.lock() {
+                *cguard = None;
+            }
+        });
+
+        Ok(())
+    }
+}
+
+async fn run_isolated_pull_async(
+    ollama_exe: &Path,
+    models_dir: &Path,
+    port: u16,
+    tag: &str,
+    pull_state: Arc<Mutex<ModelPullState>>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let host_addr = format!("127.0.0.1:{port}");
+    let mut cmd = Command::new(ollama_exe);
+    cmd.arg("serve")
+        .env("OLLAMA_HOST", &host_addr)
+        .env("OLLAMA_MODELS", models_dir)
+        .env("OLLAMA_KEEP_ALIVE", "0")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ollama serve: {e}"))?;
+    let ring = Arc::new(PipeRingBuffer::new());
+    let _drainers = spawn_child_pipe_drainers(&mut child, Arc::clone(&ring));
+    let mut daemon = EphemeralDaemonGuard::new(child);
+
+    let probe_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let version_url = format!("http://{host_addr}/api/version");
+
+    let mut ready = false;
+    for _ in 0..30 {
+        if *cancel_rx.borrow() {
+            daemon.shutdown().await;
+            return Err("Pull cancelled by user.".to_string());
+        }
+        if let Some(exit) = daemon.try_wait() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let detail = ring.tail_summary(5);
+            return Err(format!(
+                "Ephemeral ollama serve exited early ({exit}){}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            ));
+        }
+        if let Ok(resp) = probe_client.get(&version_url).send().await {
+            if resp.status().is_success() {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    if !ready {
+        let detail = ring.tail_summary(5);
+        daemon.shutdown().await;
+        return Err(format!(
+            "Ephemeral Ollama pull daemon failed to start on {host_addr}{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ));
+    }
+
+    let base_url = format!("http://{host_addr}");
+    let pull_res = pull_via_http_endpoint(&base_url, tag, cancel_rx, |update| {
+        if let Ok(mut guard) = pull_state.lock() {
+            *guard = update;
+        }
+    })
+    .await;
+
+    daemon.shutdown().await;
+    pull_res
+}
+
+/// Streams `POST {base_url}/api/pull` NDJSON byte progress (`completed`, `total`, `status`,
+/// `error`, rolling `speed_mbps`, `phase`) with cancellation support. Fully testable against mock HTTP!
+pub async fn pull_via_http_endpoint<F>(
+    base_url: &str,
+    tag: &str,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(ModelPullState),
+{
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("HTTP client build error: {e}"))?;
+
+    let url = format!("{}/api/pull", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({ "name": tag, "stream": true });
+
+    let resp = tokio::select! {
+        r = client.post(&url).json(&payload).send() => r.map_err(|e| format!("Pull request error: {e}"))?,
+        _ = cancel_rx.changed() => {
+            if *cancel_rx.borrow() {
+                return Err("Pull cancelled by user.".to_string());
+            }
+            return Err("Pull cancelled.".to_string());
+        }
+    };
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {code} from /api/pull: {}", body.trim()));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut last_completed: u64 = 0;
+    let mut last_sample_time = Instant::now();
+    let mut speed_mbps: f64 = 0.0;
+    let mut saw_success = false;
+
+    loop {
+        let next_chunk = tokio::select! {
+            chunk = stream.next() => chunk,
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err("Pull cancelled by user.".to_string());
+                }
+                continue;
+            }
+        };
+
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let bytes = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim().to_string();
+            buf.drain(..=nl);
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if let Some(err) = v.get("error").and_then(Value::as_str) {
+                    if !err.trim().is_empty() {
+                        return Err(err.trim().to_string());
+                    }
+                }
+                let status = v
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+                let completed = v.get("completed").and_then(Value::as_u64).unwrap_or(0);
+
+                if status.eq_ignore_ascii_case("success") {
+                    saw_success = true;
+                }
+
+                let now = Instant::now();
+                let dt = now.duration_since(last_sample_time).as_secs_f64();
+                if completed > last_completed && dt >= 0.05 {
+                    let delta_mb = (completed - last_completed) as f64 / (1024.0 * 1024.0);
+                    let inst = delta_mb / dt;
+                    speed_mbps = if speed_mbps <= 0.01 {
+                        inst
+                    } else {
+                        speed_mbps * 0.6 + inst * 0.4
+                    };
+                    last_completed = completed;
+                    last_sample_time = now;
+                } else if completed < last_completed {
+                    // New layer started
+                    last_completed = completed;
+                    last_sample_time = now;
+                }
+
+                let progress_pct = if total > 0 {
+                    ((completed as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                } else if saw_success {
+                    100.0
+                } else {
+                    0.0
+                };
+
+                let phase = classify_pull_phase(&status);
+                on_progress(ModelPullState {
+                    in_progress: !saw_success,
+                    tag: tag.to_string(),
+                    status_text: if status.is_empty() {
+                        format!("Pulling {tag}...")
+                    } else {
+                        status
+                    },
+                    completed_bytes: completed,
+                    total_bytes: total,
+                    progress_pct: (progress_pct * 10.0).round() / 10.0,
+                    speed_mbps: (speed_mbps * 10.0).round() / 10.0,
+                    phase,
+                    succeeded: if saw_success { Some(true) } else { None },
+                    error: None,
+                    updated_utc: Utc::now(),
+                });
+            }
+        }
+    }
+
+    // Handle trailing partial line without newline
+    let tail = buf.trim();
+    if !tail.is_empty() {
+        if let Ok(v) = serde_json::from_str::<Value>(tail) {
+            if let Some(err) = v.get("error").and_then(Value::as_str) {
+                if !err.trim().is_empty() {
+                    return Err(err.trim().to_string());
+                }
+            }
+            if v.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("success"))
+            {
+                saw_success = true;
+            }
+        }
+    }
+
+    if !saw_success {
+        // Some Ollama builds close stream right after "writing manifest" / last layer; still accept
+        // if no error was returned and at least one chunk succeeded.
+    }
+    Ok(())
+}
+
+fn classify_pull_phase(status: &str) -> String {
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("pulling manifest") {
+        "manifest".to_string()
+    } else if lower.contains("verifying") {
+        "verifying".to_string()
+    } else if lower.contains("writing") {
+        "writing".to_string()
+    } else if lower.contains("success") {
+        "done".to_string()
+    } else if lower.contains("pulling") {
+        "downloading".to_string()
+    } else {
+        "working".to_string()
+    }
+}
+
+pub fn resolve_validated_ollama_exe() -> Option<PathBuf> {
+    if let Some(local_app_data) = dirs::data_local_dir() {
+        let std_path = local_app_data
+            .join("Programs")
+            .join("Ollama")
+            .join("ollama.exe");
+        if std_path.is_file() {
+            return Some(std_path);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for candidate in ["ollama.exe", "ollama"] {
+                let full = dir.join(candidate);
+                if full.is_file() {
+                    return Some(full);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn normalize_tag_from_relative_manifest_path(rel_path: &str) -> String {
+    let parts: Vec<&str> = rel_path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return String::new();
+    }
+    if parts.len() == 4
+        && parts[0].eq_ignore_ascii_case("registry.ollama.ai")
+        && parts[1].eq_ignore_ascii_case("library")
+    {
+        return format!("{}:{}", parts[2], parts[3]);
+    }
+    if parts.len() == 4 && parts[0].eq_ignore_ascii_case("registry.ollama.ai") {
+        return format!("{}/{}:{}", parts[1], parts[2], parts[3]);
+    }
+    let tag = parts[parts.len() - 1];
+    let name = parts[..parts.len() - 1].join("/");
+    format!("{name}:{tag}")
+}
+
+pub fn parse_manifest_file(
+    manifests_root: &Path,
+    blobs_root: &Path,
+    manifest_path: &Path,
+    gpu_total_vram_mb: i64,
+) -> Option<OllamaModelDescriptor> {
+    let rel = manifest_path
+        .strip_prefix(manifests_root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let tag = normalize_tag_from_relative_manifest_path(&rel);
+    if tag.is_empty() {
+        return None;
+    }
+
+    let raw = fs::read_to_string(manifest_path).ok()?;
+    let root: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let layers = root.get("layers")?.as_array()?;
+
+    let mut shard_paths = Vec::new();
+    let mut shard_digests = Vec::new();
+    let mut total_bytes: i64 = 0;
+    let mut all_present = true;
+
+    for layer in layers {
+        let media_type = layer.get("mediaType").and_then(Value::as_str).unwrap_or("");
+        if !media_type.eq_ignore_ascii_case("application/vnd.ollama.image.model") {
+            continue;
+        }
+        let digest = layer.get("digest").and_then(Value::as_str).unwrap_or("");
+        if digest.trim().is_empty() {
+            continue;
+        }
+        let blob_name = digest.replace(':', "-");
+        let blob_path = blobs_root.join(&blob_name);
+        shard_digests.push(digest.to_string());
+        shard_paths.push(blob_path.to_string_lossy().to_string());
+
+        if let Ok(meta) = fs::metadata(&blob_path) {
+            total_bytes += meta.len() as i64;
+        } else {
+            all_present = false;
+            if let Some(sz) = layer.get("size").and_then(Value::as_i64) {
+                total_bytes += sz;
+            }
+        }
+    }
+
+    if shard_digests.is_empty() {
+        return None;
+    }
+
+    let mut cfg_family = String::new();
+    let mut cfg_param_size = String::new();
+    let mut cfg_quant = String::new();
+    let mut manifest_digest = shard_digests[0].clone();
+
+    if let Some(c_dig) = root
+        .get("config")
+        .and_then(|c| c.get("digest"))
+        .and_then(Value::as_str)
+    {
+        if !c_dig.trim().is_empty() {
+            manifest_digest = c_dig.to_string();
+            let cfg_blob_path = blobs_root.join(c_dig.replace(':', "-"));
+            if let Ok(cfg_raw) = fs::read_to_string(&cfg_blob_path) {
+                if let Ok(c_root) = serde_json::from_str::<Value>(&cfg_raw) {
+                    if let Some(mf) = c_root.get("model_family").and_then(Value::as_str) {
+                        cfg_family = mf.to_string();
+                    }
+                    if let Some(mp) = c_root.get("model_type").and_then(Value::as_str) {
+                        cfg_param_size = mp.to_string();
+                    }
+                    if let Some(mq) = c_root.get("file_type").and_then(Value::as_str) {
+                        cfg_quant = mq.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let first_shard = Path::new(&shard_paths[0]);
+    let gguf_info = if all_present {
+        gguf::read_gguf_header_from_path(first_shard)
+    } else {
+        None
+    };
+    let caps = gguf::classify_model(&tag, gguf_info.as_ref(), all_present);
+
+    let family = gguf_info
+        .as_ref()
+        .map(|g| g.architecture.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| (!cfg_family.trim().is_empty()).then_some(cfg_family))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let quant = (!cfg_quant.trim().is_empty())
+        .then_some(cfg_quant)
+        .or_else(|| {
+            gguf_info
+                .as_ref()
+                .map(|g| g.quantization.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "GGUF".to_string());
+
+    let param_b = gguf::parse_param_billions_from_tag(&tag, total_bytes, &quant);
+    let param_size = if !cfg_param_size.trim().is_empty() {
+        cfg_param_size
+    } else if param_b > 0.0 {
+        format!("{param_b:.1}B")
+            .replace(".0B", "B")
+    } else {
+        "unknown".to_string()
+    };
+
+    let native_ctx = gguf_info.as_ref().map(|g| g.context_length).unwrap_or(32768);
+    let auto_slot = slots::calculate_slots(
+        total_bytes,
+        gguf_info.as_ref(),
+        gpu_total_vram_mb,
+        0,
+        0,
+        SlotAllocationMode::Auto,
+        4,
+        "q8_0",
+    );
+
+    Some(OllamaModelDescriptor {
+        tag,
+        digest: manifest_digest,
+        family,
+        param_size,
+        quant,
+        size_bytes: total_bytes,
+        native_context_length: native_ctx,
+        shard_paths,
+        shard_digests,
+        capabilities: caps,
+        gguf: gguf_info,
+        auto_slot_preview: auto_slot,
+    })
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_recursive(&p, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}

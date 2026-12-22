@@ -1,0 +1,494 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using LocalAideMonitor.Domain;
+using LocalAideMonitor.Models;
+
+namespace LocalAideMonitor.Services;
+
+public sealed record PairedClientRecord(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("clientName")] string ClientName,
+    [property: JsonPropertyName("remoteIp")] string RemoteIp,
+    [property: JsonPropertyName("pairedAtUtc")] DateTimeOffset PairedAtUtc,
+    [property: JsonPropertyName("lastSeenUtc")] DateTimeOffset LastSeenUtc
+);
+
+public sealed record ActivePinInfo(
+    [property: JsonPropertyName("active")] bool Active,
+    [property: JsonPropertyName("pin")] string Pin,
+    [property: JsonPropertyName("expiresAtUtc")] DateTimeOffset? ExpiresAtUtc,
+    [property: JsonPropertyName("remainingAttempts")] int RemainingAttempts,
+    [property: JsonPropertyName("lanIps")] string[] LanIps
+);
+
+public enum PairClaimOutcome
+{
+    Success,
+    ForbiddenIp,
+    RateLimited,
+    NoActivePin,
+    PinExpired,
+    InvalidPin,
+    PinRevoked
+}
+
+public sealed record PairClaimResult(
+    PairClaimOutcome Outcome,
+    int HttpStatusCode,
+    string HttpStatusText,
+    string Error,
+    PairClaimResponse? Response = null,
+    PairedClientRecord? PairedClient = null,
+    int? RetryAfterSeconds = null
+);
+
+/// <summary>
+/// Manages Host-side LAN pairing PIN lifecycle, rate limiting, constant-time PIN and token validation,
+/// DPAPI-backed 256-bit Bearer token issuance/rotation, and paired client inventory.
+/// </summary>
+public sealed class LanPairingManager
+{
+    public static readonly TimeSpan PinTtl = TimeSpan.FromMinutes(5);
+    public const int MaxAttemptsPerIpPerWindow = 5;
+    public static readonly TimeSpan RateLimitWindow = TimeSpan.FromSeconds(60);
+    public const int MaxTotalFailedClaims = 5;
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly object _gate = new();
+    private readonly OfloConfigStore _configStore;
+    private readonly string _pairedClientsPath;
+    private readonly Dictionary<string, Queue<DateTimeOffset>> _ipAttemptWindows = new(StringComparer.OrdinalIgnoreCase);
+    private List<PairedClientRecord> _pairedClients = new();
+
+    private string? _activePin;
+    private DateTimeOffset _pinExpiresAtUtc = DateTimeOffset.MinValue;
+    private int _failedClaimCount;
+
+    internal Func<DateTimeOffset>? UtcNowOverride { get; set; }
+
+    public event Action? PairingStateChanged;
+
+    public LanPairingManager(OfloConfigStore configStore)
+    {
+        _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
+        _pairedClientsPath = Path.Combine(configStore.StateDir, "paired-clients.json");
+        _pairedClients = LoadPairedClientsFromDisk();
+    }
+
+    private DateTimeOffset UtcNow() => UtcNowOverride?.Invoke() ?? DateTimeOffset.UtcNow;
+
+    public bool IsPairingOpen
+    {
+        get
+        {
+            lock (_gate)
+            {
+                ExpirePinIfNeededUnsafe(UtcNow());
+                return _activePin != null;
+            }
+        }
+    }
+
+    public ActivePinInfo GetActivePinInfo()
+    {
+        lock (_gate)
+        {
+            ExpirePinIfNeededUnsafe(UtcNow());
+            string[] lanIps = GetLocalLanIps();
+            if (_activePin == null)
+            {
+                return new ActivePinInfo(false, "", null, 0, lanIps);
+            }
+            return new ActivePinInfo(
+                Active: true,
+                Pin: _activePin,
+                ExpiresAtUtc: _pinExpiresAtUtc,
+                RemainingAttempts: Math.Max(0, MaxTotalFailedClaims - _failedClaimCount),
+                LanIps: lanIps);
+        }
+    }
+
+    public PairStartResponse StartPairing(int routerPort = 11434, int monitorPort = LanStatsServer.DefaultPort)
+    {
+        PairStartResponse response;
+        lock (_gate)
+        {
+            int pinNumber = RandomNumberGenerator.GetInt32(0, 1_000_000);
+            string pin = pinNumber.ToString("D6", CultureInfo.InvariantCulture);
+            var expiresAt = UtcNow().Add(PinTtl);
+
+            _activePin = pin;
+            _pinExpiresAtUtc = expiresAt;
+            _failedClaimCount = 0;
+
+            response = new PairStartResponse(
+                Pin: pin,
+                ExpiresAtUtc: expiresAt,
+                LanIps: GetLocalLanIps(),
+                HostName: Environment.MachineName,
+                MonitorPort: monitorPort > 0 ? monitorPort : LanStatsServer.DefaultPort,
+                RouterPort: routerPort > 0 ? routerPort : 11434);
+        }
+
+        PairingStateChanged?.Invoke();
+        return response;
+    }
+
+    public void CancelPairing()
+    {
+        bool changed;
+        lock (_gate)
+        {
+            changed = _activePin != null;
+            _activePin = null;
+            _pinExpiresAtUtc = DateTimeOffset.MinValue;
+            _failedClaimCount = 0;
+        }
+        if (changed)
+            PairingStateChanged?.Invoke();
+    }
+
+    public PairClaimResult ClaimPin(
+        IPAddress? remoteIp,
+        string? submittedPin,
+        string? clientName,
+        int routerPort = 11434,
+        int monitorPort = LanStatsServer.DefaultPort)
+    {
+        if (remoteIp != null && remoteIp.IsIPv4MappedToIPv6)
+            remoteIp = remoteIp.MapToIPv4();
+
+        if (!LanAddressPolicy.IsTrustedLanOrLoopback(remoteIp))
+        {
+            return new PairClaimResult(
+                PairClaimOutcome.ForbiddenIp,
+                403,
+                "403 Forbidden",
+                "LAN-only pairing policy: remote address is outside private RFC1918 subnets.");
+        }
+
+        string ipKey = remoteIp!.ToString();
+        bool stateChanged = false;
+        PairClaimResult result;
+
+        lock (_gate)
+        {
+            var now = UtcNow();
+
+            // Per-IP sliding window: max 5 attempts per 60 seconds -> HTTP 429
+            if (!_ipAttemptWindows.TryGetValue(ipKey, out var attempts))
+            {
+                attempts = new Queue<DateTimeOffset>();
+                _ipAttemptWindows[ipKey] = attempts;
+            }
+            var windowCutoff = now - RateLimitWindow;
+            while (attempts.Count > 0 && attempts.Peek() <= windowCutoff)
+            {
+                attempts.Dequeue();
+            }
+            if (attempts.Count >= MaxAttemptsPerIpPerWindow)
+            {
+                int retryAfter = Math.Max(1, (int)Math.Ceiling((attempts.Peek().Add(RateLimitWindow) - now).TotalSeconds));
+                return new PairClaimResult(
+                    PairClaimOutcome.RateLimited,
+                    429,
+                    "429 Too Many Requests",
+                    $"Too many pairing attempts from {ipKey}. Try again in {retryAfter}s.",
+                    RetryAfterSeconds: retryAfter);
+            }
+            attempts.Enqueue(now);
+
+            if (_activePin == null)
+            {
+                return new PairClaimResult(
+                    PairClaimOutcome.NoActivePin,
+                    401,
+                    "401 Unauthorized",
+                    "No active pairing PIN. Start pairing on the Host PC first.");
+            }
+
+            if (now >= _pinExpiresAtUtc)
+            {
+                _activePin = null;
+                _pinExpiresAtUtc = DateTimeOffset.MinValue;
+                _failedClaimCount = 0;
+                stateChanged = true;
+                result = new PairClaimResult(
+                    PairClaimOutcome.PinExpired,
+                    401,
+                    "401 Unauthorized",
+                    "Pairing PIN expired. Generate a new 6-digit PIN on the Host PC.");
+            }
+            else
+            {
+                string candidate = (submittedPin ?? "").Trim();
+                bool pinMatch = FixedTimeStringEquals(_activePin, candidate);
+                if (!pinMatch)
+                {
+                    _failedClaimCount++;
+                    if (_failedClaimCount >= MaxTotalFailedClaims)
+                    {
+                        _activePin = null;
+                        _pinExpiresAtUtc = DateTimeOffset.MinValue;
+                        _failedClaimCount = 0;
+                        stateChanged = true;
+                        result = new PairClaimResult(
+                            PairClaimOutcome.PinRevoked,
+                            401,
+                            "401 Unauthorized",
+                            "Active pairing PIN revoked after 5 failed attempts.");
+                    }
+                    else
+                    {
+                        int remaining = MaxTotalFailedClaims - _failedClaimCount;
+                        result = new PairClaimResult(
+                            PairClaimOutcome.InvalidPin,
+                            401,
+                            "401 Unauthorized",
+                            $"Invalid pairing PIN ({remaining} attempts remaining).");
+                    }
+                }
+                else
+                {
+                    // Single-use burn immediately inside lock
+                    _activePin = null;
+                    _pinExpiresAtUtc = DateTimeOffset.MinValue;
+                    _failedClaimCount = 0;
+                    stateChanged = true;
+
+                    // Issue 256-bit Bearer token via DPAPI-backed OfloConfigStore
+                    string token = _configStore.EnsureHostAuthToken();
+                    if (token.Length < 64)
+                    {
+                        token = _configStore.RotateHostAuthToken();
+                    }
+
+                    string normalizedClientName = string.IsNullOrWhiteSpace(clientName)
+                        ? ipKey
+                        : clientName.Trim();
+                    if (normalizedClientName.Length > 80)
+                        normalizedClientName = normalizedClientName[..80];
+
+                    var record = UpsertPairedClientUnsafe(normalizedClientName, ipKey, now);
+                    string hostLanIp = ResolveHostLanIpForClient(remoteIp);
+                    var cfg = _configStore.Load();
+
+                    var claimResp = new PairClaimResponse(
+                        Token: token,
+                        HostName: string.IsNullOrWhiteSpace(cfg.MachineName) ? Environment.MachineName : cfg.MachineName,
+                        LanIp: hostLanIp,
+                        RouterPort: routerPort > 0 ? routerPort : 11434,
+                        MonitorPort: monitorPort > 0 ? monitorPort : LanStatsServer.DefaultPort,
+                        PairedAtUtc: now,
+                        Config: cfg);
+
+                    result = new PairClaimResult(
+                        PairClaimOutcome.Success,
+                        200,
+                        "200 OK",
+                        "",
+                        Response: claimResp,
+                        PairedClient: record);
+                }
+            }
+        }
+
+        if (stateChanged)
+            PairingStateChanged?.Invoke();
+
+        return result;
+    }
+
+    public string? GetExpectedHostToken()
+    {
+        var sec = _configStore.LoadSecrets();
+        string tok = (sec.HostAuthToken ?? "").Trim();
+        if (tok.Length >= 24) return tok;
+
+        try
+        {
+            string gwPath = Path.Combine(_configStore.StateDir, "gateway-token.txt");
+            if (File.Exists(gwPath))
+            {
+                string fileTok = File.ReadAllText(gwPath, Encoding.UTF8).Trim();
+                if (fileTok.Length >= 24) return fileTok;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    public bool ValidateBearerToken(string? providedToken)
+    {
+        if (string.IsNullOrWhiteSpace(providedToken)) return false;
+        string? expected = GetExpectedHostToken();
+        if (string.IsNullOrWhiteSpace(expected)) return false;
+        return FixedTimeStringEquals(providedToken.Trim(), expected);
+    }
+
+    public IReadOnlyList<PairedClientRecord> GetPairedClients()
+    {
+        lock (_gate)
+        {
+            return _pairedClients
+                .OrderByDescending(c => c.LastSeenUtc)
+                .ToList();
+        }
+    }
+
+    public void TouchClientLastSeen(IPAddress? remoteIp)
+    {
+        if (remoteIp == null) return;
+        if (remoteIp.IsIPv4MappedToIPv6) remoteIp = remoteIp.MapToIPv4();
+        string ipStr = remoteIp.ToString();
+        lock (_gate)
+        {
+            var now = UtcNow();
+            bool updated = false;
+            for (int i = 0; i < _pairedClients.Count; i++)
+            {
+                if (string.Equals(_pairedClients[i].RemoteIp, ipStr, StringComparison.OrdinalIgnoreCase))
+                {
+                    if ((now - _pairedClients[i].LastSeenUtc).TotalSeconds >= 30)
+                    {
+                        _pairedClients[i] = _pairedClients[i] with { LastSeenUtc = now };
+                        updated = true;
+                    }
+                }
+            }
+            if (updated)
+                SavePairedClientsUnsafe();
+        }
+    }
+
+    /// <summary>
+    /// Rotates the Host 256-bit Bearer token via DPAPI OfloConfigStore, revokes any active PIN,
+    /// and clears all paired client records.
+    /// </summary>
+    public int RevokeAllClients()
+    {
+        int revokedCount;
+        lock (_gate)
+        {
+            revokedCount = _pairedClients.Count;
+            _pairedClients.Clear();
+            _activePin = null;
+            _pinExpiresAtUtc = DateTimeOffset.MinValue;
+            _failedClaimCount = 0;
+            _configStore.RotateHostAuthToken();
+            SavePairedClientsUnsafe();
+        }
+
+        PairingStateChanged?.Invoke();
+        return revokedCount;
+    }
+
+    private void ExpirePinIfNeededUnsafe(DateTimeOffset now)
+    {
+        if (_activePin != null && now >= _pinExpiresAtUtc)
+        {
+            _activePin = null;
+            _pinExpiresAtUtc = DateTimeOffset.MinValue;
+            _failedClaimCount = 0;
+        }
+    }
+
+    private PairedClientRecord UpsertPairedClientUnsafe(string clientName, string remoteIp, DateTimeOffset now)
+    {
+        int existingIdx = _pairedClients.FindIndex(c =>
+            string.Equals(c.RemoteIp, remoteIp, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(c.ClientName, clientName, StringComparison.OrdinalIgnoreCase));
+
+        PairedClientRecord record;
+        if (existingIdx >= 0)
+        {
+            record = _pairedClients[existingIdx] with
+            {
+                PairedAtUtc = now,
+                LastSeenUtc = now
+            };
+            _pairedClients[existingIdx] = record;
+        }
+        else
+        {
+            record = new PairedClientRecord(
+                Id: Guid.NewGuid().ToString("N")[..12],
+                ClientName: clientName,
+                RemoteIp: remoteIp,
+                PairedAtUtc: now,
+                LastSeenUtc: now);
+            _pairedClients.Add(record);
+        }
+
+        SavePairedClientsUnsafe();
+        return record;
+    }
+
+    private List<PairedClientRecord> LoadPairedClientsFromDisk()
+    {
+        try
+        {
+            if (File.Exists(_pairedClientsPath))
+            {
+                string raw = File.ReadAllText(_pairedClientsPath, Encoding.UTF8).TrimStart('\uFEFF');
+                var parsed = JsonSerializer.Deserialize<List<PairedClientRecord>>(raw, JsonOpts);
+                if (parsed != null) return parsed;
+            }
+        }
+        catch { }
+        return new List<PairedClientRecord>();
+    }
+
+    private void SavePairedClientsUnsafe()
+    {
+        try
+        {
+            Directory.CreateDirectory(_configStore.StateDir);
+            string tmp = _pairedClientsPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(_pairedClients, JsonOpts), new UTF8Encoding(false));
+            File.Move(tmp, _pairedClientsPath, overwrite: true);
+        }
+        catch { }
+    }
+
+    private static bool FixedTimeStringEquals(string a, string b)
+    {
+        byte[] aBytes = Encoding.UTF8.GetBytes(a);
+        byte[] bBytes = Encoding.UTF8.GetBytes(b);
+        return aBytes.Length == bBytes.Length && CryptographicOperations.FixedTimeEquals(aBytes, bBytes);
+    }
+
+    private static string[] GetLocalLanIps()
+    {
+        return LanAddressPolicy.GetLocalRfc1918Interfaces()
+            .Select(x => x.Address.ToString())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    private static string ResolveHostLanIpForClient(IPAddress clientIp)
+    {
+        if (LanAddressPolicy.IsLoopback(clientIp))
+        {
+            var lanIps = GetLocalLanIps();
+            return lanIps.Length > 0 ? lanIps[0] : "127.0.0.1";
+        }
+
+        string matched = LanDiscoveryService.SelectMatchingLocalLanIp(clientIp);
+        return string.IsNullOrWhiteSpace(matched) ? "127.0.0.1" : matched;
+    }
+}

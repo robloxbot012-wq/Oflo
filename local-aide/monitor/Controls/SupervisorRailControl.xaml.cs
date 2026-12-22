@@ -1,0 +1,288 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Media;
+using LocalAideMonitor.Models;
+
+namespace LocalAideMonitor.Controls;
+
+public partial class SupervisorRailControl : UserControl
+{
+    public event Action? OpenTrainingScheduleRequested;
+
+    public SupervisorRailControl()
+    {
+        InitializeComponent();
+        UpdateTrainWindowStatus();
+    }
+
+    public Point GetAlertAnchorPoint(Visual relativeTo)
+    {
+        try
+        {
+            if (!AlertBanner.IsVisible || AlertBanner.ActualWidth <= 0) return new Point(0, 0);
+            return AlertBanner.TransformToVisual(relativeTo)
+                .Transform(new Point(AlertBanner.ActualWidth, AlertBanner.ActualHeight / 2.0));
+        }
+        catch
+        {
+            return new Point(0, 0);
+        }
+    }
+
+    private void SetTrainWindowBtn_Click(object sender, RoutedEventArgs e)
+        => OpenTrainingScheduleRequested?.Invoke();
+
+    public void Render(SupervisorRailState state)
+    {
+        // Section 1 — OFFLOAD GUARD
+        int calls = Math.Max(0, state.OffloadedCallsToday);
+        OffloadedCallsText.Text = calls == 1 ? "1 call" : $"{calls.ToString("N0", CultureInfo.InvariantCulture)} calls";
+        OffloadedCallsText.SetResourceReference(TextBlock.ForegroundProperty, calls > 0 ? "TextPrimary" : "TextSecondary");
+
+        decimal avoidedUsd = Math.Max(0m, state.AvoidedCloudUsdToday);
+        long savedTok = Math.Max(0L, state.SavedTokensToday);
+        AvoidedUsdRun.Text = avoidedUsd > 0m
+            ? $"~${avoidedUsd.ToString("F2", CultureInfo.InvariantCulture)}"
+            : "$0.00";
+        AvoidedUsdRun.SetResourceReference(TextElement.ForegroundProperty, avoidedUsd > 0m ? "SignalLocal" : "TextSecondary");
+        SavedTokensRun.Text = $" · {FormatCompactTokens(savedTok)} tok";
+        SavedTokensRun.SetResourceReference(TextElement.ForegroundProperty, "TextSecondary");
+        AvoidedSummaryText.ToolTip = $"Today: {AvoidedUsdRun.Text} equivalent cloud API value avoided · {savedTok:N0} tokens offloaded locally";
+
+        string rawHarnesses = string.IsNullOrWhiteSpace(state.ConnectedHarnessesSummary)
+            ? "0 connected · 0 active"
+            : state.ConnectedHarnessesSummary.Trim();
+        string compactHarnesses = rawHarnesses.Replace(" connected", " conn", StringComparison.OrdinalIgnoreCase);
+        HarnessesText.Text = compactHarnesses;
+        HarnessesText.ToolTip = rawHarnesses;
+        HarnessesText.SetResourceReference(TextBlock.ForegroundProperty,
+            !compactHarnesses.StartsWith("0 ", StringComparison.Ordinal) ? "TextPrimary" : "TextSecondary");
+
+        if (state.TotalHookBlocks > 0)
+        {
+            HookGuardsText.Text = state.LastHookAgeSec >= 0
+                ? $"{state.TotalHookBlocks.ToString("N0", CultureInfo.InvariantCulture)} · {FormatAge(state.LastHookAgeSec)}"
+                : $"{state.TotalHookBlocks.ToString("N0", CultureInfo.InvariantCulture)} blocks";
+            HookGuardsText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+
+            var tipParts = new List<string>();
+            if (state.BlocksByHook.Count > 0)
+            {
+                tipParts.Add(string.Join(", ", state.BlocksByHook
+                    .OrderByDescending(kv => kv.Value)
+                    .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                    .Take(5)
+                    .Select(kv => $"{kv.Key}: {kv.Value:N0}")));
+            }
+            if (state.LastHookBlock != null)
+            {
+                string reason = string.IsNullOrWhiteSpace(state.LastHookBlock.Reason)
+                    ? state.LastHookBlock.Tool
+                    : state.LastHookBlock.Reason;
+                if (reason.Length > 72) reason = reason[..69] + "...";
+                string age = state.LastHookAgeSec >= 0 ? $" ({FormatAge(state.LastHookAgeSec)})" : "";
+                tipParts.Add($"Last: [{state.LastHookBlock.Hook}]{age} {reason}");
+            }
+            HookGuardsText.ToolTip = tipParts.Count > 0 ? string.Join("\n", tipParts) : $"{state.TotalHookBlocks:N0} hook guardrail redirects";
+        }
+        else
+        {
+            HookGuardsText.Text = "0 blocks";
+            HookGuardsText.ToolTip = "No hook guardrail blocks recorded in window";
+            HookGuardsText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        }
+
+        // Section 2 — ENGINE & ROUTER
+        string routerLabel = string.IsNullOrWhiteSpace(state.RouterStatusLabel)
+            ? (state.ServerOnline ? "ONLINE" : "OFFLINE")
+            : state.RouterStatusLabel.Trim().ToUpperInvariant();
+        RouterLabelRun.Text = routerLabel;
+        RouterLabelRun.SetResourceReference(TextElement.ForegroundProperty, routerLabel switch
+        {
+            "ONLINE" => "SignalLocal",
+            "UNPAIRED" => "SignalWarning",
+            _ => "SignalDanger"
+        });
+        ApplyCircuitSuffix(CircuitStateRun, state.LocalAideCircuit);
+        string hostNote = string.IsNullOrWhiteSpace(state.ServerHost) ? "" : $"Host: {state.ServerHost} · ";
+        RouterStatusText.ToolTip = $"{hostNote}Router: {routerLabel} · Circuit: {(state.LocalAideCircuit?.State ?? "unknown").ToUpperInvariant()} · Queue: {state.RouterQueueDepth}";
+
+        string modelDisplay = string.IsNullOrWhiteSpace(state.ActiveModelDisplay)
+            ? "none"
+            : state.ActiveModelDisplay.Trim();
+        ActiveModelText.Text = modelDisplay;
+        ActiveModelText.ToolTip = modelDisplay;
+        ActiveModelText.SetResourceReference(TextBlock.ForegroundProperty,
+            string.Equals(modelDisplay, "none", StringComparison.OrdinalIgnoreCase) ? "TextSecondary" : "TextPrimary");
+
+        string slotsSummary = string.IsNullOrWhiteSpace(state.ActiveSlotsSummary)
+            ? "0/0 idle"
+            : state.ActiveSlotsSummary.Trim();
+        ActiveSlotsText.Text = slotsSummary;
+        ActiveSlotsText.ToolTip = $"Slots: {slotsSummary} · Router queue: {state.RouterQueueDepth}";
+        ActiveSlotsText.SetResourceReference(TextBlock.ForegroundProperty,
+            slotsSummary.Contains("busy", StringComparison.OrdinalIgnoreCase) ? "SignalLocal"
+            : (slotsSummary.Contains("unpaired", StringComparison.OrdinalIgnoreCase) || slotsSummary.Contains("lock", StringComparison.OrdinalIgnoreCase)
+                ? "SignalWarning"
+                : "TextSecondary"));
+
+        GpuPulseText.Text = string.IsNullOrWhiteSpace(state.GpuSummary) ? "GPU unavailable" : state.GpuSummary.Trim();
+        GpuPulseText.ToolTip = GpuPulseText.Text;
+
+        // Section 3 — GRAPHIFY (DEFAULT)
+        GraphifySectionHeader.Text = state.GraphifyAutoEnabled ? "GRAPHIFY (DEFAULT)" : "GRAPHIFY (MANUAL)";
+        string gfStatus = string.IsNullOrWhiteSpace(state.GraphifyStatusLabel)
+            ? "STANDBY"
+            : state.GraphifyStatusLabel.Trim().ToUpperInvariant();
+        GraphifyStatusText.Text = gfStatus;
+        GraphifyStatusText.SetResourceReference(TextBlock.ForegroundProperty, gfStatus switch
+        {
+            "INDEXED" => "SignalLocal",
+            "BUILDING" => "SignalCloud",
+            "READY" => "TextPrimary",
+            _ => "TextSecondary"
+        });
+
+        string gfSummary = string.IsNullOrWhiteSpace(state.GraphifySummary)
+            ? "auto-index ready"
+            : state.GraphifySummary.Trim();
+        GraphifySummaryText.Text = gfSummary;
+        GraphifySummaryText.ToolTip = $"Graphify AST ({gfStatus}): {gfSummary}";
+        GraphifySummaryText.SetResourceReference(TextBlock.ForegroundProperty,
+            gfStatus is "INDEXED" or "BUILDING" ? "TextPrimary" : "TextSecondary");
+
+        // Section 4 — TRAINING SCHEDULE
+        UpdateTrainWindowStatus();
+
+        string trainStateRaw = string.IsNullOrWhiteSpace(state.TrainingState) ? "idle" : state.TrainingState.Trim().ToLowerInvariant();
+        string trainStateUpper = trainStateRaw.ToUpperInvariant();
+        string adapter = string.IsNullOrWhiteSpace(state.ActiveLoraVersion) ? "base" : state.ActiveLoraVersion.Trim();
+        TrainStateRun.Text = trainStateUpper;
+        TrainStateRun.SetResourceReference(TextElement.ForegroundProperty, trainStateRaw switch
+        {
+            "running" or "evaluating" => "SignalCloud",
+            "paused_rejections" or "failed" => "SignalDanger",
+            _ => "TextSecondary"
+        });
+        TrainAdapterRun.Text = $" · {adapter}";
+        TrainAdapterRun.SetResourceReference(TextElement.ForegroundProperty,
+            string.Equals(adapter, "base", StringComparison.OrdinalIgnoreCase) ? "TextSecondary" : "TextPrimary");
+        TrainStateText.ToolTip = $"Training: {trainStateUpper} · Active adapter: {adapter} · Rejects: {state.RejectionStreak}";
+
+        // Alert Banner
+        var effectiveAlert = state.ActiveAlert;
+        if (effectiveAlert != null)
+        {
+            AlertTitleText.Text = $"◆ {effectiveAlert.Label}";
+            AlertDetailText.Text = effectiveAlert.Detail;
+            AlertDetailText.Visibility = string.IsNullOrWhiteSpace(effectiveAlert.Detail)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+
+            bool isDanger = string.Equals(effectiveAlert.Severity, "danger", StringComparison.OrdinalIgnoreCase);
+            AlertBanner.SetResourceReference(Border.BackgroundProperty, isDanger ? "TintDangerBg" : "TintWarningBg");
+            AlertBanner.SetResourceReference(Border.BorderBrushProperty, isDanger ? "SignalDanger" : "SignalWarning");
+            AlertTitleText.SetResourceReference(TextBlock.ForegroundProperty, isDanger ? "SignalDanger" : "SignalWarning");
+            AlertDetailText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        }
+        else if (string.Equals(routerLabel, "UNPAIRED", StringComparison.OrdinalIgnoreCase))
+        {
+            AlertTitleText.Text = "◇ client unpaired — open Connect";
+            AlertDetailText.Text = "";
+            AlertDetailText.Visibility = Visibility.Collapsed;
+            AlertBanner.SetResourceReference(Border.BackgroundProperty, "TintWarningBg");
+            AlertBanner.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+            AlertTitleText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+        }
+        else if (!state.ServerOnline && string.Equals(routerLabel, "OFFLINE", StringComparison.OrdinalIgnoreCase))
+        {
+            AlertTitleText.Text = "◇ engine offline — local standby";
+            AlertDetailText.Text = "";
+            AlertDetailText.Visibility = Visibility.Collapsed;
+            AlertBanner.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
+            AlertBanner.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            AlertTitleText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        }
+        else
+        {
+            AlertTitleText.Text = "◇ nominal — offloading active";
+            AlertDetailText.Text = "";
+            AlertDetailText.Visibility = Visibility.Collapsed;
+            AlertBanner.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
+            AlertBanner.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            AlertTitleText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        }
+    }
+
+    private void UpdateTrainWindowStatus()
+    {
+        TrainingScheduleStatus? schedule = null;
+        try
+        {
+            schedule = App.Instance?.TrainingOrchestrator?.GetScheduleStatus();
+        }
+        catch
+        {
+            schedule = null;
+        }
+
+        if (schedule != null && schedule.Enabled)
+        {
+            string compact = (schedule.WindowLabel ?? "").Replace(" - ", "–").Trim();
+            TrainWindowText.Text = string.IsNullOrWhiteSpace(compact) ? "ON" : compact;
+            TrainWindowText.ToolTip = string.IsNullOrWhiteSpace(schedule.NextStartLabel)
+                ? $"Training window: {TrainWindowText.Text}"
+                : schedule.NextStartLabel;
+            TrainWindowText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+        }
+        else
+        {
+            TrainWindowText.Text = "OFF";
+            TrainWindowText.ToolTip = "Scheduled training window disabled — click [ SET ] to configure";
+            TrainWindowText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        }
+    }
+
+    private static void ApplyCircuitSuffix(Run run, CircuitBreakerDto? cb)
+    {
+        string st = (cb?.State ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(st) || st == "unknown")
+        {
+            run.Text = "";
+            return;
+        }
+
+        run.Text = st == "open" && cb!.RemainingSec > 0
+            ? $" · OPEN ({cb.RemainingSec}s)"
+            : (st == "half_open" ? " · HALF" : $" · {st.ToUpperInvariant()}");
+        run.SetResourceReference(TextElement.ForegroundProperty, st switch
+        {
+            "open" => "SignalDanger",
+            "half_open" => "SignalWarning",
+            _ => "TextSecondary"
+        });
+    }
+
+    private static string FormatCompactTokens(long tokens)
+    {
+        if (tokens >= 1_000_000)
+            return (tokens / 1_000_000.0).ToString("0.#", CultureInfo.InvariantCulture) + "M";
+        if (tokens >= 10_000)
+            return (tokens / 1_000.0).ToString("0", CultureInfo.InvariantCulture) + "k";
+        if (tokens >= 1_000)
+            return (tokens / 1_000.0).ToString("0.#", CultureInfo.InvariantCulture) + "k";
+        return tokens.ToString("N0", CultureInfo.InvariantCulture);
+    }
+
+    private static string FormatAge(long sec)
+    {
+        if (sec < 60) return $"{sec}s ago";
+        if (sec < 3600) return $"{sec / 60}m ago";
+        return $"{sec / 3600}h ago";
+    }
+}

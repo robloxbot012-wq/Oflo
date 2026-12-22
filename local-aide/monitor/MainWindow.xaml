@@ -1,0 +1,248 @@
+<Window x:Class="LocalAideMonitor.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
+        xmlns:views="clr-namespace:LocalAideMonitor.Views"
+        xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+        Title="Oflo"
+        Width="1320" Height="860" MinWidth="880" MinHeight="640"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource SurfaceWindow}"
+        Foreground="{DynamicResource TextPrimary}"
+        FontFamily="{StaticResource UiFontFamily}"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display"
+        SizeChanged="MainWindow_SizeChanged">
+    <Window.InputBindings>
+        <KeyBinding Key="D1" Modifiers="Ctrl" Command="{x:Static local:MainWindow.NavCommand}" CommandParameter="Workflow" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="D2" Modifiers="Ctrl" Command="{x:Static local:MainWindow.NavCommand}" CommandParameter="Overview" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="D3" Modifiers="Ctrl" Command="{x:Static local:MainWindow.NavCommand}" CommandParameter="Local" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="D4" Modifiers="Ctrl" Command="{x:Static local:MainWindow.NavCommand}" CommandParameter="Cloud" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="D5" Modifiers="Ctrl" Command="{x:Static local:MainWindow.NavCommand}" CommandParameter="GitHub" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="B" Modifiers="Ctrl" Command="{x:Static local:MainWindow.ToggleSidebarCommand}" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="OemComma" Modifiers="Ctrl" Command="{x:Static local:MainWindow.OpenSettingsCommand}" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="R" Modifiers="Ctrl" Command="{x:Static local:MainWindow.RefreshCommand}" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="F5" Command="{x:Static local:MainWindow.RefreshCommand}" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="M" Modifiers="Ctrl" Command="{x:Static local:MainWindow.ToggleMiniBarCommand}" xmlns:local="clr-namespace:LocalAideMonitor"/>
+        <KeyBinding Key="Escape" Command="{x:Static local:MainWindow.EscapeCommand}" xmlns:local="clr-namespace:LocalAideMonitor"/>
+    </Window.InputBindings>
+
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="SidebarColumn" Width="206"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- Monochrome Pixel-Terminal Collapsible Sidebar -->
+        <Border x:Name="SidebarChrome"
+                Grid.Column="0"
+                Background="{DynamicResource SurfaceSidebar}"
+                BorderBrush="{DynamicResource BorderStrong}"
+                BorderThickness="0,0,1,0"
+                Padding="10,12,10,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <!-- Brand + Collapse Toggle -->
+                <DockPanel Grid.Row="0" Margin="2,0,2,14">
+                    <Button x:Name="SidebarToggleButton"
+                            DockPanel.Dock="Right"
+                            Content="≡"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Width="28" Height="28" Padding="0"
+                            AutomationProperties.Name="Toggle Sidebar"
+                            ToolTip="Toggle Sidebar (Ctrl+B)"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="SidebarToggle_Click"/>
+                    <StackPanel x:Name="BrandTitleGroup" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="26" Height="26" CornerRadius="0" Background="{DynamicResource TerminalInvertBg}" BorderBrush="{DynamicResource BorderActive}" BorderThickness="1" Margin="0,0,8,0">
+                            <TextBlock Text="OF" Foreground="{DynamicResource TerminalInvertFg}" FontSize="11" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="OFLO" Style="{DynamicResource TypeTitle2}"/>
+                            <TextBlock Text="LOCAL OFFLOAD" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
+                        </StackPanel>
+                    </StackPanel>
+                </DockPanel>
+
+                <!-- Navigation Stack with Crisp Square Active Indicator -->
+                <Grid Grid.Row="1">
+                    <Border x:Name="ActiveNavPill"
+                            Height="36"
+                            VerticalAlignment="Top"
+                            CornerRadius="0"
+                            Background="{DynamicResource SurfaceCard}"
+                            BorderBrush="{DynamicResource BorderActive}"
+                            BorderThickness="2,1,1,1"
+                            IsHitTestVisible="False">
+                        <Border.RenderTransform>
+                            <TranslateTransform x:Name="ActiveNavPillTransform" Y="0"/>
+                        </Border.RenderTransform>
+                    </Border>
+
+                    <StackPanel x:Name="NavStack">
+                        <Button x:Name="NavWorkflowButton" Style="{DynamicResource AppleSidebarButton}" Height="36" Margin="0,0,0,4"
+                                AutomationProperties.Name="Workflow" ToolTip="Oflo Workflow &amp; Per-Chat Graphify (Ctrl+1)"
+                                motion:FluidBehaviors.PressScaleEnabled="True" Click="NavWorkflow_Click">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="◈" FontSize="13" Width="20" TextAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock x:Name="NavWorkflowLabel" Text="WORKFLOW" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="NavOverviewButton" Style="{DynamicResource AppleSidebarButton}" Height="36" Margin="0,0,0,4"
+                                AutomationProperties.Name="Overview" ToolTip="Overview (Ctrl+2)"
+                                motion:FluidBehaviors.PressScaleEnabled="True" Click="NavOverview_Click">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="▣" FontSize="12.5" Width="20" TextAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock x:Name="NavOverviewLabel" Text="OVERVIEW" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="NavLocalButton" Style="{DynamicResource AppleSidebarButton}" Height="36" Margin="0,0,0,4"
+                                AutomationProperties.Name="Local" ToolTip="Local LLMs &amp; Training (Ctrl+3)"
+                                motion:FluidBehaviors.PressScaleEnabled="True" Click="NavLocal_Click">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="⚡" FontSize="12.5" Width="20" TextAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock x:Name="NavLocalLabel" Text="LOCAL/TRAIN" VerticalAlignment="Center"/>
+                                <Border x:Name="SidebarLocalBadge" Margin="6,0,0,0" CornerRadius="0" Padding="5,1"
+                                        Background="{DynamicResource TintLocalBg}" BorderBrush="{DynamicResource SignalLocal}" BorderThickness="1" Visibility="Collapsed">
+                                    <TextBlock x:Name="SidebarLocalBadgeText" Text="0/5" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource SignalLocal}"/>
+                                </Border>
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="NavCloudButton" Style="{DynamicResource AppleSidebarButton}" Height="36" Margin="0,0,0,4"
+                                AutomationProperties.Name="Cloud" ToolTip="Cloud AI Usage (Ctrl+4)"
+                                motion:FluidBehaviors.PressScaleEnabled="True" Click="NavCloud_Click">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="▲" FontSize="11.5" Width="20" TextAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock x:Name="NavCloudLabel" Text="CLOUD" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="NavGitHubButton" Style="{DynamicResource AppleSidebarButton}" Height="36"
+                                AutomationProperties.Name="GitHub" ToolTip="GitHub Activity (Ctrl+5)"
+                                motion:FluidBehaviors.PressScaleEnabled="True" Click="NavGitHub_Click">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="⌥" FontSize="12.5" Width="20" TextAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock x:Name="NavGitHubLabel" Text="GITHUB" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Live Fleet Telemetry Summary -->
+                <Border x:Name="SidebarStatusCard"
+                        Grid.Row="3"
+                        Background="{DynamicResource SurfaceCard}"
+                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="10,9">
+                    <StackPanel>
+                        <TextBlock Text="[ LIVE FLEET ]" Style="{DynamicResource TypeCaption}"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,5,0,2">
+                            <Rectangle x:Name="SideDot" Width="8" Height="8" Fill="{DynamicResource SignalLocal}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="SideServerText" Text="Host Online" Style="{DynamicResource TypeBody}" FontWeight="Bold"/>
+                        </StackPanel>
+                        <TextBlock x:Name="SideLiveMetrics" Text="0/4 slots · 0.0 t/s" Style="{DynamicResource TypeCaption}"/>
+                        <TextBlock x:Name="SideGpuMetrics" Text="GPU 0% · —°C" Style="{DynamicResource TypeCaption}"/>
+                        <Button x:Name="SidebarRoleBtn"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                HorizontalAlignment="Stretch"
+                                Padding="6,3"
+                                MinHeight="24"
+                                Margin="0,7,0,0"
+                                FontSize="10.5"
+                                AutomationProperties.Name="Machine Role Setup"
+                                ToolTip="Click to configure whether this PC is THIS PC ONLY, GPU SERVER, or CLIENT PC"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="SidebarRoleButton_Click">
+                            <TextBlock x:Name="SidebarRoleText"
+                                       Text="ROLE: THIS PC ONLY"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="10.5"
+                                       FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center"/>
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- Main Viewport -->
+        <Grid Grid.Column="1" Margin="16,12,16,12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Unified Terminal Toolbar -->
+            <Grid Grid.Row="0" Margin="0,0,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <TextBlock x:Name="PageTitleText" Text="OFLO WORKFLOW" Style="{DynamicResource TypeLargeTitle}"/>
+                    <TextBlock x:Name="PageSubtitleText" Text="Live cloud lead, dynamic local-aide slots, 0-LLM tools &amp; per-chat Graphify" Style="{DynamicResource TypeCallout}"/>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <controls:SegmentedControl x:Name="TimeWindowSegmented" Margin="0,0,8,0"/>
+                    <Button x:Name="ThemeQuickToggleBtn"
+                            Content="[DARK]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            ToolTip="Quick toggle Dark Monochrome / Paper-White Light"
+                            Click="ThemeQuickToggle_Click"
+                            Margin="0,0,6,0"/>
+                    <Button x:Name="MiniBarToggleBtn"
+                            Content="[MINI]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            AutomationProperties.Name="Toggle Compact Mini-Bar"
+                            ToolTip="Toggle Mini-Bar (Ctrl+M)"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="MiniBarButton_Click"
+                            Margin="0,0,6,0"/>
+                    <Button x:Name="RefreshAllBtn"
+                            Content="[↻ SYNC]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            AutomationProperties.Name="Refresh All Data"
+                            ToolTip="Refresh All (Ctrl+R)"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="RefreshButton_Click"
+                            Margin="0,0,6,0"/>
+                    <Button x:Name="SettingsBtn"
+                            Content="[⚙]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Width="36" Padding="0"
+                            AutomationProperties.Name="Settings"
+                            ToolTip="Settings (Ctrl+,)"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="SettingsButton_Click"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- Active Section Host -->
+            <Grid Grid.Row="1">
+                <views:WorkflowView x:Name="WorkflowPanel" Visibility="Visible"/>
+                <views:OverviewView x:Name="OverviewPanel" Visibility="Collapsed"/>
+                <views:LocalView x:Name="LocalPanel" Visibility="Collapsed"/>
+                <views:CloudView x:Name="CloudPanel" Visibility="Collapsed"/>
+                <views:GitHubView x:Name="GitHubPanel" Visibility="Collapsed"/>
+            </Grid>
+        </Grid>
+
+        <!-- Modal Settings Sheet (Overlay spanning window) -->
+        <views:SettingsSheet x:Name="SettingsOverlay" Grid.ColumnSpan="2" Visibility="Collapsed"/>
+    </Grid>
+</Window>

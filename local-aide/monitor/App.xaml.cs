@@ -1,0 +1,1877 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using LocalAideMonitor.Models;
+using LocalAideMonitor.Motion;
+using LocalAideMonitor.Services;
+using LocalAideMonitor.Services.Collectors;
+using LocalAideMonitor.Theming;
+using Drawing = System.Drawing;
+using Forms = System.Windows.Forms;
+
+namespace LocalAideMonitor;
+
+public partial class App : System.Windows.Application
+{
+    public static App? Instance => Current as App;
+
+    private Mutex? _mutex;
+    private EventWaitHandle? _showEvent;
+    private RegisteredWaitHandle? _showWaitHandle;
+    private Forms.NotifyIcon? _trayIcon;
+    private Drawing.Icon? _iconGreen;
+    private Drawing.Icon? _iconAmber;
+    private Drawing.Icon? _iconRed;
+    private Forms.ToolStripMenuItem? _smHeaderItem;
+    private Forms.ToolStripMenuItem? _smToggleItem;
+    private Forms.ToolStripMenuItem? _smSafeProfileItem;
+    private Forms.ToolStripMenuItem? _smDedicatedProfileItem;
+    private Forms.ToolStripMenuItem? _smRestoreFullItem;
+    private Forms.ToolStripMenuItem? _smRebootItem;
+    private Forms.ToolStripMenuItem? _smHealthItem;
+    private ServerModeProfile _preferredServerModeProfile = ServerModeProfile.DedicatedAI;
+    private int _serverModeBusy;
+    private ServerModeSnapshot? _lastServerModeSnap;
+
+    private TelemetryStore? _store;
+    private OfloConfigStore? _ofloStore;
+    private OllamaCatalogService? _ollamaCatalog;
+    private EngineOrchestratorService? _engineOrchestrator;
+    private LanDiscoveryService? _lanDiscovery;
+    private LanPairingManager? _pairingManager;
+    private OfloControlClient? _controlClient;
+    private HarnessRegistryService? _harnessRegistry;
+    private TrainingOrchestratorService? _trainingOrchestrator;
+    private StatsPoller? _poller;
+    private SettingsStore? _settingsStore;
+    private Domain.ModelPricingService? _pricingService;
+    private LiteLlmPricingCatalogService? _pricingCatalog;
+    private EnvironmentDiscoveryService? _envDiscovery;
+    private GitHubAuthService? _githubAuth;
+    private CloudTelemetryCoordinator? _cloudCoord;
+    private GitHubCollector? _githubCollector;
+    private JStackWorkflowCoordinator? _workflowCoord;
+
+    public Domain.ModelPricingService? PricingService => _pricingService;
+    public LiteLlmPricingCatalogService? PricingCatalog => _pricingCatalog;
+    public EnvironmentDiscoveryService? EnvironmentDiscovery => _envDiscovery;
+    public GitHubAuthService? GitHubAuth => _githubAuth;
+    public TrainingOrchestratorService? TrainingOrchestrator => _trainingOrchestrator;
+    public OfloConfigStore? OfloConfigStore => _ofloStore;
+    public ServerModeController ServerModeController { get; } = new();
+    public OfloControlClient? ControlClient => _controlClient;
+    public OfloControlClient? OfloControlClient => _controlClient;
+    public StatsPoller? StatsPoller => _poller;
+    public HarnessRegistryService? HarnessRegistry => _harnessRegistry;
+    public SettingsStore? SettingsStore => _settingsStore;
+
+    private MainWindow? _mainWindow;
+    private MiniBarWindow? _miniBar;
+    private readonly Dictionary<string, ChatVisualizerWindow> _popOutWindows = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly object CrashLogLock = new();
+    private const long MaxCrashLogBytes = 512 * 1024;
+    private string _crashLogPath = "";
+    private bool _crashGuardsRegistered;
+    private bool _isHeadlessMode;
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        var bootStateDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "local-aide", "state");
+
+        string? captureDir = ParseArgValue(e.Args, "--capture-ui");
+        bool isSelfTest = e.Args.Any(a => a.Equals("--self-test", StringComparison.OrdinalIgnoreCase));
+        _isHeadlessMode = !string.IsNullOrWhiteSpace(captureDir) || isSelfTest;
+
+        RegisterGlobalCrashGuards(bootStateDir);
+
+        if (!string.IsNullOrWhiteSpace(captureDir))
+        {
+            ThemeManager.Instance.Initialize(this, "dark");
+            await RunCaptureUiAsync(captureDir);
+            return;
+        }
+
+        if (isSelfTest)
+        {
+            ThemeManager.Instance.Initialize(this, "dark");
+            await RunSelfTestAsync();
+            return;
+        }
+
+        var bootSettings = new SettingsStore(bootStateDir).LoadSettings();
+        ThemeManager.Instance.Initialize(this, bootSettings.ThemePreference);
+
+        bool startMinimized = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
+
+        _mutex = new Mutex(true, "OfloSingleton", out bool createdNew);
+        _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "OfloShowEvent");
+        if (!createdNew)
+        {
+            if (!startMinimized)
+            {
+                try { _showEvent.Set(); } catch { }
+            }
+            _showEvent.Dispose();
+            _mutex.Dispose();
+            Shutdown(0);
+            return;
+        }
+
+        _showWaitHandle = ThreadPool.RegisterWaitForSingleObject(
+            _showEvent,
+            (_, _) => Dispatcher.BeginInvoke(new Action(OpenDashboard)),
+            null,
+            Timeout.Infinite,
+            false);
+
+        var stateDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "local-aide", "state");
+
+        _ofloStore = new OfloConfigStore(stateDir);
+        _controlClient = new OfloControlClient(_ofloStore);
+        _ollamaCatalog = new OllamaCatalogService(_ofloStore);
+        _engineOrchestrator = new EngineOrchestratorService(_ofloStore, _ollamaCatalog);
+        _lanDiscovery = new LanDiscoveryService();
+        _pairingManager = new LanPairingManager(_ofloStore);
+        _harnessRegistry = new HarnessRegistryService(_ofloStore);
+
+        _store = new TelemetryStore(stateDir);
+        _poller = new StatsPoller(_store, _ofloStore, _controlClient);
+        _trainingOrchestrator = new TrainingOrchestratorService(
+            _ofloStore,
+            gpuVramGbProvider: () =>
+            {
+                long mb = _poller?.Latest?.Gpu?.Available == true ? _poller.Latest.Gpu.VramTotalMb : 0;
+                if (mb <= 0) mb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+                return mb > 0 ? Math.Round(mb / 1024.0, 2) : 0.0;
+            });
+        _trainingOrchestrator.RemoteApplyDelegate = async (selection, ct) =>
+        {
+            if (_controlClient == null) return (false, "Control client unavailable.");
+            var res = await _controlClient.ApplyTrainingConfigAsync(selection, ct: ct);
+            if (res.Ok && res.Data != null)
+                return (res.Data.Ok, res.Data.Message);
+            return (false, string.IsNullOrWhiteSpace(res.Error) ? $"HTTP {res.StatusCode}" : res.Error);
+        };
+
+        _poller.ConfigureHostServices(
+            pairingManager: _pairingManager,
+            ollamaCatalog: _ollamaCatalog,
+            engineOrchestrator: _engineOrchestrator,
+            trainingAdvisorOverride: _trainingOrchestrator.ComputeRecommendationForConfig,
+            trainingApplyOverride: _trainingOrchestrator.ApplySelectionLocal);
+
+        _ofloStore.ConfigChanged += cfg =>
+        {
+            _poller?.ReloadOfloConfig();
+            SyncLanDiscoveryForRole(cfg);
+        };
+        _pairingManager.PairingStateChanged += () =>
+        {
+            if (_ofloStore != null) SyncLanDiscoveryForRole(_ofloStore.Load());
+        };
+        SyncLanDiscoveryForRole(_ofloStore.Load());
+
+        _settingsStore = new SettingsStore(stateDir);
+        var settings = _settingsStore.LoadSettings();
+        _pricingService = new Domain.ModelPricingService(stateDir);
+        _pricingCatalog = new LiteLlmPricingCatalogService(_pricingService);
+        _envDiscovery = new EnvironmentDiscoveryService(_ofloStore, _harnessRegistry, ServerModeController);
+        _githubAuth = new GitHubAuthService(_settingsStore);
+        _cloudCoord = new CloudTelemetryCoordinator(
+            _settingsStore,
+            collectors: CloudTelemetryCoordinator.CreateDefaultCollectors(_settingsStore, _ofloStore, _pricingService));
+        _githubCollector = new GitHubCollector(stateDir, settings.GitHubRefreshIntervalSeconds, _githubAuth);
+        var chatDiscovery = new ChatDiscoveryService(harnessRegistry: _harnessRegistry);
+        _workflowCoord = new JStackWorkflowCoordinator(_poller, _settingsStore, discovery: chatDiscovery, ofloConfigStore: _ofloStore);
+        _poller.ForceRefreshRequested += () =>
+        {
+            chatDiscovery.InvalidateCaches();
+            if (_cloudCoord != null)
+            {
+                _cloudCoord.ClearCache();
+                _ = _cloudCoord.RefreshAsync();
+            }
+        };
+        _ = Task.Run(() => _pricingCatalog.RefreshIfStaleAsync());
+        _workflowCoord.SnapshotUpdated += snap => Dispatcher.BeginInvoke(new Action(() => CloseArchivedPopOuts(snap)));
+
+        _mainWindow = new MainWindow(_poller, _settingsStore, _cloudCoord, _githubCollector, _workflowCoord);
+        _mainWindow.ConfigureOflo(
+            configStore: _ofloStore,
+            discoveryService: _lanDiscovery,
+            pairingManager: _pairingManager,
+            controlClient: _controlClient,
+            harnessRegistry: _harnessRegistry,
+            ollamaCatalog: _ollamaCatalog,
+            engineOrchestrator: _engineOrchestrator,
+            trainingOrchestrator: _trainingOrchestrator,
+            envDiscovery: _envDiscovery,
+            pricingService: _pricingService,
+            pricingCatalog: _pricingCatalog,
+            serverModeController: ServerModeController,
+            githubAuth: _githubAuth);
+        _miniBar = new MiniBarWindow(_poller, OpenDashboard, _cloudCoord);
+
+        SetupTrayIcon();
+        _poller.SnapshotUpdated += snap => Dispatcher.BeginInvoke(new Action(() => UpdateTray(snap)));
+        _poller.Start();
+        _cloudCoord.Start();
+        _githubCollector.Start();
+        _workflowCoord.Start();
+
+        if (!startMinimized)
+        {
+            OpenDashboard();
+        }
+    }
+
+    private void RegisterGlobalCrashGuards(string stateDir)
+    {
+        if (_crashGuardsRegistered) return;
+        _crashGuardsRegistered = true;
+        _crashLogPath = Path.Combine(stateDir, "oflo-crash.log");
+
+        DispatcherUnhandledException += (_, args) =>
+        {
+            bool fatal = IsCatastrophicException(args.Exception);
+            AppendCrashLogEntry(_crashLogPath, "DispatcherUnhandledException", args.Exception, isTerminating: fatal || _isHeadlessMode);
+            if (!fatal && !_isHeadlessMode)
+            {
+                args.Handled = true;
+            }
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            AppendCrashLogEntry(_crashLogPath, "AppDomain.UnhandledException", args.ExceptionObject as Exception, isTerminating: args.IsTerminating, rawObject: args.ExceptionObject);
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            AppendCrashLogEntry(_crashLogPath, "TaskScheduler.UnobservedTaskException", args.Exception, isTerminating: false);
+            args.SetObserved();
+        };
+    }
+
+    public static bool IsCatastrophicException(Exception? ex)
+    {
+        return IsCatastrophicExceptionCore(ex, depth: 0);
+    }
+
+    private static bool IsCatastrophicExceptionCore(Exception? ex, int depth)
+    {
+        if (ex == null || depth > 8) return false;
+        if (ex is OutOfMemoryException or StackOverflowException) return true;
+        if (ex is AggregateException agg)
+        {
+            foreach (var inner in agg.InnerExceptions)
+            {
+                if (IsCatastrophicExceptionCore(inner, depth + 1)) return true;
+            }
+        }
+        return IsCatastrophicExceptionCore(ex.InnerException, depth + 1);
+    }
+
+    public static void AppendCrashLogEntry(string logPath, string source, Exception? ex, bool isTerminating, object? rawObject = null)
+    {
+        if (string.IsNullOrWhiteSpace(logPath)) return;
+        try
+        {
+            lock (CrashLogLock)
+            {
+                string? dir = Path.GetDirectoryName(logPath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                    Directory.CreateDirectory(dir);
+
+                var fi = new FileInfo(logPath);
+                if (fi.Exists && fi.Length >= MaxCrashLogBytes)
+                {
+                    string existing = File.ReadAllText(logPath, Encoding.UTF8);
+                    int keepChars = Math.Min(existing.Length, 200_000);
+                    int start = existing.Length - keepChars;
+                    int nl = existing.IndexOf('\n', start);
+                    if (nl > start && nl + 1 < existing.Length)
+                        start = nl + 1;
+                    File.WriteAllText(logPath, "[truncated older crash entries]\n" + existing.Substring(start), new UTF8Encoding(false));
+                }
+
+                var sb = new StringBuilder();
+                sb.AppendLine("================================================================");
+                sb.AppendLine($"timestamp_utc: {DateTimeOffset.UtcNow:o}");
+                sb.AppendLine($"source: {source}");
+                sb.AppendLine($"terminating: {isTerminating}");
+                sb.AppendLine($"process_id: {Environment.ProcessId}");
+                sb.AppendLine($"os: {Environment.OSVersion}");
+                sb.AppendLine($"clr: {Environment.Version}");
+                if (ex != null)
+                {
+                    sb.AppendLine($"exception_type: {ex.GetType().FullName}");
+                    sb.AppendLine($"message: {ex.Message}");
+                    sb.AppendLine("stack_trace:");
+                    sb.AppendLine(ex.ToString());
+                }
+                else if (rawObject != null)
+                {
+                    sb.AppendLine($"exception_object: {rawObject}");
+                }
+                File.AppendAllText(logPath, sb.ToString(), new UTF8Encoding(false));
+            }
+        }
+        catch { }
+    }
+
+    private void SyncLanDiscoveryForRole(OfloConfig cfg)
+    {
+        if (_lanDiscovery == null || _ofloStore == null) return;
+        try
+        {
+            if (cfg.Role == OfloRole.Host)
+            {
+                _lanDiscovery.StopClientListener();
+                if (!_lanDiscovery.IsHostBeaconing)
+                {
+                    _lanDiscovery.StartHostBeacon(_ofloStore, () =>
+                    {
+                        var snap = _poller?.Latest;
+                        var cur = _ofloStore.Load();
+                        string gpuName = snap?.Gpu?.Available == true ? snap.Gpu.Name : "";
+                        int vramMb = snap?.Gpu?.Available == true ? (int)Math.Min(int.MaxValue, snap.Gpu.VramTotalMb) : 0;
+                        string model = !string.IsNullOrWhiteSpace(cur.ActiveModel.Tag) ? cur.ActiveModel.Tag : "";
+                        int slots = Math.Clamp(cur.Slots.ResolvedCount > 0 ? cur.Slots.ResolvedCount : (snap?.MaxSlots ?? 4), 1, 8);
+                        bool pairingOpen = _pairingManager?.IsPairingOpen == true;
+                        return (gpuName, vramMb, model, slots, pairingOpen);
+                    });
+                }
+            }
+            else if (cfg.Role == OfloRole.Client)
+            {
+                _lanDiscovery.StopHostBeacon();
+                if (!_lanDiscovery.IsClientListening)
+                {
+                    _lanDiscovery.StartClientListener();
+                }
+            }
+            else
+            {
+                _lanDiscovery.Stop();
+            }
+        }
+        catch { }
+    }
+
+    private static string? ParseArgValue(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i] ?? "";
+            if (a.Equals(flag, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                return args[i + 1];
+            if (a.StartsWith(flag + "=", StringComparison.OrdinalIgnoreCase))
+                return a.Substring(flag.Length + 1);
+        }
+        return null;
+    }
+
+    private async Task RunSelfTestAsync()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"oflo-selftest-{Guid.NewGuid():N}");
+        string stateDir = Path.Combine(tempRoot, "state");
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            var ofloStore = new OfloConfigStore(stateDir);
+            var ollamaCatalog = new OllamaCatalogService(ofloStore);
+            var engineOrch = new EngineOrchestratorService(ofloStore, ollamaCatalog);
+            var pairingMgr = new LanPairingManager(ofloStore);
+            var harnessReg = new HarnessRegistryService(ofloStore);
+            var trainOrch = new TrainingOrchestratorService(ofloStore, () => 24.0);
+            using var controlClient = new OfloControlClient(ofloStore);
+            using var lanDisc = new LanDiscoveryService();
+
+            var store = new TelemetryStore(stateDir);
+            using var srv = new LanStatsServer(
+                store,
+                port: 11439,
+                enableBackgroundServices: false,
+                ofloConfigStore: ofloStore,
+                pairingManager: pairingMgr,
+                ollamaCatalog: ollamaCatalog,
+                engineOrchestrator: engineOrch);
+            srv.TrainingAdvisorOverride = trainOrch.ComputeRecommendationForConfig;
+            srv.TrainingApplyOverride = trainOrch.ApplySelectionLocal;
+            srv.Start();
+            await Task.Delay(250);
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            var json = await http.GetStringAsync("http://127.0.0.1:11439/stats");
+            if (!json.Contains("\"maxSlots\":"))
+            {
+                Environment.Exit(2);
+                return;
+            }
+            var lhJson = await http.GetStringAsync("http://127.0.0.1:11439/train/loss-history");
+            if (!lhJson.Contains("\"sessions\""))
+            {
+                Environment.Exit(3);
+                return;
+            }
+            var smJson = await http.GetStringAsync("http://127.0.0.1:11439/server-mode/status");
+            var smSnap = ServerModeController.ParseStateJson(smJson);
+            if (smSnap.ParsedPhase == ServerModePhase.Unknown)
+            {
+                Environment.Exit(5);
+                return;
+            }
+
+            // Exercise spring math convergence
+            double p = 0, v = 0;
+            bool settled = false;
+            for (int i = 0; i < 400; i++)
+            {
+                var st = SpringSolver.Step(p, v, 100.0, 1.0 / 120.0, SpringSpec.UiDefault);
+                p = st.Position; v = st.Velocity;
+                if (st.IsSettled) { settled = true; break; }
+            }
+            if (!settled)
+            {
+                Environment.Exit(4);
+                return;
+            }
+
+            // Exercise Rust native cdylib self-extraction & ABI v1 (Exit 6 on failure)
+            NativeGraphEngine.EnsureInitialized();
+            if (!NativeGraphEngine.IsAvailable || NativeGraphEngine.AbiVersion != NativeGraphEngine.ExpectedAbiVersion)
+            {
+                Environment.Exit(6);
+                return;
+            }
+            string selfTestRepo = Path.Combine(tempRoot, "graph-repo");
+            Directory.CreateDirectory(Path.Combine(selfTestRepo, "graphify-out"));
+            File.WriteAllText(Path.Combine(selfTestRepo, "graphify-out", "graph.json"),
+                "{\"nodes\":[{\"id\":\"n1\",\"label\":\"Main\",\"community\":1,\"community_name\":\"Core\",\"source_file\":\"Main.cs\"}],\"links\":[]}");
+            using (var gh = NativeGraphEngine.OpenGraph(selfTestRepo))
+            {
+                if (gh == null) { Environment.Exit(6); return; }
+                var proj = NativeGraphEngine.ProjectGraph(gh, new GraphProjectionRequestDto());
+                if (!proj.Ok || proj.Status != "ready" || proj.Stats.TotalNodes != 1)
+                {
+                    Environment.Exit(6);
+                    return;
+                }
+            }
+
+            // Exercise Light, Dark, and HighContrast live theme swaps + all 5 views + 4 Settings tabs + pop-out window (Exit 7 on failure)
+            try
+            {
+                ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);
+                ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.HighContrast);
+                ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Dark);
+                ThemeManager.Instance.ApplyThemeOverrideForTest(null);
+
+                using var poller = new StatsPoller(store, ofloStore, controlClient);
+                poller.ConfigureHostServices(pairingMgr, ollamaCatalog, engineOrch, trainOrch.ComputeRecommendationForConfig, trainOrch.ApplySelectionLocal);
+                var settingsStore = new SettingsStore(stateDir);
+                var pricingService = new Domain.ModelPricingService(stateDir);
+                using var pricingCatalog = new LiteLlmPricingCatalogService(pricingService);
+                var envDiscovery = new EnvironmentDiscoveryService(ofloStore, harnessReg, ServerModeController);
+                using var ghAuth = new GitHubAuthService(settingsStore)
+                {
+                    ProcessRunnerOverride = (_, _, _) => Task.FromResult((1, "", ""))
+                };
+                using var cloudCoord = new CloudTelemetryCoordinator(settingsStore);
+                using var ghCollector = new GitHubCollector(stateDir, authService: ghAuth);
+                using var wfCoord = new JStackWorkflowCoordinator(poller, settingsStore, ofloConfigStore: ofloStore);
+
+                _ofloStore = ofloStore;
+                _controlClient = controlClient;
+                _harnessRegistry = harnessReg;
+                _trainingOrchestrator = trainOrch;
+                _poller = poller;
+                _settingsStore = settingsStore;
+                _pricingService = pricingService;
+                _pricingCatalog = pricingCatalog;
+                _envDiscovery = envDiscovery;
+                _githubAuth = ghAuth;
+
+                var mw = new MainWindow(poller, settingsStore, cloudCoord, ghCollector, wfCoord);
+                mw.ConfigureOflo(
+                    ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, ollamaCatalog, engineOrch, trainOrch,
+                    () => 24576, envDiscovery, pricingService, pricingCatalog, ServerModeController, ghAuth);
+                mw.NavigateTo(NavSection.Workflow);
+                mw.SetWorkflowViewMode(WorkflowViewMode.Graphify);
+                mw.SetWorkflowViewMode(WorkflowViewMode.Split);
+                mw.SetWorkflowViewMode(WorkflowViewMode.Workflow);
+                mw.NavigateTo(NavSection.Overview);
+                mw.NavigateTo(NavSection.Local);
+                mw.SetLocalSubView(LocalSubView.Training);
+                mw.NavigateTo(NavSection.Cloud);
+                mw.NavigateTo(NavSection.GitHub);
+                mw.NavigateTo(NavSection.Workflow);
+                mw.OpenSettings();
+                mw.OpenSettings("connect");
+                mw.SelectSettingsTab("harnesses");
+                mw.SelectSettingsTab("models");
+                mw.SelectSettingsTab("training");
+                mw.SelectSettingsTab("general");
+                mw.DismissSettings();
+
+                var sampleTab = new ChatTabDescriptor(
+                    ChatTabDescriptor.FleetChatId, ChatHostKind.Fleet, "ALL", "ALL CHATS", "", "", "", "", 0, 0,
+                    false, false, true, DateTimeOffset.UtcNow, "", Array.Empty<ChildSubagentNode>());
+                var popWin = new ChatVisualizerWindow(wfCoord, sampleTab);
+                var mb = new MiniBarWindow(poller, () => { }, cloudCoord);
+                var lhw = new LossHistoryWindow(poller);
+
+                popWin.Close();
+                mb.Close();
+                lhw.Close();
+                mw.Close();
+            }
+            catch (Exception ex)
+            {
+                try { Console.Error.WriteLine($"Oflo --self-test UI check failed: {ex}"); } catch { }
+                Environment.Exit(7);
+                return;
+            }
+
+            Environment.Exit(0);
+        }
+        catch (Exception ex)
+        {
+            var msg = $"[{DateTimeOffset.UtcNow:o}] Oflo --self-test failed:{Environment.NewLine}{ex}{Environment.NewLine}";
+            try { Console.Error.WriteLine(msg); } catch { }
+            Environment.Exit(1);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private async Task RunCaptureUiAsync(string outputDir)
+    {
+        string captureRoot = CreateCleanCaptureRoot();
+        string stateDir = Path.Combine(captureRoot, "state");
+        string workspaceDir = Path.Combine(captureRoot, "workspace");
+        string ollamaDir = Path.Combine(captureRoot, "ollama");
+        string trainDir = Path.Combine(captureRoot, "training");
+        string homeDir = Path.Combine(captureRoot, "dev");
+        string appDataDir = Path.Combine(captureRoot, "roaming");
+        string localAppDataDir = Path.Combine(captureRoot, "local");
+
+        MainWindow? mw = null;
+        try
+        {
+            Directory.CreateDirectory(outputDir);
+            Directory.CreateDirectory(stateDir);
+            Directory.CreateDirectory(workspaceDir);
+            Directory.CreateDirectory(ollamaDir);
+            Directory.CreateDirectory(trainDir);
+            Directory.CreateDirectory(homeDir);
+            Directory.CreateDirectory(appDataDir);
+            Directory.CreateDirectory(localAppDataDir);
+
+            // Copy declarative contracts into isolated clean workspace so zero personal paths appear on screen
+            string realRepoRoot = new OfloConfigStore(stateDir).ResolveRepoRoot();
+            string srcHarnesses = Path.Combine(realRepoRoot, "harnesses.json");
+            if (File.Exists(srcHarnesses))
+                File.Copy(srcHarnesses, Path.Combine(workspaceDir, "harnesses.json"), overwrite: true);
+            string srcPacks = Path.Combine(realRepoRoot, "local-aide", "training-staging", "training-packs.json");
+            if (File.Exists(srcPacks))
+            {
+                string dstPacksDir = Path.Combine(workspaceDir, "local-aide", "training-staging");
+                Directory.CreateDirectory(dstPacksDir);
+                File.Copy(srcPacks, Path.Combine(dstPacksDir, "training-packs.json"), overwrite: true);
+            }
+
+            // Seed isolated Ollama manifests so Models & Slots shows realistic selectable models & live VRAM math
+            SeedCaptureOllamaModels(ollamaDir);
+
+            // Seed isolated harness directories across 14-harness registry (multiple detected & connected)
+            SeedCaptureHarnesses(homeDir, appDataDir, stateDir, workspaceDir);
+
+            long vramMb = 24576;
+            var ofloStore = new OfloConfigStore(stateDir, repoRootOverride: workspaceDir);
+            var activeModel = new ActiveModelSelection(
+                Tag: "qwen2.5-coder:14b",
+                Digest: "sha256:capture14b0000000000000000000000000000000000000000000000000001",
+                Family: "qwen2",
+                ParamSize: "14B",
+                Quant: "Q4_K_M",
+                SizeBytes: 8_990_000_000L,
+                NativeContextLength: 32768,
+                GgufPaths: Array.Empty<string>(),
+                Capabilities: ModelCapabilityFlags.SafeDefault,
+                EngineMode: "llama-server",
+                Gguf: null);
+
+            var captureSchedule = new TrainingScheduleConfig
+            {
+                Enabled = true,
+                StartTimeLocal = "08:00",
+                EndTimeLocal = "12:00",
+                DaysOfWeek = new List<string> { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" },
+                PauseOnActiveQuery = true
+            };
+
+            var initialCfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Host,
+                MachineName = "OFLO-GPU-01",
+                ActiveModel = activeModel,
+                Slots = new SlotConfig(SlotAllocationMode.Auto, 4, 4, 32768, 131072, "q8_0", VramFitStatus.FitsVram,
+                    "24.0 GB VRAM - 8.4 GB model - 2.0 GB overhead = 13.60 GB KV; 4 slots @ 32k q8_0."),
+                Training = new TrainingSelectionConfig(
+                    TrainingMethod.Sft,
+                    new List<DatasetPackSelection> { new("coding", 0.6), new("reasoning", 0.25), new("general", 0.15) },
+                    "qwen2.5-coder:14b",
+                    activeModel.Digest,
+                    null,
+                    Schedule: captureSchedule,
+                    AutoDatasetPacks: true,
+                    AutoPackRationale: "Auto-selected 60% coding + 25% reasoning + 15% general from 142 recent local offload jobs."),
+                OllamaModelsDir = @"C:\Users\dev\.ollama\models",
+                TrainingDir = @"C:\Users\dev\oflo\training",
+                ConnectedHarnesses = new List<string> { "antigravity", "claude", "codex", "cursor", "vscode" }
+            };
+            ofloStore.Save(initialCfg, projectCompatFiles: false);
+
+            var envMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["USERPROFILE"] = homeDir,
+                ["APPDATA"] = appDataDir,
+                ["LOCALAPPDATA"] = localAppDataDir,
+                ["PATH"] = "",
+                ["OFLO_NODE_EXE"] = @"C:\Program Files\nodejs\node.exe"
+            };
+
+            var ollamaCatalog = new OllamaCatalogService(ofloStore);
+            var engineOrch = new EngineOrchestratorService(ofloStore, ollamaCatalog);
+            var pairingMgr = new LanPairingManager(ofloStore);
+            pairingMgr.StartPairing();
+            var harnessReg = new HarnessRegistryService(ofloStore, Path.Combine(workspaceDir, "harnesses.json"))
+            {
+                EnvVarOverride = k => envMap.TryGetValue(k, out string? v) ? v : null
+            };
+            var trainOrch = new TrainingOrchestratorService(ofloStore, () => vramMb / 1024.0);
+            using var controlClient = new OfloControlClient(ofloStore);
+            using var lanDisc = new LanDiscoveryService();
+
+            var telemetryStore = new TelemetryStore(stateDir);
+            using var poller = new StatsPoller(telemetryStore, ofloStore, controlClient);
+            var settingsStore = new SettingsStore(stateDir);
+            settingsStore.SaveSettings(AppSettings.Default with { ThemePreference = "dark" });
+            settingsStore.SetProviderApiKey(CloudApiKeyProvider.Anthropic, "sk-ant-api03-capture-fixture-9f2c");
+            settingsStore.SetProviderApiKey(CloudApiKeyProvider.Gemini, "AIzaSyCaptureFixtureKey000004b8d");
+            settingsStore.SaveGitHubAuth("ghp_capture_token_0000000000000000", GitHubAuthMode.PersonalAccessToken, "oflo-dev");
+
+            var pricingService = new Domain.ModelPricingService(stateDir);
+            pricingService.IngestLiteLlmJson(
+                "{\"claude-opus-4-6\":{\"input_cost_per_token\":0.000015,\"output_cost_per_token\":0.000075,\"cache_read_input_token_cost\":0.0000015}," +
+                "\"claude-sonnet-4-6\":{\"input_cost_per_token\":0.000003,\"output_cost_per_token\":0.000015,\"cache_read_input_token_cost\":0.0000003}," +
+                "\"gpt-5.3-codex\":{\"input_cost_per_token\":0.0000025,\"output_cost_per_token\":0.00001,\"cache_read_input_token_cost\":0.00000025}," +
+                "\"gemini-2.5-pro\":{\"input_cost_per_token\":0.00000125,\"output_cost_per_token\":0.00001,\"cache_read_input_token_cost\":0.00000031}}",
+                etag: "\"oflo-capture-etag\"",
+                fetchedUtc: DateTimeOffset.UtcNow.AddMinutes(-18),
+                persist: true);
+            using var pricingCatalog = new LiteLlmPricingCatalogService(pricingService);
+            var envDiscovery = new EnvironmentDiscoveryService(ofloStore, harnessReg, ServerModeController);
+            using var ghAuth = new GitHubAuthService(settingsStore)
+            {
+                ProcessRunnerOverride = (_, _, _) => Task.FromResult((1, "", ""))
+            };
+            using var cloudCoord = new CloudTelemetryCoordinator(settingsStore);
+            using var ghCollector = new GitHubCollector(stateDir, authService: ghAuth);
+            using var wfCoord = new JStackWorkflowCoordinator(poller, settingsStore, ofloConfigStore: ofloStore);
+
+            // Wire App.Instance properties to isolated capture services (zero access to real user files)
+            _ofloStore = ofloStore;
+            _controlClient = controlClient;
+            _harnessRegistry = harnessReg;
+            _trainingOrchestrator = trainOrch;
+            _poller = poller;
+            _settingsStore = settingsStore;
+            _pricingService = pricingService;
+            _pricingCatalog = pricingCatalog;
+            _envDiscovery = envDiscovery;
+            _githubAuth = ghAuth;
+
+            var captureServerMode = BuildCaptureServerModeSnapshot();
+
+            mw = new MainWindow(poller, settingsStore, cloudCoord, ghCollector, wfCoord);
+            mw.ConfigureOflo(
+                ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, ollamaCatalog, engineOrch, trainOrch,
+                () => vramMb, envDiscovery, pricingService, pricingCatalog, ServerModeController, ghAuth);
+            mw.SettingsModal.SetCaptureDiscoveryOverride(_ => BuildCaptureDiscoveryReport());
+            mw.SettingsModal.ConnectPanel.Configure(
+                configStore: ofloStore,
+                discoveryService: lanDisc,
+                pairingManager: pairingMgr,
+                controlClient: controlClient,
+                getPairedClients: () => new[]
+                {
+                    new Views.Settings.PairedClientSummary("WORKSTATION-01", "192.168.10.42", DateTimeOffset.UtcNow.AddMinutes(-12))
+                },
+                localLanIpsOverride: () => new[] { "192.168.10.20" },
+                serverModeController: ServerModeController,
+                serverModeStatusOverrideAsync: _ => Task.FromResult<ServerModeSnapshot?>(captureServerMode));
+
+            var sampleSnap = BuildCaptureSnapshot(vramMb, captureServerMode);
+            var sampleCloudSnap = BuildCaptureCloudSnapshot();
+            var sampleGhSignedIn = BuildCaptureGitHubSnapshot();
+
+            mw.ApplySnapshotForRender(sampleSnap);
+            mw.RenderWorkflowForCapture(BuildCaptureWorkflowFleet(vramMb));
+            mw.RenderCloudAndGitHubForCapture(sampleCloudSnap, sampleGhSignedIn);
+
+            // Switch OllamaModelsDir back to actual seeded disk path right before opening Models tab
+            ofloStore.Save(initialCfg with { OllamaModelsDir = ollamaDir, TrainingDir = trainDir }, projectCompatFiles: false);
+
+            mw.WindowStyle = WindowStyle.None;
+            mw.ResizeMode = ResizeMode.NoResize;
+            mw.Width = 1280;
+            mw.Height = 800;
+            mw.WindowStartupLocation = WindowStartupLocation.Manual;
+            mw.Left = -20000;
+            mw.Top = -20000;
+            mw.ShowInTaskbar = false;
+            mw.ShowActivated = false;
+            mw.Show();
+
+            // 1. 2-Concurrent-Harness Split Tier-1 Workflow (Dark)
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Dark);
+            mw.NavigateTo(NavSection.Workflow);
+            mw.SetWorkflowViewMode(WorkflowViewMode.Workflow);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "01-workflow-split-dark.png"));
+
+            // 2. Local -> Training (Schedule Window 08:00-12:00 + AUTO Packs + Server Mode) (Dark)
+            mw.NavigateTo(NavSection.Local);
+            mw.SetLocalSubView(LocalSubView.Training);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "02-training-dark.png"));
+
+            // 3. Settings -> CONNECT (3 Clear Roles + PIN + Reversible Server Mode Card) (Dark)
+            mw.NavigateTo(NavSection.Workflow);
+            mw.OpenSettings("connect");
+            mw.SnapSettingsAnimationsImmediate();
+            mw.SettingsModal.ConnectPanel.ApplyServerModeSnapshotForCapture(captureServerMode);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "03-settings-connect-dark.png"));
+
+            // 4. Settings -> HARNESSES (14 Supported Tools + Universal MCP) (Dark)
+            mw.SelectSettingsTab("harnesses");
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "04-settings-harnesses-dark.png"));
+
+            // 5. Settings -> MODELS & SLOTS (GPU Server Local + Active Byte-Accurate Pull Progress) (Dark)
+            mw.SelectSettingsTab("models");
+            await Task.Delay(350);
+            mw.SettingsModal.EnginePanel.RenderPullStateForPreview(new ModelPullState(
+                InProgress: true,
+                Tag: "qwen2.5-coder:14b",
+                StatusText: "pulling sha256:9c4a...f182 (layer 2/3)",
+                Succeeded: null,
+                Error: null,
+                UpdatedUtc: DateTimeOffset.UtcNow,
+                CompletedBytes: 5_770_000_000L,
+                TotalBytes: 8_990_000_000L,
+                ProgressPct: 64.2,
+                SpeedMbps: 48.4,
+                Phase: "downloading"));
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "05-settings-models-pull-dark.png"));
+
+            // 6. Settings -> MODELS & SLOTS (Unpaired CLIENT PC Gate Card) (Dark)
+            var lastKnownHost = new LanHostBinding("192.168.10.20", "OFLO-GPU-01", 11434, 11435, DateTimeOffset.UtcNow.AddHours(-2));
+            ofloStore.Save(ofloStore.Load() with
+            {
+                Role = OfloRole.Client,
+                LanHost = null,
+                LastKnownLanHost = lastKnownHost
+            }, projectCompatFiles: false);
+            mw.SettingsModal.EnginePanel.RefreshView();
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "06-settings-models-unpaired-dark.png"));
+
+            // Restore GPU Server role for remaining scenes
+            ofloStore.Save(initialCfg with { OllamaModelsDir = @"C:\Users\dev\.ollama\models", TrainingDir = @"C:\Users\dev\oflo\training" }, projectCompatFiles: false);
+
+            // 6b. Settings -> TRAINING (Dedicated Schedule Window 08:00-12:00 + Quick Presets + Weekday Chips + Method & Auto Packs) (Dark)
+            mw.SelectSettingsTab("training");
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "06b-settings-training-dark.png"));
+
+            // 7. Settings -> GENERAL (Environment Auto-Discovery + 6 DPAPI Keys + LiteLLM Catalog) (Dark)
+            mw.SelectSettingsTab("general");
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "07-settings-general-dark.png"));
+
+            // 8. Cloud AI Usage (Dynamic Per-Harness Tabs) (Dark)
+            mw.DismissSettings();
+            mw.NavigateTo(NavSection.Cloud);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "08-cloud-harnesses-dark.png"));
+
+            // 9. GitHub Activity (Signed-In @oflo-dev) (Dark)
+            mw.SetGitHubAuthPreviewForCapture(new GitHubAuthState(
+                IsAuthenticated: true,
+                Mode: GitHubAuthMode.PersonalAccessToken,
+                Login: "oflo-dev",
+                GhCliAvailable: true,
+                DeviceFlowConfigured: false,
+                StatusMessage: "Signed in via PersonalAccessToken"));
+            mw.NavigateTo(NavSection.GitHub);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "09-github-signedin-dark.png"));
+
+            // 10. GitHub Activity (Signed-Out Sign-In Card) (Dark)
+            settingsStore.ClearGitHubAuth();
+            mw.RenderCloudAndGitHubForCapture(sampleCloudSnap, GitHubSnapshot.Empty);
+            mw.SetGitHubAuthPreviewForCapture(new GitHubAuthState(
+                IsAuthenticated: false,
+                Mode: GitHubAuthMode.None,
+                Login: "",
+                GhCliAvailable: true,
+                DeviceFlowConfigured: false,
+                StatusMessage: "Not signed in to GitHub"));
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "10-github-signedout-dark.png"));
+
+            // 11. 2-Concurrent-Harness Split Tier-1 Workflow (Light Paper)
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);
+            mw.NavigateTo(NavSection.Workflow);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "11-workflow-split-light.png"));
+
+            // 12. Settings -> HARNESSES (Light Paper)
+            mw.OpenSettings("harnesses");
+            mw.SnapSettingsAnimationsImmediate();
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "12-settings-harnesses-light.png"));
+
+            mw.DismissSettings();
+            ThemeManager.Instance.ApplyThemeOverrideForTest(null);
+            mw.Close();
+            mw = null;
+            Environment.Exit(0);
+        }
+        catch (Exception ex)
+        {
+            try { Console.Error.WriteLine($"Oflo --capture-ui failed: {ex}"); } catch { }
+            Environment.Exit(1);
+        }
+        finally
+        {
+            _ofloStore = null;
+            _controlClient = null;
+            _harnessRegistry = null;
+            _trainingOrchestrator = null;
+            _poller = null;
+            _settingsStore = null;
+            _pricingService = null;
+            _pricingCatalog = null;
+            _envDiscovery = null;
+            _githubAuth = null;
+            try { mw?.Close(); } catch { }
+            try { if (Directory.Exists(captureRoot)) Directory.Delete(captureRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static string CreateCleanCaptureRoot()
+    {
+        string id = Guid.NewGuid().ToString("N").Substring(0, 8);
+        string publicCandidate = Path.Combine(@"C:\Users\Public", "OfloCapture", id);
+        try
+        {
+            Directory.CreateDirectory(publicCandidate);
+            return publicCandidate;
+        }
+        catch
+        {
+            string fallback = Path.Combine(Path.GetTempPath(), $"oflo-capture-{id}");
+            Directory.CreateDirectory(fallback);
+            return fallback;
+        }
+    }
+
+    private static void SeedCaptureOllamaModels(string ollamaDir)
+    {
+        string blobsDir = Path.Combine(ollamaDir, "blobs");
+        Directory.CreateDirectory(blobsDir);
+
+        var specs = new[]
+        {
+            ("qwen2.5-coder", "14b", "qwen2", "14B", "Q4_K_M", 8_990_000_000L, "1111"),
+            ("qwen2.5", "32b", "qwen2", "32B", "Q4_K_M", 19_800_000_000L, "2222"),
+            ("llama3.2", "3b", "llama", "3B", "Q4_K_M", 2_020_000_000L, "3333")
+        };
+
+        foreach (var (repo, tag, family, paramSize, quant, sizeBytes, hex) in specs)
+        {
+            string cfgDigest = "sha256:" + new string(hex[0], 64);
+            string modelDigest = "sha256:" + new string(hex[1], 63) + "a";
+            string cfgBlobPath = Path.Combine(blobsDir, cfgDigest.Replace(':', '-'));
+            File.WriteAllText(
+                cfgBlobPath,
+                JsonSerializer.Serialize(new { model_family = family, model_type = paramSize, file_type = quant }),
+                new UTF8Encoding(false));
+
+            string manifestDir = Path.Combine(ollamaDir, "manifests", "registry.ollama.ai", "library", repo);
+            Directory.CreateDirectory(manifestDir);
+            string manifestJson = JsonSerializer.Serialize(new
+            {
+                schemaVersion = 2,
+                config = new { mediaType = "application/vnd.docker.container.image.v1+json", digest = cfgDigest, size = 128 },
+                layers = new[]
+                {
+                    new { mediaType = "application/vnd.ollama.image.model", digest = modelDigest, size = sizeBytes }
+                }
+            });
+            File.WriteAllText(Path.Combine(manifestDir, tag), manifestJson, new UTF8Encoding(false));
+        }
+    }
+
+    private static void SeedCaptureHarnesses(string homeDir, string appDataDir, string stateDir, string workspaceDir)
+    {
+        // Detected: Antigravity, Cursor (connected), Claude Code (connected), Codex CLI (connected), VS Code (connected), Windsurf
+        Directory.CreateDirectory(Path.Combine(homeDir, ".gemini", "antigravity"));
+        Directory.CreateDirectory(Path.Combine(homeDir, ".gemini", "config", "plugins", "jstack"));
+        Directory.CreateDirectory(Path.Combine(homeDir, ".cursor"));
+        Directory.CreateDirectory(Path.Combine(homeDir, ".claude"));
+        Directory.CreateDirectory(Path.Combine(homeDir, ".codex"));
+        Directory.CreateDirectory(Path.Combine(appDataDir, "Code", "User"));
+        Directory.CreateDirectory(Path.Combine(homeDir, ".codeium", "windsurf"));
+
+        string mcpScript = Path.Combine(workspaceDir, "local-aide", "scripts", "local-aide-mcp.mjs");
+        string stdMcp = JsonSerializer.Serialize(new
+        {
+            mcpServers = new Dictionary<string, object>
+            {
+                ["local-aide"] = new { command = @"C:\Program Files\nodejs\node.exe", args = new[] { mcpScript } }
+            }
+        }, new JsonSerializerOptions { WriteIndented = true });
+
+        File.WriteAllText(Path.Combine(homeDir, ".gemini", "config", "plugins", "jstack", "mcp_config.json"), stdMcp, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(homeDir, ".cursor", "mcp.json"), stdMcp, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(homeDir, ".claude.json"), stdMcp, new UTF8Encoding(false));
+        File.WriteAllText(
+            Path.Combine(homeDir, ".codex", "config.toml"),
+            "# BEGIN OFLO MANAGED\n[mcp_servers.\"local-aide\"]\ncommand = \"C:\\\\Program Files\\\\nodejs\\\\node.exe\"\n# END OFLO MANAGED\n",
+            new UTF8Encoding(false));
+
+        string vscodeMcp = JsonSerializer.Serialize(new
+        {
+            servers = new Dictionary<string, object>
+            {
+                ["local-aide"] = new
+                {
+                    type = "stdio",
+                    command = @"C:\Program Files\nodejs\node.exe",
+                    args = new[] { mcpScript },
+                    env = new Dictionary<string, string>
+                    {
+                        ["LOCAL_AIDE_PLATFORM"] = "vscode",
+                        ["LOCAL_AIDE_STATE_DIR"] = stateDir,
+                        ["OFLO_HOST"] = "127.0.0.1"
+                    }
+                }
+            }
+        }, new JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(Path.Combine(appDataDir, "Code", "User", "mcp.json"), vscodeMcp, new UTF8Encoding(false));
+    }
+
+    private static ServerModeSnapshot BuildCaptureServerModeSnapshot()
+    {
+        return new ServerModeSnapshot
+        {
+            SchemaVersion = 2,
+            Phase = nameof(ServerModePhase.ServerModeSafe),
+            Enabled = true,
+            ActiveProfile = "Safe",
+            BootTierApplied = false,
+            RebootPending = false,
+            MachineName = "OFLO-GPU-01",
+            HelperInstalled = true,
+            RamReclaimedMb = 3840,
+            BeforeRamUsedMb = 14200,
+            AfterRamUsedMb = 10360,
+            CpuDeltaPct = -14.2,
+            GpuVramFreedMb = 620,
+            ProcessesTrimmedCount = 12,
+            ServicesSuspendedCount = 9,
+            ActivePowerPlan = "Ultimate Performance",
+            Summary = new ServerModeSummary
+            {
+                RamFreedMb = 3840,
+                RamReclaimedMb = 3840,
+                BeforeRamUsedMb = 14200,
+                AfterRamUsedMb = 10360,
+                CpuDeltaPct = -14.2,
+                GpuVramFreedMb = 620,
+                ProcessesTrimmedCount = 12,
+                ServicesSuspendedCount = 9,
+                ActivePowerPlan = "Ultimate Performance"
+            }
+        };
+    }
+
+    private static EnvironmentDiscoveryReport BuildCaptureDiscoveryReport()
+    {
+        return new EnvironmentDiscoveryReport(
+            GeneratedUtc: DateTimeOffset.UtcNow,
+            Items: new[]
+            {
+                new DiscoveredPathItem("antigravity_brain", "Antigravity Brain", @"C:\Users\dev\.gemini\antigravity\brain", DiscoveryStatus.Verified, "Verified Antigravity transcripts directory"),
+                new DiscoveredPathItem("graphify_python", "Graphify Python", @"C:\Users\dev\AppData\Local\Python\pythoncore-3.14-64\python.exe", DiscoveryStatus.Verified, "Verified Python interpreter with graphify module"),
+                new DiscoveredPathItem("ollama_models", "Ollama Models Store", @"C:\Users\dev\.ollama\models", DiscoveryStatus.Verified, "Verified manifests/ and blobs/ directories"),
+                new DiscoveredPathItem("ollama_exe", "Ollama CLI", @"C:\Users\dev\AppData\Local\Programs\Ollama\ollama.exe", DiscoveryStatus.Verified, "ollama.exe ready for isolated :11440 pulls"),
+                new DiscoveredPathItem("training_dir", "Training Directory", @"C:\Users\dev\oflo\training", DiscoveryStatus.AutoDetected, "Directory exists (ready for scheduled training)"),
+                new DiscoveredPathItem("server_mode_toolkit", "GPU Server Mode Toolkit", @"C:\ProgramData\LocalAideServerMode\bin", DiscoveryStatus.Verified, "Verified ProgramData elevated helper & server-mode.ps1")
+            },
+            DetectedHarnessesCount: 6,
+            ConnectedHarnessesCount: 5);
+    }
+
+    private static StatsSnapshot BuildCaptureSnapshot(long vramMb, ServerModeSnapshot serverMode)
+    {
+        return new StatsSnapshot
+        {
+            Source = "oflo-gpu-host",
+            SourceKind = SnapshotSourceKind.Local,
+            ServerHost = "OFLO-GPU-01",
+            ServerOnline = true,
+            ActiveSlots = 2,
+            MaxSlots = 4,
+            CurrentTps = 52.4,
+            AvgTps = 48.1,
+            PeakTps = 58.6,
+            TotalCalls = 142,
+            TotalTokensSaved = 1_640_000,
+            TodayTokensSaved = 318_000,
+            ConfigVersion = 4,
+            Gpu = new GpuInfo
+            {
+                Available = true,
+                Name = "Local GPU (24 GB)",
+                UtilizationPct = 46,
+                TempC = 59,
+                VramUsedMb = 11264,
+                VramTotalMb = (int)Math.Min(int.MaxValue, vramMb)
+            },
+            LoadedModels = new List<OllamaModelInfo>
+            {
+                new() { Name = "qwen2.5-coder:14b", SizeVramMb = 9200, ContextLength = 32768 }
+            },
+            TrainingStatus = new TrainingStatus
+            {
+                State = "idle",
+                Stage = "ready",
+                Method = "sft",
+                Datasets = new List<string> { "coding", "reasoning", "general" },
+                BaseModelTag = "qwen2.5-coder:14b",
+                BaseModelLabel = "qwen2.5-coder:14b",
+                ActiveVersion = "v2-sft",
+                CompletedRounds = 2,
+                LastScore = 86.4,
+                BestLoss = 0.68,
+                LastResult = "Ready for scheduled window (08:00-12:00)"
+            },
+            ServerMode = serverMode
+        };
+    }
+
+    private static WorkflowFleetSnapshot BuildCaptureWorkflowFleet(long vramMb)
+    {
+        var allTab = new ChatTabDescriptor(
+            ChatId: ChatTabDescriptor.FleetChatId,
+            Host: ChatHostKind.Fleet,
+            HostBadge: "ALL",
+            Title: "ALL CHATS",
+            Preview: "2 concurrent harnesses offloading",
+            WorkspaceRoot: "",
+            TranscriptPath: "",
+            ParentConversationId: "",
+            NestingDepth: 0,
+            StepCount: 7,
+            IsActive: true,
+            IsOpenPresence: true,
+            IsPinned: true,
+            LastModifiedUtc: DateTimeOffset.UtcNow,
+            AgentName: "oflo",
+            ChildSubagents: Array.Empty<ChildSubagentNode>(),
+            HarnessId: "fleet",
+            AccentColorDark: "#F4F4F2",
+            AccentColorLight: "#111114");
+
+        var agTab = new ChatTabDescriptor(
+            ChatId: "chat-ag-01",
+            Host: ChatHostKind.Antigravity,
+            HostBadge: "AG",
+            Title: "Refactor router slots",
+            Preview: "Offloading AST scans to S1",
+            WorkspaceRoot: @"C:\Users\dev\projects\oflo-app",
+            TranscriptPath: @"C:\Users\dev\.gemini\antigravity\brain\chat-ag-01\transcript.jsonl",
+            ParentConversationId: "",
+            NestingDepth: 0,
+            StepCount: 4,
+            IsActive: true,
+            IsOpenPresence: true,
+            IsPinned: false,
+            LastModifiedUtc: DateTimeOffset.UtcNow,
+            AgentName: "antigravity",
+            ChildSubagents: Array.Empty<ChildSubagentNode>(),
+            HarnessId: "antigravity",
+            AccentColorDark: "#4DA6FF",
+            AccentColorLight: "#0057B8");
+
+        var ccTab = new ChatTabDescriptor(
+            ChatId: "chat-cc-02",
+            Host: ChatHostKind.ClaudeCode,
+            HostBadge: "CC",
+            Title: "Add pricing catalog tests",
+            Preview: "Running test triage on S2",
+            WorkspaceRoot: @"C:\Users\dev\projects\api-core",
+            TranscriptPath: @"C:\Users\dev\.claude\projects\api-core\chat-cc-02.jsonl",
+            ParentConversationId: "",
+            NestingDepth: 0,
+            StepCount: 3,
+            IsActive: true,
+            IsOpenPresence: true,
+            IsPinned: false,
+            LastModifiedUtc: DateTimeOffset.UtcNow.AddSeconds(-8),
+            AgentName: "claude",
+            ChildSubagents: Array.Empty<ChildSubagentNode>(),
+            HarnessId: "claude",
+            AccentColorDark: "#FF9E5E",
+            AccentColorLight: "#B34700");
+
+        var supervisor = new SupervisorRailState(
+            TotalHookBlocks: 22,
+            BlocksByHook: new Dictionary<string, long> { ["guard-read"] = 14, ["guard-cmd"] = 8 },
+            LastHookBlock: new HookBlockSummaryDto
+            {
+                Hook = "guard-read",
+                Tool = "read_file",
+                Reason = "Offloaded large source read to local GPU"
+            },
+            LastHookAgeSec: 38,
+            LocalAideCircuit: new CircuitBreakerDto { State = "closed" },
+            TrainingLockout: false,
+            QuietHoursLockout: false,
+            ServerOnline: true,
+            ServerHost: "OFLO-GPU-01",
+            ActiveLoraVersion: "v2-sft",
+            TrainingState: "idle",
+            RejectionStreak: "0/3",
+            GpuSummary: $"GPU 46% · 59°C · 11.0/{vramMb / 1024.0:0.#}GB",
+            RouterQueueDepth: 0,
+            ToolCacheFiles: 41,
+            ActiveAlert: null,
+            OffloadedCallsToday: 48,
+            SavedTokensToday: 318_400,
+            AvoidedCloudUsdToday: 24.86m,
+            ActiveModelDisplay: "qwen2.5-coder:14b",
+            ActiveSlotsSummary: "2/4 busy · 52.4 t/s",
+            RouterStatusLabel: "ONLINE",
+            GraphifyAutoEnabled: true,
+            GraphifyStatusLabel: "INDEXED",
+            GraphifySummary: "412 nodes · 1,204 edges",
+            ConnectedHarnessesSummary: "5 connected · 2 active");
+
+        var activeLeads = new List<ActiveCloudLeadCard>
+        {
+            new(
+                ChatId: agTab.ChatId,
+                HarnessId: "antigravity",
+                HarnessDisplayName: "Antigravity",
+                ShortBadge: "AG",
+                AccentColorDark: "#4DA6FF",
+                AccentColorLight: "#0057B8",
+                ModelDisplay: "Claude Opus 4.6",
+                RawModelId: "claude-opus-4-6",
+                CurrentFocus: "Delegating codebase skeleton & router diff triage to local GPU",
+                CurrentStepTitle: "Inspecting slot scheduler",
+                StepsDone: 3,
+                StepsTotal: 4,
+                InputTokens: 16200,
+                CacheReadTokens: 78400,
+                OutputTokens: 2850,
+                Turns: 5,
+                WorkspaceRoot: @"C:\Users\dev\projects\oflo-app",
+                RepoLabel: "oflo-app",
+                IsRunning: true,
+                AssignedSlotNumbers: new[] { 1 },
+                ChildSubagents: Array.Empty<ChildSubagentNode>()),
+            new(
+                ChatId: ccTab.ChatId,
+                HarnessId: "claude",
+                HarnessDisplayName: "Claude Code",
+                ShortBadge: "CC",
+                AccentColorDark: "#FF9E5E",
+                AccentColorLight: "#B34700",
+                ModelDisplay: "Claude Sonnet 4.6",
+                RawModelId: "claude-sonnet-4-6",
+                CurrentFocus: "Offloading test fixture search & log compression to S2",
+                CurrentStepTitle: "Verifying pricing assertions",
+                StepsDone: 2,
+                StepsTotal: 3,
+                InputTokens: 11400,
+                CacheReadTokens: 42900,
+                OutputTokens: 1940,
+                Turns: 4,
+                WorkspaceRoot: @"C:\Users\dev\projects\api-core",
+                RepoLabel: "api-core",
+                IsRunning: true,
+                AssignedSlotNumbers: new[] { 2 },
+                ChildSubagents: Array.Empty<ChildSubagentNode>())
+        };
+
+        var cloudLead = new CloudLeadState(
+            ModelDisplay: "2 Active Cloud Leads",
+            RawModelId: "claude-opus-4-6",
+            CurrentFocus: "Antigravity + Claude Code offloading concurrently across S1 & S2",
+            CurrentStepTitle: "Multi-harness local offload active",
+            StepsDone: 5,
+            StepsTotal: 7,
+            InputTokens: 27600,
+            CacheReadTokens: 121300,
+            OutputTokens: 4790,
+            Turns: 9,
+            ActiveChatsCount: 2,
+            HostSummary: "Antigravity · Claude Code",
+            RepoLabel: "oflo-app",
+            IsRunning: true,
+            ChildSubagents: Array.Empty<ChildSubagentNode>());
+
+        var slots = new List<LocalSlotCardState>
+        {
+            new(1, "S1", "RUNNING", true, false, "", "fast", true, "local_analyze",
+                "[AG] Skeletonizing router.rs & engine_config.cs", 2, 4, 62.0, 52.4, 4,
+                CorrelationConfidence.ExactId, "EXACT",
+                new[] { "read_smart src/router.rs", "skeleton src/engine.cs" },
+                Array.Empty<string>(), "job-capture-1"),
+            new(2, "S2", "RUNNING", true, false, "", "fast", true, "local_triage",
+                "[CC] Filtering pytest failures & pricing fixtures", 2, 3, 55.0, 46.8, 3,
+                CorrelationConfidence.ExactId, "EXACT",
+                new[] { "triage tests/pricing_test.py" },
+                Array.Empty<string>(), "job-capture-2"),
+            new(3, "S3", "IDLE", false, false, "", "fast", true, "ready", "Waiting for offload task", 0, 0, 0, 0, 0,
+                CorrelationConfidence.FleetOnly, "", Array.Empty<string>(), Array.Empty<string>()),
+            new(4, "S4", "IDLE", false, false, "", "fast", true, "ready", "Waiting for offload task", 0, 0, 0, 0, 0,
+                CorrelationConfidence.FleetOnly, "", Array.Empty<string>(), Array.Empty<string>())
+        };
+
+        var zeroLlm = new ZeroLlmToolsState(
+            ParserCalls: 48, ParserTokensSaved: 214000, SkeletonCalls: 22, RepomapCalls: 9,
+            ReadSmartZeroLlmCalls: 17, FastDirectCalls: 31, TriageDirectCalls: 14,
+            PostCompressCalls: 18, ToolCacheFiles: 41, CacheHits: 36, CacheHitPct: 87.8,
+            GraphifyQueriedSessions: 7, GraphifyFullReads: 2, HookOffloads: 22);
+
+        var verifyFooter = new ReturnVerifyState(
+            StatusText: "4 slots online · 2 active harnesses · 318k cloud tokens saved today",
+            FilesTouchedCount: 5,
+            LocalTokensSaved: 318000,
+            RepoRoot: @"C:\Users\dev\projects\oflo-app",
+            HasGraphifyGraph: false);
+
+        var logs = new List<TerminalLogDto>
+        {
+            new()
+            {
+                TsUtc = DateTimeOffset.UtcNow.ToString("o"),
+                Hhmmss = "10:14:02",
+                Tier = "ROUTER",
+                Actor = "jstack-router",
+                Action = "ready",
+                Target = ":11434",
+                Detail = "4 parallel slots · qwen2.5-coder:14b",
+                Severity = "normal",
+                Host = "OFLO-GPU-01",
+                ChatId = ChatTabDescriptor.FleetChatId
+            },
+            new()
+            {
+                TsUtc = DateTimeOffset.UtcNow.ToString("o"),
+                Hhmmss = "10:14:05",
+                Tier = "LOCAL",
+                Actor = "S1",
+                Action = "local_analyze",
+                Target = "src/router.rs",
+                Detail = "[AG] offloaded 14.2k tokens (52.4 tok/s)",
+                Severity = "normal",
+                Host = "OFLO-GPU-01",
+                ChatId = agTab.ChatId
+            },
+            new()
+            {
+                TsUtc = DateTimeOffset.UtcNow.ToString("o"),
+                Hhmmss = "10:14:08",
+                Tier = "LOCAL",
+                Actor = "S2",
+                Action = "local_triage",
+                Target = "tests/pricing_test.py",
+                Detail = "[CC] compressed test log 9.6k -> 420 tokens (46.8 tok/s)",
+                Severity = "normal",
+                Host = "OFLO-GPU-01",
+                ChatId = ccTab.ChatId
+            }
+        };
+
+        var fleetSnap = new WorkflowChatSnapshot(
+            Tab: allTab,
+            Supervisor: supervisor,
+            CloudLead: cloudLead,
+            LocalSlots: slots,
+            ZeroLlmTools: zeroLlm,
+            VerifyFooter: verifyFooter,
+            TouchedFiles: Array.Empty<TouchedFileInputDto>(),
+            SessionLogs: logs,
+            PromptBarCommand: "oflo --status --slots 4 --model qwen2.5-coder:14b",
+            PromptBarStatus: "READY · 2 HARNESSES ACTIVE",
+            ActiveCloudLeads: activeLeads);
+
+        var agSnap = fleetSnap with { Tab = agTab, ActiveCloudLeads = new[] { activeLeads[0] } };
+        var ccSnap = fleetSnap with { Tab = ccTab, ActiveCloudLeads = new[] { activeLeads[1] } };
+
+        return new WorkflowFleetSnapshot(
+            Revision: 1,
+            GeneratedUtc: DateTimeOffset.UtcNow,
+            EngineAvailable: true,
+            EngineError: "",
+            Supervisor: supervisor,
+            Tabs: new[] { allTab, agTab, ccTab },
+            ByChatId: new Dictionary<string, WorkflowChatSnapshot>(StringComparer.OrdinalIgnoreCase)
+            {
+                [allTab.ChatId] = fleetSnap,
+                [agTab.ChatId] = agSnap,
+                [ccTab.ChatId] = ccSnap
+            });
+    }
+
+    private static CloudDashboardSnapshot BuildCaptureCloudSnapshot()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var today = DateOnly.FromDateTime(now.ToLocalTime().Date);
+
+        var daily = new List<DailyUsagePoint>();
+        long[] locPts = { 180_000, 240_000, 310_000, 290_000, 360_000, 410_000, 318_000 };
+        long[] cldPts = { 120_000, 145_000, 160_000, 130_000, 175_000, 190_000, 142_000 };
+        for (int i = 0; i < 7; i++)
+        {
+            var d = today.AddDays(-(6 - i));
+            long inTok = (long)(cldPts[i] * 0.72);
+            long outTok = cldPts[i] - inTok;
+            daily.Add(new DailyUsagePoint(d, locPts[i], cldPts[i], inTok, cldPts[i] * 3, outTok, Math.Round((decimal)cldPts[i] * 0.000012m, 2)));
+        }
+
+        var toolSummaries = new List<ProviderSummary>
+        {
+            new(AiTool.LocalAide, "Local-Aide (Oflo GPU)", new TokenTotals(1_680_000, 920_000, 428_000, 142, 0m, false), DataProvenance.Exact, "Local GPU offload (zero cloud spend)", true, now, "local-aide"),
+            new(AiTool.ClaudeCode, "Claude Code", new TokenTotals(284_000, 1_120_000, 74_000, 41, 8.64m, true), DataProvenance.Exact, "Exact JSONL session telemetry", true, now.AddMinutes(-4), "claude"),
+            new(AiTool.Antigravity, "Antigravity", new TokenTotals(412_000, 1_840_000, 96_000, 58, 12.48m, true), DataProvenance.Exact, "Exact transcript token logs", true, now, "antigravity"),
+            new(AiTool.Cursor, "Cursor", new TokenTotals(196_000, 620_000, 48_000, 29, 4.92m, true), DataProvenance.Exact, "Cursor state.vscdb telemetry", true, now.AddMinutes(-19), "cursor"),
+            new(AiTool.CodexCli, "Codex CLI", new TokenTotals(148_000, 410_000, 39_000, 22, 3.15m, true), DataProvenance.Exact, "Codex CLI JSONL session logs", true, now.AddHours(-1), "codex")
+        };
+
+        var topModels = new List<LeaderboardEntry>
+        {
+            new("claude-opus-4-6", "Claude Opus 4.6", "Antigravity · Exact", ModelFamily.Claude, AiTool.Antigravity, 2_348_000, 412_000, 1_840_000, 96_000, 58, 12.48m, 39.2, DataProvenance.Exact, "antigravity"),
+            new("claude-sonnet-4-6", "Claude Sonnet 4.6", "Claude Code · Exact", ModelFamily.Claude, AiTool.ClaudeCode, 1_478_000, 284_000, 1_120_000, 74_000, 41, 8.64m, 27.6, DataProvenance.Exact, "claude"),
+            new("gemini-2.5-pro", "Gemini 2.5 Pro", "Cursor · Exact", ModelFamily.Gemini, AiTool.Cursor, 864_000, 196_000, 620_000, 48_000, 29, 4.92m, 18.8, DataProvenance.Exact, "cursor"),
+            new("gpt-5.3-codex", "GPT-5.3 Codex", "Codex CLI · Exact", ModelFamily.OpenAi, AiTool.CodexCli, 597_000, 148_000, 410_000, 39_000, 22, 3.15m, 14.4, DataProvenance.Exact, "codex")
+        };
+
+        var topTools = new List<LeaderboardEntry>
+        {
+            new("antigravity", "Antigravity", "IDE · Exact", ModelFamily.Claude, AiTool.Antigravity, 2_348_000, 412_000, 1_840_000, 96_000, 58, 12.48m, 39.2, DataProvenance.Exact, "antigravity"),
+            new("claude", "Claude Code", "CLI · Exact", ModelFamily.Claude, AiTool.ClaudeCode, 1_478_000, 284_000, 1_120_000, 74_000, 41, 8.64m, 27.6, DataProvenance.Exact, "claude"),
+            new("cursor", "Cursor", "IDE · Exact", ModelFamily.Gemini, AiTool.Cursor, 864_000, 196_000, 620_000, 48_000, 29, 4.92m, 18.8, DataProvenance.Exact, "cursor"),
+            new("codex", "Codex CLI", "CLI · Exact", ModelFamily.OpenAi, AiTool.CodexCli, 597_000, 148_000, 410_000, 39_000, 22, 3.15m, 14.4, DataProvenance.Exact, "codex")
+        };
+
+        var topProjects = new List<LeaderboardEntry>
+        {
+            new("oflo-app", "oflo-app", "oflo-dev/oflo", ModelFamily.Claude, AiTool.Antigravity, 2_120_000, 460_000, 1_540_000, 120_000, 74, 14.10m, 44.7, DataProvenance.Exact, "antigravity"),
+            new("api-core", "api-core", "oflo-dev/local-router", ModelFamily.Claude, AiTool.ClaudeCode, 1_480_000, 340_000, 1_060_000, 80_000, 46, 9.25m, 32.4, DataProvenance.Exact, "claude"),
+            new("ml-eval", "ml-eval", "oflo-dev/eval-bench", ModelFamily.Gemini, AiTool.Cursor, 820_000, 240_000, 523_000, 57_000, 30, 5.84m, 22.9, DataProvenance.Exact, "cursor")
+        };
+
+        var peaks = new[]
+        {
+            new PeakBucket("Mon", "Mon", 210_000, 420_000, 18),
+            new PeakBucket("Tue", "Tue", 285_000, 590_000, 24),
+            new PeakBucket("Wed", "Wed", 340_000, 710_000, 29),
+            new PeakBucket("Thu", "Thu", 315_000, 640_000, 25),
+            new PeakBucket("Fri", "Fri", 412_000, 880_000, 34)
+        };
+
+        var hourly = new long[24];
+        hourly[9] = 120_000; hourly[10] = 280_000; hourly[11] = 240_000; hourly[14] = 310_000; hourly[15] = 260_000;
+
+        var agg = new WindowAggregate(
+            Window: TimeWindow.Days7,
+            LocalTotals: new TokenTotals(1_680_000, 920_000, 428_000, 142, 0m, false),
+            CloudTotals: new TokenTotals(1_040_000, 3_990_000, 257_000, 150, 29.19m, true),
+            EstimatedCloudSavingsUsd: 24.86m,
+            ToolSummaries: toolSummaries,
+            TopModels: topModels,
+            TopTools: topTools,
+            TopProjects: topProjects,
+            DailySeries: daily,
+            HourlyActivity24: hourly,
+            PeakHourLocal: 14,
+            CurrentStreakDays: 9,
+            LongestStreakDays: 18,
+            OverallCloudProvenance: DataProvenance.Exact,
+            PeakSeries: peaks,
+            PeakTitle: "PEAK DAYS (7D)",
+            PeakSummary: "Peak: Fri · 412k main tokens");
+
+        var byWindow = new Dictionary<TimeWindow, WindowAggregate>();
+        foreach (TimeWindow w in Enum.GetValues(typeof(TimeWindow)))
+            byWindow[w] = agg with { Window = w };
+
+        return new CloudDashboardSnapshot(now, byWindow, Array.Empty<UsageRecord>(), Array.Empty<string>(), 42);
+    }
+
+    private static GitHubSnapshot BuildCaptureGitHubSnapshot()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var today = DateOnly.FromDateTime(now.ToLocalTime().Date);
+
+        var calendar = new List<GitHubCalendarDay>();
+        for (int i = 180; i >= 0; i--)
+        {
+            int count = (i % 7 == 0) ? 0 : ((i * 5 + 3) % 9);
+            calendar.Add(new GitHubCalendarDay(today.AddDays(-i), count));
+        }
+
+        var cadence = new List<DailyGitHubPoint>();
+        for (int i = 6; i >= 0; i--)
+        {
+            cadence.Add(new DailyGitHubPoint(today.AddDays(-i), 4 + (i % 5), 2 + (i % 3), i % 2, i % 2));
+        }
+
+        var repos = new List<GitHubRepoStat>
+        {
+            new("oflo-dev/oflo", 28, 11, 5, 4, now.AddMinutes(-22)),
+            new("oflo-dev/local-router", 16, 7, 3, 3, now.AddHours(-3)),
+            new("oflo-dev/eval-bench", 9, 4, 2, 1, now.AddDays(-1))
+        };
+
+        var prs = new List<GitHubPrItem>
+        {
+            new("oflo-dev/oflo", 42, "Add multi-harness split Tier-1 workflow & 14-harness auto-connect", "MERGED", now.AddHours(-5), now.AddHours(-2), "https://github.com/oflo-dev/oflo/pull/42"),
+            new("oflo-dev/local-router", 19, "Stream NDJSON progress on isolated :11440 model pull daemon", "OPEN", now.AddHours(-9), null, "https://github.com/oflo-dev/local-router/pull/19")
+        };
+
+        var pushes = new List<GitHubPushItem>
+        {
+            new("oflo-dev/oflo", "main", 4, "feat: add 24h LiteLLM pricing catalog & DPAPI provider keys", now.AddMinutes(-22)),
+            new("oflo-dev/local-router", "main", 3, "fix: preserve last known LAN host on client unpair", now.AddHours(-3))
+        };
+
+        var winStats = new GitHubWindowStats(TimeWindow.Days7, 22, 53, 10, 8, repos, cadence);
+        var byWindow = new Dictionary<TimeWindow, GitHubWindowStats>();
+        foreach (TimeWindow w in Enum.GetValues(typeof(TimeWindow)))
+            byWindow[w] = winStats with { Window = w };
+
+        return new GitHubSnapshot(
+            AccountLogin: "oflo-dev",
+            LastRefreshedUtc: now.AddMinutes(-3),
+            IsFromCache: false,
+            Error: null,
+            ByWindow: byWindow,
+            RecentPrs: prs,
+            RecentPushes: pushes,
+            ContributionCalendar: calendar,
+            TotalYearContributions: calendar.Sum(d => d.Count));
+    }
+
+    private static async Task CaptureWindowPngAsync(MainWindow mw, string pngPath)
+    {
+        await Task.Delay(320);
+        await mw.Dispatcher.InvokeAsync(() =>
+        {
+            mw.Measure(new System.Windows.Size(1280, 800));
+            mw.Arrange(new Rect(0, 0, 1280, 800));
+            mw.UpdateLayout();
+        }, DispatcherPriority.Render);
+        await Task.Delay(120);
+
+        await mw.Dispatcher.InvokeAsync(() =>
+        {
+            var rtb = new RenderTargetBitmap(1280, 800, 96, 96, PixelFormats.Pbgra32);
+            if (mw.Content is Visual contentVisual)
+            {
+                var dv = new DrawingVisual();
+                using (var dc = dv.RenderOpen())
+                {
+                    var bg = mw.Background ?? System.Windows.Media.Brushes.Black;
+                    dc.DrawRectangle(bg, null, new Rect(0, 0, 1280, 800));
+                    dc.DrawRectangle(new VisualBrush(contentVisual) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null, new Rect(0, 0, 1280, 800));
+                }
+                rtb.Render(dv);
+            }
+            else
+            {
+                rtb.Render(mw);
+            }
+
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(rtb));
+            using var fs = File.Create(pngPath);
+            encoder.Save(fs);
+        }, DispatcherPriority.Render);
+    }
+
+    private void SetupTrayIcon()
+    {
+        _iconGreen = BuildStatusIcon(Drawing.Color.FromArgb(63, 185, 80));
+        _iconAmber = BuildStatusIcon(Drawing.Color.FromArgb(210, 153, 34));
+        _iconRed = BuildStatusIcon(Drawing.Color.FromArgb(248, 81, 73));
+        _trayIcon = new Forms.NotifyIcon
+        {
+            Icon = _iconGreen,
+            Visible = true,
+            Text = "Oflo — Starting..."
+        };
+
+        var menu = new Forms.ContextMenuStrip();
+        menu.Items.Add("Open Dashboard", null, (_, _) => OpenDashboard());
+        menu.Items.Add("Workflow Visualizer", null, (_, _) => OpenSection(NavSection.Workflow));
+        menu.Items.Add("Overview", null, (_, _) => OpenSection(NavSection.Overview));
+        menu.Items.Add("Local LLMs & Training", null, (_, _) => OpenSection(NavSection.Local));
+        menu.Items.Add("Cloud AI Analytics", null, (_, _) => OpenSection(NavSection.Cloud));
+        menu.Items.Add("GitHub Activity", null, (_, _) => OpenSection(NavSection.GitHub));
+        menu.Items.Add(new Forms.ToolStripSeparator());
+
+        // Single-tray Server Mode controls (zero second NotifyIcon)
+        _smHeaderItem = new Forms.ToolStripMenuItem("Server Mode: Checking...") { Enabled = false };
+        _smToggleItem = new Forms.ToolStripMenuItem("Enable Server Mode", null, async (_, _) => await OnToggleServerModeClickedAsync());
+
+        var profileMenu = new Forms.ToolStripMenuItem("Server Mode Profile");
+        _smSafeProfileItem = new Forms.ToolStripMenuItem("Safe (Live, No Reboot)", null, async (_, _) =>
+        {
+            _preferredServerModeProfile = ServerModeProfile.Safe;
+            await ExecuteTrayServerModeAsync(ServerModeActionKind.ApplySafe);
+        });
+        _smDedicatedProfileItem = new Forms.ToolStripMenuItem("Dedicated AI (Max Tok/s, 1 Reboot)", null, async (_, _) =>
+        {
+            _preferredServerModeProfile = ServerModeProfile.DedicatedAI;
+            await ExecuteTrayServerModeAsync(ServerModeActionKind.ApplyDedicatedAI);
+        });
+        profileMenu.DropDownItems.Add(_smSafeProfileItem);
+        profileMenu.DropDownItems.Add(_smDedicatedProfileItem);
+
+        _smRestoreFullItem = new Forms.ToolStripMenuItem("Restore Full Desktop (Revert Boot Tier)", null, async (_, _) =>
+            await ExecuteTrayServerModeAsync(ServerModeActionKind.RestoreFull))
+        { Visible = false };
+        _smRebootItem = new Forms.ToolStripMenuItem("Reboot GPU Server to Apply Kernel Tweaks...", null, (_, _) => OnRebootHostPcClicked())
+        { Visible = false };
+        _smHealthItem = new Forms.ToolStripMenuItem("Run Server Mode Health Check", null, (_, _) => OnRunHealthCheckClicked());
+
+        menu.Items.Add(_smHeaderItem);
+        menu.Items.Add(_smToggleItem);
+        menu.Items.Add(profileMenu);
+        menu.Items.Add(_smRestoreFullItem);
+        menu.Items.Add(_smRebootItem);
+        menu.Items.Add(_smHealthItem);
+
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        menu.Items.Add("Toggle Compact Mini-Bar", null, (_, _) => ToggleMiniBar());
+        menu.Items.Add("Settings...", null, (_, _) => { OpenDashboard(); _mainWindow?.OpenSettings(); });
+        menu.Items.Add("Refresh Now", null, async (_, _) =>
+        {
+            if (_poller != null) await _poller.RequestSyncAsync(forceRefresh: true);
+            if (_cloudCoord != null) await _cloudCoord.RefreshAsync();
+            if (_githubCollector != null) await _githubCollector.RefreshAsync();
+            if (_workflowCoord != null) await _workflowCoord.PollOnceAsync();
+        });
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        menu.Items.Add("Exit", null, (_, _) => ExitApp());
+        _trayIcon.ContextMenuStrip = menu;
+        _trayIcon.MouseClick += (_, args) =>
+        {
+            if (args.Button == Forms.MouseButtons.Left) OpenDashboard();
+        };
+    }
+
+    private void OpenSection(NavSection sec)
+    {
+        OpenDashboard();
+        _mainWindow?.NavigateTo(sec);
+    }
+
+    private void UpdateTray(StatsSnapshot snap)
+    {
+        if (_trayIcon == null) return;
+        Drawing.Icon? targetIcon = snap.ActiveLocked
+            ? _iconAmber
+            : (snap.ServerOnline ? _iconGreen : _iconRed);
+        if (targetIcon != null && !ReferenceEquals(_trayIcon.Icon, targetIcon))
+            _trayIcon.Icon = targetIcon;
+
+        string state = snap.ActiveLocked
+            ? "Training"
+            : (snap.PausedForQuery ? "Paused (Query)" : (snap.ServerOnline ? "Online" : "Offline"));
+        string tip = $"Oflo ({state}) | {snap.ActiveSlots}/{snap.MaxSlots} slots | {snap.CurrentTps:0.0} t/s";
+        _trayIcon.Text = tip.Length > 63 ? tip[..63] : tip;
+        UpdateServerModeMenu(snap.ServerMode);
+    }
+
+    private void UpdateServerModeMenu(ServerModeSnapshot? sm)
+    {
+        _lastServerModeSnap = sm;
+        if (_smHeaderItem == null || _smToggleItem == null) return;
+
+        bool busy = Interlocked.CompareExchange(ref _serverModeBusy, 0, 0) != 0;
+        if (sm == null || sm.ParsedPhase == ServerModePhase.NotInstalled)
+        {
+            _smHeaderItem.Text = "Server Mode: Not Installed";
+            _smToggleItem.Text = "Enable Server Mode";
+            _smToggleItem.Checked = false;
+            _smToggleItem.Enabled = false;
+            if (_smRestoreFullItem != null) _smRestoreFullItem.Visible = false;
+            if (_smRebootItem != null) _smRebootItem.Visible = false;
+            return;
+        }
+
+        string hostLabel = string.IsNullOrWhiteSpace(sm.MachineName) ? "GPU Server" : sm.MachineName;
+        string statusText = sm.ParsedPhase switch
+        {
+            ServerModePhase.ServerModeSafe                      => $"Server Mode ({hostLabel}): ON - Safe",
+            ServerModePhase.ServerModeDedicatedAI_Active        => $"Server Mode ({hostLabel}): ON - Dedicated AI",
+            ServerModePhase.ServerModeDedicatedAI_RebootPending => $"Server Mode ({hostLabel}): ON (Reboot Pending)",
+            ServerModePhase.NormalDesktop_RebootPending         => $"Server Mode ({hostLabel}): OFF (Reboot Pending)",
+            ServerModePhase.Applying                            => $"Server Mode ({hostLabel}): Applying...",
+            ServerModePhase.Restoring                           => $"Server Mode ({hostLabel}): Restoring...",
+            ServerModePhase.Degraded                            => $"Server Mode ({hostLabel}): Degraded",
+            ServerModePhase.NormalDesktop                       => $"Server Mode ({hostLabel}): OFF",
+            _                                                   => $"Server Mode ({hostLabel}): {sm.Phase}"
+        };
+
+        _smHeaderItem.Text = busy ? $"Server Mode ({hostLabel}): Switching..." : statusText;
+        _smToggleItem.Enabled = !busy;
+        _smToggleItem.Checked = sm.Enabled;
+        _smToggleItem.Text = sm.Enabled
+            ? "Disable Server Mode (Restore Live Desktop)"
+            : $"Enable Server Mode ({_preferredServerModeProfile})";
+
+        if (_smSafeProfileItem != null)
+        {
+            _smSafeProfileItem.Checked = string.Equals(sm.ActiveProfile, "Safe", StringComparison.OrdinalIgnoreCase);
+            _smSafeProfileItem.Enabled = !busy;
+        }
+        if (_smDedicatedProfileItem != null)
+        {
+            _smDedicatedProfileItem.Checked = string.Equals(sm.ActiveProfile, "DedicatedAI", StringComparison.OrdinalIgnoreCase);
+            _smDedicatedProfileItem.Enabled = !busy;
+        }
+        if (_smRestoreFullItem != null)
+        {
+            _smRestoreFullItem.Visible = sm.BootTierApplied;
+            _smRestoreFullItem.Enabled = !busy;
+        }
+        if (_smRebootItem != null)
+        {
+            _smRebootItem.Visible = sm.RebootPending && (_poller?.IsServerHostMode == true);
+            _smRebootItem.Enabled = !busy;
+        }
+    }
+
+    private async Task OnToggleServerModeClickedAsync()
+    {
+        bool currentlyEnabled = _lastServerModeSnap?.Enabled == true;
+        ServerModeActionKind action = currentlyEnabled
+            ? ServerModeActionKind.RestoreLive
+            : (_preferredServerModeProfile == ServerModeProfile.Safe
+                ? ServerModeActionKind.ApplySafe
+                : ServerModeActionKind.ApplyDedicatedAI);
+        await ExecuteTrayServerModeAsync(action);
+    }
+
+    private async Task ExecuteTrayServerModeAsync(ServerModeActionKind action)
+    {
+        if (_poller == null) return;
+        if (Interlocked.CompareExchange(ref _serverModeBusy, 1, 0) != 0) return;
+        UpdateServerModeMenu(_lastServerModeSnap);
+        try
+        {
+            var res = await _poller.ExecuteServerModeActionAsync(action);
+            if (_poller != null) await _poller.PollOnceAsync();
+            var icon = res.Ok ? Forms.ToolTipIcon.Info : (res.CancelledByUser ? Forms.ToolTipIcon.Warning : Forms.ToolTipIcon.Error);
+            var title = res.Ok ? "Oflo Server Mode" : "Oflo Server Mode Warning";
+            var msg = string.IsNullOrWhiteSpace(res.Summary) ? $"Action {action} finished (exit {res.ExitCode})." : res.Summary;
+            _trayIcon?.ShowBalloonTip(4500, title, msg, icon);
+        }
+        catch (Exception ex)
+        {
+            _trayIcon?.ShowBalloonTip(4500, "Oflo Server Mode Error", ex.Message, Forms.ToolTipIcon.Error);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _serverModeBusy, 0);
+            _ = Dispatcher.BeginInvoke(new Action(() => UpdateServerModeMenu(_poller?.Latest.ServerMode ?? _lastServerModeSnap)));
+        }
+    }
+
+    private void OnRebootHostPcClicked()
+    {
+        if (_poller?.IsServerHostMode != true) return;
+        var trainState = (_poller.Latest.TrainingStatus?.State ?? "").Trim().ToLowerInvariant();
+        bool training = trainState == "running" || trainState == "evaluating";
+        string warn = training
+            ? "WARNING: Local training is currently running! Rebooting will interrupt training.\n\nReboot GPU Server now to finalize kernel/memory changes?"
+            : "Reboot GPU Server now to finalize VBS/HVCI, Memory Compression, and Lock Pages changes?";
+        var choice = System.Windows.MessageBox.Show(warn, "Reboot GPU Server", MessageBoxButton.YesNo, training ? MessageBoxImage.Warning : MessageBoxImage.Question);
+        if (choice == MessageBoxResult.Yes)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 5 /c \"Oflo Server Mode kernel tier reboot\"") { UseShellExecute = false, CreateNoWindow = true });
+            }
+            catch (Exception ex)
+            {
+                _trayIcon?.ShowBalloonTip(4500, "Reboot Failed", ex.Message, Forms.ToolTipIcon.Error);
+            }
+        }
+    }
+
+    private void OnRunHealthCheckClicked()
+    {
+        if (_poller?.IsServerHostMode != true)
+        {
+            _ = _poller?.PollOnceAsync();
+            return;
+        }
+        var (toolkitRoot, _, _) = ServerModeController.DiscoverPaths();
+        if (string.IsNullOrWhiteSpace(toolkitRoot)) return;
+        string healthScript = Path.Combine(toolkitRoot, "scripts", "server-health.ps1");
+        if (!File.Exists(healthScript)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo("powershell.exe", $"-NoProfile -NoExit -ExecutionPolicy Bypass -File \"{healthScript}\"") { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    private static Drawing.Icon BuildStatusIcon(Drawing.Color accent)
+    {
+        using var bmp = new Drawing.Bitmap(32, 32);
+        using var g = Drawing.Graphics.FromImage(bmp);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+        g.Clear(Drawing.Color.Transparent);
+        using var bg = new Drawing.SolidBrush(Drawing.Color.FromArgb(8, 8, 9));
+        g.FillRectangle(bg, 2, 2, 28, 28);
+        using var frame = new Drawing.Pen(Drawing.Color.FromArgb(244, 244, 242), 2f);
+        g.DrawRectangle(frame, 3, 3, 26, 26);
+        using var core = new Drawing.SolidBrush(accent);
+        g.FillRectangle(core, 10, 10, 12, 12);
+        IntPtr hIcon = bmp.GetHicon();
+        try
+        {
+            using var tempIcon = Drawing.Icon.FromHandle(hIcon);
+            return (Drawing.Icon)tempIcon.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
+    }
+
+    private void CloseArchivedPopOuts(WorkflowFleetSnapshot snap)
+    {
+        if (_popOutWindows.Count == 0 || snap.Revision <= 0) return;
+        foreach (var kv in _popOutWindows.ToList())
+        {
+            if (string.Equals(kv.Key, ChatTabDescriptor.FleetChatId, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!snap.ByChatId.ContainsKey(kv.Key))
+            {
+                try { kv.Value.Close(); } catch { }
+            }
+        }
+    }
+
+    public void OpenChatVisualizerWindow(ChatTabDescriptor tab)
+    {
+        if (_workflowCoord == null) return;
+        if (_popOutWindows.TryGetValue(tab.ChatId, out var existing))
+        {
+            if (existing.WindowState == WindowState.Minimized)
+                existing.WindowState = WindowState.Normal;
+            existing.Activate();
+            existing.Focus();
+            return;
+        }
+        var settings = _settingsStore?.LoadSettings();
+        bool expandIdle = settings?.ExpandIdleSlots == true;
+        var win = new ChatVisualizerWindow(_workflowCoord, tab, expandIdle);
+        _popOutWindows[tab.ChatId] = win;
+        win.Closed += (_, _) => _popOutWindows.Remove(tab.ChatId);
+        win.Show();
+    }
+
+    public void OpenDashboard()
+    {
+        if (_mainWindow == null) return;
+        if (!_mainWindow.IsVisible)
+            _mainWindow.Show();
+        if (_mainWindow.WindowState == WindowState.Minimized)
+            _mainWindow.WindowState = WindowState.Normal;
+        _mainWindow.Topmost = true;
+        _mainWindow.Activate();
+        _mainWindow.Topmost = false;
+        _mainWindow.Focus();
+        if (_poller != null)
+            _ = _poller.PollOnceAsync();
+    }
+
+    public void ToggleMiniBar()
+    {
+        if (_miniBar == null) return;
+        if (_miniBar.IsVisible) _miniBar.Hide();
+        else _miniBar.Show();
+    }
+
+    private void ExitApp()
+    {
+        if (_trayIcon != null)
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+        }
+        _iconGreen?.Dispose();
+        _iconAmber?.Dispose();
+        _iconRed?.Dispose();
+        foreach (var pop in _popOutWindows.Values.ToList())
+        {
+            try { pop.Close(); } catch { }
+        }
+        _popOutWindows.Clear();
+        _lanDiscovery?.Dispose();
+        _controlClient?.Dispose();
+        _workflowCoord?.Dispose();
+        _poller?.Dispose();
+        _cloudCoord?.Dispose();
+        _githubCollector?.Dispose();
+        _githubAuth?.Dispose();
+        _pricingCatalog?.Dispose();
+        ThemeManager.Instance.Dispose();
+        _showWaitHandle?.Unregister(null);
+        _showEvent?.Dispose();
+        try { _mutex?.ReleaseMutex(); } catch { }
+        _mutex?.Dispose();
+        Shutdown(0);
+    }
+}

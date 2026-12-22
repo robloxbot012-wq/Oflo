@@ -1,0 +1,54 @@
+# Build & package outputs
+bin/
+**/bin/
+obj/
+**/obj/
+dist/
+**/dist/
+dist-stage/
+**/dist-stage/
+rust/target/
+local-aide/monitor/rust-engine/target/
+**/target/
+*.exe
+*.dll
+*.pdb
+
+# Runtime state, logs & secrets
+**/state/
+**/logs/
+**/config.json
+!local-aide/training-staging/config.json
+**/disabled-startup-backup.json
+**/*.log
+.env
+.env.*
+jstack.local.json
+local-aide/engine/engine-config.json
+local-aide/engine/active-shards/
+local-aide/engine/active-shards.manifest.json
+server-mode/server-mode.local.json
+
+# Python & virtual environments
+.venv/
+**/.venv/
+venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/*.egg-info/
+
+# Graphify & Node outputs
+graphify-out/
+**/graphify-out/
+node_modules/
+**/node_modules/
+
+# OS & editor noise
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+.vs/

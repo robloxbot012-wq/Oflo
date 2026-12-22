@@ -1,0 +1,636 @@
+{
+  "schemaVersion": 2,
+  "universal": {
+    "openaiBaseUrlTemplate": "http://{hostIp}:{routerPort}/v1",
+    "apiKeyPlaceholder": "oflo-local",
+    "mcpServerName": "oflo-local-aide",
+    "mcpBinaryName": "oflo-mcp.exe",
+    "mcpScriptRelPath": "local-aide/scripts/local-aide-mcp.mjs"
+  },
+  "harnesses": [
+    {
+      "id": "antigravity",
+      "displayName": "Antigravity",
+      "shortBadge": "AG",
+      "category": "ide",
+      "connectMode": "jstack-full",
+      "accentColorDark": "#4DA6FF",
+      "accentColorLight": "#0057B8",
+      "detectPaths": [
+        "{userProfile}/.gemini/antigravity",
+        "{userProfile}/.gemini/config"
+      ],
+      "executables": [],
+      "capabilities": ["mcp", "hooks", "rules", "skills", "agents"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": false,
+      "cloudUsageProvider": "google",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.gemini/config/plugins/jstack/mcp_config.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "standard-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "antigravity-sqlite",
+          "path": "{userProfile}/.gemini/antigravity/conversation_summaries.db",
+          "auxPath": "{userProfile}/.gemini/antigravity/brain",
+          "note": "Reads conversation_summaries.db via WAL-safe snapshot and brain transcripts."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "antigravity-transcripts",
+          "path": "{userProfile}/.gemini/antigravity/brain",
+          "auxPath": "{userProfile}/.gemini/antigravity/conversation_summaries.db",
+          "provenance": "exact",
+          "note": "Exact token counts from Antigravity transcript.jsonl files."
+        }
+      ]
+    },
+    {
+      "id": "cursor",
+      "displayName": "Cursor",
+      "shortBadge": "CR",
+      "category": "ide",
+      "connectMode": "jstack-full",
+      "accentColorDark": "#38D9A9",
+      "accentColorLight": "#0B7A5C",
+      "detectPaths": [
+        "{userProfile}/.cursor",
+        "{localAppData}/Programs/cursor",
+        "{appData}/Cursor/User"
+      ],
+      "executables": ["cursor.cmd", "Cursor.exe"],
+      "capabilities": ["mcp", "hooks", "rules", "skills", "agents", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.cursor/mcp.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "standard-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "cursor-sqlite",
+          "path": "{appData}/Cursor/User/globalStorage/conversation-search.db",
+          "note": "Reads Cursor conversation-search.db via WAL-safe snapshot."
+        },
+        {
+          "kind": "cursor-vscdb",
+          "path": "{appData}/Cursor/User/globalStorage/state.vscdb",
+          "note": "Reads Cursor composer/chat metadata from state.vscdb."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "cursor-vscdb",
+          "path": "{appData}/Cursor/User/globalStorage/state.vscdb",
+          "provenance": "exact",
+          "note": "Extracts Cursor bubble usage telemetry from state.vscdb when present."
+        }
+      ]
+    },
+    {
+      "id": "claude",
+      "displayName": "Claude Code",
+      "shortBadge": "CC",
+      "category": "cli",
+      "connectMode": "jstack-full",
+      "accentColorDark": "#FF9E5E",
+      "accentColorLight": "#B34700",
+      "detectPaths": [
+        "{userProfile}/.claude",
+        "{userProfile}/.claude.json"
+      ],
+      "executables": ["claude.exe", "claude.cmd"],
+      "capabilities": ["mcp", "hooks", "rules", "skills", "agents"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": false,
+      "cloudUsageProvider": "anthropic",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.claude.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "standard-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "claude-jsonl",
+          "path": "{userProfile}/.claude/projects",
+          "note": "Scans Claude Code project JSONL session transcripts."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "claude-jsonl",
+          "path": "{userProfile}/.claude/projects",
+          "provenance": "exact",
+          "note": "Exact input/cache_read/output token counts from Claude Code JSONL logs."
+        }
+      ]
+    },
+    {
+      "id": "codex",
+      "displayName": "Codex CLI",
+      "shortBadge": "CX",
+      "category": "cli",
+      "connectMode": "jstack-full",
+      "accentColorDark": "#74E365",
+      "accentColorLight": "#1D7A1F",
+      "detectPaths": [
+        "{userProfile}/.codex"
+      ],
+      "executables": ["codex.exe", "codex.cmd"],
+      "capabilities": ["mcp", "hooks", "rules", "skills", "agents", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "openai",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.codex/config.toml",
+          "format": "toml",
+          "pointer": "/mcp_servers",
+          "entryKey": "local-aide",
+          "entryShape": "codex-toml"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "codex-jsonl",
+          "path": "{userProfile}/.codex/sessions",
+          "note": "Scans Codex CLI JSONL session logs."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "codex-jsonl",
+          "path": "{userProfile}/.codex/sessions",
+          "provenance": "exact",
+          "note": "Exact token_count usage records from Codex CLI session logs."
+        }
+      ]
+    },
+    {
+      "id": "vscode",
+      "displayName": "VS Code",
+      "shortBadge": "VS",
+      "category": "ide",
+      "connectMode": "mcp-json",
+      "accentColorDark": "#5CC8FF",
+      "accentColorLight": "#0063A3",
+      "detectPaths": [
+        "{appData}/Code/User",
+        "{localAppData}/Programs/Microsoft VS Code"
+      ],
+      "executables": ["code.cmd", "Code.exe"],
+      "capabilities": ["mcp", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{appData}/Code/User/mcp.json",
+          "format": "jsonc",
+          "pointer": "/servers",
+          "entryKey": "local-aide",
+          "entryShape": "vscode-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "vscode-chat-sessions",
+          "path": "{appData}/Code/User/workspaceStorage",
+          "note": "Scans VS Code Copilot/Chat workspaceStorage chatSessions JSON."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "vscode-chat-sessions",
+          "path": "{appData}/Code/User/workspaceStorage",
+          "provenance": "estimated",
+          "note": "Parses VS Code chat session requests and reported usage metadata."
+        }
+      ]
+    },
+    {
+      "id": "windsurf",
+      "displayName": "Windsurf",
+      "shortBadge": "WS",
+      "category": "ide",
+      "connectMode": "mcp-json",
+      "accentColorDark": "#2DD4BF",
+      "accentColorLight": "#0E7490",
+      "detectPaths": [
+        "{userProfile}/.codeium/windsurf",
+        "{localAppData}/Programs/Windsurf"
+      ],
+      "executables": ["Windsurf.exe"],
+      "capabilities": ["mcp", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.codeium/windsurf/mcp_config.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "standard-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "windsurf-metadata",
+          "path": "{userProfile}/.codeium/windsurf/cascade",
+          "note": "Windsurf Cascade .pb files are encrypted; Oflo reports honest file-activity metadata only (no fabricated transcript text or tokens)."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "windsurf-metadata",
+          "path": "{userProfile}/.codeium/windsurf/cascade",
+          "provenance": "unavailable",
+          "note": "Cloud usage unavailable from encrypted Cascade .pb files; delegated local offload savings are tracked exactly via Oflo telemetry."
+        }
+      ]
+    },
+    {
+      "id": "cline",
+      "displayName": "Cline",
+      "shortBadge": "CL",
+      "category": "extension",
+      "connectMode": "mcp-json",
+      "accentColorDark": "#C084FC",
+      "accentColorLight": "#7E22CE",
+      "detectPaths": [
+        "{appData}/Code/User/globalStorage/saoudrizwan.claude-dev",
+        "{appData}/Cursor/User/globalStorage/saoudrizwan.claude-dev",
+        "{appData}/Windsurf/User/globalStorage/saoudrizwan.claude-dev"
+      ],
+      "executables": [],
+      "capabilities": ["mcp", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{detectedPath}/settings/cline_mcp_settings.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "cline-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "cline-tasks",
+          "path": "{detectedPath}/tasks",
+          "note": "Scans Cline task directories (ui_messages.json / api_conversation_history.json)."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "cline-tasks",
+          "path": "{detectedPath}/tasks",
+          "provenance": "exact",
+          "note": "Exact api_req_started tokensIn/tokensOut/cacheReads/cost from Cline tasks."
+        }
+      ]
+    },
+    {
+      "id": "opencode",
+      "displayName": "OpenCode",
+      "shortBadge": "OC",
+      "category": "cli",
+      "connectMode": "openai-env",
+      "accentColorDark": "#FACC15",
+      "accentColorLight": "#8F5B00",
+      "detectPaths": [
+        "{userProfile}/.config/opencode",
+        "{appData}/opencode",
+        "{localAppData}/opencode"
+      ],
+      "executables": ["opencode.exe", "opencode.cmd"],
+      "capabilities": ["mcp", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.config/opencode/opencode.json",
+          "format": "json",
+          "pointer": "/mcp",
+          "entryKey": "local-aide",
+          "entryShape": "opencode-local",
+          "openaiProviderPointer": "/provider/oflo"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "opencode-json",
+          "path": "{localAppData}/opencode/storage/session",
+          "note": "Scans OpenCode session JSON files."
+        },
+        {
+          "kind": "opencode-json",
+          "path": "{userProfile}/.local/share/opencode/storage/session",
+          "note": "Fallback XDG path for OpenCode sessions."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "opencode-json",
+          "path": "{localAppData}/opencode/storage/message",
+          "provenance": "exact",
+          "note": "Exact token and cost metadata from OpenCode message records."
+        },
+        {
+          "kind": "opencode-json",
+          "path": "{userProfile}/.local/share/opencode/storage/message",
+          "provenance": "exact",
+          "note": "Fallback XDG path for OpenCode message records."
+        }
+      ]
+    },
+    {
+      "id": "roocode",
+      "displayName": "Roo Code",
+      "shortBadge": "RC",
+      "category": "extension",
+      "connectMode": "mcp-json",
+      "accentColorDark": "#FB7185",
+      "accentColorLight": "#BE123C",
+      "detectPaths": [
+        "{appData}/Code/User/globalStorage/rooveterinaryinc.roo-cline",
+        "{appData}/Cursor/User/globalStorage/rooveterinaryinc.roo-cline",
+        "{appData}/Windsurf/User/globalStorage/rooveterinaryinc.roo-cline"
+      ],
+      "executables": [],
+      "capabilities": ["mcp", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{detectedPath}/settings/mcp_settings.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "cline-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "cline-tasks",
+          "path": "{detectedPath}/tasks",
+          "note": "Scans Roo Code task directories."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "cline-tasks",
+          "path": "{detectedPath}/tasks",
+          "provenance": "exact",
+          "note": "Exact token and cost telemetry from Roo Code task ui_messages.json."
+        }
+      ]
+    },
+    {
+      "id": "continue",
+      "displayName": "Continue",
+      "shortBadge": "CN",
+      "category": "extension",
+      "connectMode": "yaml-config",
+      "accentColorDark": "#A3E635",
+      "accentColorLight": "#4D7C0F",
+      "detectPaths": [
+        "{userProfile}/.continue"
+      ],
+      "executables": [],
+      "capabilities": ["openaiBaseUrl", "mcp"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.continue/config.yaml",
+          "format": "yaml",
+          "pointer": "/models",
+          "entryKey": "Oflo Local",
+          "entryShape": "continue-yaml"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "continue-sessions",
+          "path": "{userProfile}/.continue/sessions",
+          "note": "Scans Continue session JSON files."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "continue-sessions",
+          "path": "{userProfile}/.continue/sessions",
+          "provenance": "estimated",
+          "note": "Reads Continue session history and usage metadata."
+        }
+      ]
+    },
+    {
+      "id": "aider",
+      "displayName": "Aider",
+      "shortBadge": "AD",
+      "category": "cli",
+      "connectMode": "yaml-config",
+      "accentColorDark": "#F97316",
+      "accentColorLight": "#9A3412",
+      "detectPaths": [
+        "{userProfile}/.aider.conf.yml",
+        "{userProfile}/.aider.chat.history.md",
+        "{userProfile}/.aider"
+      ],
+      "executables": ["aider.exe", "aider.cmd"],
+      "capabilities": ["openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.aider.conf.yml",
+          "format": "yaml",
+          "pointer": "/",
+          "entryKey": "openai-api-base",
+          "entryShape": "aider-yaml"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "aider-history",
+          "path": "{userProfile}/.aider.chat.history.md",
+          "note": "Parses Aider chat session headers from .aider.chat.history.md."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "aider-analytics",
+          "path": "{userProfile}/.aider.analytics.jsonl",
+          "provenance": "exact",
+          "note": "Exact token and cost analytics from .aider.analytics.jsonl when enabled."
+        }
+      ]
+    },
+    {
+      "id": "zed",
+      "displayName": "Zed",
+      "shortBadge": "ZD",
+      "category": "ide",
+      "connectMode": "jsonc-settings",
+      "accentColorDark": "#818CF8",
+      "accentColorLight": "#3730A3",
+      "detectPaths": [
+        "{appData}/Zed",
+        "{localAppData}/Zed",
+        "{localAppData}/Programs/Zed"
+      ],
+      "executables": ["zed.exe", "Zed.exe"],
+      "capabilities": ["mcp", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{appData}/Zed/settings.json",
+          "format": "jsonc",
+          "pointer": "/context_servers",
+          "entryKey": "local-aide",
+          "entryShape": "zed-context-server"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "zed-sqlite",
+          "path": "%LOCALAPPDATA%/Zed/threads/threads.db",
+          "note": "Zed threads database (current path) read via WAL-safe snapshot."
+        },
+        {
+          "kind": "zed-sqlite",
+          "path": "%LOCALAPPDATA%/Zed/db/0-stable/threads.db",
+          "note": "Zed threads database (legacy 0-stable path) read via WAL-safe snapshot."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "zed-sqlite",
+          "path": "%LOCALAPPDATA%/Zed/threads/threads.db",
+          "provenance": "estimated",
+          "note": "Reads Zed thread model and token metadata when available."
+        },
+        {
+          "kind": "zed-sqlite",
+          "path": "%LOCALAPPDATA%/Zed/db/0-stable/threads.db",
+          "provenance": "estimated",
+          "note": "Fallback Zed 0-stable threads database."
+        }
+      ]
+    },
+    {
+      "id": "gemini-cli",
+      "displayName": "Gemini CLI",
+      "shortBadge": "GM",
+      "category": "cli",
+      "connectMode": "mcp-json",
+      "accentColorDark": "#60A5FA",
+      "accentColorLight": "#1D4ED8",
+      "detectPaths": [
+        "{userProfile}/.gemini/settings.json",
+        "{userProfile}/.gemini/tmp",
+        "{userProfile}/.gemini/cli"
+      ],
+      "executables": ["gemini.cmd", "gemini.exe"],
+      "capabilities": ["mcp"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": false,
+      "cloudUsageProvider": "google",
+      "configTargets": [
+        {
+          "path": "{userProfile}/.gemini/settings.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "standard-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "gemini-cli-json",
+          "path": "{userProfile}/.gemini/tmp",
+          "note": "Scans Gemini CLI chat JSON logs under ~/.gemini/tmp."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "gemini-cli-json",
+          "path": "{userProfile}/.gemini/tmp",
+          "provenance": "exact",
+          "note": "Exact token usage from Gemini CLI chat session JSON files."
+        }
+      ]
+    },
+    {
+      "id": "kilocode",
+      "displayName": "Kilo Code",
+      "shortBadge": "KC",
+      "category": "extension",
+      "connectMode": "mcp-json",
+      "accentColorDark": "#F472B6",
+      "accentColorLight": "#9D174D",
+      "detectPaths": [
+        "{appData}/Code/User/globalStorage/kilocode.kilo-code",
+        "{appData}/Cursor/User/globalStorage/kilocode.kilo-code",
+        "{appData}/Windsurf/User/globalStorage/kilocode.kilo-code"
+      ],
+      "executables": [],
+      "capabilities": ["mcp", "openaiBaseUrl"],
+      "mcpServerKey": "local-aide",
+      "openaiCompatible": true,
+      "cloudUsageProvider": "multi",
+      "configTargets": [
+        {
+          "path": "{detectedPath}/settings/mcp_settings.json",
+          "format": "json",
+          "pointer": "/mcpServers",
+          "entryKey": "local-aide",
+          "entryShape": "cline-stdio"
+        }
+      ],
+      "sessionSources": [
+        {
+          "kind": "cline-tasks",
+          "path": "{detectedPath}/tasks",
+          "note": "Scans Kilo Code task directories."
+        }
+      ],
+      "usageSources": [
+        {
+          "kind": "cline-tasks",
+          "path": "{detectedPath}/tasks",
+          "provenance": "exact",
+          "note": "Exact token and cost telemetry from Kilo Code tasks."
+        }
+      ]
+    }
+  ]
+}

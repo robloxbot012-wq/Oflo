@@ -1,0 +1,2353 @@
+//! jstack-router — Zero-GC native Rust 5-slot HTTP streaming gateway for llama-server.
+//! Drop-in replacement for local-aide/engine/llama-router.mjs:
+//! - Priority Lane 0 (interactive with work-stealing) + sticky X-Aide-Prefix-Hash -> id_slot affinity
+//! - RAII SlotGuard guarantees instant slot release and upstream abort on client disconnect
+//! - 100% Ollama-compatible /api/chat, /api/generate, /api/ps, /api/tags, /api/show, /api/version
+//! - Zero-copy streaming /v1/* + /slots + /metrics + /health + /props pass-through
+//! - Honest 503 during OS-verified active LoRA training (no static quiet-hours blackout)
+//! - In-memory LRU response cache (512 entries, 128 MiB cap) keyed by activeModelDigest + prompt / X-Aide-Cache-Key
+
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{any, get, post},
+    Router,
+};
+use bytes::Bytes;
+use chrono::Utc;
+use futures_util::StreamExt;
+use oflo_core::{OfloConfig, OfloConfigStore, OfloRole};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    env,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineConfig {
+    #[serde(default = "default_model_tag")]
+    model_tag: String,
+    #[serde(default = "default_model_family")]
+    model_family: String,
+    #[serde(default = "default_model_param_size")]
+    model_param_size: String,
+    #[serde(default = "default_model_quant")]
+    model_quant: String,
+    #[serde(default = "default_engine_host")]
+    engine_host: String,
+    #[serde(default = "default_engine_port")]
+    engine_port: u16,
+    #[serde(default = "default_router_host")]
+    router_host: String,
+    #[serde(default = "default_router_port")]
+    router_port: u16,
+    #[serde(default = "default_n_parallel")]
+    n_parallel: usize,
+    #[serde(default = "default_ctx_total")]
+    ctx_total: u64,
+    #[serde(default = "default_kv_unified_per_slot")]
+    kv_unified_per_slot: Option<u64>,
+    #[serde(default = "default_active_model_file")]
+    active_model_file: String,
+    #[serde(default = "default_ollama_blobs_dir")]
+    ollama_blobs_dir: String,
+    #[serde(default = "default_load_mode")]
+    load_mode: String,
+    #[serde(default)]
+    cache_ram_mib: i64,
+}
+
+fn default_model_tag() -> String { "qwen4-35b-a3b:iq4xs".to_string() }
+fn default_model_family() -> String { "gguf".to_string() }
+fn default_model_param_size() -> String { "unknown".to_string() }
+fn default_model_quant() -> String { "GGUF".to_string() }
+fn default_engine_host() -> String { "127.0.0.1".to_string() }
+fn default_engine_port() -> u16 { 11436 }
+fn default_router_host() -> String { "0.0.0.0".to_string() }
+fn default_router_port() -> u16 { 11434 }
+fn default_n_parallel() -> usize { 5 }
+fn default_ctx_total() -> u64 { 163840 }
+fn default_kv_unified_per_slot() -> Option<u64> { Some(131072) }
+fn default_active_model_file() -> String {
+    let home = env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join("local-aide").join("state").join("active-model.json").to_string_lossy().into_owned()
+}
+fn default_ollama_blobs_dir() -> String {
+    let home = env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".ollama").join("models").join("blobs").to_string_lossy().into_owned()
+}
+fn default_load_mode() -> String { "none".to_string() }
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            model_tag: default_model_tag(),
+            model_family: default_model_family(),
+            model_param_size: default_model_param_size(),
+            model_quant: default_model_quant(),
+            engine_host: default_engine_host(),
+            engine_port: default_engine_port(),
+            router_host: default_router_host(),
+            router_port: default_router_port(),
+            n_parallel: default_n_parallel(),
+            ctx_total: default_ctx_total(),
+            kv_unified_per_slot: default_kv_unified_per_slot(),
+            active_model_file: default_active_model_file(),
+            ollama_blobs_dir: default_ollama_blobs_dir(),
+            load_mode: default_load_mode(),
+            cache_ram_mib: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SlotInfo {
+    id: usize,
+    busy: bool,
+    lane: Option<String>,
+    last_prefix_hash: Option<String>,
+    last_used_ms: u64,
+}
+
+struct Waiter {
+    lane: String,
+    prefix_hash: Option<String>,
+    tx: oneshot::Sender<usize>,
+}
+
+struct SchedulerInner {
+    slots: Vec<SlotInfo>,
+    wait_queue: VecDeque<Waiter>,
+}
+
+struct SlotScheduler {
+    inner: Mutex<SchedulerInner>,
+}
+
+struct SlotGuard {
+    scheduler: Arc<SlotScheduler>,
+    slot_id: usize,
+    released: bool,
+}
+
+impl SlotGuard {
+    fn slot_id(&self) -> usize {
+        self.slot_id
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.scheduler.release(self.slot_id);
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+impl SlotScheduler {
+    fn new(max_slots: usize) -> Arc<Self> {
+        let count = max_slots.max(1);
+        let slots = (0..count)
+            .map(|id| SlotInfo {
+                id,
+                busy: false,
+                lane: None,
+                last_prefix_hash: None,
+                last_used_ms: 0,
+            })
+            .collect();
+        Arc::new(Self {
+            inner: Mutex::new(SchedulerInner {
+                slots,
+                wait_queue: VecDeque::new(),
+            }),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>, lane: &str, prefix_hash: Option<String>) -> SlotGuard {
+        let rx_opt = {
+            let mut st = self.inner.lock().unwrap();
+            if let Some(slot_id) = Self::pick_free_slot(&st.slots, lane, prefix_hash.as_deref()) {
+                let s = &mut st.slots[slot_id];
+                s.busy = true;
+                s.lane = Some(lane.to_string());
+                if let Some(ph) = prefix_hash {
+                    s.last_prefix_hash = Some(ph);
+                }
+                s.last_used_ms = now_ms();
+                return SlotGuard {
+                    scheduler: Arc::clone(self),
+                    slot_id,
+                    released: false,
+                };
+            }
+            let (tx, rx) = oneshot::channel();
+            let waiter = Waiter {
+                lane: lane.to_string(),
+                prefix_hash,
+                tx,
+            };
+            if lane == "interactive" {
+                let pos = st
+                    .wait_queue
+                    .iter()
+                    .position(|w| w.lane != "interactive")
+                    .unwrap_or(st.wait_queue.len());
+                st.wait_queue.insert(pos, waiter);
+            } else {
+                st.wait_queue.push_back(waiter);
+            }
+            Some(rx)
+        };
+
+        let slot_id = rx_opt.unwrap().await.unwrap_or(0);
+        SlotGuard {
+            scheduler: Arc::clone(self),
+            slot_id,
+            released: false,
+        }
+    }
+
+    fn pick_free_slot(slots: &[SlotInfo], lane: &str, prefix_hash: Option<&str>) -> Option<usize> {
+        let free: Vec<&SlotInfo> = slots.iter().filter(|s| !s.busy).collect();
+        if free.is_empty() {
+            return None;
+        }
+        if let Some(ph) = prefix_hash {
+            if let Some(exact) = free.iter().find(|s| s.last_prefix_hash.as_deref() == Some(ph)) {
+                return Some(exact.id);
+            }
+        }
+        if lane == "interactive" {
+            if let Some(s0) = free.iter().find(|s| s.id == 0) {
+                return Some(s0.id);
+            }
+        } else {
+            let mut non_zero: Vec<&SlotInfo> = free.iter().copied().filter(|s| s.id != 0).collect();
+            if !non_zero.is_empty() {
+                non_zero.sort_by_key(|s| s.last_used_ms);
+                return Some(non_zero[0].id);
+            }
+        }
+        let mut sorted = free;
+        sorted.sort_by_key(|s| s.last_used_ms);
+        Some(sorted[0].id)
+    }
+
+    fn release(&self, slot_id: usize) {
+        let mut st = self.inner.lock().unwrap();
+        if slot_id >= st.slots.len() {
+            return;
+        }
+        st.slots[slot_id].busy = false;
+        st.slots[slot_id].lane = None;
+        st.slots[slot_id].last_used_ms = now_ms();
+
+        let last_prefix = st.slots[slot_id].last_prefix_hash.clone();
+        while !st.wait_queue.is_empty() {
+            let top_lane = st.wait_queue[0].lane.clone();
+            let mut idx = 0usize;
+            if let Some(ref lp) = last_prefix {
+                if let Some(match_idx) = st
+                    .wait_queue
+                    .iter()
+                    .position(|w| w.lane == top_lane && w.prefix_hash.as_deref() == Some(lp.as_str()))
+                {
+                    idx = match_idx;
+                }
+            }
+            if let Some(next) = st.wait_queue.remove(idx) {
+                st.slots[slot_id].busy = true;
+                st.slots[slot_id].lane = Some(next.lane);
+                if let Some(ph) = next.prefix_hash {
+                    st.slots[slot_id].last_prefix_hash = Some(ph);
+                }
+                st.slots[slot_id].last_used_ms = now_ms();
+                if next.tx.send(slot_id).is_ok() {
+                    return;
+                }
+                // Receiver dropped before waking; undo assignment and try next waiter
+                st.slots[slot_id].busy = false;
+                st.slots[slot_id].lane = None;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> (usize, usize, Vec<SlotStatusDto>) {
+        let st = self.inner.lock().unwrap();
+        let slots = st
+            .slots
+            .iter()
+            .map(|s| SlotStatusDto {
+                id: s.id,
+                busy: s.busy,
+                lane: s.lane.clone(),
+                has_prefix: s.last_prefix_hash.is_some(),
+            })
+            .collect();
+        (st.slots.len(), st.wait_queue.len(), slots)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SlotStatusDto {
+    id: usize,
+    busy: bool,
+    lane: Option<String>,
+    has_prefix: bool,
+}
+
+const CACHE_MAX_ENTRIES: usize = 512;
+const CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CachedResponse {
+    content_type: String,
+    body: Bytes,
+}
+
+struct LruCacheInner {
+    seq: u64,
+    total_bytes: usize,
+    entries: HashMap<String, (u64, CachedResponse)>,
+    order: BTreeMap<u64, String>,
+}
+
+struct ResponseCache {
+    inner: Mutex<LruCacheInner>,
+    max_entries: usize,
+    max_bytes: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl ResponseCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(LruCacheInner {
+                seq: 0,
+                total_bytes: 0,
+                entries: HashMap::new(),
+                order: BTreeMap::new(),
+            }),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1024),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        })
+    }
+
+    fn get(&self, key: &str) -> Option<CachedResponse> {
+        let mut inner = self.inner.lock().unwrap();
+        let next_seq = inner.seq.wrapping_add(1);
+        if let Some((old_seq, resp)) = inner.entries.get_mut(key) {
+            let prev = *old_seq;
+            *old_seq = next_seq;
+            let cloned = resp.clone();
+            inner.seq = next_seq;
+            inner.order.remove(&prev);
+            inner.order.insert(next_seq, key.to_string());
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(cloned);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn put(&self, key: String, resp: CachedResponse) {
+        let entry_bytes = resp.body.len() + resp.content_type.len() + key.len();
+        if entry_bytes > self.max_bytes || resp.body.len() > CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some((old_seq, old_resp)) = inner.entries.remove(&key) {
+            inner.order.remove(&old_seq);
+            let old_bytes = old_resp.body.len() + old_resp.content_type.len() + key.len();
+            inner.total_bytes = inner.total_bytes.saturating_sub(old_bytes);
+        }
+        while (inner.entries.len() >= self.max_entries || inner.total_bytes + entry_bytes > self.max_bytes)
+            && !inner.order.is_empty()
+        {
+            if let Some((_, oldest_key)) = inner.order.pop_first() {
+                if let Some((_, old_resp)) = inner.entries.remove(&oldest_key) {
+                    let old_bytes = old_resp.body.len() + old_resp.content_type.len() + oldest_key.len();
+                    inner.total_bytes = inner.total_bytes.saturating_sub(old_bytes);
+                }
+            }
+        }
+        inner.seq = inner.seq.wrapping_add(1);
+        let seq = inner.seq;
+        inner.total_bytes += entry_bytes;
+        inner.order.insert(seq, key.clone());
+        inner.entries.insert(key, (seq, resp));
+    }
+
+    fn stats(&self) -> (u64, u64, usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+            inner.entries.len(),
+            inner.total_bytes,
+        )
+    }
+}
+
+struct VramCache {
+    bytes: u64,
+    sampled_at: Instant,
+}
+
+struct AppState {
+    cfg: EngineConfig,
+    config_dir: PathBuf,
+    oflo_store: OfloConfigStore,
+    engine_host: String,
+    engine_port: u16,
+    max_slots: usize,
+    slot_ctx_cap: u64,
+    scheduler: Arc<SlotScheduler>,
+    client: reqwest::Client,
+    vram_cache: Mutex<Option<VramCache>>,
+    response_cache: Arc<ResponseCache>,
+}
+
+#[derive(Debug, Clone)]
+struct EffectiveModelMeta {
+    tag: String,
+    family: String,
+    param_size: String,
+    quant: String,
+    digest: String,
+    size_bytes: u64,
+}
+
+impl AppState {
+    fn load_live_oflo_config(&self) -> Option<OfloConfig> {
+        if self.oflo_store.config_path().is_file() {
+            Some(self.oflo_store.load())
+        } else {
+            None
+        }
+    }
+
+    fn effective_role(&self) -> String {
+        if let Ok(explicit) = env::var("LOCAL_AIDE_ROUTER_ROLE") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_lowercase();
+            }
+        }
+        if let Some(cfg) = self.load_live_oflo_config() {
+            return match cfg.role {
+                OfloRole::Host => "host".to_string(),
+                OfloRole::Standalone => "standalone".to_string(),
+                OfloRole::Client => "client".to_string(),
+            };
+        }
+        "host".to_string()
+    }
+
+    fn effective_model_meta(&self) -> EffectiveModelMeta {
+        let info = read_active_model_info(self);
+        let mut tag = self.cfg.model_tag.clone();
+        let mut family = self.cfg.model_family.clone();
+        let mut param_size = self.cfg.model_param_size.clone();
+        let mut quant = self.cfg.model_quant.clone();
+        let mut digest = info.digest;
+        let mut size_bytes = info.size_bytes;
+
+        if let Some(oflo) = self.load_live_oflo_config() {
+            if !oflo.active_model.tag.trim().is_empty() {
+                tag = oflo.active_model.tag.trim().to_string();
+                if !oflo.active_model.family.trim().is_empty() {
+                    family = oflo.active_model.family.trim().to_string();
+                }
+                if !oflo.active_model.param_size.trim().is_empty() {
+                    param_size = oflo.active_model.param_size.trim().to_string();
+                }
+                if !oflo.active_model.quant.trim().is_empty() {
+                    quant = oflo.active_model.quant.trim().to_string();
+                }
+                if digest.is_empty() && !oflo.active_model.digest.trim().is_empty() {
+                    digest = oflo
+                        .active_model
+                        .digest
+                        .trim()
+                        .trim_start_matches("sha256:")
+                        .to_string();
+                }
+                if size_bytes == 0 && oflo.active_model.size_bytes > 0 {
+                    size_bytes = oflo.active_model.size_bytes as u64;
+                }
+            }
+        }
+
+        EffectiveModelMeta {
+            tag,
+            family,
+            param_size,
+            quant,
+            digest,
+            size_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LockState {
+    locked: bool,
+    reason: Option<String>,
+    training_pid: u32,
+    training_pid_alive: bool,
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut core::ffi::c_void;
+        fn GetExitCodeProcess(process: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code);
+        let _ = CloseHandle(h);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn check_training_lock_paths(training_file: &Path, run_lock_file: &Path) -> LockState {
+    let mut observed_pid: u32 = 0;
+
+    if !run_lock_file.as_os_str().is_empty() {
+        if let Ok(raw) = fs::read_to_string(run_lock_file) {
+            if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if pid > 0 {
+                    observed_pid = pid;
+                    if is_pid_alive(pid) {
+                        return LockState {
+                            locked: true,
+                            reason: Some(format!("lora_run_lock_pid_{pid}")),
+                            training_pid: pid,
+                            training_pid_alive: true,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    if !training_file.as_os_str().is_empty() {
+        if let Ok(raw) = fs::read_to_string(training_file) {
+            if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                let st = v
+                    .get("state")
+                    .or_else(|| v.get("status"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let child_pid = v.get("childPid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let effective_pid = if pid > 0 { pid } else { child_pid };
+                if effective_pid > 0 {
+                    observed_pid = effective_pid;
+                }
+                if matches!(st.as_str(), "running" | "evaluating" | "training") {
+                    let pid_alive = (pid > 0 && is_pid_alive(pid)) || (child_pid > 0 && is_pid_alive(child_pid));
+                    if pid_alive {
+                        return LockState {
+                            locked: true,
+                            reason: Some(format!("lora_training_{st}")),
+                            training_pid: effective_pid,
+                            training_pid_alive: true,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    LockState {
+        locked: false,
+        reason: None,
+        training_pid: observed_pid,
+        training_pid_alive: false,
+    }
+}
+
+fn get_quiet_or_training_lock(oflo_store: &OfloConfigStore) -> LockState {
+    if env::var("LOCAL_AIDE_FORCE_TRAINING").ok().as_deref() == Some("1") {
+        return LockState {
+            locked: true,
+            reason: Some("forced_training_test".to_string()),
+            training_pid: 0,
+            training_pid_alive: false,
+        };
+    }
+    if env::var("LOCAL_AIDE_FORCE_QUIET").ok().as_deref() == Some("1") {
+        return LockState {
+            locked: true,
+            reason: Some("forced_quiet_test".to_string()),
+            training_pid: 0,
+            training_pid_alive: false,
+        };
+    }
+    let training_env = env::var("LOCAL_AIDE_TRAINING_STATUS_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let default_state_dir = {
+        let cfg = oflo_store.load();
+        oflo_store.resolve_training_dir(Some(&cfg)).join("state")
+    };
+    let training_path = training_env
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_state_dir.join("training-status.json"));
+    let run_lock_path = env::var("LOCAL_AIDE_RUN_LOCK_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if training_env.is_some() {
+                training_path
+                    .parent()
+                    .map(|p| p.join("run-lock.json"))
+                    .unwrap_or_else(|| PathBuf::from("run-lock.json"))
+            } else {
+                default_state_dir.join("run-lock.json")
+            }
+        });
+    check_training_lock_paths(&training_path, &run_lock_path)
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn build_cache_key(
+    endpoint: &str,
+    headers: &HeaderMap,
+    body: &Value,
+    active_digest: &str,
+    want_stream: bool,
+) -> Option<String> {
+    if headers
+        .get("x-aide-no-cache")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.trim() == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if let Some(cc) = headers.get(header::CACHE_CONTROL).and_then(|h| h.to_str().ok()) {
+        let low = cc.to_ascii_lowercase();
+        if low.contains("no-store") || low.contains("no-cache") {
+            return None;
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(endpoint.as_bytes());
+    hasher.update(b"|");
+    hasher.update(if want_stream { b"stream".as_slice() } else { b"sync".as_slice() });
+    hasher.update(b"|");
+    hasher.update(active_digest.as_bytes());
+    hasher.update(b"|");
+
+    if let Some(explicit) = headers
+        .get("x-aide-cache-key")
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hasher.update(b"explicit:");
+        hasher.update(explicit.as_bytes());
+        return Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect());
+    }
+
+    let temp = body
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .or_else(|| body.get("options").and_then(|o| o.get("temperature")).and_then(Value::as_f64))
+        .unwrap_or(0.0);
+    if temp > 0.2 {
+        return None;
+    }
+
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    hasher.update(model.as_bytes());
+    hasher.update(b"|");
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        if msgs.is_empty() {
+            return None;
+        }
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            hasher.update(role.as_bytes());
+            hasher.update(b":");
+            hasher.update(normalize_ws(content).as_bytes());
+            hasher.update(b"\n");
+        }
+    } else if let Some(prompt) = body.get("prompt").and_then(Value::as_str) {
+        if prompt.trim().is_empty() {
+            return None;
+        }
+        let sys = body.get("system").and_then(Value::as_str).unwrap_or("");
+        hasher.update(normalize_ws(sys).as_bytes());
+        hasher.update(b"\n");
+        hasher.update(normalize_ws(prompt).as_bytes());
+    } else {
+        return None;
+    }
+
+    let max_tok = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .or_else(|| body.get("options").and_then(|o| o.get("num_predict")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    hasher.update(format!("|t={temp:.3}|max={max_tok}").as_bytes());
+    if let Some(fmt) = body.get("format").or_else(|| body.get("response_format")) {
+        hasher.update(b"|fmt=");
+        hasher.update(fmt.to_string().as_bytes());
+    }
+    if let Some(think) = body.get("think").or_else(|| body.get("chat_template_kwargs")) {
+        hasher.update(b"|think=");
+        hasher.update(think.to_string().as_bytes());
+    }
+    if let Some(tools) = body.get("tools") {
+        hasher.update(b"|tools=");
+        hasher.update(tools.to_string().as_bytes());
+    }
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn cached_http_response(resp: CachedResponse) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, resp.content_type)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("X-Aide-Cache", "HIT")
+        .body(Body::from(resp.body))
+        .unwrap()
+}
+
+struct ActiveModelInfo {
+    digest: String,
+    version: String,
+    size_bytes: u64,
+}
+
+fn read_active_model_info(state: &AppState) -> ActiveModelInfo {
+    let manifest_path = state.config_dir.join("active-shards.manifest.json");
+    if let Ok(raw) = fs::read_to_string(&manifest_path) {
+        if let Ok(m) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            let digest = m
+                .get("digest")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim_start_matches("sha256:")
+                .trim()
+                .to_string();
+            if !digest.is_empty() {
+                let size_bytes = m
+                    .get("totalBytes")
+                    .and_then(|x| x.as_u64())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(21_474_836_480);
+                let version = m
+                    .get("version")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("active")
+                    .to_string();
+                return ActiveModelInfo {
+                    digest,
+                    version,
+                    size_bytes,
+                };
+            }
+        }
+    }
+    let default_am = default_active_model_file();
+    let candidates = [
+        state.cfg.active_model_file.as_str(),
+        default_am.as_str(),
+    ];
+    for p in candidates {
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(p) {
+            if let Ok(j) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                let digest = j
+                    .get("digest")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches("sha256:")
+                    .trim()
+                    .to_string();
+                if digest.is_empty() {
+                    continue;
+                }
+                let blob = Path::new(&state.cfg.ollama_blobs_dir).join(format!("sha256-{digest}"));
+                let size_bytes = fs::metadata(&blob).map(|m| m.len()).unwrap_or(21_474_836_480);
+                let version = j
+                    .get("version")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("active")
+                    .to_string();
+                return ActiveModelInfo {
+                    digest,
+                    version,
+                    size_bytes,
+                };
+            }
+        }
+    }
+    ActiveModelInfo {
+        digest: String::new(),
+        version: "unknown".to_string(),
+        size_bytes: 0,
+    }
+}
+
+fn sample_vram_bytes(state: &AppState) -> u64 {
+    if let Ok(guard) = state.vram_cache.lock() {
+        if let Some(ref cached) = *guard {
+            if cached.sampled_at.elapsed() < Duration::from_secs(2) {
+                return cached.bytes;
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(first) = text.lines().next() {
+                if let Ok(mib) = first.trim().parse::<f64>() {
+                    if mib > 0.0 {
+                        bytes = (mib * 1024.0 * 1024.0).round() as u64;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = state.vram_cache.lock() {
+        *guard = Some(VramCache {
+            bytes,
+            sampled_at: Instant::now(),
+        });
+    }
+    bytes
+}
+
+fn compute_prefix_hash(headers: &HeaderMap, messages: Option<&[Value]>) -> Option<String> {
+    if let Some(v) = headers.get("x-aide-prefix-hash").and_then(|h| h.to_str().ok()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.chars().take(64).collect());
+        }
+    }
+    let msgs = messages?;
+    if msgs.is_empty() {
+        return None;
+    }
+    let sys_content: String = msgs
+        .iter()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .unwrap_or("")
+        .chars()
+        .take(4096)
+        .collect();
+    let usr_content: String = msgs
+        .iter()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .unwrap_or("")
+        .chars()
+        .take(4096)
+        .collect();
+    let combined = format!("{sys_content}\n---\n{usr_content}");
+    if combined.len() >= 64 {
+        let mut h = Sha256::new();
+        h.update(combined.as_bytes());
+        let hex: String = h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+        return Some(hex);
+    }
+    None
+}
+
+fn resolve_lane(headers: &HeaderMap, max_tokens: u64) -> &'static str {
+    let hdr = headers
+        .get("x-aide-priority")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(hdr.as_str(), "interactive" | "high" | "0") {
+        return "interactive";
+    }
+    if matches!(hdr.as_str(), "swarm" | "batch") {
+        return "swarm";
+    }
+    if max_tokens > 0 && max_tokens <= 64 {
+        return "interactive";
+    }
+    "swarm"
+}
+
+fn iso_now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn json_response(status: StatusCode, val: Value) -> Response {
+    let mut resp = (status, axum::Json(val)).into_response();
+    resp.headers_mut()
+        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
+}
+
+fn build_llama_payload_from_ollama(o_body: &Value, slot_id: usize, state: &AppState) -> Value {
+    let opts = o_body.get("options").and_then(|v| v.as_object());
+    let stream = o_body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+    let model = o_body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.cfg.model_tag);
+    let messages = o_body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut payload = Map::new();
+    payload.insert("model".to_string(), json!(model));
+    payload.insert("messages".to_string(), Value::Array(messages));
+    payload.insert("stream".to_string(), json!(stream));
+    payload.insert("cache_prompt".to_string(), json!(true));
+    payload.insert("id_slot".to_string(), json!(slot_id));
+
+    if let Some(o) = opts {
+        if let Some(temp) = o.get("temperature").and_then(|v| v.as_f64()) {
+            payload.insert("temperature".to_string(), json!(temp));
+            if temp == 0.0 {
+                payload.insert("top_p".to_string(), json!(o.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0)));
+                payload.insert("top_k".to_string(), json!(o.get("top_k").and_then(|v| v.as_i64()).unwrap_or(0)));
+                payload.insert("repeat_penalty".to_string(), json!(o.get("repeat_penalty").and_then(|v| v.as_f64()).unwrap_or(1.0)));
+                payload.insert("min_p".to_string(), json!(o.get("min_p").and_then(|v| v.as_f64()).unwrap_or(0.0)));
+            }
+        }
+        if let Some(v) = o.get("top_p").and_then(|v| v.as_f64()) { payload.insert("top_p".to_string(), json!(v)); }
+        if let Some(v) = o.get("top_k").and_then(|v| v.as_i64()) { payload.insert("top_k".to_string(), json!(v)); }
+        if let Some(v) = o.get("repeat_penalty").and_then(|v| v.as_f64()) { payload.insert("repeat_penalty".to_string(), json!(v)); }
+        if let Some(v) = o.get("min_p").and_then(|v| v.as_f64()) { payload.insert("min_p".to_string(), json!(v)); }
+        if let Some(v) = o.get("seed").and_then(|v| v.as_i64()) { payload.insert("seed".to_string(), json!(v)); }
+        if let Some(np) = o.get("num_predict").and_then(|v| v.as_i64()) {
+            if np > 0 {
+                payload.insert("max_tokens".to_string(), json!((np as u64).min(state.slot_ctx_cap)));
+            }
+        }
+        if let Some(stop) = o.get("stop").and_then(|v| v.as_array()) {
+            if !stop.is_empty() {
+                payload.insert("stop".to_string(), Value::Array(stop.clone()));
+            }
+        }
+    }
+
+    if let Some(tools) = o_body.get("tools").and_then(|v| v.as_array()) {
+        if !tools.is_empty() {
+            payload.insert("tools".to_string(), Value::Array(tools.clone()));
+        }
+    }
+    if let Some(fmt) = o_body.get("format") {
+        if fmt.as_str() == Some("json") {
+            payload.insert("response_format".to_string(), json!({ "type": "json_object" }));
+        } else if fmt.is_object() {
+            payload.insert(
+                "response_format".to_string(),
+                json!({ "type": "json_schema", "json_schema": { "name": "schema", "schema": fmt } }),
+            );
+        }
+    }
+    if let Some(think) = o_body.get("think").and_then(|v| v.as_bool()) {
+        payload.insert("chat_template_kwargs".to_string(), json!({ "enable_thinking": think }));
+    }
+    if stream {
+        payload.insert("stream_options".to_string(), json!({ "include_usage": true }));
+    }
+    Value::Object(payload)
+}
+
+fn ollama_timing_fields(timings: Option<&Value>, usage: Option<&Value>, total_ns: u64) -> Map<String, Value> {
+    let cached_prompt = timings.and_then(|t| t.get("cache_n")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let uncached_prompt = timings.and_then(|t| t.get("prompt_n")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let usage_prompt = usage.and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let prompt_count = usage_prompt.max(cached_prompt + uncached_prompt);
+    let eval_count = timings
+        .and_then(|t| t.get("predicted_n"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let prompt_ns = (timings.and_then(|t| t.get("prompt_ms")).and_then(|v| v.as_f64()).unwrap_or(0.0) * 1e6).round() as u64;
+    let eval_ns = (timings.and_then(|t| t.get("predicted_ms")).and_then(|v| v.as_f64()).unwrap_or(0.0) * 1e6).round() as u64;
+
+    let mut m = Map::new();
+    m.insert("total_duration".to_string(), json!(total_ns.max(prompt_ns + eval_ns)));
+    m.insert("load_duration".to_string(), json!(0));
+    m.insert("prompt_eval_count".to_string(), json!(prompt_count));
+    m.insert("prompt_cached_count".to_string(), json!(cached_prompt));
+    m.insert("prompt_eval_duration".to_string(), json!(prompt_ns));
+    m.insert("eval_count".to_string(), json!(eval_count));
+    m.insert("eval_duration".to_string(), json!(eval_ns));
+    m
+}
+
+fn convert_tool_calls_to_ollama(tool_calls: &[Value]) -> Option<Value> {
+    if tool_calls.is_empty() {
+        return None;
+    }
+    let out: Vec<Value> = tool_calls
+        .iter()
+        .map(|tc| {
+            let func = tc.get("function");
+            let name = func.and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+            let args_val = match func.and_then(|f| f.get("arguments")) {
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "raw": s })),
+                Some(other) => other.clone(),
+                None => json!({}),
+            };
+            json!({
+                "id": tc.get("id").cloned().unwrap_or(Value::Null),
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": args_val
+                }
+            })
+        })
+        .collect();
+    Some(Value::Array(out))
+}
+
+const UPSTREAM_RETRY_DELAYS_MS: [u64; 2] = [150, 300];
+
+fn build_upstream_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(32)
+        .tcp_nodelay(true)
+        .build()
+        .expect("failed to construct reqwest client")
+}
+
+fn is_retryable_upstream_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_request()
+}
+
+async fn send_upstream_with_retry<F>(mut build_req: F) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let mut attempt = 0usize;
+    loop {
+        match build_req().send().await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if is_retryable_upstream_error(&err) && attempt < UPSTREAM_RETRY_DELAYS_MS.len() => {
+                tokio::time::sleep(Duration::from_millis(UPSTREAM_RETRY_DELAYS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn engine_unavailable_ollama_response(detail: &str) -> Response {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "error": "engine_unavailable",
+            "code": "engine_restarting",
+            "message": format!("llama-server unavailable or restarting: {detail}"),
+            "retryable": true
+        }),
+    )
+}
+
+fn engine_unavailable_openai_response(detail: &str) -> Response {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "error": {
+                "message": format!("llama-server unavailable or restarting: {detail}"),
+                "type": "service_unavailable",
+                "code": "engine_restarting"
+            },
+            "retryable": true
+        }),
+    )
+}
+
+async fn fetch_upstream_model_ids(state: &AppState) -> Vec<String> {
+    let Ok(val) = fetch_engine_json(state, "/v1/models", 1200).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) {
+                if !id.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(id)) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(arr) = val.get("models").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(id) = item
+                    .get("name")
+                    .or_else(|| item.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
+                    if !id.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(id)) {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_engine_json(state: &AppState, path: &str, timeout_ms: u64) -> Result<Value, String> {
+    let url = format!("http://{}:{}{}", state.engine_host, state.engine_port, path);
+    let res = state
+        .client
+        .get(&url)
+        .timeout(Duration::from_millis(timeout_ms))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = res.status();
+    if !status.is_success() {
+        return Err(format!("Engine HTTP {}", status.as_u16()));
+    }
+    res.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+async fn handle_api_version() -> Response {
+    json_response(StatusCode::OK, json!({ "version": "0.40.22-jstack-router" }))
+}
+
+async fn handle_openai_models(State(state): State<Arc<AppState>>) -> Response {
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let meta = state.effective_model_meta();
+    let mut ids: Vec<String> = Vec::new();
+    if !meta.tag.trim().is_empty() {
+        ids.push(meta.tag.clone());
+    }
+    for up_id in fetch_upstream_model_ids(&state).await {
+        if !ids.iter().any(|x| x.eq_ignore_ascii_case(&up_id)) {
+            ids.push(up_id);
+        }
+    }
+    let data: Vec<Value> = ids
+        .into_iter()
+        .enumerate()
+        .map(|(idx, id)| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": created,
+                "owned_by": if idx == 0 { "oflo" } else { "llama-server" }
+            })
+        })
+        .collect();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "object": "list",
+            "data": data
+        }),
+    )
+}
+
+async fn handle_api_tags(State(state): State<Arc<AppState>>) -> Response {
+    let meta = state.effective_model_meta();
+    let now = iso_now();
+    let mut models: Vec<Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    if !meta.tag.trim().is_empty() {
+        seen.push(meta.tag.clone());
+        models.push(json!({
+            "name": meta.tag,
+            "model": meta.tag,
+            "modified_at": now,
+            "size": meta.size_bytes,
+            "digest": meta.digest,
+            "details": {
+                "format": "gguf",
+                "family": meta.family,
+                "parameter_size": meta.param_size,
+                "quantization_level": meta.quant
+            }
+        }));
+    }
+
+    for up_id in fetch_upstream_model_ids(&state).await {
+        if !seen.iter().any(|x| x.eq_ignore_ascii_case(&up_id)) {
+            seen.push(up_id.clone());
+            models.push(json!({
+                "name": up_id,
+                "model": up_id,
+                "modified_at": now,
+                "size": meta.size_bytes,
+                "digest": meta.digest,
+                "details": {
+                    "format": "gguf",
+                    "family": meta.family,
+                    "parameter_size": meta.param_size,
+                    "quantization_level": meta.quant
+                }
+            }));
+        }
+    }
+
+    json_response(StatusCode::OK, json!({ "models": models }))
+}
+
+async fn handle_api_ps(State(state): State<Arc<AppState>>) -> Response {
+    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    if lock.locked {
+        return json_response(StatusCode::OK, json!({ "models": [] }));
+    }
+    let health = match fetch_engine_json(&state, "/health", 3000).await {
+        Ok(h) => h,
+        Err(_) => return json_response(StatusCode::OK, json!({ "models": [] })),
+    };
+    if health.get("status").and_then(|v| v.as_str()) != Some("ok") {
+        return json_response(StatusCode::OK, json!({ "models": [] }));
+    }
+    let live_slots = fetch_engine_json(&state, "/slots", 3000)
+        .await
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let meta = state.effective_model_meta();
+    let vram = sample_vram_bytes(&state);
+    let vram_bytes = if vram > 0 { vram } else { meta.size_bytes };
+    let ctx_len = if !live_slots.is_empty() {
+        let per = live_slots[0]
+            .get("n_ctx")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(state.slot_ctx_cap);
+        per * (live_slots.len() as u64)
+    } else {
+        state.cfg.ctx_total
+    };
+    let expires = (Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    json_response(
+        StatusCode::OK,
+        json!({
+            "models": [{
+                "name": meta.tag,
+                "model": meta.tag,
+                "size": meta.size_bytes,
+                "digest": meta.digest,
+                "size_vram": vram_bytes,
+                "context_length": ctx_len,
+                "expires_at": expires,
+                "details": {
+                    "format": "gguf",
+                    "family": meta.family,
+                    "parameter_size": meta.param_size,
+                    "quantization_level": meta.quant
+                }
+            }]
+        }),
+    )
+}
+
+async fn handle_api_show(State(state): State<Arc<AppState>>) -> Response {
+    let meta = state.effective_model_meta();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "details": {
+                "format": "gguf",
+                "family": meta.family,
+                "parameter_size": meta.param_size,
+                "quantization_level": meta.quant
+            },
+            "parameters": format!("num_ctx {}\nnum_parallel {}", state.cfg.ctx_total, state.max_slots),
+            "model_info": {
+                "general.architecture": meta.family,
+                "local_aide.engine": "llama-server",
+                "local_aide.router": "jstack-router-rust",
+                "local_aide.digest": meta.digest
+            }
+        }),
+    )
+}
+
+async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
+    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    let role = state.effective_role();
+    let (total_slots, _queue_depth, slots) = state.scheduler.snapshot();
+    let free_slots = slots.iter().filter(|s| !s.busy).count();
+    let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
+    match fetch_engine_json(&state, "/health", 2500).await {
+        Ok(h) => {
+            let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok");
+            let info = read_active_model_info(&state);
+            let meta = state.effective_model_meta();
+            json_response(
+                if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
+                json!({
+                    "ok": ok,
+                    "engine": "llama-server",
+                    "router": "rust",
+                    "role": role,
+                    "model": meta.tag,
+                    "upstream": format!("{}:{}", state.engine_host, state.engine_port),
+                    "digest": meta.digest,
+                    "version": info.version,
+                    "freeSlots": free_slots,
+                    "totalSlots": total_slots,
+                    "slotCtxCap": state.slot_ctx_cap,
+                    "locked": lock.locked,
+                    "lockReason": lock.reason,
+                    "trainingPid": lock.training_pid,
+                    "trainingPidAlive": lock.training_pid_alive,
+                    "cacheHits": cache_hits,
+                    "cacheMisses": cache_misses,
+                    "cacheEntries": cache_entries,
+                    "cacheBytes": cache_bytes
+                }),
+            )
+        }
+        Err(e) => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "ok": false,
+                "engine": "llama-server",
+                "router": "rust",
+                "role": role,
+                "freeSlots": free_slots,
+                "totalSlots": total_slots,
+                "slotCtxCap": state.slot_ctx_cap,
+                "locked": lock.locked,
+                "lockReason": lock.reason,
+                "trainingPid": lock.training_pid,
+                "trainingPidAlive": lock.training_pid_alive,
+                "cacheHits": cache_hits,
+                "cacheMisses": cache_misses,
+                "error": e
+            }),
+        ),
+    }
+}
+
+async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
+    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    let role = state.effective_role();
+    let meta = state.effective_model_meta();
+    let (max_slots, queue_depth, slots) = state.scheduler.snapshot();
+    let free_slots = slots.iter().filter(|s| !s.busy).count();
+    let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "engine": "llama-server",
+            "router": "rust",
+            "role": role,
+            "model": meta.tag,
+            "upstream": format!("{}:{}", state.engine_host, state.engine_port),
+            "locked": lock.locked,
+            "lockReason": lock.reason,
+            "trainingPid": lock.training_pid,
+            "trainingPidAlive": lock.training_pid_alive,
+            "freeSlots": free_slots,
+            "totalSlots": max_slots,
+            "maxSlots": max_slots,
+            "slotCtxCap": state.slot_ctx_cap,
+            "queueDepth": queue_depth,
+            "slots": slots,
+            "loadMode": state.cfg.load_mode,
+            "cacheRamMiB": state.cfg.cache_ram_mib,
+            "cacheHits": cache_hits,
+            "cacheMisses": cache_misses,
+            "cacheEntries": cache_entries,
+            "cacheBytes": cache_bytes
+        }),
+    )
+}
+
+async fn handle_ollama_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle_ollama_common(state, headers, body, false).await
+}
+
+async fn handle_ollama_generate(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle_ollama_common(state, headers, body, true).await
+}
+
+async fn handle_ollama_common(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+    is_generate: bool,
+) -> Response {
+    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    if lock.locked {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": "training_active",
+                "code": "training_active",
+                "reason": lock.reason,
+                "retryable": true
+            }),
+        );
+    }
+    let mut body: Value = if raw_body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&raw_body) {
+            Ok(v) => v,
+            Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
+        }
+    };
+
+    let req_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.cfg.model_tag)
+        .to_string();
+
+    // Empty prewarm request on /api/generate
+    if is_generate {
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+        if prompt.is_empty() {
+            return match fetch_engine_json(&state, "/health", 3000).await {
+                Ok(_) => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "model": req_model,
+                        "created_at": iso_now(),
+                        "response": "",
+                        "done": true,
+                        "done_reason": "load"
+                    }),
+                ),
+                Err(_) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "llama-server offline" })),
+            };
+        }
+        let mut msgs = Vec::new();
+        if let Some(sys) = body.get("system").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            msgs.push(json!({ "role": "system", "content": sys }));
+        }
+        msgs.push(json!({ "role": "user", "content": prompt }));
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("messages".to_string(), Value::Array(msgs));
+        }
+    }
+
+    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+    let active_digest = read_active_model_info(&state).digest;
+    let endpoint_tag = if is_generate { "ollama_generate" } else { "ollama_chat" };
+    let cache_key = build_cache_key(endpoint_tag, &headers, &body, &active_digest, want_stream);
+    if let Some(ref ck) = cache_key {
+        if let Some(hit) = state.response_cache.get(ck) {
+            return cached_http_response(hit);
+        }
+    }
+
+    let max_tokens = body
+        .get("options")
+        .and_then(|o| o.get("num_predict"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let lane = resolve_lane(&headers, max_tokens);
+    let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
+
+    let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
+    let t0 = Instant::now();
+    let payload = build_llama_payload_from_ollama(&body, slot_guard.slot_id(), &state);
+    let want_stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+    let url = format!("http://{}:{}/v1/chat/completions", state.engine_host, state.engine_port);
+
+    let up_res = match send_upstream_with_retry(|| state.client.post(&url).json(&payload)).await {
+        Ok(r) => r,
+        Err(e) => {
+            return engine_unavailable_ollama_response(&e.to_string());
+        }
+    };
+
+    let status = up_res.status();
+    if !status.is_success() {
+        let err_text = up_res.text().await.unwrap_or_default();
+        let trimmed: String = err_text.chars().take(500).collect();
+        return json_response(
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            json!({ "error": trimmed }),
+        );
+    }
+
+    if !want_stream {
+        let text = match up_res.text().await {
+            Ok(t) => t,
+            Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({ "error": e.to_string() })),
+        };
+        drop(slot_guard);
+        let j: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({ "error": format!("Upstream parse error: {e}") })),
+        };
+        let choice = j.get("choices").and_then(|c| c.get(0)).cloned().unwrap_or_else(|| json!({}));
+        let msg = choice.get("message").cloned().unwrap_or_else(|| json!({}));
+        let total_ns = t0.elapsed().as_nanos() as u64;
+        let mut out = ollama_timing_fields(j.get("timings"), j.get("usage"), total_ns);
+        out.insert("model".to_string(), json!(req_model));
+        out.insert("created_at".to_string(), json!(iso_now()));
+        out.insert("done".to_string(), json!(true));
+        out.insert(
+            "done_reason".to_string(),
+            json!(choice.get("finish_reason").and_then(|v| v.as_str()).unwrap_or("stop")),
+        );
+        if is_generate {
+            out.insert("response".to_string(), json!(msg.get("content").and_then(|v| v.as_str()).unwrap_or("")));
+        } else {
+            let mut out_msg = Map::new();
+            out_msg.insert("role".to_string(), json!(msg.get("role").and_then(|v| v.as_str()).unwrap_or("assistant")));
+            out_msg.insert("content".to_string(), json!(msg.get("content").and_then(|v| v.as_str()).unwrap_or("")));
+            if let Some(think) = msg.get("reasoning_content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                out_msg.insert("thinking".to_string(), json!(think));
+            }
+            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()).and_then(|a| convert_tool_calls_to_ollama(a)) {
+                out_msg.insert("tool_calls".to_string(), tcs);
+            }
+            out.insert("message".to_string(), Value::Object(out_msg));
+        }
+        let out_val = Value::Object(out);
+        if let Some(ck) = cache_key {
+            if let Ok(bytes) = serde_json::to_vec(&out_val) {
+                state.response_cache.put(
+                    ck,
+                    CachedResponse {
+                        content_type: "application/json; charset=utf-8".to_string(),
+                        body: Bytes::from(bytes),
+                    },
+                );
+            }
+        }
+        let mut resp = json_response(StatusCode::OK, out_val);
+        resp.headers_mut().insert("X-Aide-Cache", HeaderValue::from_static("MISS"));
+        return resp;
+    }
+
+    // Streaming SSE -> Ollama NDJSON with channel backpressure; dropping receiver cancels task & drops SlotGuard immediately!
+    let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let cache_arc = Arc::clone(&state.response_cache);
+    tokio::spawn(async move {
+        let _guard = slot_guard;
+        let mut byte_stream = up_res.bytes_stream();
+        let mut buf = String::new();
+        let mut cache_buf: Vec<u8> = Vec::new();
+        let mut cache_overflow = cache_key.is_none();
+        let mut last_timings: Option<Value> = None;
+        let mut last_usage: Option<Value> = None;
+        let mut finish_reason = "stop".to_string();
+        let mut tool_tok_pending: u32 = 0;
+        let mut acc_tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+
+        while let Some(chunk_res) = byte_stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(_) => break,
+            };
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let raw_line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                let Some(data) = raw_line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(evt) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(t) = evt.get("timings") {
+                    last_timings = Some(t.clone());
+                }
+                if let Some(u) = evt.get("usage") {
+                    last_usage = Some(u.clone());
+                }
+                let Some(ch) = evt.get("choices").and_then(|c| c.get(0)) else {
+                    continue;
+                };
+                if let Some(fr) = ch.get("finish_reason").and_then(|v| v.as_str()) {
+                    if !fr.is_empty() {
+                        finish_reason = fr.to_string();
+                    }
+                }
+                let delta = ch.get("delta");
+                if let Some(tcs) = delta.and_then(|d| d.get("tool_calls")).and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let entry = acc_tool_calls
+                            .entry(idx)
+                            .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            entry.0 = id.to_string();
+                        }
+                        if let Some(f) = tc.get("function") {
+                            if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                                entry.1.push_str(n);
+                            }
+                            if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
+                                entry.2.push_str(a);
+                            }
+                        }
+                    }
+                    tool_tok_pending += 1;
+                }
+                let text_piece = delta.and_then(|d| d.get("content")).and_then(|v| v.as_str()).unwrap_or("");
+                let think_piece = delta.and_then(|d| d.get("reasoning_content")).and_then(|v| v.as_str()).unwrap_or("");
+                if !text_piece.is_empty() || !think_piece.is_empty() {
+                    let out = if is_generate {
+                        json!({
+                            "model": req_model,
+                            "created_at": iso_now(),
+                            "response": text_piece,
+                            "done": false
+                        })
+                    } else {
+                        let mut m = Map::new();
+                        m.insert("role".to_string(), json!("assistant"));
+                        m.insert("content".to_string(), json!(text_piece));
+                        if !think_piece.is_empty() {
+                            m.insert("thinking".to_string(), json!(think_piece));
+                        }
+                        json!({
+                            "model": req_model,
+                            "created_at": iso_now(),
+                            "message": Value::Object(m),
+                            "done": false
+                        })
+                    };
+                    let mut line = serde_json::to_string(&out).unwrap_or_default();
+                    line.push('\n');
+                    if !cache_overflow {
+                        if cache_buf.len() + line.len() <= CACHE_MAX_ENTRY_BYTES {
+                            cache_buf.extend_from_slice(line.as_bytes());
+                        } else {
+                            cache_overflow = true;
+                            cache_buf.clear();
+                        }
+                    }
+                    if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                        return;
+                    }
+                } else if !is_generate && tool_tok_pending >= 4 {
+                    let hb = json!({
+                        "model": req_model,
+                        "created_at": iso_now(),
+                        "message": { "role": "assistant", "content": "" },
+                        "_tool_tokens": tool_tok_pending,
+                        "done": false
+                    });
+                    tool_tok_pending = 0;
+                    let mut line = serde_json::to_string(&hb).unwrap_or_default();
+                    line.push('\n');
+                    if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        let total_ns = t0.elapsed().as_nanos() as u64;
+        let mut done_obj = ollama_timing_fields(last_timings.as_ref(), last_usage.as_ref(), total_ns);
+        done_obj.insert("model".to_string(), json!(req_model));
+        done_obj.insert("created_at".to_string(), json!(iso_now()));
+        done_obj.insert("done".to_string(), json!(true));
+        done_obj.insert("done_reason".to_string(), json!(finish_reason));
+        if is_generate {
+            done_obj.insert("response".to_string(), json!(""));
+        } else {
+            let mut final_msg = Map::new();
+            final_msg.insert("role".to_string(), json!("assistant"));
+            final_msg.insert("content".to_string(), json!(""));
+            if !acc_tool_calls.is_empty() {
+                let raw_tcs: Vec<Value> = acc_tool_calls
+                    .into_values()
+                    .map(|(id, name, args)| {
+                        json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } })
+                    })
+                    .collect();
+                if let Some(converted) = convert_tool_calls_to_ollama(&raw_tcs) {
+                    final_msg.insert("tool_calls".to_string(), converted);
+                }
+            }
+            done_obj.insert("message".to_string(), Value::Object(final_msg));
+        }
+        let mut final_line = serde_json::to_string(&Value::Object(done_obj)).unwrap_or_default();
+        final_line.push('\n');
+        if !cache_overflow {
+            if let Some(ck) = cache_key {
+                if cache_buf.len() + final_line.len() <= CACHE_MAX_ENTRY_BYTES {
+                    cache_buf.extend_from_slice(final_line.as_bytes());
+                    cache_arc.put(
+                        ck,
+                        CachedResponse {
+                            content_type: "application/x-ndjson; charset=utf-8".to_string(),
+                            body: Bytes::from(cache_buf),
+                        },
+                    );
+                }
+            }
+        }
+        let _ = tx.send(Ok(Bytes::from(final_line))).await;
+    });
+
+    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("X-Aide-Cache", "MISS")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+async fn handle_openai_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, raw_body: Bytes) -> Response {
+    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    if lock.locked {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": {
+                    "message": format!("training_active: {}", lock.reason.unwrap_or_default()),
+                    "type": "service_unavailable",
+                    "code": "training_active"
+                },
+                "retryable": true
+            }),
+        );
+    }
+    let mut body: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
+    };
+    let want_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let active_digest = read_active_model_info(&state).digest;
+    let cache_key = build_cache_key("openai_chat", &headers, &body, &active_digest, want_stream);
+    if let Some(ref ck) = cache_key {
+        if let Some(hit) = state.response_cache.get(ck) {
+            return cached_http_response(hit);
+        }
+    }
+
+    let max_tokens = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let lane = resolve_lane(&headers, max_tokens);
+    let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
+    let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
+
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("cache_prompt".to_string(), json!(true));
+        if !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
+            obj.insert("id_slot".to_string(), json!(slot_guard.slot_id()));
+        }
+        if max_tokens > state.slot_ctx_cap {
+            obj.insert("max_tokens".to_string(), json!(state.slot_ctx_cap));
+        }
+    }
+
+    let url = format!("http://{}:{}/v1/chat/completions", state.engine_host, state.engine_port);
+    let up_res = match send_upstream_with_retry(|| state.client.post(&url).json(&body)).await {
+        Ok(r) => r,
+        Err(e) => return engine_unavailable_openai_response(&e.to_string()),
+    };
+
+    let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
+    let resp_ct = up_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json; charset=utf-8")
+        .to_string();
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("X-Aide-Cache", "MISS");
+    for (k, v) in up_res.headers() {
+        let kl = k.as_str().to_ascii_lowercase();
+        if kl == "transfer-encoding" || kl == "connection" || kl == "access-control-allow-origin" {
+            continue;
+        }
+        builder = builder.header(k.as_str(), v.as_bytes());
+    }
+
+    let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let cache_arc = Arc::clone(&state.response_cache);
+    let cacheable_status = status == StatusCode::OK;
+    tokio::spawn(async move {
+        let _guard = slot_guard;
+        let mut s = up_res.bytes_stream();
+        let mut cache_buf: Vec<u8> = Vec::new();
+        let mut cache_overflow = !cacheable_status || cache_key.is_none();
+        let mut clean_eof = true;
+        while let Some(chunk) = s.next().await {
+            match chunk {
+                Ok(b) => {
+                    if !cache_overflow {
+                        if cache_buf.len() + b.len() <= CACHE_MAX_ENTRY_BYTES {
+                            cache_buf.extend_from_slice(&b);
+                        } else {
+                            cache_overflow = true;
+                            cache_buf.clear();
+                        }
+                    }
+                    if tx.send(Ok(b)).await.is_err() {
+                        clean_eof = false;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    clean_eof = false;
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+            }
+        }
+        if clean_eof && !cache_overflow && !cache_buf.is_empty() {
+            if let Some(ck) = cache_key {
+                cache_arc.put(
+                    ck,
+                    CachedResponse {
+                        content_type: resp_ct,
+                        body: Bytes::from(cache_buf),
+                    },
+                );
+            }
+        }
+    });
+    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    builder.body(Body::from_stream(stream)).unwrap()
+}
+
+async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let method = req.method().clone();
+    if method == Method::OPTIONS {
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET,POST,OPTIONS")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+            .body(Body::empty())
+            .unwrap();
+    }
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let pathname = req.uri().path().to_string();
+    let allow_passthrough = pathname.starts_with("/v1/")
+        || matches!(
+            pathname.as_str(),
+            "/slots" | "/metrics" | "/health" | "/props" | "/lora-adapters"
+        );
+    if !allow_passthrough {
+        return json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" }));
+    }
+
+    let url = format!("http://{}:{}{}", state.engine_host, state.engine_port, path_and_query);
+    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut forward_headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in req.headers() {
+        let kl = k.as_str().to_ascii_lowercase();
+        if kl == "host" || kl == "connection" || kl == "content-length" {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            forward_headers.push((k.as_str().to_string(), val.to_string()));
+        }
+    }
+    let body_bytes = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+
+    let up_res = match send_upstream_with_retry(|| {
+        let mut up_builder = state.client.request(req_method.clone(), &url);
+        for (k, v) in &forward_headers {
+            up_builder = up_builder.header(k.as_str(), v.as_str());
+        }
+        if !body_bytes.is_empty() {
+            up_builder = up_builder.body(body_bytes.clone());
+        }
+        up_builder
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return engine_unavailable_openai_response(&e.to_string()),
+    };
+
+    let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    for (k, v) in up_res.headers() {
+        let kl = k.as_str().to_ascii_lowercase();
+        if kl == "transfer-encoding" || kl == "connection" || kl == "access-control-allow-origin" {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_str().as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    let stream = up_res.bytes_stream().map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
+    builder.body(Body::from_stream(stream)).unwrap()
+}
+
+fn load_config() -> (EngineConfig, PathBuf) {
+    let config_path = env::var("LOCAL_AIDE_ENGINE_CONFIG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("engine-config.json")))
+                .unwrap_or_else(|| PathBuf::from("engine-config.json"))
+        });
+    let config_dir = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cfg = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<EngineConfig>(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    (cfg, config_dir)
+}
+
+#[tokio::main]
+async fn main() {
+    let (cfg, config_dir) = load_config();
+    let engine_host = env::var("LOCAL_AIDE_ENGINE_HOST")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.engine_host.clone());
+    let engine_port: u16 = env::var("LOCAL_AIDE_ENGINE_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(cfg.engine_port);
+    let router_host = env::var("LOCAL_AIDE_ROUTER_HOST")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.router_host.clone());
+    let router_port: u16 = env::var("LOCAL_AIDE_ROUTER_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(cfg.router_port);
+    let max_slots: usize = env::var("LOCAL_AIDE_MAX_SLOTS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(cfg.n_parallel)
+        .max(1);
+    let slot_ctx_cap = cfg
+        .kv_unified_per_slot
+        .unwrap_or_else(|| (cfg.ctx_total / max_slots as u64).max(1024));
+
+    let oflo_store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
+    let client = build_upstream_client();
+
+    let state = Arc::new(AppState {
+        cfg,
+        config_dir,
+        oflo_store,
+        engine_host: engine_host.clone(),
+        engine_port,
+        max_slots,
+        slot_ctx_cap,
+        scheduler: SlotScheduler::new(max_slots),
+        client,
+        vram_cache: Mutex::new(None),
+        response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
+    });
+
+    let app = Router::new()
+        .route("/api/version", get(handle_api_version))
+        .route("/api/tags", get(handle_api_tags))
+        .route("/api/ps", get(handle_api_ps))
+        .route("/api/show", post(handle_api_show))
+        .route("/api/chat", post(handle_ollama_chat))
+        .route("/api/generate", post(handle_ollama_generate))
+        .route("/v1/models", get(handle_openai_models))
+        .route("/v1/chat/completions", post(handle_openai_chat))
+        .route("/router/health", get(handle_router_health))
+        .route("/router/status", get(handle_router_status))
+        .fallback(any(handle_fallback))
+        .with_state(state);
+
+    let bind_addr = format!("{router_host}:{router_port}");
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .unwrap_or_else(|e| panic!("jstack-router failed to bind {bind_addr}: {e}"));
+    let actual_addr = listener.local_addr().unwrap();
+    println!(
+        "[jstack-router] listening on http://{actual_addr} -> http://{engine_host}:{engine_port} (slots={max_slots})"
+    );
+    axum::serve(listener, app).await.expect("axum serve failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slot_scheduler_priority_and_affinity() {
+        let sched = SlotScheduler::new(3);
+        // Swarm skips slot 0 when slots 1..2 are free
+        let g1 = sched.acquire("swarm", Some("prefixA".into())).await;
+        assert_ne!(g1.slot_id(), 0);
+        // Interactive gets slot 0
+        let g0 = sched.acquire("interactive", Some("prefix0".into())).await;
+        assert_eq!(g0.slot_id(), 0);
+        // Release g1, then re-acquire with same prefixA -> sticky affinity hits same slot
+        let id1 = g1.slot_id();
+        drop(g1);
+        let g1_again = sched.acquire("swarm", Some("prefixA".into())).await;
+        assert_eq!(g1_again.slot_id(), id1);
+        drop(g0);
+        drop(g1_again);
+    }
+
+    fn test_state(cfg: EngineConfig, engine_port: u16, state_dir: PathBuf) -> Arc<AppState> {
+        Arc::new(AppState {
+            cfg,
+            config_dir: state_dir.clone(),
+            oflo_store: OfloConfigStore::new(state_dir, None),
+            engine_host: "127.0.0.1".into(),
+            engine_port,
+            max_slots: 4,
+            slot_ctx_cap: 32768,
+            scheduler: SlotScheduler::new(4),
+            client: build_upstream_client(),
+            vram_cache: Mutex::new(None),
+            response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
+        })
+    }
+
+    #[test]
+    fn ollama_payload_maps_zero_temp_and_think() {
+        let tmp = env::temp_dir().join(format!("jstack-router-payload-{}", std::process::id()));
+        let state = test_state(EngineConfig::default(), 11436, tmp);
+        assert_eq!(state.cfg.kv_unified_per_slot, Some(131072));
+        let body = json!({
+            "model": "qwen4-35b-a3b:iq4xs",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+            "think": false,
+            "options": { "temperature": 0, "num_predict": 256 }
+        });
+        let p = build_llama_payload_from_ollama(&body, 2, &state);
+        assert_eq!(p["id_slot"], 2);
+        assert_eq!(p["max_tokens"], 256);
+        assert_eq!(p["top_k"], 0);
+        assert_eq!(p["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[test]
+    fn pid_verified_training_lock_distinguishes_live_dead_and_paused() {
+        let tmp = env::temp_dir().join(format!("jstack-router-pidtest-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let ts_path = tmp.join("training-status.json");
+        let rl_path = tmp.join("run-lock.json");
+
+        // 1. Live current PID in training-status.json -> locked
+        let my_pid = std::process::id();
+        assert!(is_pid_alive(my_pid));
+        fs::write(&ts_path, json!({ "state": "running", "pid": my_pid }).to_string()).unwrap();
+        let st1 = check_training_lock_paths(&ts_path, &rl_path);
+        assert!(st1.locked);
+        assert_eq!(st1.training_pid, my_pid);
+        assert!(st1.training_pid_alive);
+
+        // 2. Dead/stale PID in training-status.json -> unlocked
+        fs::write(&ts_path, json!({ "state": "running", "pid": 999_999_991u32 }).to_string()).unwrap();
+        let st2 = check_training_lock_paths(&ts_path, &rl_path);
+        assert!(!st2.locked);
+        assert!(!st2.training_pid_alive);
+
+        // 3. paused_for_query with pid=0 -> unlocked
+        fs::write(&ts_path, json!({ "state": "paused_for_query", "pid": 0 }).to_string()).unwrap();
+        let st3 = check_training_lock_paths(&ts_path, &rl_path);
+        assert!(!st3.locked);
+
+        // 4. Live run-lock.json overrides idle status -> locked
+        fs::write(&rl_path, json!({ "pid": my_pid }).to_string()).unwrap();
+        let st4 = check_training_lock_paths(&ts_path, &rl_path);
+        assert!(st4.locked);
+        assert_eq!(st4.training_pid, my_pid);
+        assert!(st4.training_pid_alive);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lru_response_cache_evicts_by_count_and_tracks_hits_misses() {
+        let cache = ResponseCache::new(2, 1024 * 1024);
+        assert!(cache.get("k1").is_none());
+        cache.put(
+            "k1".into(),
+            CachedResponse { content_type: "application/json".into(), body: Bytes::from_static(b"{\"a\":1}") },
+        );
+        cache.put(
+            "k2".into(),
+            CachedResponse { content_type: "application/json".into(), body: Bytes::from_static(b"{\"a\":2}") },
+        );
+        // Touch k1 so k2 becomes LRU
+        assert!(cache.get("k1").is_some());
+        cache.put(
+            "k3".into(),
+            CachedResponse { content_type: "application/json".into(), body: Bytes::from_static(b"{\"a\":3}") },
+        );
+        assert!(cache.get("k2").is_none(), "k2 should have been evicted as LRU");
+        assert!(cache.get("k1").is_some());
+        assert!(cache.get("k3").is_some());
+        let (hits, misses, entries, _) = cache.stats();
+        assert_eq!(hits, 3);
+        assert_eq!(misses, 2);
+        assert_eq!(entries, 2);
+
+        // Cache key invalidates when active model digest changes
+        let hdrs = HeaderMap::new();
+        let body = json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hello   world" }] });
+        let k_a = build_cache_key("ollama_chat", &hdrs, &body, "digest_v1", false).unwrap();
+        let k_b = build_cache_key("ollama_chat", &hdrs, &body, "digest_v2", false).unwrap();
+        assert_ne!(k_a, k_b);
+        let body2 = json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hello world" }] });
+        let k_a2 = build_cache_key("ollama_chat", &hdrs, &body2, "digest_v1", false).unwrap();
+        assert_eq!(k_a, k_a2, "whitespace-normalized prompts must share cache key");
+    }
+
+    #[tokio::test]
+    async fn openai_models_and_tags_merge_oflo_config_and_upstream_models() {
+        // Spawn a lightweight mock llama-server serving /v1/models
+        let mock_app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                axum::Json(json!({
+                    "object": "list",
+                    "data": [
+                        { "id": "qwen2.5-coder:14b", "object": "model" },
+                        { "id": "upstream-gguf-model", "object": "model" }
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let tmp = env::temp_dir().join(format!("jstack-router-models-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Save OfloConfig dynamically into isolated state dir
+        let store = OfloConfigStore::new(&tmp, None);
+        let mut oflo_cfg = OfloConfig::default();
+        oflo_cfg.role = OfloRole::Host;
+        oflo_cfg.active_model.tag = "qwen2.5-coder:14b".into();
+        oflo_cfg.active_model.family = "qwen2".into();
+        oflo_cfg.active_model.param_size = "14B".into();
+        oflo_cfg.active_model.quant = "Q4_K_M".into();
+        store.save(oflo_cfg, false).unwrap();
+
+        let state = test_state(EngineConfig::default(), addr.port(), tmp.clone());
+
+        let models_resp = handle_openai_models(State(state.clone())).await;
+        assert_eq!(models_resp.status(), StatusCode::OK);
+        let models_bytes = axum::body::to_bytes(models_resp.into_body(), 64 * 1024).await.unwrap();
+        let models_json: Value = serde_json::from_slice(&models_bytes).unwrap();
+        assert_eq!(models_json["object"], "list");
+        assert_eq!(models_json["data"].as_array().unwrap().len(), 2);
+        assert_eq!(models_json["data"][0]["id"], "qwen2.5-coder:14b");
+        assert_eq!(models_json["data"][0]["owned_by"], "oflo");
+        assert_eq!(models_json["data"][1]["id"], "upstream-gguf-model");
+        assert_eq!(models_json["data"][1]["owned_by"], "llama-server");
+
+        let tags_resp = handle_api_tags(State(state.clone())).await;
+        assert_eq!(tags_resp.status(), StatusCode::OK);
+        let tags_bytes = axum::body::to_bytes(tags_resp.into_body(), 64 * 1024).await.unwrap();
+        let tags_json: Value = serde_json::from_slice(&tags_bytes).unwrap();
+        assert_eq!(tags_json["models"].as_array().unwrap().len(), 2);
+        assert_eq!(tags_json["models"][0]["name"], "qwen2.5-coder:14b");
+        assert_eq!(tags_json["models"][0]["details"]["family"], "qwen2");
+        assert_eq!(tags_json["models"][0]["details"]["parameter_size"], "14B");
+        assert_eq!(tags_json["models"][0]["details"]["quantization_level"], "Q4_K_M");
+        assert_eq!(tags_json["models"][1]["name"], "upstream-gguf-model");
+
+        assert_eq!(state.effective_role(), "host");
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn send_upstream_with_retry_recovers_after_two_transient_drops() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_server = Arc::clone(&attempts);
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let n = attempts_server.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 2 {
+                    // Simulate llama-server resetting twice while restarting
+                    drop(stream);
+                    continue;
+                }
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let body = r#"{"ok":true,"recovered":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_upstream_client();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let payload = json!({ "model": "test", "messages": [{ "role": "user", "content": "ping" }] });
+
+        let resp = send_upstream_with_retry(|| client.post(&url).json(&payload))
+            .await
+            .expect("third attempt should succeed transparently after 2 retries");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let json_body: Value = resp.json().await.unwrap();
+        assert_eq!(json_body["ok"], true);
+        assert_eq!(json_body["recovered"], true);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn returns_structured_json_503_when_upstream_llama_server_is_restarting() {
+        // Reserve and immediately close an ephemeral port so connections are guaranteed refused
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let tmp = env::temp_dir().join(format!("jstack-router-503-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state(EngineConfig::default(), closed_port, tmp.clone());
+
+        let ollama_body = Bytes::from(
+            json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hi" }], "stream": false })
+                .to_string(),
+        );
+        let ollama_resp = handle_ollama_chat(State(state.clone()), HeaderMap::new(), ollama_body).await;
+        assert_eq!(ollama_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let obytes = axum::body::to_bytes(ollama_resp.into_body(), 64 * 1024).await.unwrap();
+        let ojson: Value = serde_json::from_slice(&obytes).unwrap();
+        assert_eq!(ojson["error"], "engine_unavailable");
+        assert_eq!(ojson["code"], "engine_restarting");
+        assert_eq!(ojson["retryable"], true);
+
+        let oai_body = Bytes::from(
+            json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hi" }], "stream": false })
+                .to_string(),
+        );
+        let oai_resp = handle_openai_chat(State(state), HeaderMap::new(), oai_body).await;
+        assert_eq!(oai_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let abytes = axum::body::to_bytes(oai_resp.into_body(), 64 * 1024).await.unwrap();
+        let ajson: Value = serde_json::from_slice(&abytes).unwrap();
+        assert_eq!(ajson["error"]["type"], "service_unavailable");
+        assert_eq!(ajson["error"]["code"], "engine_restarting");
+        assert_eq!(ajson["retryable"], true);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
