@@ -1,5 +1,6 @@
 use crate::dialect::{find_jstack_root, NormalizedEvent};
 use chrono::Utc;
+use oflo_core::{OfloConfigStore, RoutingConfig, RoutingMode};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -263,6 +264,18 @@ pub fn resolve_state_dir() -> PathBuf {
         return sd;
     }
     user_home().join("local-aide").join("state")
+}
+
+/// Pure in-process (<1 ms, zero network I/O) loader for `RoutingConfig` from
+/// `<stateDir>/oflo-config.json`, honoring `OFLO_ROUTING_MODE` env override for fast testing.
+pub fn load_routing_config(state_dir: &Path) -> RoutingConfig {
+    let mut cfg = OfloConfigStore::new(state_dir, None).load().routing;
+    if let Ok(raw) = env::var("OFLO_ROUTING_MODE") {
+        if let Some(mode) = RoutingMode::parse_loose(&raw) {
+            cfg.mode = mode;
+        }
+    }
+    cfg
 }
 
 pub fn is_test_isolated(explicit_override: Option<&str>) -> bool {

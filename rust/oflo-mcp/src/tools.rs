@@ -12,6 +12,7 @@ use crate::zero_llm::{
     CAP_READ_SMART, CAP_REPOMAP, CAP_SKELETON, MAX_SKELETON_BYTES,
 };
 use chrono::Utc;
+use oflo_core::routing::EscalationTracker;
 use oflo_core::OfloConfigStore;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -228,6 +229,7 @@ pub struct ToolDispatcher {
     store: Arc<OfloConfigStore>,
     telemetry: Arc<TelemetryEmitter>,
     llm: Arc<LocalLlmClient>,
+    escalation: EscalationTracker,
 }
 
 impl ToolDispatcher {
@@ -236,10 +238,79 @@ impl ToolDispatcher {
         telemetry: Arc<TelemetryEmitter>,
         llm: Arc<LocalLlmClient>,
     ) -> Self {
+        let escalation = EscalationTracker::new(store.state_dir());
         Self {
             store,
             telemetry,
             llm,
+            escalation,
+        }
+    }
+
+    /// Records a local LLM or local agent failure into `EscalationTracker`
+    /// (`<stateDir>/routing-escalations.json`) when `config.routing.auto_escalate_on_failure`
+    /// is enabled so hooks fail open to Cloud immediately without retry loops.
+    fn record_local_failure(&self, op: &str, args: &Map<String, Value>) {
+        let cfg = self.store.load();
+        if !cfg.routing.auto_escalate_on_failure {
+            return;
+        }
+        let caller_harness = detect_caller_platform("");
+        let chat_id = detect_caller_chat_id("", &caller_harness);
+
+        let mut keys: Vec<String> = Vec::new();
+        let single_path = extract_str_arg(args, &["path", "filePath", "file"]);
+        if !single_path.is_empty() {
+            keys.push(single_path);
+        }
+        for f in str_array(args.get("files")) {
+            if !keys.iter().any(|k| k.eq_ignore_ascii_case(&f)) {
+                keys.push(f);
+            }
+        }
+        if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+            for e in edits {
+                if let Some(obj) = e.as_object() {
+                    let ep = extract_str_arg(obj, &["path", "filePath", "file"]);
+                    if !ep.is_empty() && !keys.iter().any(|k| k.eq_ignore_ascii_case(&ep)) {
+                        keys.push(ep);
+                    }
+                }
+            }
+        }
+        let cmd = extract_str_arg(args, &["command"]);
+        if !cmd.is_empty() {
+            let truncated: String = cmd.chars().take(160).collect();
+            keys.push(truncated);
+        }
+        if op.starts_with("agent:") {
+            if let Some(tasks) = args.get("tasks").and_then(Value::as_array) {
+                for t in tasks {
+                    if let Some(obj) = t.as_object() {
+                        let name = extract_str_arg(obj, &["name"]);
+                        if !name.is_empty() {
+                            keys.push(name);
+                        }
+                        for own in str_array(obj.get("owns")) {
+                            keys.push(own);
+                        }
+                    }
+                }
+            }
+            for swarm_key in ["swarm", "invoke_subagent", "local_agent"] {
+                keys.push(swarm_key.to_string());
+            }
+        }
+        if keys.is_empty() {
+            let dir = extract_str_arg(args, &["repoDir", "dir", "cwd"]);
+            if !dir.is_empty() {
+                keys.push(dir);
+            }
+            keys.push(op.to_string());
+        }
+
+        for k in keys {
+            self.escalation.record_local_failure(&chat_id, &k);
         }
     }
 
@@ -649,6 +720,9 @@ impl ToolDispatcher {
                 timeout_ms: if total_bytes > 32_000 { 35_000 } else { 20_000 },
             })
             .await;
+        if res.is_error {
+            self.record_local_failure("analyze:read_smart", args);
+        }
         ToolCallOutput {
             is_error: res.is_error,
             text: res.text,
@@ -727,6 +801,7 @@ impl ToolDispatcher {
             })
             .await;
         if res.is_error {
+            self.record_local_failure("analyze:search", args);
             // Graceful 0-LLM fallback to raw matches if router offline
             return ToolCallOutput {
                 is_error: false,
@@ -826,6 +901,7 @@ impl ToolDispatcher {
             })
             .await;
         if res.is_error {
+            self.record_local_failure("analyze:diff", args);
             return ToolCallOutput {
                 is_error: false,
                 text: format!("[fast-direct git diff]\n{}", cap_output_bytes(&diff_out, 3600)),
@@ -868,6 +944,9 @@ impl ToolDispatcher {
                 timeout_ms: 45_000,
             })
             .await;
+        if res.is_error {
+            self.record_local_failure("analyze:prompt", args);
+        }
         ToolCallOutput {
             is_error: res.is_error,
             text: res.text,
@@ -904,6 +983,7 @@ impl ToolDispatcher {
             })
             .await;
         if res.is_error {
+            self.record_local_failure("analyze:compact", args);
             return ToolCallOutput {
                 is_error: false,
                 text: deterministic_distill(&raw_text, "compact", 1800),
@@ -960,6 +1040,9 @@ impl ToolDispatcher {
                 timeout_ms: 25_000,
             })
             .await;
+        if res.is_error {
+            self.record_local_failure("analyze:investigate", args);
+        }
         ToolCallOutput {
             is_error: res.is_error,
             text: res.text,
@@ -1038,6 +1121,9 @@ impl ToolDispatcher {
                 timeout_ms: 25_000,
             })
             .await;
+        if res.is_error {
+            self.record_local_failure("analyze:code_review", args);
+        }
         ToolCallOutput {
             is_error: res.is_error,
             text: res.text,
@@ -1265,6 +1351,9 @@ impl ToolDispatcher {
                 &ws_hint,
             );
         }
+        if !error_summaries.is_empty() && !all_zero_llm {
+            self.record_local_failure("execute:apply_patch", args);
+        }
         ToolCallOutput {
             is_error: !error_summaries.is_empty(),
             text: summary,
@@ -1416,7 +1505,9 @@ impl ToolDispatcher {
                             timeout_ms: 20_000,
                         })
                         .await;
-                    if !draft.is_error && !draft.text.is_empty() {
+                    if draft.is_error {
+                        self.record_local_failure("execute:git", args);
+                    } else if !draft.text.is_empty() {
                         commit_msg = draft
                             .text
                             .lines()
@@ -1563,6 +1654,7 @@ impl ToolDispatcher {
             .await;
 
         if res.is_error {
+            self.record_local_failure("execute:run_triage", args);
             let distilled = deterministic_distill(&combined, "run_triage", 2400);
             return ToolCallOutput {
                 is_error: false,
@@ -1633,6 +1725,7 @@ impl ToolDispatcher {
             })
             .await;
         if res.is_error || res.text.trim().is_empty() {
+            self.record_local_failure("execute:write_file", args);
             return ToolCallOutput {
                 is_error: true,
                 text: if res.text.is_empty() {
@@ -1727,6 +1820,7 @@ impl ToolDispatcher {
             })
             .await;
         if res.is_error || res.text.trim().is_empty() {
+            self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
                 is_error: true,
                 text: if res.text.is_empty() {
@@ -1738,6 +1832,7 @@ impl ToolDispatcher {
             };
         }
         let Some(parsed) = parse_json_object_loose(&res.text) else {
+            self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
                 is_error: true,
                 text: format!(
@@ -1762,6 +1857,7 @@ impl ToolDispatcher {
             })
             .unwrap_or_default();
         if edits.is_empty() {
+            self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
                 is_error: true,
                 text: "local_edit_file: model returned empty edits array".into(),
@@ -1770,6 +1866,7 @@ impl ToolDispatcher {
         }
         let applied = apply_text_patches(&original, &edits, false);
         if !applied.ok {
+            self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
                 is_error: true,
                 text: format!(
@@ -1889,6 +1986,7 @@ impl ToolDispatcher {
                 })
                 .await;
             if llm_res.is_error {
+                self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
                     is_error: true,
                     text: format!("FAIL after {iter} iteration(s): LLM error: {}", llm_res.text),
@@ -1896,6 +1994,7 @@ impl ToolDispatcher {
                 };
             }
             let Some(parsed) = parse_json_object_loose(&llm_res.text) else {
+                self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
                     is_error: true,
                     text: format!("FAIL after {iter} iteration(s): LLM returned invalid JSON"),
@@ -1903,6 +2002,7 @@ impl ToolDispatcher {
                 };
             };
             let Some(file_edits) = parsed.get("fileEdits").and_then(Value::as_array) else {
+                self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
                     is_error: true,
                     text: format!("FAIL after {iter} iteration(s): missing fileEdits array"),
@@ -1948,6 +2048,7 @@ impl ToolDispatcher {
                 applied_count += 1;
             }
             if applied_count == 0 {
+                self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
                     is_error: true,
                     text: format!(
@@ -1975,6 +2076,7 @@ impl ToolDispatcher {
                 op: "execute:test_fix_loop".into(),
             }
         } else {
+            self.record_local_failure("execute:test_fix_loop", args);
             ToolCallOutput {
                 is_error: true,
                 text: format!(
@@ -1993,6 +2095,7 @@ impl ToolDispatcher {
 
     fn handle_agent_start(&self, args: &Map<String, Value>) -> ToolCallOutput {
         if let Some(disabled) = check_training_disabled_reason(&self.store) {
+            self.record_local_failure("agent:start", args);
             return ToolCallOutput {
                 is_error: true,
                 text: format!(
@@ -2286,6 +2389,7 @@ impl ToolDispatcher {
 
     async fn handle_agent_swarm(&self, args: &Map<String, Value>) -> ToolCallOutput {
         if let Some(disabled) = check_training_disabled_reason(&self.store) {
+            self.record_local_failure("agent:swarm", args);
             return ToolCallOutput {
                 is_error: true,
                 text: format!(
@@ -2310,6 +2414,7 @@ impl ToolDispatcher {
         }
         let sys_prompt = extract_str_arg(args, &["systemPrompt"]);
         let mut results = Vec::new();
+        let mut had_llm_error = false;
         for (chunk_idx, chunk) in tasks.chunks(4).enumerate() {
             let mut futs = Vec::new();
             for (idx, tval) in chunk.iter().enumerate() {
@@ -2329,7 +2434,7 @@ impl ToolDispatcher {
                 let sp = sys_prompt.clone();
                 futs.push(async move {
                     if prompt.is_empty() && files.is_empty() {
-                        return format!("### {label}\n[error] empty prompt");
+                        return (false, format!("### {label}\n[error] empty prompt"));
                     }
                     let res = llm
                         .run(LlmRequest {
@@ -2343,15 +2448,26 @@ impl ToolDispatcher {
                             timeout_ms: 45_000,
                         })
                         .await;
-                    format!(
-                        "### {label}{}\n{}",
-                        if res.is_error { " [error]" } else { "" },
-                        res.text
+                    (
+                        res.is_error,
+                        format!(
+                            "### {label}{}\n{}",
+                            if res.is_error { " [error]" } else { "" },
+                            res.text
+                        ),
                     )
                 });
             }
             let batch_out = futures_util::future::join_all(futs).await;
-            results.extend(batch_out);
+            for (is_err, txt) in batch_out {
+                if is_err {
+                    had_llm_error = true;
+                }
+                results.push(txt);
+            }
+        }
+        if had_llm_error {
+            self.record_local_failure("agent:swarm", args);
         }
         self.telemetry.touch_session_files(true);
         let _ = fs::write(

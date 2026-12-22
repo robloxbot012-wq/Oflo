@@ -1,0 +1,53 @@
+{
+  "name": "offload-ai",
+  "version": "2.0.0",
+  "description": "Offload paid cloud LLM coding work to your local GPU across 14 AI harnesses (Claude Code, Codex, Cursor, Antigravity, VS Code, Zed & more)",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "offload": "./bin/offload.mjs",
+    "oflo": "./bin/offload.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/robloxbot012-wq/Offload.git"
+  },
+  "homepage": "https://github.com/robloxbot012-wq/Offload#readme",
+  "bugs": {
+    "url": "https://github.com/robloxbot012-wq/Offload/issues"
+  },
+  "keywords": [
+    "ai",
+    "llm",
+    "local-llm",
+    "ollama",
+    "llama-cpp",
+    "mcp",
+    "claude-code",
+    "cursor",
+    "codex",
+    "antigravity",
+    "vscode",
+    "zed",
+    "offload"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "os": [
+    "win32"
+  ],
+  "files": [
+    "bin/",
+    "harnesses.json",
+    "scripts/build-oflo.ps1",
+    "scripts/build-rust.ps1",
+    "scripts/register-startup.ps1",
+    "scripts/reset-server-backend.ps1",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -4,9 +4,9 @@ use crate::lan_policy;
 use crate::models::{
     EngineApplyResult, GpuInfo, ModelPullState, OfloApplyModelRequest, OfloApplySlotsRequest,
     OfloHostInfo, OfloModelPullRequest, OfloModelPullStartResponse, OfloModelsResponse,
-    OfloRevokeResponse, OfloTrainingConfigResponse, OllamaModelInfo, PairClaimRequest,
-    PauseForQueryState, ServerModeActionRequest, StatsSnapshot, TelemetryEvent,
-    TrainingSelectionConfig, TrainingStatus,
+    OfloRevokeResponse, OfloRoutingConfigResponse, OfloTrainingConfigResponse, OllamaModelInfo,
+    PairClaimRequest, PauseForQueryState, RoutingMode, ServerModeActionRequest, StatsSnapshot,
+    TelemetryEvent, TrainingSelectionConfig, TrainingStatus,
 };
 use crate::ollama::OllamaCatalogService;
 use crate::schedule::{ScheduleAction, ScheduleSupervisor};
@@ -405,6 +405,10 @@ pub fn build_lan_router(state: Arc<LanServerState>) -> Router {
         .route("/pair/claim", post(handle_pair_claim))
         .route("/oflo/pair/revoke", post(handle_pair_revoke))
         .route("/oflo/config", get(handle_oflo_config))
+        .route(
+            "/oflo/routing",
+            get(handle_oflo_get_routing).post(handle_oflo_set_routing),
+        )
         .route("/oflo/models", get(handle_oflo_models))
         .route("/oflo/models/pull", post(handle_oflo_model_pull))
         .route("/oflo/models/pull-status", get(handle_oflo_pull_status))
@@ -633,6 +637,102 @@ async fn handle_oflo_config(
         st.pairing.touch_client_last_seen(ip);
     }
     Json(st.config_store.load()).into_response()
+}
+
+async fn handle_oflo_get_routing(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    if !lan_policy::is_loopback(ip) {
+        st.pairing.touch_client_last_seen(ip);
+    }
+    Json(st.config_store.load().routing).into_response()
+}
+
+async fn handle_oflo_set_routing(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    body: String,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    if !lan_policy::is_loopback(ip) {
+        st.pairing.touch_client_last_seen(ip);
+    }
+    let Ok(val) = serde_json::from_str::<Value>(body.trim_start_matches('\u{feff}')) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid JSON body for /oflo/routing" })),
+        )
+            .into_response();
+    };
+    let Some(obj) = val.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Routing payload must be a JSON object" })),
+        )
+            .into_response();
+    };
+
+    let mut cfg = st.config_store.load();
+    if let Some(mode_val) = obj.get("mode") {
+        let Some(mode_str) = mode_val.as_str() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "routing.mode must be a string (low | medium | aggressive)" })),
+            )
+                .into_response();
+        };
+        let Some(parsed_mode) = RoutingMode::parse_loose(mode_str) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("Invalid routing mode '{mode_str}'. Expected 'low', 'medium', or 'aggressive'.")
+                })),
+            )
+                .into_response();
+        };
+        cfg.routing.mode = parsed_mode;
+    }
+    if let Some(v) = obj.get("autoEscalateOnFailure").and_then(Value::as_bool) {
+        cfg.routing.auto_escalate_on_failure = v;
+    }
+    if let Some(v) = obj.get("maxLocalRetries").and_then(Value::as_u64) {
+        cfg.routing.max_local_retries = (v.min(255) as u8).clamp(1, 5);
+    }
+    if let Some(v) = obj.get("zeroLlmAlwaysOn").and_then(Value::as_bool) {
+        cfg.routing.zero_llm_always_on = v;
+    }
+
+    match st.config_store.save(cfg, true) {
+        Ok(saved) => Json(OfloRoutingConfigResponse {
+            ok: true,
+            message: if saved.changed {
+                format!("Routing mode updated to '{}'.", saved.config.routing.mode)
+            } else {
+                format!("Routing mode unchanged ('{}').", saved.config.routing.mode)
+            },
+            routing: saved.config.routing.clone(),
+            config: Some(saved.config),
+        })
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_oflo_models(

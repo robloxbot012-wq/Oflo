@@ -1203,6 +1203,226 @@ public sealed class OfloV2Tests : IDisposable
         Assert.Equal("UNPAIRED", buildingSnap.Supervisor.RouterStatusLabel);
     }
 
+    // -------------------------------------------------------------------------
+    // 3-Mode Local LLM Routing Policy (Low / Medium / Aggressive), LAN API,
+    // OfloControlClient sync & Native Rust oflo-mcp.exe resolution
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void RoutingPolicy_DefaultsPersistsCanonicalHashAndRemoteHostMerge()
+    {
+        // 1. Default values & lowercase OffloadRoutingMode JSON wire contract matching Rust oflo-core
+        var def = OfloConfig.Default;
+        Assert.NotNull(def.Routing);
+        Assert.Equal("medium", def.Routing.Mode);
+        Assert.Equal(OffloadRoutingMode.Medium, def.Routing.ParsedMode);
+        Assert.True(def.Routing.AutoEscalateOnFailure);
+        Assert.Equal(1, def.Routing.MaxLocalRetries);
+        Assert.True(def.Routing.ZeroLlmAlwaysOn);
+
+        Assert.Equal("\"low\"", JsonSerializer.Serialize(OffloadRoutingMode.Low));
+        Assert.Equal("\"medium\"", JsonSerializer.Serialize(OffloadRoutingMode.Medium));
+        Assert.Equal("\"aggressive\"", JsonSerializer.Serialize(OffloadRoutingMode.Aggressive));
+        Assert.Equal(OffloadRoutingMode.Low, JsonSerializer.Deserialize<OffloadRoutingMode>("\"low\""));
+        Assert.Equal(OffloadRoutingMode.Aggressive, JsonSerializer.Deserialize<OffloadRoutingMode>("\"aggressive\""));
+
+        // Legacy v1/v2 JSON missing "routing" deserializes seamlessly with default "medium"
+        var legacyCfg = JsonSerializer.Deserialize<OfloConfig>("{\"schemaVersion\":2,\"role\":\"Host\"}");
+        Assert.NotNull(legacyCfg);
+        Assert.Equal("medium", legacyCfg!.Routing.Mode);
+        Assert.True(legacyCfg.Routing.AutoEscalateOnFailure);
+
+        // 2. Persistence across low / medium / aggressive + canonical SHA-256 hash idempotency
+        string stateDir = MakeSubdir("routing-store");
+        var store = new OfloConfigStore(stateDir);
+        var (s0, ch0) = store.SaveConfig(OfloConfig.Default, projectCompatFiles: false);
+        Assert.True(ch0);
+        Assert.Equal("medium", s0.Routing.Mode);
+
+        // Idempotent re-save with only volatile timestamp changes must NOT bump ConfigVersion
+        var (s0Again, ch0Again) = store.SaveConfig(
+            s0 with { UpdatedUtc = DateTimeOffset.UtcNow.AddMinutes(30) },
+            projectCompatFiles: false);
+        Assert.False(ch0Again);
+        Assert.Equal(s0.ConfigVersion, s0Again.ConfigVersion);
+
+        string medHash = OfloConfigCanonicalizer.ComputeCanonicalHash(s0Again);
+
+        // Switch to "low" -> changes canonical hash & bumps ConfigVersion
+        var (sLow, chLow) = store.SaveConfig(
+            s0Again with { Routing = new RoutingPolicyConfig { Mode = "low", AutoEscalateOnFailure = false } },
+            projectCompatFiles: false);
+        Assert.True(chLow);
+        Assert.Equal(s0Again.ConfigVersion + 1, sLow.ConfigVersion);
+        Assert.Equal("low", store.Load().Routing.Mode);
+        Assert.False(store.Load().Routing.AutoEscalateOnFailure);
+        Assert.NotEqual(medHash, OfloConfigCanonicalizer.ComputeCanonicalHash(sLow));
+
+        // Switch to "aggressive" -> persists cleanly
+        var (sAgg, chAgg) = store.SaveConfig(
+            sLow with { Routing = new RoutingPolicyConfig { Mode = "aggressive", AutoEscalateOnFailure = true } },
+            projectCompatFiles: false);
+        Assert.True(chAgg);
+        Assert.Equal("aggressive", store.Load().Routing.Mode);
+        Assert.True(store.Load().Routing.AutoEscalateOnFailure);
+
+        // Switch back to "medium"
+        var (sMed, chMed) = store.SaveConfig(
+            sAgg with { Routing = new RoutingPolicyConfig { Mode = "medium", AutoEscalateOnFailure = true } },
+            projectCompatFiles: false);
+        Assert.True(chMed);
+        Assert.Equal("medium", store.Load().Routing.Mode);
+        Assert.Equal(medHash, OfloConfigCanonicalizer.ComputeCanonicalHash(sMed));
+
+        // 3. Survives OfloConfigStore.MergeRemoteHostConfig without clobbering Client-local fields
+        var clientLocal = OfloConfig.Default with
+        {
+            ConfigVersion = 2,
+            Role = OfloRole.Client,
+            LanHost = new LanHostBinding("192.168.10.20", "GPU-HOST", 11434, 11435, DateTimeOffset.UtcNow),
+            LastKnownLanHost = new LanHostBinding("192.168.10.20", "GPU-HOST", 11434, 11435, DateTimeOffset.UtcNow),
+            ConnectedHarnesses = new List<string> { "claude", "cursor" },
+            Routing = new RoutingPolicyConfig { Mode = "low", AutoEscalateOnFailure = true }
+        };
+        var remoteHost = OfloConfig.Default with
+        {
+            ConfigVersion = 7,
+            Role = OfloRole.Host,
+            Routing = new RoutingPolicyConfig { Mode = "aggressive", AutoEscalateOnFailure = false, MaxLocalRetries = 2, ZeroLlmAlwaysOn = true }
+        };
+
+        var merged = OfloConfigStore.MergeRemoteHostConfig(clientLocal, remoteHost);
+        Assert.Equal(OfloRole.Client, merged.Role);
+        Assert.Equal("192.168.10.20", merged.LanHost!.Ip);
+        Assert.Equal(new[] { "claude", "cursor" }, merged.ConnectedHarnesses);
+        Assert.Equal("aggressive", merged.Routing.Mode);
+        Assert.False(merged.Routing.AutoEscalateOnFailure);
+        Assert.Equal(2, merged.Routing.MaxLocalRetries);
+    }
+
+    [Fact]
+    public async Task RoutingLanApi_EnforcesAuthAndSyncsViaOfloControlClient()
+    {
+        string stateDir = MakeSubdir("routing-lan-api");
+        var cfgStore = new OfloConfigStore(stateDir);
+        cfgStore.SaveConfig(OfloConfig.Default with { Role = OfloRole.Host }, projectCompatFiles: false);
+        string hostToken = cfgStore.EnsureHostAuthToken();
+        var pairing = new LanPairingManager(cfgStore);
+        var telStore = new TelemetryStore(stateDir);
+        IPAddress simulatedRemoteIp = IPAddress.Parse("192.168.50.30");
+
+        using var srv = new LanStatsServer(
+            telStore,
+            port: 0,
+            enableBackgroundServices: false,
+            ofloConfigStore: cfgStore,
+            pairingManager: pairing)
+        {
+            RemoteIpResolverOverride = _ => simulatedRemoteIp
+        };
+        srv.Start();
+
+        using var client = new OfloControlClient(cfgStore);
+
+        // 1. Unauthenticated RFC1918 LAN call -> 401 Unauthorized
+        var unauthGet = await client.GetRoutingConfigAsync("127.0.0.1", srv.BoundPort, bearerToken: null);
+        Assert.False(unauthGet.Ok);
+        Assert.Equal(401, unauthGet.StatusCode);
+
+        // 2. Tailscale CGNAT IP -> 403 Forbidden (rejected before sending)
+        var tailscalePost = await client.SetRoutingModeAsync(new RoutingPolicyConfig { Mode = "aggressive" }, "100.64.0.10", srv.BoundPort, hostToken);
+        Assert.False(tailscalePost.Ok);
+        Assert.Equal(403, tailscalePost.StatusCode);
+
+        // 3. Authenticated RFC1918 GET /oflo/routing -> returns default "medium"
+        var authGet = await client.GetRoutingConfigAsync("127.0.0.1", srv.BoundPort, bearerToken: hostToken);
+        Assert.True(authGet.Ok, authGet.Error);
+        Assert.Equal("medium", authGet.Data!.Mode);
+        Assert.True(authGet.Data.AutoEscalateOnFailure);
+
+        // 4. Authenticated RFC1918 POST /oflo/routing -> updates OfloConfig.Routing cleanly
+        var postRes = await client.SetRoutingModeAsync(
+            new RoutingPolicyConfig { Mode = "aggressive", AutoEscalateOnFailure = false, MaxLocalRetries = 2, ZeroLlmAlwaysOn = true },
+            "127.0.0.1",
+            srv.BoundPort,
+            bearerToken: hostToken);
+        Assert.True(postRes.Ok, postRes.Error);
+        Assert.Equal("aggressive", postRes.Data!.Routing.Mode);
+        Assert.False(postRes.Data.Routing.AutoEscalateOnFailure);
+        Assert.Equal("aggressive", cfgStore.Load().Routing.Mode);
+        Assert.False(cfgStore.Load().Routing.AutoEscalateOnFailure);
+
+        // 5. Invalid mode rejected cleanly with 400 Bad Request
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        using var badReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{srv.BoundPort}/oflo/routing");
+        badReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", hostToken);
+        badReq.Content = new StringContent("{\"mode\":\"turbo-invalid\"}", Encoding.UTF8, "application/json");
+        using var badResp = await http.SendAsync(badReq);
+        Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
+    }
+
+    [Fact]
+    public void ResolveRustMcpExe_ResolvesRepoAndUserLocalAideBinAndBuildsSwitchEngineArgs()
+    {
+        string prevEnv = Environment.GetEnvironmentVariable("OFLO_MCP_EXE") ?? "";
+        try
+        {
+            Environment.SetEnvironmentVariable("OFLO_MCP_EXE", null);
+
+            // 1. Resolves <repoRoot>/rust/bin/oflo-mcp.exe cleanly
+            string repoCase = MakeSubdir("rust-mcp-repo");
+            string repoBinDir = Path.Combine(repoCase, "rust", "bin");
+            Directory.CreateDirectory(repoBinDir);
+            string repoExe = Path.Combine(repoBinDir, "oflo-mcp.exe");
+            File.WriteAllText(repoExe, "stub");
+
+            string? resolvedRepo = EngineOrchestratorService.ResolveRustMcpExe(
+                configStore: null,
+                repoRootOverride: repoCase,
+                userProfileOverride: MakeSubdir("empty-profile-1"));
+            Assert.Equal(Path.GetFullPath(repoExe), resolvedRepo);
+
+            // 2. Resolves ~/local-aide/bin/oflo-mcp.exe when repo bin is absent
+            string fakeProfile = MakeSubdir("rust-mcp-profile");
+            string userBinDir = Path.Combine(fakeProfile, "local-aide", "bin");
+            Directory.CreateDirectory(userBinDir);
+            string userExe = Path.Combine(userBinDir, "oflo-mcp.exe");
+            File.WriteAllText(userExe, "stub");
+
+            string? resolvedUser = EngineOrchestratorService.ResolveRustMcpExe(
+                configStore: null,
+                repoRootOverride: MakeSubdir("empty-repo"),
+                userProfileOverride: fakeProfile);
+            Assert.Equal(Path.GetFullPath(userExe), resolvedUser);
+
+            // 2b. LanStatsServer.ResolveRustMcpExe() resolves cleanly via OfloConfigStore
+            string srvStateDir = MakeSubdir("rust-mcp-srv-state");
+            var srvStore = new OfloConfigStore(srvStateDir, repoRootOverride: repoCase);
+            using var srv = new LanStatsServer(new TelemetryStore(srvStateDir), port: 0, enableBackgroundServices: false, ofloConfigStore: srvStore);
+            Assert.Equal(Path.GetFullPath(repoExe), srv.ResolveRustMcpExe());
+
+            // 3. BuildRustSwitchEngineArgs emits pure Rust CLI flags for auto & manual slots
+            var autoArgs = EngineOrchestratorService.BuildRustSwitchEngineArgs("qwen2.5-coder:14b", SlotConfig.DefaultAuto);
+            Assert.Equal("switch-engine", autoArgs[0]);
+            Assert.Equal("--model", autoArgs[1]);
+            Assert.Equal("qwen2.5-coder:14b", autoArgs[2]);
+            Assert.Equal("--slots", autoArgs[3]);
+            Assert.Equal("auto", autoArgs[4]);
+
+            var manualSlots = SlotConfig.DefaultAuto with { Mode = SlotAllocationMode.Manual, ManualCount = 3, ResolvedCount = 3 };
+            var manualArgs = EngineOrchestratorService.BuildRustSwitchEngineArgs("qwen2.5-coder:14b", manualSlots);
+            Assert.Equal("switch-engine", manualArgs[0]);
+            Assert.Equal("--model", manualArgs[1]);
+            Assert.Equal("qwen2.5-coder:14b", manualArgs[2]);
+            Assert.Equal("--slots", manualArgs[3]);
+            Assert.Equal("3", manualArgs[4]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("OFLO_MCP_EXE", string.IsNullOrEmpty(prevEnv) ? null : prevEnv);
+        }
+    }
+
     private sealed class MockHttpHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

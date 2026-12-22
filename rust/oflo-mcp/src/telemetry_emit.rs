@@ -745,13 +745,22 @@ impl TelemetryEmitter {
         if fs::create_dir_all(sd).is_err() {
             return;
         }
-        if let Ok(line) = serde_json::to_string(ev) {
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(sd.join("telemetry.jsonl"))
-            {
-                let _ = writeln!(f, "{line}");
+        let routing_mode = self.store.load().routing.mode.as_str().to_string();
+        if let Ok(mut val) = serde_json::to_value(ev) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "routingMode".into(),
+                    serde_json::Value::String(routing_mode),
+                );
+            }
+            if let Ok(line) = serde_json::to_string(&val) {
+                if let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(sd.join("telemetry.jsonl"))
+                {
+                    let _ = writeln!(f, "{line}");
+                }
             }
         }
         let usage_line = format!(
@@ -784,8 +793,16 @@ impl TelemetryEmitter {
         };
         let url = format!("{}{}", base.trim_end_matches('/'), path_suffix);
         let client = self.client().clone();
+        let routing_mode = self.store.load().routing.mode.as_str().to_string();
+        let mut payload = serde_json::to_value(&ev).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "routingMode".into(),
+                serde_json::Value::String(routing_mode),
+            );
+        }
         tokio::spawn(async move {
-            let mut req = client.post(&url).json(&ev);
+            let mut req = client.post(&url).json(&payload);
             if let Some(tok) = bearer_token.filter(|t| !t.trim().is_empty()) {
                 req = req.bearer_auth(tok);
             }

@@ -8,6 +8,7 @@ name = "jstack-fast"
 path = "src/main.rs"
 
 [dependencies]
+oflo-core = { path = "../oflo-core" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 memchr = "2"
 rayon = "1"

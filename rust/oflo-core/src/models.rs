@@ -505,6 +505,88 @@ impl Default for TrainingSelectionConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RoutingMode {
+    #[serde(alias = "Low", alias = "LOW")]
+    Low,
+    #[default]
+    #[serde(alias = "Medium", alias = "MEDIUM", alias = "med", alias = "MED")]
+    Medium,
+    #[serde(alias = "Aggressive", alias = "AGGRESSIVE", alias = "agg", alias = "AGG")]
+    Aggressive,
+}
+
+impl RoutingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoutingMode::Low => "low",
+            RoutingMode::Medium => "medium",
+            RoutingMode::Aggressive => "aggressive",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            RoutingMode::Low => "LOW (CLOUD-FIRST)",
+            RoutingMode::Medium => "MEDIUM (RECOMMENDED)",
+            RoutingMode::Aggressive => "AGGRESSIVE (MAX OFFLOAD)",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "cloud" | "cloud-first" | "minimal" => Some(RoutingMode::Low),
+            "medium" | "med" | "balanced" | "default" | "recommended" => Some(RoutingMode::Medium),
+            "aggressive" | "agg" | "max" | "local-first" => Some(RoutingMode::Aggressive),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for RoutingMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingConfig {
+    #[serde(default)]
+    pub mode: RoutingMode,
+    #[serde(default = "default_true")]
+    pub auto_escalate_on_failure: bool,
+    #[serde(default = "default_max_local_retries")]
+    pub max_local_retries: u8,
+    #[serde(default = "default_true")]
+    pub zero_llm_always_on: bool,
+}
+
+fn default_max_local_retries() -> u8 {
+    1
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            mode: RoutingMode::Medium,
+            auto_escalate_on_failure: true,
+            max_local_retries: 1,
+            zero_llm_always_on: true,
+        }
+    }
+}
+
+impl RoutingConfig {
+    pub fn with_mode(mode: RoutingMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfloConfig {
@@ -528,6 +610,8 @@ pub struct OfloConfig {
     pub slots: SlotConfig,
     #[serde(default)]
     pub training: TrainingSelectionConfig,
+    #[serde(default)]
+    pub routing: RoutingConfig,
     #[serde(default)]
     pub ollama_models_dir: String,
     #[serde(default)]
@@ -563,6 +647,7 @@ impl Default for OfloConfig {
             active_model: ActiveModelSelection::default(),
             slots: SlotConfig::default(),
             training: TrainingSelectionConfig::default(),
+            routing: RoutingConfig::default(),
             ollama_models_dir: String::new(),
             training_dir: String::new(),
             updated_utc: Utc::now(),
@@ -795,6 +880,16 @@ pub struct EngineApplyResult {
 pub struct OfloTrainingConfigResponse {
     pub ok: bool,
     pub message: String,
+    pub config: Option<OfloConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfloRoutingConfigResponse {
+    pub ok: bool,
+    pub message: String,
+    pub routing: RoutingConfig,
+    #[serde(default)]
     pub config: Option<OfloConfig>,
 }
 

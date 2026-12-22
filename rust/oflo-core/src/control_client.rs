@@ -3,10 +3,10 @@ use crate::lan_policy;
 use crate::models::{
     EngineApplyResult, LanHostBinding, ModelPullState, OfloApplyModelRequest,
     OfloApplySlotsRequest, OfloConfig, OfloHostInfo, OfloModelPullRequest,
-    OfloModelPullStartResponse, OfloModelsResponse, OfloRole, OfloTrainingConfigResponse,
-    PairClaimRequest, PairClaimResponse, ServerModeActionKind, ServerModeActionRequest,
-    ServerModeOperationResult, ServerModeSnapshot, StatsSnapshot, TrainingAdvisorRecommendation,
-    TrainingSelectionConfig,
+    OfloModelPullStartResponse, OfloModelsResponse, OfloRole, OfloRoutingConfigResponse,
+    OfloTrainingConfigResponse, PairClaimRequest, PairClaimResponse, RoutingConfig,
+    ServerModeActionKind, ServerModeActionRequest, ServerModeOperationResult, ServerModeSnapshot,
+    StatsSnapshot, TrainingAdvisorRecommendation, TrainingSelectionConfig,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -216,6 +216,45 @@ impl OfloControlClient {
             reqwest::Method::GET,
             "/oflo/config",
             Option::<&()>::None,
+            true,
+            host_ip,
+            monitor_port,
+            bearer,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
+    pub async fn get_routing_config(
+        &self,
+        host_ip: Option<&str>,
+        monitor_port: Option<u16>,
+        bearer: Option<&str>,
+    ) -> OfloApiResult<RoutingConfig> {
+        self.send_json(
+            reqwest::Method::GET,
+            "/oflo/routing",
+            Option::<&()>::None,
+            true,
+            host_ip,
+            monitor_port,
+            bearer,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
+    pub async fn set_routing_mode(
+        &self,
+        routing: &RoutingConfig,
+        host_ip: Option<&str>,
+        monitor_port: Option<u16>,
+        bearer: Option<&str>,
+    ) -> OfloApiResult<OfloRoutingConfigResponse> {
+        self.send_json(
+            reqwest::Method::POST,
+            "/oflo/routing",
+            Some(routing),
             true,
             host_ip,
             monitor_port,

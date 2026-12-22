@@ -18,7 +18,7 @@ use axum::{
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::StreamExt;
-use oflo_core::{OfloConfig, OfloConfigStore, OfloRole};
+use oflo_core::{OfloConfig, OfloConfigStore, OfloRole, RoutingMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -422,6 +422,22 @@ struct VramCache {
     sampled_at: Instant,
 }
 
+struct RoutingModeCache {
+    mtime: Option<SystemTime>,
+    len: Option<u64>,
+    mode: RoutingMode,
+}
+
+impl Default for RoutingModeCache {
+    fn default() -> Self {
+        Self {
+            mtime: None,
+            len: None,
+            mode: RoutingMode::Medium,
+        }
+    }
+}
+
 struct AppState {
     cfg: EngineConfig,
     config_dir: PathBuf,
@@ -433,6 +449,7 @@ struct AppState {
     scheduler: Arc<SlotScheduler>,
     client: reqwest::Client,
     vram_cache: Mutex<Option<VramCache>>,
+    routing_cache: Mutex<RoutingModeCache>,
     response_cache: Arc<ResponseCache>,
 }
 
@@ -453,6 +470,52 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    /// Reads active `OfloConfig.routing.mode` cheaply using cached `(mtime, len)` metadata,
+    /// reloading from disk only when `oflo-config.json` changes.
+    fn effective_routing_mode(&self) -> RoutingMode {
+        if let Ok(raw) = env::var("OFLO_ROUTING_MODE") {
+            if let Some(m) = RoutingMode::parse_loose(&raw) {
+                return m;
+            }
+        }
+        let meta = fs::metadata(self.oflo_store.config_path()).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map(|m| m.len());
+        let mut cache = self.routing_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.mtime == mtime && cache.len == len && (mtime.is_some() || len.is_none()) {
+            return cache.mode;
+        }
+        let mode = self
+            .load_live_oflo_config()
+            .map(|c| c.routing.mode)
+            .unwrap_or(RoutingMode::Medium);
+        cache.mtime = mtime;
+        cache.len = len;
+        cache.mode = mode;
+        mode
+    }
+
+    /// Force-refreshes cached `OfloConfig.routing.mode` (called on `/router/status` & `/router/health`).
+    fn refresh_routing_mode(&self) -> RoutingMode {
+        if let Ok(raw) = env::var("OFLO_ROUTING_MODE") {
+            if let Some(m) = RoutingMode::parse_loose(&raw) {
+                return m;
+            }
+        }
+        let meta = fs::metadata(self.oflo_store.config_path()).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map(|m| m.len());
+        let mode = self
+            .load_live_oflo_config()
+            .map(|c| c.routing.mode)
+            .unwrap_or(RoutingMode::Medium);
+        let mut cache = self.routing_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.mtime = mtime;
+        cache.len = len;
+        cache.mode = mode;
+        mode
     }
 
     fn effective_role(&self) -> String {
@@ -957,6 +1020,32 @@ fn json_response(status: StatusCode, val: Value) -> Response {
     resp
 }
 
+fn extract_task_tier_header(headers: &HeaderMap) -> String {
+    headers
+        .get("x-oflo-task-tier")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "routine".to_string())
+}
+
+fn stamp_routing_headers(resp: &mut Response, mode: RoutingMode, task_tier: &str) {
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        HeaderName::from_static("x-oflo-route-mode"),
+        HeaderValue::from_static(mode.as_str()),
+    );
+    if let Ok(tv) = HeaderValue::from_str(task_tier) {
+        hdrs.insert(HeaderName::from_static("x-oflo-task-tier"), tv);
+    }
+}
+
 fn build_llama_payload_from_ollama(o_body: &Value, slot_id: usize, state: &AppState) -> Value {
     let opts = o_body.get("options").and_then(|v| v.as_object());
     let stream = o_body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -1188,11 +1277,15 @@ async fn fetch_engine_json(state: &AppState, path: &str, timeout_ms: u64) -> Res
     res.json::<Value>().await.map_err(|e| e.to_string())
 }
 
-async fn handle_api_version() -> Response {
-    json_response(StatusCode::OK, json!({ "version": "0.40.22-jstack-router" }))
+async fn handle_api_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let tier = extract_task_tier_header(&headers);
+    let mut resp = json_response(StatusCode::OK, json!({ "version": "0.40.22-jstack-router" }));
+    stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
+    resp
 }
 
-async fn handle_openai_models(State(state): State<Arc<AppState>>) -> Response {
+async fn handle_openai_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let tier = extract_task_tier_header(&headers);
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1219,16 +1312,19 @@ async fn handle_openai_models(State(state): State<Arc<AppState>>) -> Response {
             })
         })
         .collect();
-    json_response(
+    let mut resp = json_response(
         StatusCode::OK,
         json!({
             "object": "list",
             "data": data
         }),
-    )
+    );
+    stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
+    resp
 }
 
-async fn handle_api_tags(State(state): State<Arc<AppState>>) -> Response {
+async fn handle_api_tags(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let tier = extract_task_tier_header(&headers);
     let meta = state.effective_model_meta();
     let now = iso_now();
     let mut models: Vec<Value> = Vec::new();
@@ -1270,28 +1366,38 @@ async fn handle_api_tags(State(state): State<Arc<AppState>>) -> Response {
         }
     }
 
-    json_response(StatusCode::OK, json!({ "models": models }))
+    let mut resp = json_response(StatusCode::OK, json!({ "models": models }));
+    stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
+    resp
 }
 
-async fn handle_api_ps(State(state): State<Arc<AppState>>) -> Response {
+async fn handle_api_ps(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let tier = extract_task_tier_header(&headers);
+    let routing_mode = state.effective_routing_mode();
+    let mut resp = handle_api_ps_inner(&state).await;
+    stamp_routing_headers(&mut resp, routing_mode, &tier);
+    resp
+}
+
+async fn handle_api_ps_inner(state: &Arc<AppState>) -> Response {
     let lock = get_quiet_or_training_lock(&state.oflo_store);
     if lock.locked {
         return json_response(StatusCode::OK, json!({ "models": [] }));
     }
-    let health = match fetch_engine_json(&state, "/health", 3000).await {
+    let health = match fetch_engine_json(state, "/health", 3000).await {
         Ok(h) => h,
         Err(_) => return json_response(StatusCode::OK, json!({ "models": [] })),
     };
     if health.get("status").and_then(|v| v.as_str()) != Some("ok") {
         return json_response(StatusCode::OK, json!({ "models": [] }));
     }
-    let live_slots = fetch_engine_json(&state, "/slots", 3000)
+    let live_slots = fetch_engine_json(state, "/slots", 3000)
         .await
         .ok()
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
     let meta = state.effective_model_meta();
-    let vram = sample_vram_bytes(&state);
+    let vram = sample_vram_bytes(state);
     let vram_bytes = if vram > 0 { vram } else { meta.size_bytes };
     let ctx_len = if !live_slots.is_empty() {
         let per = live_slots[0]
@@ -1326,9 +1432,10 @@ async fn handle_api_ps(State(state): State<Arc<AppState>>) -> Response {
     )
 }
 
-async fn handle_api_show(State(state): State<Arc<AppState>>) -> Response {
+async fn handle_api_show(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let tier = extract_task_tier_header(&headers);
     let meta = state.effective_model_meta();
-    json_response(
+    let mut resp = json_response(
         StatusCode::OK,
         json!({
             "details": {
@@ -1345,12 +1452,15 @@ async fn handle_api_show(State(state): State<Arc<AppState>>) -> Response {
                 "local_aide.digest": meta.digest
             }
         }),
-    )
+    );
+    stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
+    resp
 }
 
 async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
     let lock = get_quiet_or_training_lock(&state.oflo_store);
     let role = state.effective_role();
+    let routing_mode = state.refresh_routing_mode();
     let (total_slots, _queue_depth, slots) = state.scheduler.snapshot();
     let free_slots = slots.iter().filter(|s| !s.busy).count();
     let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
@@ -1366,6 +1476,7 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                     "engine": "llama-server",
                     "router": "rust",
                     "role": role,
+                    "routingMode": routing_mode.as_str(),
                     "model": meta.tag,
                     "upstream": format!("{}:{}", state.engine_host, state.engine_port),
                     "digest": meta.digest,
@@ -1391,6 +1502,7 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                 "engine": "llama-server",
                 "router": "rust",
                 "role": role,
+                "routingMode": routing_mode.as_str(),
                 "freeSlots": free_slots,
                 "totalSlots": total_slots,
                 "slotCtxCap": state.slot_ctx_cap,
@@ -1409,6 +1521,7 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
 async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
     let lock = get_quiet_or_training_lock(&state.oflo_store);
     let role = state.effective_role();
+    let routing_mode = state.refresh_routing_mode();
     let meta = state.effective_model_meta();
     let (max_slots, queue_depth, slots) = state.scheduler.snapshot();
     let free_slots = slots.iter().filter(|s| !s.busy).count();
@@ -1419,6 +1532,7 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
             "engine": "llama-server",
             "router": "rust",
             "role": role,
+            "routingMode": routing_mode.as_str(),
             "model": meta.tag,
             "upstream": format!("{}:{}", state.engine_host, state.engine_port),
             "locked": lock.locked,
@@ -1450,6 +1564,19 @@ async fn handle_ollama_generate(State(state): State<Arc<AppState>>, headers: Hea
 }
 
 async fn handle_ollama_common(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+    is_generate: bool,
+) -> Response {
+    let tier = extract_task_tier_header(&headers);
+    let routing_mode = state.effective_routing_mode();
+    let mut resp = handle_ollama_common_inner(state, headers, raw_body, is_generate).await;
+    stamp_routing_headers(&mut resp, routing_mode, &tier);
+    resp
+}
+
+async fn handle_ollama_common_inner(
     state: Arc<AppState>,
     headers: HeaderMap,
     raw_body: Bytes,
@@ -1783,6 +1910,14 @@ async fn handle_ollama_common(
 }
 
 async fn handle_openai_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, raw_body: Bytes) -> Response {
+    let tier = extract_task_tier_header(&headers);
+    let routing_mode = state.effective_routing_mode();
+    let mut resp = handle_openai_chat_inner(state, headers, raw_body).await;
+    stamp_routing_headers(&mut resp, routing_mode, &tier);
+    resp
+}
+
+async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_body: Bytes) -> Response {
     let lock = get_quiet_or_training_lock(&state.oflo_store);
     if lock.locked {
         return json_response(
@@ -1919,6 +2054,8 @@ async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Re
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let pathname = req.uri().path().to_string();
+    let tier = extract_task_tier_header(req.headers());
+    let stamp_proxied = pathname.starts_with("/v1/") || pathname.starts_with("/api/");
     let allow_passthrough = pathname.starts_with("/v1/")
         || matches!(
             pathname.as_str(),
@@ -1957,7 +2094,13 @@ async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Re
     .await
     {
         Ok(r) => r,
-        Err(e) => return engine_unavailable_openai_response(&e.to_string()),
+        Err(e) => {
+            let mut err_resp = engine_unavailable_openai_response(&e.to_string());
+            if stamp_proxied {
+                stamp_routing_headers(&mut err_resp, state.effective_routing_mode(), &tier);
+            }
+            return err_resp;
+        }
     };
 
     let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
@@ -1974,7 +2117,11 @@ async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Re
         }
     }
     let stream = up_res.bytes_stream().map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
-    builder.body(Body::from_stream(stream)).unwrap()
+    let mut resp = builder.body(Body::from_stream(stream)).unwrap();
+    if stamp_proxied {
+        stamp_routing_headers(&mut resp, state.effective_routing_mode(), &tier);
+    }
+    resp
 }
 
 fn load_config() -> (EngineConfig, PathBuf) {
@@ -2041,6 +2188,7 @@ async fn main() {
         scheduler: SlotScheduler::new(max_slots),
         client,
         vram_cache: Mutex::new(None),
+        routing_cache: Mutex::new(RoutingModeCache::default()),
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
     });
 
@@ -2103,6 +2251,7 @@ mod tests {
             scheduler: SlotScheduler::new(4),
             client: build_upstream_client(),
             vram_cache: Mutex::new(None),
+            routing_cache: Mutex::new(RoutingModeCache::default()),
             response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         })
     }
@@ -2237,7 +2386,7 @@ mod tests {
 
         let state = test_state(EngineConfig::default(), addr.port(), tmp.clone());
 
-        let models_resp = handle_openai_models(State(state.clone())).await;
+        let models_resp = handle_openai_models(State(state.clone()), HeaderMap::new()).await;
         assert_eq!(models_resp.status(), StatusCode::OK);
         let models_bytes = axum::body::to_bytes(models_resp.into_body(), 64 * 1024).await.unwrap();
         let models_json: Value = serde_json::from_slice(&models_bytes).unwrap();
@@ -2248,7 +2397,7 @@ mod tests {
         assert_eq!(models_json["data"][1]["id"], "upstream-gguf-model");
         assert_eq!(models_json["data"][1]["owned_by"], "llama-server");
 
-        let tags_resp = handle_api_tags(State(state.clone())).await;
+        let tags_resp = handle_api_tags(State(state.clone()), HeaderMap::new()).await;
         assert_eq!(tags_resp.status(), StatusCode::OK);
         let tags_bytes = axum::body::to_bytes(tags_resp.into_body(), 64 * 1024).await.unwrap();
         let tags_json: Value = serde_json::from_slice(&tags_bytes).unwrap();
@@ -2348,6 +2497,107 @@ mod tests {
         assert_eq!(ajson["error"]["code"], "engine_restarting");
         assert_eq!(ajson["retryable"], true);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn router_status_health_and_proxy_responses_expose_routing_mode_and_tier_headers() {
+        let mock_app = Router::new()
+            .route("/health", get(|| async { axum::Json(json!({ "status": "ok" })) }))
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    axum::Json(json!({
+                        "id": "chatcmpl-route-test",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": { "role": "assistant", "content": "ok" }
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 2 }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let tmp = env::temp_dir().join(format!("jstack-router-route-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let store = OfloConfigStore::new(&tmp, None);
+        let mut oflo_cfg = OfloConfig::default();
+        oflo_cfg.routing.mode = RoutingMode::Aggressive;
+        store.save(oflo_cfg.clone(), false).unwrap();
+
+        let state = test_state(EngineConfig::default(), addr.port(), tmp.clone());
+
+        // 1. /router/status & /router/health expose routingMode == "aggressive"
+        let st_resp = handle_router_status(State(state.clone())).await;
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(st_resp.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_json["routingMode"], "aggressive");
+
+        let h_resp = handle_router_health(State(state.clone())).await;
+        assert_eq!(h_resp.status(), StatusCode::OK);
+        let h_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(h_resp.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(h_json["routingMode"], "aggressive");
+
+        // 2. /api/chat stamps X-Oflo-Route-Mode + default X-Oflo-Task-Tier ("routine")
+        let chat_body = Bytes::from(
+            json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "hello" }], "stream": false })
+                .to_string(),
+        );
+        let chat_resp = handle_ollama_chat(State(state.clone()), HeaderMap::new(), chat_body).await;
+        assert_eq!(chat_resp.status(), StatusCode::OK);
+        assert_eq!(
+            chat_resp.headers().get("x-oflo-route-mode").and_then(|v| v.to_str().ok()),
+            Some("aggressive")
+        );
+        assert_eq!(
+            chat_resp.headers().get("x-oflo-task-tier").and_then(|v| v.to_str().ok()),
+            Some("routine")
+        );
+
+        // 3. Switch config to "low" & pass custom X-Oflo-Task-Tier: complex on /v1/chat/completions
+        oflo_cfg.routing.mode = RoutingMode::Low;
+        store.save(oflo_cfg, false).unwrap();
+        // Refresh via /router/status
+        let st_low = handle_router_status(State(state.clone())).await;
+        let st_low_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(st_low.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_low_json["routingMode"], "low");
+
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert("x-oflo-task-tier", HeaderValue::from_static("complex"));
+        req_headers.insert("x-aide-no-cache", HeaderValue::from_static("1"));
+        let oai_body = Bytes::from(
+            json!({ "model": "qwen4", "messages": [{ "role": "user", "content": "refactor" }], "stream": false })
+                .to_string(),
+        );
+        let oai_resp = handle_openai_chat(State(state), req_headers, oai_body).await;
+        assert_eq!(oai_resp.status(), StatusCode::OK);
+        assert_eq!(
+            oai_resp.headers().get("x-oflo-route-mode").and_then(|v| v.to_str().ok()),
+            Some("low")
+        );
+        assert_eq!(
+            oai_resp.headers().get("x-oflo-task-tier").and_then(|v| v.to_str().ok()),
+            Some("complex")
+        );
+
+        srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

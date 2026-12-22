@@ -67,8 +67,10 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File server-mode\tests\ServerMode.Tests.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Node.js switch-engine tests
+      - name: Run Node.js CLI & switch-engine tests + npm pack dry-run
         shell: powershell
         run: |
-          node --test test\oflo-switch-engine.test.mjs
+          node --test test\offload-cli.test.mjs test\oflo-switch-engine.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm pack --dry-run
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

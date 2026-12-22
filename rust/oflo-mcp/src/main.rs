@@ -15,10 +15,14 @@ use telemetry_emit::TelemetryEmitter;
 use tools::ToolDispatcher;
 
 fn print_usage() {
-    eprintln!("oflo-mcp v{} — Native Rust MCP Server, Engine Switcher & Harness CLI", env!("CARGO_PKG_VERSION"));
+    eprintln!("oflo-mcp v{} — Native Rust MCP Server, Engine Manager & Harness CLI", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
     eprintln!("  oflo-mcp [mcp]                                  Start stdio JSON-RPC 2.0 MCP server (default)");
     eprintln!("  oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--dry-run]");
+    eprintln!("  oflo-mcp start-engine [--model <tag>] [--slots <auto|1..8>] [--dry-run]");
+    eprintln!("  oflo-mcp stop-engine                            Gracefully stop llama-server + jstack-router");
+    eprintln!("  oflo-mcp route [low|medium|aggressive] [--classify <json>]");
+    eprintln!("  oflo-mcp doctor                                 Run structured native Rust diagnostics");
     eprintln!("  oflo-mcp connect <id|all>                       Connect harness(es) via Oflo registry");
     eprintln!("  oflo-mcp disconnect <id|all>                    Disconnect harness(es)");
     eprintln!("  oflo-mcp status                                 Inspect Oflo config, LAN routes & environment");
@@ -51,6 +55,15 @@ fn main() {
         "status" => {
             std::process::exit(cli::cmd_status());
         }
+        "route" => {
+            std::process::exit(cli::cmd_route(&args[1..]));
+        }
+        "doctor" => {
+            std::process::exit(cli::cmd_doctor(&args[1..]));
+        }
+        "stop-engine" => {
+            std::process::exit(switch_engine::run_stop_engine_cli());
+        }
         _ => {}
     }
 
@@ -74,6 +87,7 @@ fn main() {
                 0
             }
             "switch-engine" => switch_engine::run_cli(&args[1..]).await,
+            "start-engine" => switch_engine::run_start_engine_cli(&args[1..]).await,
             "agent-worker" => agent_worker::run_worker(&args[1..]).await,
             "--self-test" | "self-test" => cli::cmd_self_test().await,
             other => {
@@ -329,12 +343,15 @@ mod tests {
         assert!(cap.finishes[0].resolved_input_per_1m.unwrap_or(0.0) > 0.0);
         assert!(cap.finishes[0].avoided_cloud_usd.unwrap_or(0.0) > 0.0);
 
-        // Verify telemetry.jsonl on disk has the stamped v3 event
+        // Verify telemetry.jsonl on disk has the stamped v3 event + routingMode
         let raw = fs::read_to_string(state_dir.join("telemetry.jsonl")).unwrap();
-        let disk_ev: TelemetryEvent = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        let first_line = raw.lines().next().unwrap();
+        let disk_ev: TelemetryEvent = serde_json::from_str(first_line).unwrap();
         assert_eq!(disk_ev.schema_version, 3);
         assert_eq!(disk_ev.caller_chat_id, "chat-split-42");
         assert!(disk_ev.avoided_cloud_usd.unwrap_or(0.0) > 0.0);
+        let disk_val: Value = serde_json::from_str(first_line).unwrap();
+        assert_eq!(disk_val["routingMode"], "medium");
 
         srv.abort();
     }
@@ -439,5 +456,188 @@ mod tests {
         assert!(is_sensitive_write_path(r"C:\Users\dev\.ssh\authorized_keys"));
         assert!(is_sensitive_write_path(r"C:\Windows\System32\drivers\etc\hosts"));
         assert!(!is_sensitive_write_path(r"C:\workspace\src\lib.rs"));
+    }
+
+    #[test]
+    fn route_subcommand_persists_modes_and_classifies_tool_call_context() {
+        use crate::cli::execute_route_command;
+        use oflo_core::RoutingMode;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let store = OfloConfigStore::new(&state_dir, None);
+
+        // 1. Default mode is medium
+        let read_def = execute_route_command(&store, &[]).unwrap();
+        assert_eq!(read_def["ok"], true);
+        assert_eq!(read_def["mode"], "medium");
+
+        // 2. Switch medium -> aggressive -> idempotent aggressive -> low
+        let set_agg = execute_route_command(&store, &["aggressive".into()]).unwrap();
+        assert_eq!(set_agg["mode"], "aggressive");
+        assert_eq!(set_agg["changed"], true);
+        assert_eq!(store.load().routing.mode, RoutingMode::Aggressive);
+
+        let set_agg_again = execute_route_command(&store, &["aggressive".into()]).unwrap();
+        assert_eq!(set_agg_again["changed"], false);
+
+        // 3. --classify evaluates ToolCallContext JSON against active Aggressive mode
+        let complex_ctx = json!({
+            "toolName": "write_file",
+            "filePath": "src/widget.rs",
+            "fileLines": 140,
+            "affectedFiles": 3
+        })
+        .to_string();
+        let dec_agg = execute_route_command(
+            &store,
+            &["--classify".into(), complex_ctx.clone()],
+        )
+        .unwrap();
+        assert_eq!(dec_agg["mode"], "aggressive");
+        assert_eq!(dec_agg["tier"], "complex");
+        assert_eq!(dec_agg["target"], "local_gpu");
+        assert_eq!(dec_agg["hookAction"], "redirect_local");
+
+        // Hard auth path stays on Cloud even in Aggressive mode!
+        let hard_ctx = json!({
+            "toolName": "edit_file",
+            "filePath": "src/auth/jwt.rs",
+            "fileLines": 150,
+            "affectedFiles": 2
+        })
+        .to_string();
+        let dec_hard = execute_route_command(&store, &["--classify".into(), hard_ctx]).unwrap();
+        assert_eq!(dec_hard["tier"], "hard");
+        assert_eq!(dec_hard["target"], "cloud");
+        assert_eq!(dec_hard["hookAction"], "allow");
+
+        // Explicit mode override on --classify (`route low --classify ...`)
+        let dec_low = execute_route_command(
+            &store,
+            &["low".into(), "--classify".into(), complex_ctx],
+        )
+        .unwrap();
+        assert_eq!(dec_low["mode"], "low");
+        assert_eq!(dec_low["target"], "cloud");
+        assert_eq!(dec_low["hookAction"], "allow");
+
+        // Invalid mode rejected cleanly with exit code 2
+        let err = execute_route_command(&store, &["turbo_invalid".into()]).unwrap_err();
+        assert_eq!(err.0, 2);
+    }
+
+    #[test]
+    fn doctor_subcommand_returns_structured_checks_and_routing_mode() {
+        use crate::cli::execute_doctor_command;
+        use oflo_core::RoutingMode;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("local-aide").join("state");
+        let engine_dir = tmp.path().join("local-aide").join("engine");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&engine_dir).unwrap();
+
+        let store = OfloConfigStore::new(&state_dir, Some(tmp.path().to_path_buf()));
+        let mut cfg = OfloConfig::default();
+        cfg.routing.mode = RoutingMode::Low;
+        store.save(cfg, false).unwrap();
+
+        let report = execute_doctor_command(&store, Some(&engine_dir));
+        assert!(report.ok);
+        assert_eq!(report.routing_mode, RoutingMode::Low);
+        assert_eq!(report.checks.len(), 8);
+        let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
+        for required in [
+            "config",
+            "lan_policy",
+            "ollama_store",
+            "llama_server",
+            "jstack_router",
+            "oflo_mcp",
+            "jstack_fast",
+            "graphify",
+        ] {
+            assert!(ids.contains(&required), "missing doctor check: {required}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_failure_records_escalation_when_auto_escalate_enabled() {
+        use oflo_core::routing::{decide_route, EscalationTracker, HookAction, RouteTarget, RuntimeHealth, ToolCallContext};
+        use oflo_core::RoutingMode;
+
+        // Reserve and immediately close a local port so local LLM call deterministically fails
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let target_file = tmp.path().join("src").join("helper.rs");
+        fs::create_dir_all(target_file.parent().unwrap()).unwrap();
+        fs::write(&target_file, "pub fn old() {}\n").unwrap();
+
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let mut cfg = OfloConfig::default();
+        cfg.role = OfloRole::Client;
+        cfg.routing.mode = RoutingMode::Aggressive;
+        cfg.routing.auto_escalate_on_failure = true;
+        cfg.routing.max_local_retries = 1;
+        cfg.lan_host = Some(
+            build_lan_host_binding("127.0.0.1", "DEAD-TEST", closed_port, closed_port).unwrap(),
+        );
+        store.save(cfg.clone(), false).unwrap();
+
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing).with_force_persist(true));
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = ToolDispatcher::new(Arc::clone(&store), telemetry, llm);
+
+        let mut args = serde_json::Map::new();
+        args.insert("path".into(), json!(target_file.to_string_lossy()));
+        args.insert("instruction".into(), json!("Add helper documentation"));
+
+        let out = dispatcher.dispatch("execute:write_file", &args).await;
+        assert!(out.is_error, "expected local LLM failure on closed port");
+
+        // EscalationTracker on disk MUST now mark this file escalated -> decide_route routes straight to Cloud!
+        let tracker = EscalationTracker::new(&state_dir);
+        assert!(tracker.file_path().is_file(), "routing-escalations.json must be persisted");
+
+        let caller_harness = crate::telemetry_emit::detect_caller_platform("");
+        let chat_id = crate::telemetry_emit::detect_caller_chat_id("", &caller_harness);
+        let ctx = ToolCallContext {
+            tool_name: "write_file".into(),
+            file_path: Some(target_file.to_string_lossy().into_owned()),
+            file_lines: Some(150),
+            affected_files: 1,
+            chat_id: if chat_id.is_empty() { None } else { Some(chat_id) },
+            ..Default::default()
+        };
+        let dec = decide_route(&cfg.routing, &ctx, &RuntimeHealth::default(), Some(&tracker));
+        assert!(dec.escalated, "expected EscalationTracker to escalate after 1 MCP failure");
+        assert_eq!(dec.target, RouteTarget::Cloud);
+        assert_eq!(dec.hook_action, HookAction::Allow);
+
+        // When auto_escalate_on_failure == false, failures must NOT write routing-escalations.json
+        let tmp_off = TempDir::new().unwrap();
+        let state_off = tmp_off.path().join("state");
+        fs::create_dir_all(&state_off).unwrap();
+        let store_off = Arc::new(OfloConfigStore::new(&state_off, None));
+        let mut cfg_off = cfg.clone();
+        cfg_off.routing.auto_escalate_on_failure = false;
+        store_off.save(cfg_off, false).unwrap();
+        let pricing_off = Arc::new(ModelPricingService::new(&state_off));
+        let tel_off = Arc::new(TelemetryEmitter::new(Arc::clone(&store_off), pricing_off).with_force_persist(true));
+        let llm_off = Arc::new(LocalLlmClient::new(Arc::clone(&store_off), Arc::clone(&tel_off)));
+        let disp_off = ToolDispatcher::new(Arc::clone(&store_off), tel_off, llm_off);
+        let out_off = disp_off.dispatch("execute:write_file", &args).await;
+        assert!(out_off.is_error);
+        assert!(
+            !EscalationTracker::new(&state_off).file_path().exists(),
+            "auto_escalate_on_failure=false must not record escalations"
+        );
     }
 }

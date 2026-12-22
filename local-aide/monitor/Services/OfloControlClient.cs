@@ -73,6 +73,13 @@ public sealed record OfloTrainingConfigResponse(
     [property: JsonPropertyName("config")] OfloConfig? Config
 );
 
+public sealed record OfloRoutingConfigResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("message")] string Message,
+    [property: JsonPropertyName("routing")] RoutingPolicyConfig Routing,
+    [property: JsonPropertyName("config")] OfloConfig? Config = null
+);
+
 public sealed record OfloApiResult<T>(
     bool Ok,
     int StatusCode,
@@ -464,6 +471,98 @@ public sealed class OfloControlClient : IDisposable
             bearerTokenOverride: bearerToken,
             timeout: DefaultRequestTimeout,
             ct: ct);
+    }
+
+    public async Task<OfloApiResult<RoutingPolicyConfig>> GetRoutingConfigAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        var rawRes = await SendJsonAsync<JsonElement>(
+            HttpMethod.Get,
+            "/oflo/routing",
+            bodyObj: null,
+            includeBearer: true,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct);
+
+        if (!rawRes.Ok)
+            return OfloApiResult<RoutingPolicyConfig>.Fail(rawRes.StatusCode, rawRes.Error);
+
+        try
+        {
+            var root = rawRes.Data;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("routing", out var nested) && nested.ValueKind == JsonValueKind.Object)
+            {
+                var unwrapped = JsonSerializer.Deserialize<RoutingPolicyConfig>(nested.GetRawText(), JsonOpts);
+                if (unwrapped != null)
+                    return OfloApiResult<RoutingPolicyConfig>.Success(unwrapped, rawRes.StatusCode);
+            }
+
+            var direct = JsonSerializer.Deserialize<RoutingPolicyConfig>(root.GetRawText(), JsonOpts);
+            if (direct != null)
+                return OfloApiResult<RoutingPolicyConfig>.Success(direct, rawRes.StatusCode);
+        }
+        catch (Exception ex)
+        {
+            return OfloApiResult<RoutingPolicyConfig>.Fail(rawRes.StatusCode, $"Failed to parse routing policy: {ex.Message}");
+        }
+
+        return OfloApiResult<RoutingPolicyConfig>.Fail(rawRes.StatusCode, "Failed to deserialize Host routing policy.");
+    }
+
+    public async Task<OfloApiResult<OfloRoutingConfigResponse>> SetRoutingModeAsync(
+        RoutingPolicyConfig routingPolicy,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        var payload = routingPolicy ?? new RoutingPolicyConfig();
+        var rawRes = await SendJsonAsync<JsonElement>(
+            HttpMethod.Post,
+            "/oflo/routing",
+            bodyObj: payload,
+            includeBearer: true,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct);
+
+        if (!rawRes.Ok)
+            return OfloApiResult<OfloRoutingConfigResponse>.Fail(rawRes.StatusCode, rawRes.Error);
+
+        try
+        {
+            var root = rawRes.Data;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("routing", out var nested) && nested.ValueKind == JsonValueKind.Object)
+            {
+                var resp = JsonSerializer.Deserialize<OfloRoutingConfigResponse>(root.GetRawText(), JsonOpts);
+                if (resp != null)
+                    return OfloApiResult<OfloRoutingConfigResponse>.Success(resp, rawRes.StatusCode);
+            }
+
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("mode", out _))
+            {
+                var bare = JsonSerializer.Deserialize<RoutingPolicyConfig>(root.GetRawText(), JsonOpts) ?? payload;
+                return OfloApiResult<OfloRoutingConfigResponse>.Success(
+                    new OfloRoutingConfigResponse(true, $"Routing policy updated ({bare.Mode}).", bare, null),
+                    rawRes.StatusCode);
+            }
+        }
+        catch (Exception ex)
+        {
+            return OfloApiResult<OfloRoutingConfigResponse>.Fail(rawRes.StatusCode, $"Failed to parse routing response: {ex.Message}");
+        }
+
+        return OfloApiResult<OfloRoutingConfigResponse>.Success(
+            new OfloRoutingConfigResponse(true, $"Routing policy updated ({payload.Mode}).", payload, null),
+            rawRes.StatusCode);
     }
 
     public Task<OfloApiResult<ServerModeSnapshot>> GetServerModeStatusAsync(

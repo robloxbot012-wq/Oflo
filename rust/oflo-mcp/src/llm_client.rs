@@ -712,6 +712,11 @@ impl LocalLlmClient {
         model: &str,
     ) -> Result<StreamChatResult, String> {
         let url = format!("{}/api/chat", ep.ollama_base_url);
+        let task_tier = match req.mode.trim().to_ascii_lowercase().as_str() {
+            "compact" | "git" => "easy",
+            "swarm" | "test-fix" => "complex",
+            _ => "routine",
+        };
         let mut rb = self
             .client()
             .post(&url)
@@ -720,6 +725,7 @@ impl LocalLlmClient {
             .header("X-Aide-Priority", "interactive")
             .header("X-Aide-Prefix-Hash", prefix_hash)
             .header("X-Aide-Cache-Key", cache_key)
+            .header("X-Oflo-Task-Tier", task_tier)
             .json(payload);
         if let Some(ref tok) = ep.bearer_token {
             rb = rb.bearer_auth(tok);

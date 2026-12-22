@@ -581,6 +581,7 @@ impl OfloConfigStore {
     fn sanitize(mut cfg: OfloConfig, prev: Option<&OfloConfig>) -> OfloConfig {
         cfg.slots.manual_count = cfg.slots.manual_count.clamp(1, 8);
         cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
+        cfg.routing.max_local_retries = cfg.routing.max_local_retries.clamp(1, 5);
 
         if let Some(ref lh) = cfg.lan_host {
             if lan_policy::validate_manual_lan_ip(&lh.ip).is_err() {
@@ -633,13 +634,14 @@ pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
 }
 
 /// Client-safe remote Host config merge: updates Host-authoritative fields (`active_model`, `slots`,
-/// `training`, `config_version`) WITHOUT clobbering Client-local `role`, `lan_host`,
+/// `training`, `routing`, `config_version`) WITHOUT clobbering Client-local `role`, `lan_host`,
 /// `last_known_lan_host`, `connected_harnesses`, or `machine_name`!
 pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> OfloConfig {
     let mut merged = local.clone();
     merged.active_model = remote.active_model.clone();
     merged.slots = remote.slots.clone();
     merged.training = remote.training.clone();
+    merged.routing = remote.routing.clone();
     merged.config_version = local.config_version.max(remote.config_version);
     merged
 }

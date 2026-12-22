@@ -2,12 +2,19 @@ use crate::llm_client::{resolve_lan_endpoints, validate_lan_host, LocalLlmClient
 use crate::mcp::{handle_jsonrpc_request, read_next_message, write_message, Framing};
 use crate::telemetry_emit::TelemetryEmitter;
 use crate::tools::ToolDispatcher;
+use oflo_core::engine::{run_doctor, run_doctor_with_options, DoctorReport};
+use oflo_core::routing::{
+    decide_route, EscalationTracker, RuntimeHealth, ToolCallContext,
+};
 use oflo_core::{
     discover_environment, HarnessRegistryService, ModelPricingService, OfloConfigStore,
-    TelemetryEvent,
+    RoutingMode, TelemetryEvent,
 };
 use serde_json::{json, Value};
+use std::env;
 use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn cmd_connect(args: &[String]) -> i32 {
@@ -86,6 +93,8 @@ pub fn cmd_status() -> i32 {
         "version": env!("CARGO_PKG_VERSION"),
         "stateDir": store.state_dir(),
         "role": cfg.role,
+        "routingMode": cfg.routing.mode.as_str(),
+        "routing": cfg.routing,
         "activeModel": cfg.active_model.tag,
         "slots": cfg.slots.resolved_count,
         "endpoints": endpoints.iter().map(|e| json!({
@@ -97,6 +106,220 @@ pub fn cmd_status() -> i32 {
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     0
+}
+
+/// Core pure-Rust implementation of `oflo-mcp route [low|medium|aggressive] [--classify <json>]`.
+pub fn execute_route_command(
+    store: &OfloConfigStore,
+    args: &[String],
+) -> Result<Value, (i32, String)> {
+    let mut mode_arg: Option<String> = None;
+    let mut classify_json: Option<String> = None;
+    let mut auto_escalate_override: Option<bool> = None;
+    let mut max_retries_override: Option<u8> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--classify" | "-c" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err((
+                        2,
+                        "Missing JSON value for --classify. Usage: oflo-mcp route [low|medium|aggressive] [--classify <json>]".into(),
+                    ));
+                }
+                classify_json = Some(args[i].clone());
+            }
+            other if other.starts_with("--classify=") => {
+                classify_json = Some(other["--classify=".len()..].to_string());
+            }
+            "--auto-escalate" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err((2, "Missing boolean value for --auto-escalate".into()));
+                }
+                match args[i].trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => auto_escalate_override = Some(true),
+                    "false" | "0" | "no" | "off" => auto_escalate_override = Some(false),
+                    v => return Err((2, format!("Invalid --auto-escalate value '{v}'"))),
+                }
+            }
+            "--max-retries" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err((2, "Missing integer value for --max-retries".into()));
+                }
+                let n = args[i]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|_| format!("Invalid --max-retries value '{}'", args[i]))
+                    .map_err(|m| (2, m))?;
+                max_retries_override = Some(n.clamp(1, 5));
+            }
+            "--json" => {}
+            other if other.starts_with('-') => {
+                return Err((2, format!("Unknown flag '{other}' for 'oflo-mcp route'")));
+            }
+            positional => {
+                if mode_arg.is_some() {
+                    return Err((
+                        2,
+                        "Usage: oflo-mcp route [low|medium|aggressive] [--classify <json>]".into(),
+                    ));
+                }
+                mode_arg = Some(positional.trim().to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let parsed_mode = if let Some(ref raw) = mode_arg {
+        match RoutingMode::parse_loose(raw) {
+            Some(m) => Some(m),
+            None => {
+                return Err((
+                    2,
+                    format!(
+                        "Invalid routing mode '{raw}'. Expected one of: low, medium, aggressive."
+                    ),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    // Classification path: evaluate ToolCallContext JSON -> RouteDecision JSON (read-only!)
+    if let Some(raw_classify) = classify_json {
+        let json_payload = if raw_classify.trim() == "-" {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| (1, format!("Failed reading --classify JSON from stdin: {e}")))?;
+            buf
+        } else {
+            raw_classify
+        };
+        let ctx: ToolCallContext = serde_json::from_str(json_payload.trim_start_matches('\u{feff}'))
+            .map_err(|e| (2, format!("Invalid ToolCallContext JSON for --classify: {e}")))?;
+
+        let mut routing_cfg = store.load().routing;
+        if let Some(m) = parsed_mode {
+            routing_cfg.mode = m;
+        } else if let Ok(env_mode) = env::var("OFLO_ROUTING_MODE") {
+            if let Some(m) = RoutingMode::parse_loose(&env_mode) {
+                routing_cfg.mode = m;
+            }
+        }
+        if let Some(ae) = auto_escalate_override {
+            routing_cfg.auto_escalate_on_failure = ae;
+        }
+        if let Some(mr) = max_retries_override {
+            routing_cfg.max_local_retries = mr;
+        }
+
+        let tracker = EscalationTracker::new(store.state_dir());
+        let decision = decide_route(&routing_cfg, &ctx, &RuntimeHealth::default(), Some(&tracker));
+        return serde_json::to_value(&decision)
+            .map_err(|e| (1, format!("Failed serializing RouteDecision: {e}")));
+    }
+
+    // Read-only query path when no mutation args given
+    if parsed_mode.is_none() && auto_escalate_override.is_none() && max_retries_override.is_none() {
+        let cfg = store.load();
+        return Ok(json!({
+            "ok": true,
+            "mode": cfg.routing.mode.as_str(),
+            "routingMode": cfg.routing.mode.as_str(),
+            "displayLabel": cfg.routing.mode.display_label(),
+            "routing": cfg.routing,
+            "configPath": store.config_path(),
+            "configVersion": cfg.config_version,
+        }));
+    }
+
+    // Update routing config atomically (canonical SHA-256 idempotency via OfloConfigStore::save)
+    let mut cfg = store.load();
+    if let Some(m) = parsed_mode {
+        cfg.routing.mode = m;
+    }
+    if let Some(ae) = auto_escalate_override {
+        cfg.routing.auto_escalate_on_failure = ae;
+    }
+    if let Some(mr) = max_retries_override {
+        cfg.routing.max_local_retries = mr;
+    }
+    let saved = store
+        .save(cfg, false)
+        .map_err(|e| (1, format!("Failed saving routing config: {e}")))?;
+    Ok(json!({
+        "ok": true,
+        "mode": saved.config.routing.mode.as_str(),
+        "routingMode": saved.config.routing.mode.as_str(),
+        "displayLabel": saved.config.routing.mode.display_label(),
+        "changed": saved.changed,
+        "configVersion": saved.config.config_version,
+        "configPath": store.config_path(),
+        "routing": saved.config.routing,
+    }))
+}
+
+pub fn cmd_route(args: &[String]) -> i32 {
+    let store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
+    match execute_route_command(&store, args) {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err((code, msg)) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "ok": false, "error": msg }))
+                    .unwrap_or_default()
+            );
+            code
+        }
+    }
+}
+
+/// Core pure-Rust implementation of `oflo-mcp doctor` powered by `oflo_core::engine::run_doctor`.
+pub fn execute_doctor_command(
+    store: &OfloConfigStore,
+    engine_dir_override: Option<&Path>,
+) -> DoctorReport {
+    let cfg = store.load();
+    if let Some(eng_dir) = engine_dir_override {
+        let repo = store.resolve_repo_root();
+        run_doctor_with_options(store.state_dir(), &cfg, Some(&repo), Some(eng_dir))
+    } else {
+        run_doctor(store.state_dir(), &cfg)
+    }
+}
+
+pub fn cmd_doctor(args: &[String]) -> i32 {
+    let mut engine_dir_override: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--engine-dir" && i + 1 < args.len() {
+            i += 1;
+            engine_dir_override = Some(PathBuf::from(args[i].trim()));
+        } else if let Some(rest) = a.strip_prefix("--engine-dir=") {
+            if !rest.trim().is_empty() {
+                engine_dir_override = Some(PathBuf::from(rest.trim()));
+            }
+        }
+        i += 1;
+    }
+    let store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
+    let report = execute_doctor_command(&store, engine_dir_override.as_deref());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    if report.ok { 0 } else { 1 }
 }
 
 pub async fn cmd_self_test() -> i32 {
@@ -292,18 +515,42 @@ async fn run_self_test_inner(
         return Err("Content-Length framing round-trip failed".into());
     }
 
-    // Verify telemetry.jsonl was written & stamped with v3 fields
+    // Verify telemetry.jsonl was written & stamped with v3 fields + routingMode
     let telemetry_lines = fs::read_to_string(state_dir.join("telemetry.jsonl"))
         .map_err(|e| format!("telemetry.jsonl missing: {e}"))?;
     if telemetry_lines.trim().is_empty() {
         return Err("telemetry.jsonl is empty".into());
     }
+    let first_tel: Value = serde_json::from_str(telemetry_lines.lines().next().unwrap_or("{}"))
+        .map_err(|e| format!("telemetry.jsonl parse error: {e}"))?;
+    if first_tel.get("routingMode").and_then(Value::as_str).is_none() {
+        return Err("telemetry.jsonl event missing routingMode field".into());
+    }
+
+    // 7. Routing engine & doctor sanity check
+    let doctor_report = run_doctor(state_dir, &s1.config);
+    let route_check = decide_route(
+        &s1.config.routing,
+        &ToolCallContext {
+            tool_name: "read_file".into(),
+            file_path: Some("src/auth/jwt.rs".into()),
+            file_lines: Some(300),
+            ..Default::default()
+        },
+        &RuntimeHealth::default(),
+        None,
+    );
+    if route_check.tier != oflo_core::routing::TaskTier::Hard {
+        return Err("Routing classifier failed Hard-tier check on src/auth/jwt.rs".into());
+    }
 
     Ok(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
+        "routingMode": s1.config.routing.mode.as_str(),
         "harnesses": registry.harnesses.len(),
         "tools": tool_names,
+        "doctorChecks": doctor_report.checks.len(),
         "lanPolicyChecked": true,
         "dualFramingChecked": true,
         "telemetryV3Stamped": true,

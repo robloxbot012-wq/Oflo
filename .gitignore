@@ -1,6 +1,6 @@
 # Build & package outputs
-bin/
 **/bin/
+!/bin/
 obj/
 **/obj/
 dist/

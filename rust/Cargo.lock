@@ -739,6 +739,7 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "memchr",
+ "oflo-core",
  "rayon",
  "regex",
  "serde",

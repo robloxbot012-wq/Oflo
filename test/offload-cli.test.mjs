@@ -1,0 +1,333 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, "..");
+const CLI_PATH = join(REPO_ROOT, "bin", "offload.mjs");
+
+function runCli(args, envOverrides = {}) {
+  return spawnSync(process.execPath, [CLI_PATH, ...args], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      ...envOverrides,
+    },
+    windowsHide: true,
+  });
+}
+
+function runCliAsync(args, envOverrides = {}) {
+  return new Promise((resolveDone, rejectErr) => {
+    const child = spawn(process.execPath, [CLI_PATH, ...args], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, ...envOverrides },
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", rejectErr);
+    child.on("close", (code) => resolveDone({ status: code, stdout, stderr }));
+  });
+}
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "offload-cli-test-"));
+  try {
+    return fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("--help and --version exit 0 with expected output", () => {
+  const help = runCli(["--help"]);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /offload v2\.0\.0/);
+  assert.match(help.stdout, /offload route \[low\|medium\|aggressive\]/);
+  assert.match(help.stdout, /offload connect <harness\|all>/);
+  assert.match(help.stdout, /--dry-run/);
+
+  const ver = runCli(["--version"]);
+  assert.equal(ver.status, 0, ver.stderr);
+  assert.equal(ver.stdout.trim(), "offload 2.0.0");
+});
+
+test("install --dry-run --role server --route aggressive outputs valid plan with zero disk mutations", () => {
+  withTempDir((tmp) => {
+    const stateDir = join(tmp, "isolated-state");
+    const installDir = join(tmp, "isolated-install");
+    const res = runCli(
+      [
+        "install",
+        "--dry-run",
+        "--role",
+        "server",
+        "--route",
+        "aggressive",
+        "--dir",
+        installDir,
+        "--no-launch",
+        "--no-startup",
+        "--yes",
+      ],
+      { LOCAL_AIDE_STATE_DIR: stateDir }
+    );
+    assert.equal(res.status, 0, res.stderr);
+
+    const plan = JSON.parse(res.stdout);
+    assert.equal(plan.ok, true);
+    assert.equal(plan.mode, "dry-run");
+    assert.equal(plan.action, "install");
+    assert.equal(plan.role, "Host");
+    assert.deepEqual(plan.routing, {
+      mode: "aggressive",
+      autoEscalateOnFailure: true,
+      maxLocalRetries: 1,
+      zeroLlmAlwaysOn: true,
+    });
+    assert.equal(plan.installDir, installDir);
+    assert.equal(plan.stateDir, stateDir);
+    assert.equal(plan.mutations, "none");
+    assert.equal(plan.flags.noLaunch, true);
+    assert.equal(plan.flags.noStartup, true);
+    assert.equal(plan.flags.yes, true);
+    assert.ok(Array.isArray(plan.steps) && plan.steps.length === 4);
+
+    // Zero disk mutations
+    assert.equal(existsSync(stateDir), false, "dry-run must not create stateDir");
+    assert.equal(existsSync(installDir), false, "dry-run must not create installDir");
+  });
+});
+
+test("default invocation with --dry-run and role/route validation work cleanly", () => {
+  withTempDir((tmp) => {
+    const stateDir = join(tmp, "state");
+    const def = runCli(["--dry-run", "--role", "client", "--from-source"], {
+      LOCAL_AIDE_STATE_DIR: stateDir,
+    });
+    assert.equal(def.status, 0, def.stderr);
+    const plan = JSON.parse(def.stdout);
+    assert.equal(plan.role, "Client");
+    assert.equal(plan.routing.mode, "medium");
+    assert.equal(plan.source, "source");
+    assert.equal(existsSync(stateDir), false);
+
+    const badRole = runCli(["install", "--dry-run", "--role", "wizard"], {
+      LOCAL_AIDE_STATE_DIR: stateDir,
+    });
+    assert.notEqual(badRole.status, 0);
+    assert.match(badRole.stderr, /Invalid --role/);
+
+    const badRoute = runCli(["install", "--dry-run", "--route", "turbo"], {
+      LOCAL_AIDE_STATE_DIR: stateDir,
+    });
+    assert.notEqual(badRoute.status, 0);
+    assert.match(badRoute.stderr, /Invalid --route/);
+  });
+});
+
+test("route defaults to medium, cycles low -> aggressive -> medium, preserves lanHost, and is idempotent", () => {
+  withTempDir((tmp) => {
+    const stateDir = join(tmp, "state");
+    const env = { LOCAL_AIDE_STATE_DIR: stateDir };
+
+    // 1. No config file yet -> reports default medium and does NOT mutate disk
+    const initial = runCli(["route"], env);
+    assert.equal(initial.status, 0, initial.stderr);
+    assert.match(initial.stdout, /Offload Routing Mode:\s*medium/i);
+    assert.match(initial.stdout, /LOW \(CLOUD-FIRST\)/);
+    assert.match(initial.stdout, /MEDIUM \(RECOMMENDED DEFAULT\)/);
+    assert.match(initial.stdout, /AGGRESSIVE \(MAX OFFLOAD\)/);
+    assert.equal(existsSync(join(stateDir, "oflo-config.json")), false, "route read must not create config");
+
+    // 2. Seed existing config with LAN pairing, harnesses, and training settings
+    const configPath = join(stateDir, "oflo-config.json");
+    const seededLanHost = {
+      ip: "192.168.1.42",
+      hostName: "GPU-HOST",
+      routerPort: 11434,
+      monitorPort: 11435,
+      pairedAtUtc: "2026-12-22T00:00:00Z",
+    };
+    const seeded = {
+      schemaVersion: 2,
+      configVersion: 5,
+      role: "Client",
+      machineName: "LAPTOP-TEST",
+      lanHost: seededLanHost,
+      lastKnownLanHost: seededLanHost,
+      connectedHarnesses: ["claude", "cursor", "codex"],
+      training: {
+        method: "Grpo",
+        autoDatasetPacks: true,
+      },
+      updatedUtc: "2026-12-22T00:00:00Z",
+    };
+    // Ensure read-only JSON query returns default medium without writing config
+    const prep = runCli(["route", "--json"], env);
+    assert.equal(prep.status, 0);
+    assert.equal(JSON.parse(prep.stdout).mode, "medium");
+
+    // Write pre-seeded config directly
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(configPath, JSON.stringify(seeded, null, 2) + "\n", "utf8");
+
+    const readConfig = () => JSON.parse(readFileSync(configPath, "utf8"));
+
+    // 3. Switch to low -> bumps configVersion 5 -> 6, preserves lanHost/harnesses/training
+    const toLow = runCli(["route", "low"], env);
+    assert.equal(toLow.status, 0, toLow.stderr);
+    let cfg = readConfig();
+    assert.equal(cfg.routing.mode, "low");
+    assert.equal(cfg.routing.autoEscalateOnFailure, true);
+    assert.equal(cfg.routing.maxLocalRetries, 1);
+    assert.equal(cfg.routing.zeroLlmAlwaysOn, true);
+    assert.equal(cfg.configVersion, 6);
+    assert.deepEqual(cfg.lanHost, seededLanHost);
+    assert.deepEqual(cfg.lastKnownLanHost, seededLanHost);
+    assert.deepEqual(cfg.connectedHarnesses, ["claude", "cursor", "codex"]);
+    assert.deepEqual(cfg.training, { method: "Grpo", autoDatasetPacks: true });
+
+    // 4. Repeat low -> idempotent, configVersion stays 6!
+    const lowAgain = runCli(["route", "low"], env);
+    assert.equal(lowAgain.status, 0, lowAgain.stderr);
+    assert.match(lowAgain.stdout, /unchanged/i);
+    cfg = readConfig();
+    assert.equal(cfg.configVersion, 6, "unchanged mode must not bump configVersion");
+
+    // 5. Switch to aggressive -> bumps configVersion 6 -> 7
+    const toAgg = runCli(["route", "aggressive"], env);
+    assert.equal(toAgg.status, 0, toAgg.stderr);
+    cfg = readConfig();
+    assert.equal(cfg.routing.mode, "aggressive");
+    assert.equal(cfg.configVersion, 7);
+    assert.deepEqual(cfg.lanHost, seededLanHost);
+
+    // 6. Switch to medium -> bumps configVersion 7 -> 8
+    const toMed = runCli(["route", "medium"], env);
+    assert.equal(toMed.status, 0, toMed.stderr);
+    cfg = readConfig();
+    assert.equal(cfg.routing.mode, "medium");
+    assert.equal(cfg.configVersion, 8);
+    assert.deepEqual(cfg.lanHost, seededLanHost);
+
+    // 7. Repeat medium -> idempotent, configVersion stays 8!
+    const medAgain = runCli(["route", "medium"], env);
+    assert.equal(medAgain.status, 0, medAgain.stderr);
+    assert.match(medAgain.stdout, /unchanged/i);
+    cfg = readConfig();
+    assert.equal(cfg.configVersion, 8, "unchanged medium must not bump configVersion");
+  });
+});
+
+test("route invalid exits non-zero with clear error and does not mutate config", () => {
+  withTempDir((tmp) => {
+    const stateDir = join(tmp, "state");
+    const res = runCli(["route", "invalid"], { LOCAL_AIDE_STATE_DIR: stateDir });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /Invalid routing mode "invalid"/);
+    assert.match(res.stderr, /low, medium, aggressive/);
+    assert.equal(existsSync(join(stateDir, "oflo-config.json")), false);
+  });
+});
+
+test("route pings local control plane /oflo/routing when OFLO_CONTROL_URL is configured", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "offload-cli-http-"));
+  let received = null;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      received = {
+        method: req.method,
+        url: req.url,
+        auth: req.headers.authorization || "",
+        body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+
+  try {
+    writeFileSync(join(dir, "gateway-token.txt"), "test-bearer-token-1234567890abcdef", "utf8");
+    const res = await runCliAsync(["route", "aggressive", "--json"], {
+      LOCAL_AIDE_STATE_DIR: dir,
+      OFLO_CONTROL_URL: `http://127.0.0.1:${port}`,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.mode, "aggressive");
+    assert.equal(out.daemon.synced, true);
+    assert.ok(received);
+    assert.equal(received.method, "POST");
+    assert.equal(received.url, "/oflo/routing");
+    assert.equal(received.auth, "Bearer test-bearer-token-1234567890abcdef");
+    assert.equal(received.body.mode, "aggressive");
+    assert.equal(received.body.autoEscalateOnFailure, true);
+  } finally {
+    await new Promise((resolveClose) => server.close(resolveClose));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("status and doctor fall back cleanly when oflo-mcp.exe is absent", () => {
+  withTempDir((tmp) => {
+    const stateDir = join(tmp, "state");
+    const env = {
+      LOCAL_AIDE_STATE_DIR: stateDir,
+      OFLO_MCP_EXE: join(tmp, "nonexistent-oflo-mcp.exe"),
+    };
+
+    const status = runCli(["status", "--json"], env);
+    assert.equal(status.status, 0, status.stderr);
+    const statusJson = JSON.parse(status.stdout);
+    assert.equal(statusJson.ok, true);
+    assert.equal(statusJson.routing.mode, "medium");
+    assert.equal(statusJson.stateDir, stateDir);
+
+    const doctor = runCli(["doctor", "--json"], env);
+    assert.equal(doctor.status, 0, doctor.stderr);
+    const doctorJson = JSON.parse(doctor.stdout);
+    assert.equal(doctorJson.ok, true);
+    assert.ok(Array.isArray(doctorJson.checks) && doctorJson.checks.length >= 5);
+  });
+});
+
+test("npm pack --dry-run succeeds and includes bin/offload.mjs", () => {
+  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+  const res = spawnSync(npmCmd, ["pack", "--dry-run", "--json"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    shell: process.platform === "win32",
+    windowsHide: true,
+  });
+  assert.equal(res.status, 0, `npm pack failed: ${res.stderr}\n${res.stdout}`);
+
+  const parsed = JSON.parse(res.stdout);
+  assert.ok(Array.isArray(parsed) && parsed.length === 1);
+  const pkg = parsed[0];
+  assert.equal(pkg.name, "offload-ai");
+  assert.equal(pkg.version, "2.0.0");
+  const packedPaths = pkg.files.map((f) => f.path);
+  assert.ok(packedPaths.includes("bin/offload.mjs"), `bin/offload.mjs missing from pack: ${packedPaths.join(", ")}`);
+  assert.ok(packedPaths.includes("harnesses.json"), "harnesses.json missing from pack");
+  assert.ok(packedPaths.includes("package.json"), "package.json missing from pack");
+});

@@ -1,0 +1,1607 @@
+use crate::config::{resolve_engine_target_mode, write_atomic, OfloConfigStore};
+use crate::gguf;
+use crate::lan_policy;
+use crate::lan_server::is_process_alive;
+use crate::models::{
+    ActiveModelSelection, EngineTargetMode, GgufHeaderInfo, ModelCapabilityFlags, OfloConfig,
+    OfloRole, RoutingMode, SlotAllocationMode, SlotConfig,
+};
+use crate::ollama::OllamaCatalogService;
+use crate::slots;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_ENGINE_HOST: &str = "127.0.0.1";
+pub const DEFAULT_ENGINE_PORT: u16 = 11436;
+pub const DEFAULT_ROUTER_HOST: &str = "0.0.0.0";
+pub const DEFAULT_ROUTER_PORT: u16 = 11434;
+
+/// Optional overrides for `build_engine_plan_with_options` (dry-run, custom directories, VRAM override).
+#[derive(Debug, Clone, Default)]
+pub struct EnginePlanOptions {
+    pub engine_dir_override: Option<PathBuf>,
+    pub models_dir_override: Option<PathBuf>,
+    pub repo_root_override: Option<PathBuf>,
+    pub vram_mb_override: Option<i64>,
+    pub kv_cache_type_override: Option<String>,
+    pub dry_run: bool,
+}
+
+/// Pure-Rust runtime plan replacing `local-aide/engine/switch-engine.mjs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRuntimePlan {
+    pub model_tag: String,
+    pub digest: String,
+    pub family: String,
+    pub param_size: String,
+    pub quant: String,
+    pub size_bytes: i64,
+    pub native_context_length: i32,
+    pub gguf_paths: Vec<String>,
+    pub primary_model_path: String,
+    pub gguf_header: Option<GgufHeaderInfo>,
+    pub capabilities: ModelCapabilityFlags,
+    pub slot_plan: SlotConfig,
+    pub engine_mode: String,
+    pub engine_host: String,
+    pub engine_port: u16,
+    pub router_host: String,
+    pub router_port: u16,
+    pub engine_dir: PathBuf,
+    pub engine_config_path: PathBuf,
+    pub engine_config_backup_path: PathBuf,
+    pub engine_exe: PathBuf,
+    pub router_exe: Option<PathBuf>,
+    pub llama_server_args: Vec<String>,
+    pub engine_config: Value,
+    pub wrote_config: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStackStartResult {
+    pub ok: bool,
+    pub engine_pid: u32,
+    pub router_pid: Option<u32>,
+    pub engine_port: u16,
+    pub router_port: u16,
+    pub staged_model_path: String,
+    pub engine_healthy: bool,
+    pub router_healthy: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStopResult {
+    pub ok: bool,
+    pub stopped_images: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchEngineOutcome {
+    pub ok: bool,
+    pub rolled_back: bool,
+    pub message: String,
+    pub plan: EngineRuntimePlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<EngineStackStartResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DoctorStatus {
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorCheck {
+    pub id: String,
+    pub label: String,
+    pub status: DoctorStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub summary: String,
+    pub role: OfloRole,
+    pub routing_mode: RoutingMode,
+    pub checked_utc: DateTime<Utc>,
+    pub checks: Vec<DoctorCheck>,
+}
+
+// ============================================================================
+// Engine Plan Builder & Atomic engine-config.json Backup / Restore
+// ============================================================================
+
+/// Resolves the Ollama GGUF blob (or direct `.gguf` path), parses its GGUF header,
+/// calculates optimal slots/ctx via `slots::calculate_slots`, builds `EngineRuntimePlan`,
+/// and writes `engine-config.json` with an atomic `.bak` backup.
+pub fn build_engine_plan(
+    config: &OfloConfig,
+    model_tag: &str,
+    slots_override: Option<i32>,
+    catalog: &OllamaCatalogService,
+) -> Result<EngineRuntimePlan, String> {
+    build_engine_plan_with_options(
+        config,
+        model_tag,
+        slots_override,
+        catalog,
+        &EnginePlanOptions::default(),
+    )
+}
+
+/// Configurable version of `build_engine_plan` supporting `dry_run`, custom directories, and
+/// deterministic VRAM overrides for testing & CLI dry-runs.
+pub fn build_engine_plan_with_options(
+    config: &OfloConfig,
+    model_tag: &str,
+    slots_override: Option<i32>,
+    catalog: &OllamaCatalogService,
+    opts: &EnginePlanOptions,
+) -> Result<EngineRuntimePlan, String> {
+    let needle = model_tag.trim();
+    if needle.is_empty() {
+        return Err("Model tag or GGUF path must not be empty.".to_string());
+    }
+
+    let gpu_vram_mb = opts
+        .vram_mb_override
+        .unwrap_or_else(slots::probe_local_gpu_total_vram_mb);
+    let free_ram_mb = slots::probe_free_system_ram_mb();
+    let engine_dir = opts
+        .engine_dir_override
+        .clone()
+        .unwrap_or_else(|| resolve_default_engine_dir(opts.repo_root_override.as_deref()));
+    let models_dir = opts
+        .models_dir_override
+        .clone()
+        .unwrap_or_else(|| resolve_models_dir_from_config(config));
+    let engine_config_path = engine_dir.join("engine-config.json");
+    let engine_config_backup_path = backup_path_for(&engine_config_path);
+
+    let (
+        resolved_tag,
+        digest,
+        family,
+        param_size,
+        quant,
+        size_bytes,
+        gguf_paths,
+        gguf_header,
+        capabilities,
+    ) = if let Some(desc) = catalog.find_by_tag(needle, gpu_vram_mb, Some(&models_dir)) {
+        let first_shard = desc.shard_paths.first().map(Path::new);
+        let parsed_gguf = first_shard
+            .and_then(gguf::read_gguf_header_from_path)
+            .or(desc.gguf);
+        let all_present = !desc.shard_paths.is_empty()
+            && desc.shard_paths.iter().all(|p| Path::new(p).is_file());
+        let caps = gguf::classify_model(&desc.tag, parsed_gguf.as_ref(), all_present);
+        (
+            desc.tag,
+            desc.digest,
+            desc.family,
+            desc.param_size,
+            desc.quant,
+            desc.size_bytes,
+            desc.shard_paths,
+            parsed_gguf,
+            caps,
+        )
+    } else if Path::new(needle).is_file() {
+        let p = Path::new(needle);
+        let sz = fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0);
+        let parsed_gguf = gguf::read_gguf_header_from_path(p);
+        let tag_name = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local-gguf")
+            .to_string();
+        let caps = gguf::classify_model(&tag_name, parsed_gguf.as_ref(), true);
+        let fam = parsed_gguf
+            .as_ref()
+            .map(|g| g.architecture.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gguf".to_string());
+        let q = parsed_gguf
+            .as_ref()
+            .map(|g| g.quantization.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "GGUF".to_string());
+        let pb = gguf::parse_param_billions_from_tag(&tag_name, sz, &q);
+        let psize = if pb > 0.0 {
+            format!("{pb:.1}B").replace(".0B", "B")
+        } else {
+            "unknown".to_string()
+        };
+        (
+            tag_name,
+            String::new(),
+            fam,
+            psize,
+            q,
+            sz,
+            vec![p.to_string_lossy().into_owned()],
+            parsed_gguf,
+            caps,
+        )
+    } else {
+        return Err(format!(
+            "Model '{needle}' not found in Ollama store ({}) and is not an existing GGUF file.",
+            models_dir.display()
+        ));
+    };
+
+    if gguf_paths.is_empty() {
+        return Err(format!(
+            "No GGUF shard blobs located for model '{resolved_tag}'."
+        ));
+    }
+
+    let (slot_mode, manual_count) = match slots_override {
+        Some(n) => (SlotAllocationMode::Manual, n.clamp(1, 8)),
+        None => (config.slots.mode, config.slots.manual_count.clamp(1, 8)),
+    };
+    let kv_type = opts
+        .kv_cache_type_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let c = config.slots.kv_cache_type.trim();
+            (!c.is_empty()).then_some(c)
+        })
+        .unwrap_or("q8_0");
+
+    let slot_plan = slots::calculate_slots(
+        size_bytes,
+        gguf_header.as_ref(),
+        gpu_vram_mb,
+        0,
+        free_ram_mb,
+        slot_mode,
+        manual_count,
+        kv_type,
+    );
+    let native_context_length = gguf_header
+        .as_ref()
+        .map(|g| g.context_length)
+        .unwrap_or(32768);
+
+    // Preserve any existing machine-tuned fields in engine-config.json
+    let mut eng_obj: Map<String, Value> = fs::read_to_string(&engine_config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let engine_host = eng_obj
+        .get("engineHost")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_ENGINE_HOST)
+        .to_string();
+    let engine_port = eng_obj
+        .get("enginePort")
+        .and_then(Value::as_u64)
+        .filter(|&p| p > 0 && p <= u16::MAX as u64)
+        .unwrap_or(DEFAULT_ENGINE_PORT as u64) as u16;
+    let router_host = eng_obj
+        .get("routerHost")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_ROUTER_HOST)
+        .to_string();
+    let router_port = eng_obj
+        .get("routerPort")
+        .and_then(Value::as_u64)
+        .filter(|&p| p > 0 && p <= u16::MAX as u64)
+        .unwrap_or(DEFAULT_ROUTER_PORT as u64) as u16;
+
+    let engine_exe = eng_obj
+        .get("engineExe")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| resolve_llama_server_exe(&engine_dir));
+    let state_dir_guess = engine_dir
+        .parent()
+        .map(|p| p.join("state"))
+        .unwrap_or_else(OfloConfigStore::default_state_dir);
+    let router_exe = resolve_binary(
+        "jstack-router",
+        &state_dir_guess,
+        &engine_dir,
+        opts.repo_root_override.as_deref(),
+    );
+
+    let engine_mode = if capabilities.can_stage_for_llama_server {
+        "llama-server".to_string()
+    } else {
+        "ollama".to_string()
+    };
+
+    eng_obj.insert("mode".into(), json!(engine_mode));
+    eng_obj.insert("routerImpl".into(), json!("rust"));
+    eng_obj.insert("modelTag".into(), json!(resolved_tag));
+    eng_obj.insert("modelFamily".into(), json!(family));
+    eng_obj.insert("modelParamSize".into(), json!(param_size));
+    eng_obj.insert("modelQuant".into(), json!(quant));
+    eng_obj.insert(
+        "modelDigest".into(),
+        json!(digest.trim_start_matches("sha256:")),
+    );
+    eng_obj.insert("modelShardPaths".into(), json!(gguf_paths));
+    eng_obj.insert("engineHost".into(), json!(engine_host));
+    eng_obj.insert("enginePort".into(), json!(engine_port));
+    eng_obj.insert("routerHost".into(), json!(router_host));
+    eng_obj.insert("routerPort".into(), json!(router_port));
+    eng_obj.insert("engineExe".into(), json!(engine_exe.to_string_lossy()));
+    eng_obj.insert("nParallel".into(), json!(slot_plan.resolved_count));
+    eng_obj.insert("ctxTotal".into(), json!(slot_plan.ctx_total_tokens));
+    eng_obj.insert("kvUnified".into(), json!(capabilities.supports_unified_kv));
+    eng_obj.insert(
+        "kvUnifiedPerSlot".into(),
+        json!(slot_plan.kv_per_slot_tokens),
+    );
+    eng_obj.insert("kvType".into(), json!(slot_plan.kv_cache_type));
+    eng_obj.insert(
+        "flashAttn".into(),
+        json!(capabilities.supports_flash_attn),
+    );
+    eng_obj.insert(
+        "specType".into(),
+        json!(if capabilities.supports_draft_mtp {
+            "draft-mtp"
+        } else {
+            "none"
+        }),
+    );
+    eng_obj.insert(
+        "ollamaModelsDir".into(),
+        json!(models_dir.to_string_lossy()),
+    );
+    eng_obj.insert(
+        "ollamaBlobsDir".into(),
+        json!(models_dir.join("blobs").to_string_lossy()),
+    );
+
+    let engine_config = Value::Object(eng_obj);
+    let primary_model_path = if gguf_paths.len() == 1 {
+        gguf_paths[0].clone()
+    } else {
+        engine_dir
+            .join("active-shards")
+            .join(format!("model-00001-of-{:05}.gguf", gguf_paths.len()))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let llama_server_args =
+        build_llama_server_args(&engine_config, &engine_host, engine_port, &primary_model_path);
+
+    let mut wrote_config = false;
+    if !opts.dry_run {
+        write_engine_config_with_backup(&engine_config_path, &engine_config)
+            .map_err(|e| format!("Failed writing {}: {e}", engine_config_path.display()))?;
+        wrote_config = true;
+    }
+
+    Ok(EngineRuntimePlan {
+        model_tag: resolved_tag,
+        digest,
+        family,
+        param_size,
+        quant,
+        size_bytes,
+        native_context_length,
+        gguf_paths,
+        primary_model_path,
+        gguf_header,
+        capabilities,
+        slot_plan,
+        engine_mode,
+        engine_host,
+        engine_port,
+        router_host,
+        router_port,
+        engine_dir,
+        engine_config_path,
+        engine_config_backup_path,
+        engine_exe,
+        router_exe,
+        llama_server_args,
+        engine_config,
+        wrote_config,
+    })
+}
+
+/// Computes the `.bak` path adjacent to `engine-config.json` (`engine-config.json.bak`).
+pub fn backup_path_for(config_path: &Path) -> PathBuf {
+    let mut name = config_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "engine-config.json".into());
+    name.push(".bak");
+    config_path.with_file_name(name)
+}
+
+/// Atomically backs up an existing `engine-config.json` to `engine-config.json.bak` and writes
+/// the new JSON atomically. Returns `Ok(Some(backup_path))` when a backup was created.
+pub fn write_engine_config_with_backup(
+    config_path: &Path,
+    engine_config: &Value,
+) -> io::Result<Option<PathBuf>> {
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let backup = backup_path_for(config_path);
+    let created_backup = if config_path.is_file() {
+        let prev_raw = fs::read_to_string(config_path)?;
+        write_atomic(&backup, &prev_raw)?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    let json_text = serde_json::to_string_pretty(engine_config)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    write_atomic(config_path, &(json_text + "\n"))?;
+    Ok(created_backup)
+}
+
+/// Restores `engine-config.json` atomically from `engine-config.json.bak` if present.
+pub fn restore_engine_config_backup(config_path: &Path) -> io::Result<bool> {
+    let backup = backup_path_for(config_path);
+    if !backup.is_file() {
+        return Ok(false);
+    }
+    let prev_raw = fs::read_to_string(&backup)?;
+    write_atomic(config_path, &prev_raw)?;
+    Ok(true)
+}
+
+/// Builds `llama-server.exe` CLI arguments matching `engine-config.json`.
+pub fn build_llama_server_args(
+    cfg: &Value,
+    host: &str,
+    port: u16,
+    model_path: &str,
+) -> Vec<String> {
+    let log_verbosity = cfg.get("logVerbosity").and_then(Value::as_i64).unwrap_or(1);
+    let load_mode = cfg.get("loadMode").and_then(Value::as_str).unwrap_or("none");
+    let n_parallel = cfg.get("nParallel").and_then(Value::as_i64).unwrap_or(4);
+    let ctx_total = cfg
+        .get("ctxTotal")
+        .and_then(Value::as_i64)
+        .unwrap_or(131072);
+    let batch_size = cfg.get("batchSize").and_then(Value::as_i64).unwrap_or(2048);
+    let ubatch_size = cfg.get("ubatchSize").and_then(Value::as_i64).unwrap_or(768);
+    let flash_attn = cfg
+        .get("flashAttn")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let kv_type = cfg.get("kvType").and_then(Value::as_str).unwrap_or("q8_0");
+    let slot_sim = cfg
+        .get("slotPromptSimilarity")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.5);
+
+    let mut a = vec![
+        "--host".into(),
+        host.to_string(),
+        "--port".into(),
+        port.to_string(),
+        "--model".into(),
+        model_path.to_string(),
+        "--no-webui".into(),
+        "--offline".into(),
+        "--load-mode".into(),
+        load_mode.to_string(),
+        "--log-verbosity".into(),
+        log_verbosity.to_string(),
+        "-ngl".into(),
+        "99".into(),
+        "-np".into(),
+        n_parallel.to_string(),
+        "-c".into(),
+        ctx_total.to_string(),
+        "-b".into(),
+        batch_size.to_string(),
+        "-ub".into(),
+        ubatch_size.to_string(),
+        "--flash-attn".into(),
+        if flash_attn { "on".into() } else { "off".into() },
+        "--cache-type-k".into(),
+        kv_type.to_string(),
+        "--cache-type-v".into(),
+        kv_type.to_string(),
+        "--context-shift".into(),
+        "--keep".into(),
+        "4".into(),
+        "--slot-prompt-similarity".into(),
+        slot_sim.to_string(),
+        "--slots".into(),
+        "--metrics".into(),
+    ];
+
+    if cfg
+        .get("contBatching")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        a.push("-cb".into());
+    }
+    if cfg
+        .get("kvUnified")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        a.push("-kvu".into());
+        let per_slot = cfg
+            .get("kvUnifiedPerSlot")
+            .and_then(Value::as_i64)
+            .unwrap_or(32768);
+        if per_slot > 0 {
+            a.push("--kv-unified-per-slot".into());
+            a.push(per_slot.to_string());
+        }
+    }
+    if let Some(t) = cfg.get("threads").and_then(Value::as_i64).filter(|&n| n > 0) {
+        a.push("-t".into());
+        a.push(t.to_string());
+    }
+    if let Some(tb) = cfg
+        .get("threadsBatch")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)
+    {
+        a.push("-tb".into());
+        a.push(tb.to_string());
+    }
+    if let Some(spec) = cfg.get("specType").and_then(Value::as_str) {
+        if !spec.is_empty() && spec != "none" {
+            a.push("--spec-type".into());
+            a.push(spec.to_string());
+            if let Some(dmax) = cfg
+                .get("specDraftNMax")
+                .or_else(|| cfg.get("specDraftMax"))
+                .and_then(Value::as_i64)
+                .filter(|&n| n > 0)
+            {
+                a.push("--spec-draft-n-max".into());
+                a.push(dmax.to_string());
+            }
+        }
+    }
+    let cache_ram = cfg
+        .get("cacheRamMiB")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    a.push("-cram".into());
+    a.push(cache_ram.to_string());
+    let cache_idle = cfg
+        .get("cacheIdleSlots")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !(cache_idle && cache_ram > 0) {
+        a.push("--no-cache-idle-slots".into());
+    }
+    if let Some(lora) = cfg
+        .get("loraPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+    {
+        let scale = cfg.get("loraScale").and_then(Value::as_f64).unwrap_or(1.0);
+        a.push("--lora-scaled".into());
+        a.push(format!("{lora}:{scale}"));
+    }
+    a
+}
+
+/// Stages single or multi-shard GGUF blobs atomically and writes `active-shards.manifest.json`.
+pub fn stage_model_shards_atomic(
+    engine_dir: &Path,
+    plan: &EngineRuntimePlan,
+) -> Result<String, String> {
+    fs::create_dir_all(engine_dir).map_err(|e| e.to_string())?;
+    let manifest_path = engine_dir.join("active-shards.manifest.json");
+    let clean_digest = plan.digest.trim_start_matches("sha256:").to_string();
+
+    if plan.gguf_paths.is_empty() {
+        return Err(format!("No GGUF paths in plan for '{}'.", plan.model_tag));
+    }
+
+    if plan.gguf_paths.len() == 1 {
+        let p0 = &plan.gguf_paths[0];
+        let sz = fs::metadata(p0)
+            .map_err(|e| format!("Missing GGUF blob '{p0}': {e}"))?
+            .len();
+        let bn = Path::new(p0)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.gguf");
+        let manifest = json!({
+            "model": plan.model_tag,
+            "version": "active",
+            "digest": clean_digest,
+            "modelPath": p0,
+            "shardCount": 1,
+            "totalBytes": sz,
+            "shards": [{ "name": bn, "size": sz, "digest": plan.digest }],
+            "updatedUtc": Utc::now().to_rfc3339(),
+        });
+        write_atomic(
+            &manifest_path,
+            &(serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n"),
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(p0.clone());
+    }
+
+    let tmp_dir = engine_dir.join(format!("active-shards.tmp-{}", std::process::id()));
+    let cur_dir = engine_dir.join("active-shards");
+    let prev_dir = engine_dir.join("active-shards.prev");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+
+    let mut staged = Vec::new();
+    let mut total_bytes = 0u64;
+    let total_count = plan.gguf_paths.len();
+    for (idx, src) in plan.gguf_paths.iter().enumerate() {
+        let src_path = Path::new(src);
+        let sz = fs::metadata(src_path)
+            .map_err(|e| format!("Missing GGUF shard '{src}': {e}"))?
+            .len();
+        let name = format!("model-{:05}-of-{:05}.gguf", idx + 1, total_count);
+        let dst = tmp_dir.join(&name);
+        if fs::hard_link(src_path, &dst).is_err() {
+            fs::copy(src_path, &dst).map_err(|e| format!("Failed staging shard '{src}': {e}"))?;
+        }
+        total_bytes += sz;
+        staged.push(json!({ "name": name, "size": sz }));
+    }
+
+    let _ = fs::remove_dir_all(&prev_dir);
+    if cur_dir.exists() {
+        fs::rename(&cur_dir, &prev_dir).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = fs::rename(&tmp_dir, &cur_dir) {
+        if prev_dir.exists() && !cur_dir.exists() {
+            let _ = fs::rename(&prev_dir, &cur_dir);
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("Failed swapping active-shards directory: {e}"));
+    }
+    let _ = fs::remove_dir_all(&prev_dir);
+
+    let first_shard = cur_dir
+        .join(format!("model-00001-of-{total_count:05}.gguf"))
+        .to_string_lossy()
+        .into_owned();
+    let manifest = json!({
+        "model": plan.model_tag,
+        "version": "active",
+        "digest": clean_digest,
+        "modelPath": first_shard,
+        "shardCount": total_count,
+        "totalBytes": total_bytes,
+        "shards": staged,
+        "updatedUtc": Utc::now().to_rfc3339(),
+    });
+    write_atomic(
+        &manifest_path,
+        &(serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(first_shard)
+}
+
+// ============================================================================
+// Native Rust Engine Stack Lifecycle (Start / Stop / Health Probe / Atomic Switch)
+// ============================================================================
+
+/// Probes an HTTP health endpoint once (`2xx` => `true`).
+pub async fn probe_http_health(url: &str, timeout: Duration) -> bool {
+    let Ok(client) = reqwest::Client::builder().timeout(timeout).build() else {
+        return false;
+    };
+    match client.get(url).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+/// Polls an HTTP health endpoint until healthy, process exits, or `max_wait` expires.
+pub async fn wait_for_health_or_exit(
+    url: &str,
+    pid: Option<u32>,
+    max_wait: Duration,
+) -> Result<bool, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                return Ok(true);
+            }
+        }
+        if let Some(p) = pid {
+            if !is_process_alive(p) {
+                return Err(format!("Process PID {p} exited before {url} became healthy."));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+    Ok(false)
+}
+
+/// Stops running `jstack-router`, `llama-server`, and `ollama` processes cleanly.
+pub fn stop_engine_stack() -> EngineStopResult {
+    let mut stopped = Vec::new();
+    let mut warnings = Vec::new();
+
+    #[cfg(windows)]
+    {
+        for img in ["jstack-router.exe", "llama-server.exe", "ollama.exe"] {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/F", "/T", "/IM", img])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_window(&mut cmd);
+            match cmd.status() {
+                Ok(st) if st.success() => stopped.push(img.to_string()),
+                Ok(_) => {} // Not running — expected
+                Err(e) => warnings.push(format!("taskkill {img}: {e}")),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        for img in ["jstack-router", "llama-server", "ollama"] {
+            let status = Command::new("pkill")
+                .args(["-f", img])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match status {
+                Ok(st) if st.success() => stopped.push(img.to_string()),
+                Ok(_) => {}
+                Err(e) => warnings.push(format!("pkill {img}: {e}")),
+            }
+        }
+    }
+
+    EngineStopResult {
+        ok: true,
+        stopped_images: stopped,
+        warnings,
+    }
+}
+
+/// Starts `llama-server.exe` on `plan.engine_port` (default `:11436`) and `jstack-router.exe` on
+/// `plan.router_port` (default `:11434`), verifying BOTH `:11436/health` AND `:11434/router/health`!
+pub async fn start_engine_stack(
+    state_dir: &Path,
+    engine_dir: &Path,
+    plan: &EngineRuntimePlan,
+) -> Result<EngineStackStartResult, String> {
+    fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
+    let staged_model_path = stage_model_shards_atomic(engine_dir, plan)?;
+
+    if !plan.engine_exe.is_file() {
+        return Err(format!(
+            "llama-server executable not found at '{}'.",
+            plan.engine_exe.display()
+        ));
+    }
+
+    let ls_args = build_llama_server_args(
+        &plan.engine_config,
+        &plan.engine_host,
+        plan.engine_port,
+        &staged_model_path,
+    );
+    let ls_log_path = state_dir.join("llama-server-prod.log");
+    let ls_stdout = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ls_log_path)
+        .map_err(|e| format!("Failed opening {}: {e}", ls_log_path.display()))?;
+    let ls_stderr = ls_stdout
+        .try_clone()
+        .map_err(|e| format!("Failed cloning log handle: {e}"))?;
+
+    let mut ls_cmd = Command::new(&plan.engine_exe);
+    ls_cmd
+        .args(&ls_args)
+        .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(ls_stdout))
+        .stderr(Stdio::from(ls_stderr));
+
+    if let Some(lib_dir) = plan.engine_exe.parent() {
+        let cuda13 = lib_dir.join("cuda_v13");
+        let cuda12 = lib_dir.join("cuda_v12");
+        let use_dir = if cuda13.is_dir() {
+            cuda13
+        } else if cuda12.is_dir() {
+            cuda12
+        } else {
+            lib_dir.to_path_buf()
+        };
+        if let Ok(cur_path) = env::var("PATH") {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            ls_cmd.env(
+                "PATH",
+                format!(
+                    "{}{sep}{}{sep}{cur_path}",
+                    use_dir.display(),
+                    lib_dir.display()
+                ),
+            );
+        }
+        if use_dir.is_dir() {
+            ls_cmd.current_dir(&use_dir);
+        }
+    }
+    hide_window(&mut ls_cmd);
+
+    let ls_child = ls_cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning {}: {e}", plan.engine_exe.display()))?;
+    let engine_pid = ls_child.id();
+
+    let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
+    let engine_healthy =
+        match wait_for_health_or_exit(&engine_health_url, Some(engine_pid), Duration::from_secs(90))
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                kill_pid_best_effort(engine_pid);
+                return Err(format!(
+                    "llama-server (PID {engine_pid}) failed health probe at {engine_health_url} within 90s."
+                ));
+            }
+            Err(e) => {
+                kill_pid_best_effort(engine_pid);
+                return Err(e);
+            }
+        };
+
+    let router_bin = plan
+        .router_exe
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| resolve_binary("jstack-router", state_dir, engine_dir, None))
+        .ok_or_else(|| {
+            kill_pid_best_effort(engine_pid);
+            "jstack-router executable not found in bin/, engine/, or rust/bin/.".to_string()
+        })?;
+
+    let router_log_path = state_dir.join("llama-router.log");
+    let r_stdout = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&router_log_path)
+        .map_err(|e| format!("Failed opening {}: {e}", router_log_path.display()))?;
+    let r_stderr = r_stdout
+        .try_clone()
+        .map_err(|e| format!("Failed cloning router log handle: {e}"))?;
+
+    let mut r_cmd = Command::new(&router_bin);
+    r_cmd
+        .env("LOCAL_AIDE_ENGINE_CONFIG", &plan.engine_config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(r_stdout))
+        .stderr(Stdio::from(r_stderr));
+    hide_window(&mut r_cmd);
+
+    let r_child = match r_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            kill_pid_best_effort(engine_pid);
+            return Err(format!("Failed spawning {}: {e}", router_bin.display()));
+        }
+    };
+    let router_pid = r_child.id();
+
+    let router_health_url = format!("http://127.0.0.1:{}/router/health", plan.router_port);
+    let router_healthy =
+        match wait_for_health_or_exit(&router_health_url, Some(router_pid), Duration::from_secs(20))
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                kill_pid_best_effort(router_pid);
+                kill_pid_best_effort(engine_pid);
+                return Err(format!(
+                    "jstack-router (PID {router_pid}) failed health probe at {router_health_url} within 20s."
+                ));
+            }
+            Err(e) => {
+                kill_pid_best_effort(router_pid);
+                kill_pid_best_effort(engine_pid);
+                return Err(e);
+            }
+        };
+
+    Ok(EngineStackStartResult {
+        ok: engine_healthy && router_healthy,
+        engine_pid,
+        router_pid: Some(router_pid),
+        engine_port: plan.engine_port,
+        router_port: plan.router_port,
+        staged_model_path,
+        engine_healthy,
+        router_healthy,
+        message: format!(
+            "Started llama-server (PID {engine_pid}, :{}) + jstack-router (PID {router_pid}, :{}).",
+            plan.engine_port, plan.router_port
+        ),
+    })
+}
+
+/// Atomically switches the active model/slot configuration:
+/// 1. Builds the plan & writes `engine-config.json` with automatic `.bak` backup.
+/// 2. Stops existing engine processes and starts the new stack with `:11436/health` + `:11434/router/health` verification.
+/// 3. On success: persists `OfloConfig` (`active_model` + `slots`).
+/// 4. On failure: automatically restores `engine-config.json` from `.bak` and preserves prior `OfloConfig`!
+pub async fn switch_engine_atomic(
+    config_store: &OfloConfigStore,
+    model_tag: &str,
+    slots_override: Option<i32>,
+    catalog: &OllamaCatalogService,
+    engine_dir_override: Option<&Path>,
+) -> Result<SwitchEngineOutcome, String> {
+    let opts = EnginePlanOptions {
+        engine_dir_override: engine_dir_override.map(PathBuf::from),
+        repo_root_override: Some(config_store.resolve_repo_root()),
+        ..EnginePlanOptions::default()
+    };
+    let state_dir = config_store.state_dir().to_path_buf();
+    switch_engine_atomic_with_starter(
+        config_store,
+        model_tag,
+        slots_override,
+        catalog,
+        &opts,
+        move |plan| {
+            let sd = state_dir.clone();
+            async move {
+                stop_engine_stack();
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                start_engine_stack(&sd, &plan.engine_dir, &plan).await
+            }
+        },
+    )
+    .await
+}
+
+/// Testable core of `switch_engine_atomic` accepting an injected async stack starter closure
+/// so rollback & backup recovery can be verified deterministically without touching live GPU processes.
+pub async fn switch_engine_atomic_with_starter<F, Fut>(
+    config_store: &OfloConfigStore,
+    model_tag: &str,
+    slots_override: Option<i32>,
+    catalog: &OllamaCatalogService,
+    opts: &EnginePlanOptions,
+    starter: F,
+) -> Result<SwitchEngineOutcome, String>
+where
+    F: FnOnce(EngineRuntimePlan) -> Fut,
+    Fut: Future<Output = Result<EngineStackStartResult, String>>,
+{
+    let prev_cfg = config_store.load();
+    let mut live_opts = opts.clone();
+    live_opts.dry_run = false;
+
+    let plan = build_engine_plan_with_options(
+        &prev_cfg,
+        model_tag,
+        slots_override,
+        catalog,
+        &live_opts,
+    )?;
+
+    match starter(plan.clone()).await {
+        Ok(stack) => {
+            let mut next_cfg = prev_cfg;
+            next_cfg.active_model = ActiveModelSelection {
+                tag: plan.model_tag.clone(),
+                digest: plan.digest.clone(),
+                family: plan.family.clone(),
+                param_size: plan.param_size.clone(),
+                quant: plan.quant.clone(),
+                size_bytes: plan.size_bytes,
+                native_context_length: plan.native_context_length,
+                gguf_paths: plan.gguf_paths.clone(),
+                capabilities: plan.capabilities.clone(),
+                engine_mode: plan.engine_mode.clone(),
+                gguf: plan.gguf_header.clone(),
+            };
+            next_cfg.slots = plan.slot_plan.clone();
+            let _ = config_store.save(next_cfg, true);
+
+            Ok(SwitchEngineOutcome {
+                ok: true,
+                rolled_back: false,
+                message: format!(
+                    "Switched engine to {} ({} slots @ {}k).",
+                    plan.model_tag,
+                    plan.slot_plan.resolved_count,
+                    plan.slot_plan.kv_per_slot_tokens / 1024
+                ),
+                plan,
+                stack: Some(stack),
+                error_detail: None,
+            })
+        }
+        Err(err) => {
+            let restored = restore_engine_config_backup(&plan.engine_config_path).unwrap_or(false);
+            Ok(SwitchEngineOutcome {
+                ok: false,
+                rolled_back: restored,
+                message: if restored {
+                    format!("Engine switch failed ({err}); restored engine-config.json from .bak.")
+                } else {
+                    format!("Engine switch failed ({err}); no prior .bak backup existed.")
+                },
+                plan,
+                stack: None,
+                error_detail: Some(err),
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Structured Rust Doctor Diagnostics
+// ============================================================================
+
+/// Runs structured JSON health diagnostics across:
+/// `config`, `lan_policy`, `ollama_store`, `llama-server.exe`, `jstack-router.exe`,
+/// `oflo-mcp.exe`, `jstack-fast.exe`, and `graphify`.
+pub fn run_doctor(state_dir: &Path, config: &OfloConfig) -> DoctorReport {
+    run_doctor_with_options(state_dir, config, None, None)
+}
+
+/// Configurable version of `run_doctor` supporting isolated `repo_root` and `engine_dir` overrides.
+pub fn run_doctor_with_options(
+    state_dir: &Path,
+    config: &OfloConfig,
+    repo_root_override: Option<&Path>,
+    engine_dir_override: Option<&Path>,
+) -> DoctorReport {
+    let store = OfloConfigStore::new(state_dir, repo_root_override.map(PathBuf::from));
+    let repo_root = repo_root_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| store.resolve_repo_root());
+    let engine_dir = engine_dir_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| store.resolve_engine_dir());
+    let mut checks = Vec::with_capacity(8);
+
+    // 1. Config check
+    let cfg_path = state_dir.join("oflo-config.json");
+    let cfg_exists = cfg_path.is_file();
+    checks.push(DoctorCheck {
+        id: "config".to_string(),
+        label: "Oflo Configuration".to_string(),
+        status: if cfg_exists {
+            DoctorStatus::Ok
+        } else {
+            DoctorStatus::Warn
+        },
+        path: Some(cfg_path.to_string_lossy().into_owned()),
+        detail: if cfg_exists {
+            format!(
+                "Loaded schema v{} (rev {}, role={:?}, routing={}, model='{}', slots={}).",
+                config.schema_version,
+                config.config_version,
+                config.role,
+                config.routing.mode,
+                if config.active_model.tag.is_empty() {
+                    "unset"
+                } else {
+                    config.active_model.tag.as_str()
+                },
+                config.slots.resolved_count
+            )
+        } else {
+            format!(
+                "Using in-memory defaults (oflo-config.json not yet written; routing={}).",
+                config.routing.mode
+            )
+        },
+    });
+
+    // 2. LAN Policy check
+    let target_mode = resolve_engine_target_mode(config);
+    let lan_ips = lan_policy::get_local_lan_ips();
+    let (lan_status, lan_detail) = match target_mode {
+        EngineTargetMode::ClientUnpaired => (
+            DoctorStatus::Warn,
+            "Client PC is not paired to an RFC1918 GPU Host yet (LAN-only policy active)."
+                .to_string(),
+        ),
+        EngineTargetMode::RemotePaired => {
+            if let Some(ref lh) = config.lan_host {
+                match lan_policy::validate_manual_lan_ip(&lh.ip) {
+                    Ok(ip) => (
+                        DoctorStatus::Ok,
+                        format!(
+                            "Paired to RFC1918 LAN Host {} ({}:{} / :{}).",
+                            lh.host_name, ip, lh.router_port, lh.monitor_port
+                        ),
+                    ),
+                    Err(e) => (DoctorStatus::Error, format!("Invalid paired LAN host: {e}")),
+                }
+            } else {
+                (
+                    DoctorStatus::Warn,
+                    "RemotePaired mode without active lan_host binding.".to_string(),
+                )
+            }
+        }
+        EngineTargetMode::Local => (
+            DoctorStatus::Ok,
+            format!(
+                "Strict RFC1918 LAN policy active (Tailscale 100.64.0.0/10 blocked; {} local LAN IP(s)).",
+                lan_ips.len()
+            ),
+        ),
+    };
+    checks.push(DoctorCheck {
+        id: "lan_policy".to_string(),
+        label: "LAN Policy".to_string(),
+        status: lan_status,
+        path: None,
+        detail: lan_detail,
+    });
+
+    // 3. Ollama store check
+    let models_dir = resolve_models_dir_from_config(config);
+    let manifests_ok = models_dir.join("manifests").is_dir();
+    let blobs_ok = models_dir.join("blobs").is_dir();
+    let (ollama_status, ollama_detail) = if manifests_ok && blobs_ok {
+        (
+            DoctorStatus::Ok,
+            "Verified Ollama manifests/ and blobs/ store.".to_string(),
+        )
+    } else if config.role == OfloRole::Client {
+        (
+            DoctorStatus::Ok,
+            "Not required on Client PC (uses paired LAN GPU Host).".to_string(),
+        )
+    } else if models_dir.is_dir() {
+        (
+            DoctorStatus::Warn,
+            "Ollama directory exists, but manifests/ or blobs/ is empty/missing.".to_string(),
+        )
+    } else {
+        (
+            DoctorStatus::Warn,
+            "Ollama models directory not found on disk.".to_string(),
+        )
+    };
+    checks.push(DoctorCheck {
+        id: "ollama_store".to_string(),
+        label: "Ollama Store".to_string(),
+        status: ollama_status,
+        path: Some(models_dir.to_string_lossy().into_owned()),
+        detail: ollama_detail,
+    });
+
+    // 4. llama-server.exe check
+    let engine_cfg_exe = fs::read_to_string(engine_dir.join("engine-config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| {
+            v.get("engineExe")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .filter(|p| p.is_file());
+    let llama_exe = engine_cfg_exe.or_else(|| {
+        let p = resolve_llama_server_exe(&engine_dir);
+        p.is_file().then_some(p)
+    });
+    checks.push(match llama_exe {
+        Some(p) => DoctorCheck {
+            id: "llama_server".to_string(),
+            label: "llama-server.exe".to_string(),
+            status: DoctorStatus::Ok,
+            path: Some(p.to_string_lossy().into_owned()),
+            detail: "Native llama-server binary ready for :11436 inference.".to_string(),
+        },
+        None => DoctorCheck {
+            id: "llama_server".to_string(),
+            label: "llama-server.exe".to_string(),
+            status: if config.role == OfloRole::Client {
+                DoctorStatus::Ok
+            } else {
+                DoctorStatus::Warn
+            },
+            path: None,
+            detail: if config.role == OfloRole::Client {
+                "Not required on Client PC.".to_string()
+            } else {
+                "llama-server.exe not detected in engine/, Ollama lib, or PATH.".to_string()
+            },
+        },
+    });
+
+    // 5. jstack-router.exe
+    checks.push(check_rust_binary_doctor(
+        "jstack_router",
+        "jstack-router.exe",
+        "jstack-router",
+        state_dir,
+        &engine_dir,
+        Some(&repo_root),
+        config.role == OfloRole::Client,
+        "Native Rust :11434 slot router ready.",
+    ));
+
+    // 6. oflo-mcp.exe
+    checks.push(check_rust_binary_doctor(
+        "oflo_mcp",
+        "oflo-mcp.exe",
+        "oflo-mcp",
+        state_dir,
+        &engine_dir,
+        Some(&repo_root),
+        false,
+        "Native Rust MCP server & engine controller ready.",
+    ));
+
+    // 7. jstack-fast.exe
+    checks.push(check_rust_binary_doctor(
+        "jstack_fast",
+        "jstack-fast.exe",
+        "jstack-fast",
+        state_dir,
+        &engine_dir,
+        Some(&repo_root),
+        false,
+        "Native Rust zero-LLM hook & macro engine ready.",
+    ));
+
+    // 8. Graphify check (in-process Rust engine + optional graph.json / Python AST venv)
+    let graph_json = repo_root.join("graphify-out").join("graph.json");
+    let graphify_py = find_graphify_python(&repo_root);
+    let (gf_status, gf_path, gf_detail) = if graph_json.is_file() {
+        (
+            DoctorStatus::Ok,
+            Some(graph_json.to_string_lossy().into_owned()),
+            "Graphify knowledge graph + in-process Rust graph_engine ready.".to_string(),
+        )
+    } else if let Some(py) = graphify_py {
+        (
+            DoctorStatus::Ok,
+            Some(py.to_string_lossy().into_owned()),
+            "Graphify Python AST indexer detected (in-process Rust graph_engine ready).".to_string(),
+        )
+    } else {
+        (
+            DoctorStatus::Warn,
+            None,
+            "In-process Rust graph_engine ready; Graphify Python venv/graph.json not yet built."
+                .to_string(),
+        )
+    };
+    checks.push(DoctorCheck {
+        id: "graphify".to_string(),
+        label: "Graphify".to_string(),
+        status: gf_status,
+        path: gf_path,
+        detail: gf_detail,
+    });
+
+    let error_count = checks
+        .iter()
+        .filter(|c| c.status == DoctorStatus::Error)
+        .count();
+    let warn_count = checks
+        .iter()
+        .filter(|c| c.status == DoctorStatus::Warn)
+        .count();
+    let ok_count = checks
+        .iter()
+        .filter(|c| c.status == DoctorStatus::Ok)
+        .count();
+
+    let ok = error_count == 0;
+    let summary = format!(
+        "{ok_count}/{} checks healthy ({warn_count} warning(s), {error_count} error(s)).",
+        checks.len()
+    );
+
+    DoctorReport {
+        ok,
+        summary,
+        role: config.role,
+        routing_mode: config.routing.mode,
+        checked_utc: Utc::now(),
+        checks,
+    }
+}
+
+// ============================================================================
+// Binary & Path Resolution Helpers
+// ============================================================================
+
+pub fn resolve_llama_server_exe(engine_dir: &Path) -> PathBuf {
+    if let Ok(env_exe) = env::var("OFLO_LLAMA_SERVER_EXE") {
+        let p = PathBuf::from(env_exe.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let mut candidates = vec![
+        engine_dir.join(exe_name),
+        engine_dir.join("bin").join(exe_name),
+    ];
+    if let Some(local_app) = dirs::data_local_dir() {
+        candidates.push(
+            local_app
+                .join("Programs")
+                .join("Ollama")
+                .join("lib")
+                .join("ollama")
+                .join(exe_name),
+        );
+    }
+    for c in &candidates {
+        if c.is_file() {
+            return c.clone();
+        }
+    }
+    if let Some(in_path) = find_in_path(exe_name) {
+        return in_path;
+    }
+    PathBuf::from(exe_name)
+}
+
+pub fn resolve_binary(
+    base_name: &str,
+    state_dir: &Path,
+    engine_dir: &Path,
+    repo_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let env_key = match base_name {
+        "jstack-router" => Some("JSTACK_ROUTER_BIN"),
+        "oflo-mcp" => Some("OFLO_MCP_BIN"),
+        "jstack-fast" => Some("JSTACK_FAST_BIN"),
+        _ => None,
+    };
+    if let Some(k) = env_key {
+        if let Ok(val) = env::var(k) {
+            let p = PathBuf::from(val.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    let bin_name = if cfg!(windows) {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_string()
+    };
+
+    let mut candidates = Vec::new();
+    if let Some(parent) = state_dir.parent() {
+        candidates.push(parent.join("bin").join(&bin_name));
+    }
+    candidates.push(engine_dir.join(&bin_name));
+    if let Some(root) = repo_root {
+        candidates.push(root.join("rust").join("bin").join(&bin_name));
+        candidates.push(
+            root.join("rust")
+                .join("target")
+                .join("release")
+                .join(&bin_name),
+        );
+        candidates.push(
+            root.join("rust")
+                .join("target")
+                .join("debug")
+                .join(&bin_name),
+        );
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(&bin_name));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("local-aide").join("bin").join(&bin_name));
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| find_in_path(&bin_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_rust_binary_doctor(
+    id: &str,
+    label: &str,
+    base_name: &str,
+    state_dir: &Path,
+    engine_dir: &Path,
+    repo_root: Option<&Path>,
+    optional_for_role: bool,
+    ok_detail: &str,
+) -> DoctorCheck {
+    match resolve_binary(base_name, state_dir, engine_dir, repo_root) {
+        Some(p) => DoctorCheck {
+            id: id.to_string(),
+            label: label.to_string(),
+            status: DoctorStatus::Ok,
+            path: Some(p.to_string_lossy().into_owned()),
+            detail: ok_detail.to_string(),
+        },
+        None => DoctorCheck {
+            id: id.to_string(),
+            label: label.to_string(),
+            status: if optional_for_role {
+                DoctorStatus::Ok
+            } else {
+                DoctorStatus::Warn
+            },
+            path: None,
+            detail: if optional_for_role {
+                format!("{label} not required on Client PC.")
+            } else {
+                format!("{label} not found in ~/local-aide/bin, rust/bin, or PATH.")
+            },
+        },
+    }
+}
+
+fn resolve_default_engine_dir(repo_root_override: Option<&Path>) -> PathBuf {
+    if let Ok(env_dir) = env::var("OFLO_ENGINE_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if !env_dir.trim().is_empty() {
+            return p;
+        }
+    }
+    let user_engine = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("local-aide")
+        .join("engine");
+    if user_engine.is_dir() {
+        return user_engine;
+    }
+    if let Some(rr) = repo_root_override {
+        return rr.join("local-aide").join("engine");
+    }
+    user_engine
+}
+
+fn resolve_models_dir_from_config(cfg: &OfloConfig) -> PathBuf {
+    if !cfg.ollama_models_dir.trim().is_empty() {
+        return PathBuf::from(cfg.ollama_models_dir.trim());
+    }
+    if let Ok(env_dir) = env::var("OLLAMA_MODELS") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".ollama")
+        .join("models")
+}
+
+fn find_graphify_python(repo_root: &Path) -> Option<PathBuf> {
+    let venv_candidates = [
+        repo_root
+            .join("graphify")
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe"),
+        repo_root
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe"),
+        repo_root.join("graphify").join(".venv").join("bin").join("python3"),
+    ];
+    for c in venv_candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    for exe in ["python.exe", "python3.exe", "python3", "python"] {
+        if let Some(p) = find_in_path(exe) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn kill_pid_best_effort(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_window(&mut cmd);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(windows)]
+fn hide_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_window(_cmd: &mut Command) {}

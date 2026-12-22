@@ -2,21 +2,33 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
 using LocalAideMonitor.Models;
+using LocalAideMonitor.Services;
 
 namespace LocalAideMonitor.Controls;
 
 public partial class SupervisorRailControl : UserControl
 {
+    private OfloConfigStore? _subscribedStore;
     public event Action? OpenTrainingScheduleRequested;
 
     public SupervisorRailControl()
     {
         InitializeComponent();
+        Loaded += (_, _) =>
+        {
+            EnsureConfigStoreSubscription();
+            UpdateRoutingModePills();
+            UpdateTrainWindowStatus();
+        };
+        Unloaded += (_, _) => DetachConfigStoreSubscription();
+        UpdateRoutingModePills();
         UpdateTrainWindowStatus();
     }
 
@@ -37,8 +49,116 @@ public partial class SupervisorRailControl : UserControl
     private void SetTrainWindowBtn_Click(object sender, RoutedEventArgs e)
         => OpenTrainingScheduleRequested?.Invoke();
 
+    private void EnsureConfigStoreSubscription()
+    {
+        var currentStore = App.Instance?.OfloConfigStore;
+        if (ReferenceEquals(_subscribedStore, currentStore)) return;
+        DetachConfigStoreSubscription();
+        if (currentStore != null)
+        {
+            _subscribedStore = currentStore;
+            _subscribedStore.ConfigChanged += OnOfloConfigChanged;
+        }
+    }
+
+    private void DetachConfigStoreSubscription()
+    {
+        if (_subscribedStore != null)
+        {
+            _subscribedStore.ConfigChanged -= OnOfloConfigChanged;
+            _subscribedStore = null;
+        }
+    }
+
+    private void OnOfloConfigChanged(OfloConfig cfg)
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!IsInitialized) return;
+            ApplyRoutingModeVisuals(cfg.Routing?.Mode);
+            UpdateTrainWindowStatus();
+        }));
+    }
+
+    private void UpdateRoutingModePills()
+    {
+        string mode = "medium";
+        try
+        {
+            mode = App.Instance?.OfloConfigStore?.Load().Routing?.Mode ?? "medium";
+        }
+        catch { }
+        ApplyRoutingModeVisuals(mode);
+    }
+
+    private void ApplyRoutingModeVisuals(string? rawMode)
+    {
+        if (!IsInitialized) return;
+        string mode = RoutingPolicyConfig.NormalizeMode(rawMode);
+        ApplyPillVisual(RouteLowBtn, isActive: mode == "low", activeBrushKey: "SignalCloud", activeTintKey: "TintBlueBg");
+        ApplyPillVisual(RouteMedBtn, isActive: mode == "medium", activeBrushKey: "SignalLocal", activeTintKey: "TintLocalBg");
+        ApplyPillVisual(RouteAggBtn, isActive: mode == "aggressive", activeBrushKey: "SignalWarning", activeTintKey: "TintWarningBg");
+    }
+
+    private static void ApplyPillVisual(Button btn, bool isActive, string activeBrushKey, string activeTintKey)
+    {
+        if (isActive)
+        {
+            btn.SetResourceReference(Button.BackgroundProperty, activeTintKey);
+            btn.SetResourceReference(Button.BorderBrushProperty, activeBrushKey);
+            btn.SetResourceReference(Button.ForegroundProperty, activeBrushKey);
+            btn.FontWeight = FontWeights.Bold;
+        }
+        else
+        {
+            btn.SetResourceReference(Button.BackgroundProperty, "SurfaceControl");
+            btn.SetResourceReference(Button.BorderBrushProperty, "BorderHairline");
+            btn.SetResourceReference(Button.ForegroundProperty, "TextSecondary");
+            btn.FontWeight = FontWeights.SemiBold;
+        }
+    }
+
+    private void RouteModePill_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || sender is not FrameworkElement fe || fe.Tag is not string rawTag) return;
+        string mode = RoutingPolicyConfig.NormalizeMode(rawTag);
+        ApplyRoutingModeVisuals(mode);
+
+        var store = App.Instance?.OfloConfigStore;
+        if (store == null) return;
+
+        EnsureConfigStoreSubscription();
+        var current = store.Load();
+        var curRouting = current.Routing ?? new RoutingPolicyConfig();
+        var nextRouting = curRouting with { Mode = mode };
+        var (saved, _) = store.SaveConfig(current with { Routing = nextRouting }, projectCompatFiles: true);
+
+        if (OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
+        {
+            _ = SyncRoutingToPairedHostAsync(store, saved.Routing);
+        }
+    }
+
+    private static async Task SyncRoutingToPairedHostAsync(OfloConfigStore store, RoutingPolicyConfig routing)
+    {
+        OfloControlClient? owned = null;
+        try
+        {
+            var client = App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
+            await client.SetRoutingModeAsync(routing, ct: CancellationToken.None).ConfigureAwait(false);
+        }
+        catch { }
+        finally
+        {
+            owned?.Dispose();
+        }
+    }
+
     public void Render(SupervisorRailState state)
     {
+        EnsureConfigStoreSubscription();
+        UpdateRoutingModePills();
+
         // Section 1 — OFFLOAD GUARD
         int calls = Math.Max(0, state.OffloadedCallsToday);
         OffloadedCallsText.Text = calls == 1 ? "1 call" : $"{calls.ToString("N0", CultureInfo.InvariantCulture)} calls";

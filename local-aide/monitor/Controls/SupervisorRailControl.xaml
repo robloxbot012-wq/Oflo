@@ -3,6 +3,49 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              SnapsToDevicePixels="True"
              UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="RoutePillButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="3,0"/>
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="17"/>
+            <Setter Property="Height" Value="18"/>
+            <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+            <Setter Property="FontSize" Value="9"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
     <Border Background="{DynamicResource SurfaceCard}"
             BorderBrush="{DynamicResource BorderStrong}"
             BorderThickness="1"
@@ -64,6 +107,35 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock Text="hook guards" Style="{DynamicResource TypeCallout}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                         <TextBlock x:Name="HookGuardsText" Grid.Column="1" Text="0 blocks" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Right" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    </Grid>
+                    <Grid Margin="0,2,0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="route mode" Style="{DynamicResource TypeCallout}" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button x:Name="RouteLowBtn"
+                                    Content="[ LOW ]"
+                                    Tag="low"
+                                    Style="{StaticResource RoutePillButtonStyle}"
+                                    Margin="0,0,3,0"
+                                    Click="RouteModePill_Click"
+                                    ToolTip="LOW (Cloud-First): Cloud handles almost all tasks. Local GPU handles only very easy work and 0-LLM parsers."/>
+                            <Button x:Name="RouteMedBtn"
+                                    Content="[ MED ]"
+                                    Tag="medium"
+                                    Style="{StaticResource RoutePillButtonStyle}"
+                                    Margin="0,0,3,0"
+                                    Click="RouteModePill_Click"
+                                    ToolTip="MEDIUM (Recommended): Cloud handles architecture &amp; complex work; local handles routine reads, triage, boilerplate, tests &amp; reviews."/>
+                            <Button x:Name="RouteAggBtn"
+                                    Content="[ AGG ]"
+                                    Tag="aggressive"
+                                    Style="{StaticResource RoutePillButtonStyle}"
+                                    Click="RouteModePill_Click"
+                                    ToolTip="AGGRESSIVE (Max Offload): Local GPU handles all non-hard tasks including multi-file refactors &amp; full subagent swarms; only hard reasoning goes to cloud."/>
+                        </StackPanel>
                     </Grid>
 
                     <!-- Section 2: ENGINE & ROUTER -->

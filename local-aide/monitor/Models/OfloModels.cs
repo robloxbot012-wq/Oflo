@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace LocalAideMonitor.Models;
@@ -44,6 +45,107 @@ public enum TrainingMethod
     Dpo
 }
 
+[JsonConverter(typeof(LowercaseOffloadRoutingModeConverter))]
+public enum OffloadRoutingMode
+{
+    Low,
+    Medium,
+    Aggressive
+}
+
+public sealed class LowercaseOffloadRoutingModeConverter : JsonConverter<OffloadRoutingMode>
+{
+    public override OffloadRoutingMode Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+            return RoutingPolicyConfig.ParseEnum(reader.GetString());
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int num) && Enum.IsDefined(typeof(OffloadRoutingMode), num))
+            return (OffloadRoutingMode)num;
+        return OffloadRoutingMode.Medium;
+    }
+
+    public override void Write(Utf8JsonWriter writer, OffloadRoutingMode value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(RoutingPolicyConfig.ToModeString(value));
+    }
+}
+
+public sealed record RoutingPolicyConfig
+{
+    private string _mode = "medium";
+    private int _maxLocalRetries = 1;
+
+    [JsonPropertyName("mode")]
+    public string Mode
+    {
+        get => _mode;
+        set => _mode = NormalizeMode(value);
+    }
+
+    [JsonPropertyName("autoEscalateOnFailure")]
+    public bool AutoEscalateOnFailure { get; set; } = true;
+
+    [JsonPropertyName("maxLocalRetries")]
+    public int MaxLocalRetries
+    {
+        get => _maxLocalRetries;
+        set => _maxLocalRetries = Math.Clamp(value, 0, 5);
+    }
+
+    [JsonPropertyName("zeroLlmAlwaysOn")]
+    public bool ZeroLlmAlwaysOn { get; set; } = true;
+
+    [JsonIgnore]
+    public OffloadRoutingMode ParsedMode => ParseEnum(Mode);
+
+    public static RoutingPolicyConfig Default => new();
+
+    public static bool TryParseMode(string? raw, out string normalized)
+    {
+        string key = (raw ?? "").Trim().ToLowerInvariant();
+        switch (key)
+        {
+            case "low":
+                normalized = "low";
+                return true;
+            case "medium":
+                normalized = "medium";
+                return true;
+            case "aggressive":
+                normalized = "aggressive";
+                return true;
+            default:
+                normalized = "medium";
+                return false;
+        }
+    }
+
+    public static string NormalizeMode(string? raw)
+    {
+        string key = (raw ?? "").Trim().ToLowerInvariant();
+        return key switch
+        {
+            "low" => "low",
+            "aggressive" or "agg" => "aggressive",
+            _ => "medium"
+        };
+    }
+
+    public static OffloadRoutingMode ParseEnum(string? raw) => NormalizeMode(raw) switch
+    {
+        "low" => OffloadRoutingMode.Low,
+        "aggressive" => OffloadRoutingMode.Aggressive,
+        _ => OffloadRoutingMode.Medium
+    };
+
+    public static string ToModeString(OffloadRoutingMode mode) => mode switch
+    {
+        OffloadRoutingMode.Low => "low",
+        OffloadRoutingMode.Aggressive => "aggressive",
+        _ => "medium"
+    };
+}
+
 public sealed record OfloConfig
 {
     [JsonPropertyName("schemaVersion")] public int SchemaVersion { get; init; } = 2;
@@ -55,6 +157,7 @@ public sealed record OfloConfig
     [JsonPropertyName("activeModel")] public ActiveModelSelection ActiveModel { get; init; } = ActiveModelSelection.Empty;
     [JsonPropertyName("slots")] public SlotConfig Slots { get; init; } = SlotConfig.DefaultAuto;
     [JsonPropertyName("training")] public TrainingSelectionConfig Training { get; init; } = TrainingSelectionConfig.Default;
+    [JsonPropertyName("routing")] public RoutingPolicyConfig Routing { get; set; } = new();
     [JsonPropertyName("ollamaModelsDir")] public string OllamaModelsDir { get; init; } = "";
     [JsonPropertyName("trainingDir")] public string TrainingDir { get; init; } = "";
     [JsonPropertyName("connectedHarnesses")] public List<string> ConnectedHarnesses { get; init; } = new();

@@ -148,15 +148,239 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="RoutingCardButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="9,7"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="CardBd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CardBd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                                <Setter TargetName="CardBd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </UserControl.Resources>
 
     <StackPanel>
+        <!-- Local Offload Routing Mode Card (Always visible across ALL roles, including CLIENT PC!) -->
+        <Border x:Name="RoutingPolicyCard"
+                Style="{DynamicResource AppleCardStyle}"
+                Padding="12,9"
+                Margin="0,0,0,10">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,7">
+                    <Border x:Name="RoutingModeStatusBadge"
+                            DockPanel.Dock="Right"
+                            Background="{DynamicResource TintLocalBg}"
+                            BorderBrush="{DynamicResource SignalLocal}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="7,1"
+                            VerticalAlignment="Center">
+                        <TextBlock x:Name="RoutingModeStatusBadgeText"
+                                   Text="MEDIUM · RECOMMENDED"
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontSize="9.5"
+                                   Foreground="{DynamicResource SignalLocal}"/>
+                    </Border>
+                    <TextBlock Text="[ LOCAL OFFLOAD ROUTING MODE ]"
+                               Style="{DynamicResource TypeCaption}"
+                               VerticalAlignment="Center"/>
+                </DockPanel>
+
+                <!-- 3 Sharp Selectable Monochrome Mode Cards -->
+                <Grid Margin="0,0,0,7">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Card 1: LOW (CLOUD-FIRST) -->
+                    <Button x:Name="RouteLowCardBtn"
+                            Grid.Column="0"
+                            Tag="low"
+                            Style="{StaticResource RoutingCardButtonStyle}"
+                            AutomationProperties.Name="Low Routing Mode (Cloud-First)"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="RouteCard_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,3">
+                                <Border x:Name="RouteLowBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="RouteLowBadgeText"
+                                               Text="[ SELECT ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="RouteLowTitle"
+                                           Text="LOW"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="11.5"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="RouteLowTagline"
+                                       Text="CLOUD-FIRST"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Cloud handles almost all tasks. Local GPU handles only very easy work and 0-LLM parsers."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="13.5"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <!-- Card 2: MEDIUM (RECOMMENDED) -->
+                    <Button x:Name="RouteMedCardBtn"
+                            Grid.Column="2"
+                            Tag="medium"
+                            Style="{StaticResource RoutingCardButtonStyle}"
+                            AutomationProperties.Name="Medium Routing Mode (Recommended)"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="RouteCard_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,3">
+                                <Border x:Name="RouteMedBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource TintLocalBg}"
+                                        BorderBrush="{DynamicResource SignalLocal}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="RouteMedBadgeText"
+                                               Text="[ ACTIVE ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource SignalLocal}"/>
+                                </Border>
+                                <TextBlock x:Name="RouteMedTitle"
+                                           Text="MEDIUM"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="11.5"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="RouteMedTagline"
+                                       Text="RECOMMENDED"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Best balance. Cloud handles architecture &amp; complex work; local handles routine reads, triage, boilerplate, tests &amp; reviews."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="13.5"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <!-- Card 3: AGGRESSIVE (MAX OFFLOAD) -->
+                    <Button x:Name="RouteAggCardBtn"
+                            Grid.Column="4"
+                            Tag="aggressive"
+                            Style="{StaticResource RoutingCardButtonStyle}"
+                            AutomationProperties.Name="Aggressive Routing Mode (Max Offload)"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="RouteCard_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,3">
+                                <Border x:Name="RouteAggBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="RouteAggBadgeText"
+                                               Text="[ SELECT ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="RouteAggTitle"
+                                           Text="AGGRESSIVE"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="11.5"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="RouteAggTagline"
+                                       Text="MAX OFFLOAD"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Local GPU handles all non-hard tasks including multi-file refactors &amp; full subagent swarms; only hard reasoning goes to cloud."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="13.5"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- Auto-Escalate Safety Checkbox + Live Sync Feedback -->
+                <DockPanel>
+                    <TextBlock x:Name="RoutingSyncFeedbackText"
+                               DockPanel.Dock="Right"
+                               Text=""
+                               Style="{DynamicResource TypeCaption}"
+                               FontSize="9.5"
+                               VerticalAlignment="Center"
+                               Margin="8,0,0,0"/>
+                    <CheckBox x:Name="AutoEscalateOnFailureBox"
+                              Content="Auto-escalate to cloud automatically if a local attempt fails (never trap in retry loops)"
+                              IsChecked="True"
+                              Foreground="{DynamicResource TextPrimary}"
+                              FontFamily="{StaticResource MonoFontFamily}"
+                              FontSize="11"
+                              VerticalAlignment="Center"
+                              Click="AutoEscalateOnFailureBox_Click"/>
+                </DockPanel>
+            </StackPanel>
+        </Border>
+
         <!-- Unpaired CLIENT PC Monochrome Gate Card (Bug 2: blocks local PC Ollama/GPU scan when Client is unpaired) -->
         <Border x:Name="UnpairedClientGateCard"
                 Style="{DynamicResource AppleCardStyle}"
                 BorderBrush="{DynamicResource BorderActive}"
-                Padding="24,26"
-                Margin="0,8,0,12"
+                Padding="20,18"
+                Margin="0,2,0,12"
                 Visibility="Collapsed">
             <StackPanel HorizontalAlignment="Center" MaxWidth="520">
                 <Border Background="{DynamicResource TintWarningBg}"

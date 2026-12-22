@@ -36,6 +36,7 @@ public partial class EngineSettingsPanel : UserControl
     }
 
     private OfloConfigStore? _configStore;
+    private OfloConfigStore? _subscribedStore;
     private OllamaCatalogService? _catalog;
     private EngineOrchestratorService? _orchestrator;
     private OfloControlClient? _controlClient;
@@ -51,6 +52,7 @@ public partial class EngineSettingsPanel : UserControl
     private SlotAllocationMode _selectedMode = SlotAllocationMode.Auto;
     private int _selectedManualSlots = 4;
     private string _selectedKvType = "q8_0";
+    private string _selectedRoutingMode = "medium";
     private bool _suppressUiEvents;
 
     public event Action<OfloConfig>? ConfigUpdated;
@@ -96,7 +98,19 @@ public partial class EngineSettingsPanel : UserControl
 
         _pullTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _pullTimer.Tick += async (_, _) => await PollPullStatusAsync();
-        Unloaded += (_, _) => StopTimers();
+        Loaded += (_, _) =>
+        {
+            AttachConfigStoreSubscription();
+            var store = ResolveConfigStore();
+            if (store != null)
+                ApplyRoutingPolicyToUi(store.Load().Routing);
+        };
+        Unloaded += (_, _) =>
+        {
+            StopTimers();
+            DetachConfigStoreSubscription();
+        };
+        ApplyRoutingPolicyToUi(RoutingPolicyConfig.Default);
     }
 
     public void Configure(
@@ -110,6 +124,7 @@ public partial class EngineSettingsPanel : UserControl
         Func<CancellationToken, Task<ModelPullState?>>? remoteGetPullStatusAsync = null,
         Func<string?, SlotAllocationMode, int, string, CancellationToken, Task<EngineApplyResult>>? remoteApplyEngineAsync = null)
     {
+        DetachConfigStoreSubscription();
         _configStore = configStore;
         _catalog = catalog ?? new OllamaCatalogService(configStore);
         _orchestrator = orchestrator ?? new EngineOrchestratorService(configStore, _catalog);
@@ -119,13 +134,199 @@ public partial class EngineSettingsPanel : UserControl
         _remoteStartPullAsync = remoteStartPullAsync;
         _remoteGetPullStatusAsync = remoteGetPullStatusAsync;
         _remoteApplyEngineAsync = remoteApplyEngineAsync;
+        AttachConfigStoreSubscription();
         RefreshView();
+    }
+
+    private OfloConfigStore? ResolveConfigStore() => _configStore ?? App.Instance?.OfloConfigStore;
+
+    private void AttachConfigStoreSubscription()
+    {
+        var store = ResolveConfigStore();
+        if (ReferenceEquals(_subscribedStore, store)) return;
+        DetachConfigStoreSubscription();
+        if (store != null)
+        {
+            _subscribedStore = store;
+            _subscribedStore.ConfigChanged += OnOfloConfigChanged;
+        }
+    }
+
+    private void DetachConfigStoreSubscription()
+    {
+        if (_subscribedStore != null)
+        {
+            _subscribedStore.ConfigChanged -= OnOfloConfigChanged;
+            _subscribedStore = null;
+        }
+    }
+
+    private void OnOfloConfigChanged(OfloConfig cfg)
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!IsInitialized) return;
+            ApplyRoutingPolicyToUi(cfg.Routing);
+        }));
+    }
+
+    private void ApplyRoutingPolicyToUi(RoutingPolicyConfig? policy)
+    {
+        if (!IsInitialized) return;
+        var effective = policy ?? RoutingPolicyConfig.Default;
+        string mode = RoutingPolicyConfig.NormalizeMode(effective.Mode);
+        _selectedRoutingMode = mode;
+
+        _suppressUiEvents = true;
+        AutoEscalateOnFailureBox.IsChecked = effective.AutoEscalateOnFailure;
+        _suppressUiEvents = false;
+
+        ApplyRouteCardVisual(RouteLowCardBtn, RouteLowBadge, RouteLowBadgeText, RouteLowTagline,
+            isActive: mode == "low", activeBrushKey: "SignalCloud", activeTintKey: "TintBlueBg");
+        ApplyRouteCardVisual(RouteMedCardBtn, RouteMedBadge, RouteMedBadgeText, RouteMedTagline,
+            isActive: mode == "medium", activeBrushKey: "SignalLocal", activeTintKey: "TintLocalBg");
+        ApplyRouteCardVisual(RouteAggCardBtn, RouteAggBadge, RouteAggBadgeText, RouteAggTagline,
+            isActive: mode == "aggressive", activeBrushKey: "SignalWarning", activeTintKey: "TintWarningBg");
+
+        (string label, string fgKey, string bgKey) = mode switch
+        {
+            "low" => ("LOW · CLOUD-FIRST", "SignalCloud", "TintBlueBg"),
+            "aggressive" => ("AGGRESSIVE · MAX OFFLOAD", "SignalWarning", "TintWarningBg"),
+            _ => ("MEDIUM · RECOMMENDED", "SignalLocal", "TintLocalBg")
+        };
+        RoutingModeStatusBadgeText.Text = label;
+        RoutingModeStatusBadge.SetResourceReference(Border.BackgroundProperty, bgKey);
+        RoutingModeStatusBadge.SetResourceReference(Border.BorderBrushProperty, fgKey);
+        RoutingModeStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
+    }
+
+    private static void ApplyRouteCardVisual(
+        Button cardBtn,
+        Border badge,
+        TextBlock badgeText,
+        TextBlock tagline,
+        bool isActive,
+        string activeBrushKey,
+        string activeTintKey)
+    {
+        if (isActive)
+        {
+            cardBtn.SetResourceReference(Button.BackgroundProperty, activeTintKey);
+            cardBtn.SetResourceReference(Button.BorderBrushProperty, activeBrushKey);
+            badge.SetResourceReference(Border.BackgroundProperty, activeTintKey);
+            badge.SetResourceReference(Border.BorderBrushProperty, activeBrushKey);
+            badgeText.Text = "[ ACTIVE ]";
+            badgeText.SetResourceReference(TextBlock.ForegroundProperty, activeBrushKey);
+            tagline.SetResourceReference(TextBlock.ForegroundProperty, activeBrushKey);
+        }
+        else
+        {
+            cardBtn.SetResourceReference(Button.BackgroundProperty, "SurfaceWindow");
+            cardBtn.SetResourceReference(Button.BorderBrushProperty, "BorderHairline");
+            badge.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
+            badge.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            badgeText.Text = "[ SELECT ]";
+            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
+            tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
+        }
+    }
+
+    private void RouteCard_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressUiEvents || sender is not FrameworkElement fe || fe.Tag is not string rawTag)
+            return;
+
+        string nextMode = RoutingPolicyConfig.NormalizeMode(rawTag);
+        SaveRoutingPolicyUpdate(nextMode, AutoEscalateOnFailureBox.IsChecked ?? true);
+    }
+
+    private void AutoEscalateOnFailureBox_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressUiEvents)
+            return;
+
+        SaveRoutingPolicyUpdate(_selectedRoutingMode, AutoEscalateOnFailureBox.IsChecked ?? true);
+    }
+
+    private void SaveRoutingPolicyUpdate(string mode, bool autoEscalate)
+    {
+        var store = ResolveConfigStore();
+        if (store == null)
+        {
+            ApplyRoutingPolicyToUi(new RoutingPolicyConfig { Mode = mode, AutoEscalateOnFailure = autoEscalate });
+            return;
+        }
+
+        var current = store.Load();
+        var curRouting = current.Routing ?? new RoutingPolicyConfig();
+        var nextRouting = curRouting with
+        {
+            Mode = RoutingPolicyConfig.NormalizeMode(mode),
+            AutoEscalateOnFailure = autoEscalate
+        };
+
+        var (saved, _) = store.SaveConfig(current with { Routing = nextRouting }, projectCompatFiles: true);
+        ApplyRoutingPolicyToUi(saved.Routing);
+        ConfigUpdated?.Invoke(saved);
+
+        if (OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
+        {
+            RoutingSyncFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalCloud");
+            RoutingSyncFeedbackText.Text = "Syncing to GPU Server...";
+            _ = SyncRoutingPolicyRemoteAsync(store, saved.Routing);
+        }
+        else
+        {
+            RoutingSyncFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+            RoutingSyncFeedbackText.Text = $"Saved ({saved.Routing.Mode})";
+        }
+    }
+
+    private async Task SyncRoutingPolicyRemoteAsync(OfloConfigStore store, RoutingPolicyConfig routing)
+    {
+        OfloControlClient? owned = null;
+        try
+        {
+            var client = _controlClient ?? App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
+            var res = await client.SetRoutingModeAsync(routing, ct: CancellationToken.None).ConfigureAwait(false);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (!IsInitialized) return;
+                if (res.Ok)
+                {
+                    RoutingSyncFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+                    RoutingSyncFeedbackText.Text = $"Synced ({routing.Mode})";
+                }
+                else
+                {
+                    RoutingSyncFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+                    RoutingSyncFeedbackText.Text = "Saved locally (Host unreachable)";
+                }
+            });
+        }
+        catch
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (!IsInitialized) return;
+                RoutingSyncFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+                RoutingSyncFeedbackText.Text = "Saved locally (Host unreachable)";
+            });
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
     }
 
     public void RefreshView()
     {
-        if (_configStore == null) return;
-        var cfg = _configStore.Load();
+        var store = ResolveConfigStore();
+        if (store == null) return;
+        AttachConfigStoreSubscription();
+        var cfg = store.Load();
+        ApplyRoutingPolicyToUi(cfg.Routing);
+        RoutingSyncFeedbackText.Text = "";
         var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
 
         // Bug 2 fix: When CLIENT PC is unpaired, short-circuit local Ollama/GPU scanning completely

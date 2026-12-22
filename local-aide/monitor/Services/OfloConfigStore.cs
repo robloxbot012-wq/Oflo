@@ -189,7 +189,7 @@ public sealed class OfloConfigStore
     }
 
     /// <summary>
-    /// Merges Host-authoritative model, slot, training, and version fields into a local Client config
+    /// Merges Host-authoritative model, slot, training, routing, and version fields into a local Client config
     /// without clobbering Client-local Role, LanHost, LastKnownLanHost, or ConnectedHarnesses.
     /// </summary>
     public static OfloConfig MergeRemoteHostConfig(OfloConfig local, OfloConfig remote)
@@ -203,7 +203,8 @@ public sealed class OfloConfigStore
             ConfigVersion = Math.Max(local.ConfigVersion, remote.ConfigVersion),
             ActiveModel = remote.ActiveModel ?? local.ActiveModel,
             Slots = remote.Slots ?? local.Slots,
-            Training = remote.Training ?? local.Training
+            Training = remote.Training ?? local.Training,
+            Routing = remote.Routing ?? local.Routing ?? new RoutingPolicyConfig()
         });
     }
 
@@ -368,6 +369,14 @@ public sealed class OfloConfigStore
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(h => h, StringComparer.OrdinalIgnoreCase)
             .ToList();
+        var rawRouting = cfg.Routing ?? new RoutingPolicyConfig();
+        var cleanRouting = new RoutingPolicyConfig
+        {
+            Mode = RoutingPolicyConfig.NormalizeMode(rawRouting.Mode),
+            AutoEscalateOnFailure = rawRouting.AutoEscalateOnFailure,
+            MaxLocalRetries = Math.Clamp(rawRouting.MaxLocalRetries, 0, 5),
+            ZeroLlmAlwaysOn = rawRouting.ZeroLlmAlwaysOn
+        };
 
         return cfg with
         {
@@ -385,7 +394,8 @@ public sealed class OfloConfigStore
                 Schedule = cleanSched,
                 Datasets = training.Datasets ?? new List<DatasetPackSelection>(),
                 AutoPackRationale = training.AutoPackRationale ?? ""
-            }
+            },
+            Routing = cleanRouting
         };
     }
 

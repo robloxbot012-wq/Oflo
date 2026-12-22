@@ -507,6 +507,36 @@ pub fn emit_context(ev: &NormalizedEvent, text: &str) {
     println!("{out}");
 }
 
+/// Emits a non-blocking allow response with an advisory soft hint (used in `Low` routing mode
+/// for huge blind dumps / trivial searches without ever hard-denying the tool call).
+pub fn emit_allow_hint(ev: &NormalizedEvent, hint: &str) {
+    if ev.event == "post_tool" {
+        return;
+    }
+    let out = match ev.host {
+        HostId::Antigravity => json!({
+            "decision": "allow",
+            "injectSteps": [{
+                "systemMessage": {
+                    "systemMessage": hint
+                }
+            }]
+        }),
+        HostId::Cursor => json!({
+            "permission": "allow",
+            "additional_context": hint
+        }),
+        HostId::Claude | HostId::Codex => json!({
+            "hookSpecificOutput": {
+                "hookEventName": native_event_name(&ev.event),
+                "permissionDecision": "allow",
+                "additionalContext": hint
+            }
+        }),
+    };
+    println!("{out}");
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedPatch {
     pub files: Vec<String>,

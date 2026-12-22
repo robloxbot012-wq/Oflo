@@ -43,6 +43,7 @@ public sealed class LanStatsServer : IDisposable
     internal Func<CancellationToken, Task<bool>>? RouterSlotsBusyProbeOverride { get; set; }
     internal Func<IPAddress?, IPAddress?>? RemoteIpResolverOverride { get; set; }
     internal Func<string, CancellationToken, Task<bool>>? EngineEnsureRunnerOverride { get; set; }
+    internal Func<string?>? RustMcpExeResolverOverride { get; set; }
     internal Func<string>? EngineModeOverride { get; set; }
     internal Func<CancellationToken, Task<bool>>? InferenceHealthProbeOverride { get; set; }
     internal string RouterHealthUrlOverride { get; set; } = "http://127.0.0.1:11434/router/health";
@@ -2067,6 +2068,43 @@ public sealed class LanStatsServer : IDisposable
             "local-aide", "engine", "engine-config.json");
     }
 
+    public string? ResolveRustMcpExe()
+    {
+        if (RustMcpExeResolverOverride != null)
+            return RustMcpExeResolverOverride();
+        return EngineOrchestratorService.ResolveRustMcpExe(OfloConfigStore);
+    }
+
+    private (string ModelTag, SlotConfig Slots, string EngineDir, string? ModelsDir) ResolveRustSwitchTarget()
+    {
+        var cfg = OfloConfigStore?.Load();
+        string modelTag = (cfg?.ActiveModel.Tag ?? "").Trim();
+        var slots = cfg?.Slots ?? SlotConfig.DefaultAuto;
+        string engineDir = OfloConfigStore?.ResolveEngineDir()
+            ?? Path.GetDirectoryName(ResolveEngineConfigPath())
+            ?? "";
+        string? modelsDir = cfg != null ? OfloConfigStore?.ResolveDefaultOllamaModelsDir(cfg) : null;
+
+        if (string.IsNullOrWhiteSpace(modelTag))
+        {
+            try
+            {
+                string cfgPath = ResolveEngineConfigPath();
+                if (File.Exists(cfgPath))
+                {
+                    using var doc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(cfgPath, Encoding.UTF8)));
+                    if (doc.RootElement.TryGetProperty("modelTag", out var tagEl) && tagEl.ValueKind == JsonValueKind.String)
+                        modelTag = (tagEl.GetString() ?? "").Trim();
+                    if (doc.RootElement.TryGetProperty("nParallel", out var npEl) && npEl.TryGetInt32(out int np) && np is >= 1 and <= 8)
+                        slots = slots with { Mode = SlotAllocationMode.Manual, ManualCount = np, ResolvedCount = np };
+                }
+            }
+            catch { }
+        }
+
+        return (modelTag, slots, engineDir, modelsDir);
+    }
+
     private string ResolveSwitchEngineScriptPath()
     {
         if (OfloConfigStore != null)
@@ -2142,30 +2180,63 @@ public sealed class LanStatsServer : IDisposable
             }
         }
 
-        var scriptPath = ResolveSwitchEngineScriptPath();
-        if (!File.Exists(scriptPath))
+        // Native Rust hot path: prefer oflo-mcp.exe switch-engine --model <tag> --slots <auto|N>
+        // unless explicitly failing over to Ollama (--engine ollama).
+        bool explicitOllama = switchArgs.Contains("ollama", StringComparison.OrdinalIgnoreCase);
+        string? rustMcpExe = explicitOllama ? null : ResolveRustMcpExe();
+        var (rustModelTag, rustSlots, rustEngineDir, rustModelsDir) = !string.IsNullOrWhiteSpace(rustMcpExe)
+            ? ResolveRustSwitchTarget()
+            : ("", SlotConfig.DefaultAuto, "", null);
+
+        ProcessStartInfo psi;
+        string runnerLabel;
+        if (!string.IsNullOrWhiteSpace(rustMcpExe) && !string.IsNullOrWhiteSpace(rustModelTag))
         {
-            RecordRecoveryError("InvokeSwitchEngineAsync", null, $"switch-engine.mjs not found at {scriptPath}");
-            return false;
+            string[] rustArgs = EngineOrchestratorService.BuildRustSwitchEngineArgs(
+                rustModelTag, rustSlots, rustEngineDir, rustModelsDir);
+            psi = new ProcessStartInfo
+            {
+                FileName = rustMcpExe,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            foreach (var a in rustArgs) psi.ArgumentList.Add(a);
+            runnerLabel = $"oflo-mcp.exe {string.Join(" ", rustArgs)}";
         }
-        try
+        else
         {
-            var psi = new ProcessStartInfo
+            var scriptPath = ResolveSwitchEngineScriptPath();
+            if (!File.Exists(scriptPath))
+            {
+                RecordRecoveryError("InvokeSwitchEngineAsync", null, $"Neither oflo-mcp.exe nor switch-engine.mjs found at {scriptPath}");
+                return false;
+            }
+            psi = new ProcessStartInfo
             {
                 FileName = ResolveNodeExe(),
                 Arguments = $"\"{scriptPath}\" {switchArgs}",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden,
+                RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            runnerLabel = $"switch-engine.mjs {switchArgs}";
+        }
+
+        try
+        {
             using var proc = Process.Start(psi);
             if (proc == null)
             {
-                RecordRecoveryError("InvokeSwitchEngineAsync", null, $"Process.Start returned null for args: {switchArgs}");
+                RecordRecoveryError("InvokeSwitchEngineAsync", null, $"Process.Start returned null for: {runnerLabel}");
                 return false;
             }
 
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
             var stderrTask = proc.StandardError.ReadToEndAsync();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(110));
@@ -2176,32 +2247,38 @@ public sealed class LanStatsServer : IDisposable
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
-                RecordRecoveryError("InvokeSwitchEngineAsync", null, $"Timed out after 110s running switch-engine.mjs {switchArgs}");
+                RecordRecoveryError("InvokeSwitchEngineAsync", null, $"Timed out after 110s running {runnerLabel}");
                 return false;
             }
 
             string stderr = "";
+            string stdout = "";
             try
             {
-                var finished = await Task.WhenAny(stderrTask, Task.Delay(500, ct));
-                if (finished == stderrTask) stderr = (await stderrTask).Trim();
+                var finished = await Task.WhenAny(Task.WhenAll(stdoutTask, stderrTask), Task.Delay(500, ct));
+                if (finished != null && stdoutTask.IsCompleted && stderrTask.IsCompleted)
+                {
+                    stdout = (await stdoutTask).Trim();
+                    stderr = (await stderrTask).Trim();
+                }
             }
             catch { }
 
             if (proc.ExitCode != 0)
             {
-                string trimmedErr = stderr.Length > 300 ? stderr[..300] : stderr;
+                string detail = string.IsNullOrEmpty(stderr) ? stdout : stderr;
+                string trimmedErr = detail.Length > 300 ? detail[..300] : detail;
                 RecordRecoveryError(
                     "InvokeSwitchEngineAsync",
                     null,
-                    $"switch-engine.mjs {switchArgs} exited with code {proc.ExitCode}{(string.IsNullOrEmpty(trimmedErr) ? "" : $": {trimmedErr}")}");
+                    $"{runnerLabel} exited with code {proc.ExitCode}{(string.IsNullOrEmpty(trimmedErr) ? "" : $": {trimmedErr}")}");
                 return false;
             }
             return true;
         }
         catch (Exception ex)
         {
-            RecordRecoveryError($"InvokeSwitchEngineAsync({switchArgs})", ex);
+            RecordRecoveryError($"InvokeSwitchEngineAsync({runnerLabel})", ex);
             return false;
         }
     }
@@ -3078,6 +3155,86 @@ public sealed class LanStatsServer : IDisposable
                 ct: ct);
 
             return (res.Ok ? "200 OK" : "500 Internal Server Error", JsonSerializer.Serialize(res));
+        }
+
+        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/routing")
+        {
+            if (OfloConfigStore == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"config_store_unavailable\"}");
+            var routing = OfloConfigStore.Load().Routing ?? new RoutingPolicyConfig();
+            return ("200 OK", JsonSerializer.Serialize(routing));
+        }
+
+        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/routing")
+        {
+            if (OfloConfigStore == null)
+                return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"config_store_unavailable\"}");
+            if (string.IsNullOrWhiteSpace(bodyPart))
+                return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_routing_config\"}");
+
+            try
+            {
+                using var doc = JsonDocument.Parse(bodyPart);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                    return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_routing_config\"}");
+
+                var root = doc.RootElement;
+                var currentCfg = OfloConfigStore.Load();
+                var curRouting = currentCfg.Routing ?? new RoutingPolicyConfig();
+
+                string nextMode = curRouting.Mode;
+                bool nextAutoEscalate = curRouting.AutoEscalateOnFailure;
+                int nextMaxRetries = curRouting.MaxLocalRetries;
+                bool nextZeroLlm = curRouting.ZeroLlmAlwaysOn;
+
+                foreach (var prop in root.EnumerateObject())
+                {
+                    if (prop.Name.Equals("mode", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String
+                            || !RoutingPolicyConfig.TryParseMode(prop.Value.GetString(), out string normMode))
+                        {
+                            return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_routing_mode\"}");
+                        }
+                        nextMode = normMode;
+                    }
+                    else if (prop.Name.Equals("autoEscalateOnFailure", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            nextAutoEscalate = prop.Value.GetBoolean();
+                    }
+                    else if (prop.Name.Equals("maxLocalRetries", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out int mr))
+                            nextMaxRetries = Math.Clamp(mr, 0, 5);
+                    }
+                    else if (prop.Name.Equals("zeroLlmAlwaysOn", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            nextZeroLlm = prop.Value.GetBoolean();
+                    }
+                }
+
+                var updatedRouting = new RoutingPolicyConfig
+                {
+                    Mode = nextMode,
+                    AutoEscalateOnFailure = nextAutoEscalate,
+                    MaxLocalRetries = nextMaxRetries,
+                    ZeroLlmAlwaysOn = nextZeroLlm
+                };
+                var (savedCfg, changed) = OfloConfigStore.SaveConfig(
+                    currentCfg with { Routing = updatedRouting },
+                    projectCompatFiles: true);
+                string msg = changed
+                    ? $"Routing policy updated ({savedCfg.Routing.Mode})."
+                    : $"Routing policy unchanged ({savedCfg.Routing.Mode}).";
+                return ("200 OK", JsonSerializer.Serialize(
+                    new OfloRoutingConfigResponse(true, msg, savedCfg.Routing, savedCfg)));
+            }
+            catch (JsonException)
+            {
+                return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_routing_config\"}");
+            }
         }
 
         if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/training/advisor")
