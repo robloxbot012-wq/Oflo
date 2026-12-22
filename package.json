@@ -10,11 +10,11 @@
             },
     "repository":  {
                        "type":  "git",
-                       "url":  "https://github.com/robloxbot012-wq/Offload.git"
+                       "url":  "https://github.com/robloxbot012-wq/Oflo.git"
                    },
-    "homepage":  "https://github.com/robloxbot012-wq/Offload#readme",
+    "homepage":  "https://github.com/robloxbot012-wq/Oflo#readme",
     "bugs":  {
-                 "url":  "https://github.com/robloxbot012-wq/Offload/issues"
+                 "url":  "https://github.com/robloxbot012-wq/Oflo/issues"
              },
     "keywords":  [
                      "ai",

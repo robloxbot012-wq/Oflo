@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Offload (Oflo) Zero-Dependency Cross-PC Installer & Controller CLI.
-// Pure Node.js >= 18 builtins only — works via `npx github:robloxbot012-wq/Offload`,
+// Pure Node.js >= 18 builtins only — works via `npx github:robloxbot012-wq/Oflo`,
 // global npm install (`offload` / `oflo`), or directly inside a local checkout.
 
 import { spawn, spawnSync } from "node:child_process";
@@ -23,10 +23,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const PACKAGE_ROOT = resolve(__dirname, "..");
 
-const REPO_URL = "https://github.com/robloxbot012-wq/Offload.git";
+const REPO_URL = "https://github.com/robloxbot012-wq/Oflo.git";
 const RELEASE_API_URL =
   process.env.OFLO_RELEASE_API_URL ||
-  "https://api.github.com/repos/robloxbot012-wq/Offload/releases/latest";
+  "https://api.github.com/repos/robloxbot012-wq/Oflo/releases/latest";
 const RELEASE_ASSET_NAME = "offload-win-x64.zip";
 
 const VALID_ROUTE_MODES = Object.freeze(["low", "medium", "aggressive"]);
@@ -1371,7 +1371,7 @@ Install / Update Options:
   --yes, -y                             Non-interactive mode
 
 Quick Start:
-  npx github:robloxbot012-wq/Offload
+  npx github:robloxbot012-wq/Oflo
   offload route medium
   offload connect all`);
 }

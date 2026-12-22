@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#prerequisites)
-[![CI](https://github.com/robloxbot012-wq/Offload/actions/workflows/ci.yml/badge.svg)](https://github.com/robloxbot012-wq/Offload/actions/workflows/ci.yml)
+[![CI](https://github.com/robloxbot012-wq/Oflo/actions/workflows/ci.yml/badge.svg)](https://github.com/robloxbot012-wq/Oflo/actions/workflows/ci.yml)
 
 **Offload paid cloud LLM coding work onto your local GPU — across 14 native AI harnesses plus any OpenAI-compatible or MCP tool — on a single PC or a private LAN GPU Server + Client setup.**
 
@@ -16,14 +16,14 @@ Keep frontier cloud models (Anthropic Claude Pro/Max, OpenAI Codex/ChatGPT, Goog
 
 ```powershell
 # Install prebuilt binaries & launch Offload in seconds (no Rust or .NET SDK required)
-npx github:robloxbot012-wq/Offload
+npx github:robloxbot012-wq/Oflo
 
 # Install directly as a LAN GPU Server or Client PC with chosen routing mode
-npx github:robloxbot012-wq/Offload --role server --route medium
-npx github:robloxbot012-wq/Offload --role client --route medium
+npx github:robloxbot012-wq/Oflo --role server --route medium
+npx github:robloxbot012-wq/Oflo --role client --route medium
 
 # Or install CLI globally
-npm install -g github:robloxbot012-wq/Offload
+npm install -g github:robloxbot012-wq/Oflo
 offload route low        # Cloud-first (only very easy / 0-LLM work local)
 offload route medium     # Recommended balanced default
 offload route aggressive # Max local offload (all non-hard tasks local)
@@ -122,7 +122,7 @@ Need another IDE or agent? Point it at `http://<host>:11434/v1` (OpenAI-compatib
 ## Prerequisites
 
 - **OS:** Windows 10 or Windows 11 (x64)
-- **Quick Install (`npx github:robloxbot012-wq/Offload`):**
+- **Quick Install (`npx github:robloxbot012-wq/Oflo`):**
   - [Node.js 18+](https://nodejs.org/) (`node` / `npx`) — downloads prebuilt `offload-win-x64.zip` binaries directly (no Rust or .NET SDK required)
 - **Optional — Build from Source (`--from-source` or `scripts\build-oflo.ps1`):**
   - [.NET 6.0 SDK](https://dotnet.microsoft.com/download/dotnet/6.0) (`dotnet`)
@@ -135,7 +135,7 @@ Need another IDE or agent? Point it at `http://<host>:11434/v1` (OpenAI-compatib
 ## Build from Source (1-Command Windows Build & Launch)
 
 ```powershell
-git clone https://github.com/robloxbot012-wq/Offload.git
+git clone https://github.com/robloxbot012-wq/Oflo.git
 cd Offload
 
 # Builds Rust binaries + embedded jstack_graph_engine.dll, publishes single-file Oflo.exe,
@@ -201,7 +201,7 @@ npm pack --dry-run
 | Path | Purpose |
 | :--- | :--- |
 | [`bin/offload.mjs`](bin/offload.mjs) | Zero-dependency cross-PC installer & controller CLI (`offload` / `oflo` / `npx`) |
-| [`package.json`](package.json) | `offload-ai` npm package manifest for `npx github:robloxbot012-wq/Offload` |
+| [`package.json`](package.json) | `offload-ai` npm package manifest for `npx github:robloxbot012-wq/Oflo` |
 | [`harnesses.json`](harnesses.json) | Declarative registry of all 14 supported AI harnesses & telemetry sources |
 | [`local-aide/monitor/`](local-aide/monitor/) | Windows WPF app (`Oflo.exe`), xUnit test suite, and embedded Rust `jstack_graph_engine` |
 | [`rust/`](rust/) | Pure-Rust backend workspace (`oflo-core`, `oflo-mcp`, `jstack-router`, `jstack-fast`) |
