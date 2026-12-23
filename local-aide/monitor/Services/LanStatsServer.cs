@@ -1931,7 +1931,7 @@ public sealed class LanStatsServer : IDisposable
                 return;
 
             string scriptsSubDir = Path.Combine(trainingWorkDir, "scripts");
-            foreach (string fn in new[] { "run-training.ps1", "cluster_trainer.py", "continuous_trainer.py" })
+            foreach (string fn in new[] { "run-training.ps1", "cluster_trainer.py", "continuous_trainer.py", "train_lora.py" })
             {
                 string src = Path.Combine(bundledDir, fn);
                 if (!File.Exists(src)) continue;

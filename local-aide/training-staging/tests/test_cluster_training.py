@@ -789,6 +789,49 @@ class CliAndRunTrainingPs1ClusterIntegrationTests(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_ensure_round_dataset_fallback_and_checkpoint_download_ack(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold = root / "datasets" / "distilled" / "gold.jsonl"
+            gold.parent.mkdir(parents=True, exist_ok=True)
+            gold.write_text(
+                "\n".join(json.dumps({"id": i, "messages": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"}]}) for i in range(6)) + "\n",
+                encoding="utf-8",
+            )
+            missing_train = root / "datasets" / "train.jsonl"
+            # Missing train.jsonl + nonexistent drive letter in config must still produce a valid dataset
+            cfg = {
+                "gold_dataset_path": r"Z:\nonexistent-drive-oflo-test\datasets\distilled\gold.jsonl",
+                "round_tmp_dir": r"Z:\nonexistent-drive-oflo-test\state\round_tmp",
+                "round_examples": 6,
+                "streaming_sources": [],
+            }
+            resolved = ct.ensure_round_dataset(cfg, missing_train, root, round_num=1)
+            self.assertTrue(resolved.is_file())
+            self.assertGreaterEqual(len(ct._read_jsonl_lines(resolved)), 2)
+
+            # Verify coordinator records per-node checkpoint downloads before server.stop()
+            state = ct.ClusterTrainCoordinatorState(auth_token="ack-tok", peers=[])
+            state.publish_checkpoint(
+                round_num=1,
+                weights={"layer.weight": [[1.0, 2.0]]},
+                adapter_version="v1",
+                participating_nodes=2,
+                contributor_node_ids=["server-1", "worker-1"],
+                total_sample_count=6,
+                fmt="json",
+            )
+            srv = ct.ClusterTrainHttpServer(state, host="127.0.0.1", port=0)
+            url = srv.start()
+            try:
+                cli = ct.ClusterTrainHttpClient(url, auth_token="ack-tok")
+                dl = cli.download_checkpoint(1, node_id="worker-1", poll_timeout_sec=5.0)
+                self.assertEqual(dl["adapterVersion"], "v1")
+                acked = state.wait_for_checkpoint_downloads(1, ["worker-1"], timeout_sec=1.0)
+                self.assertIn("worker-1", acked)
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

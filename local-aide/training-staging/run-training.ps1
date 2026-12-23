@@ -599,19 +599,26 @@ function Wait-ForGpuVramFree {
         [int]$IntervalSec = 2,
         [switch]$ThrowOnTimeout
     )
+    $effectiveMin = $MinFreeMiB
     for ($vi = 0; $vi -lt $MaxChecks; $vi++) {
         try {
-            $rawNv = (& nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+            $rawNv = (& nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
             if ($null -eq $rawNv) { return $true }
-            $nv = ([string]$rawNv).Trim()
-            if (-not $nv) { return $true }
+            $parts = ([string]$rawNv).Split(',')
             $freeMiB = 0
-            if ([int]::TryParse($nv, [ref]$freeMiB)) {
-                if ($freeMiB -ge $MinFreeMiB) {
-                    Write-Log "VRAM ready: ${freeMiB} MiB free (>= ${MinFreeMiB} MiB)"
+            $totalMiB = 0
+            if ($parts.Count -ge 1 -and [int]::TryParse($parts[0].Trim(), [ref]$freeMiB)) {
+                if ($parts.Count -ge 2 -and [int]::TryParse($parts[1].Trim(), [ref]$totalMiB) -and $totalMiB -gt 0) {
+                    # Scale VRAM free floor to the actual GPU size (e.g. 16 GB RTX 5080 has 16303 MiB total,
+                    # so demanding 18000 MiB would always abort even when idle). Keep ~55% free threshold.
+                    $scaledMin = [int][Math]::Floor($totalMiB * 0.55)
+                    $effectiveMin = [Math]::Min($MinFreeMiB, $scaledMin)
+                }
+                if ($freeMiB -ge $effectiveMin) {
+                    Write-Log "VRAM ready: ${freeMiB} MiB free (>= ${effectiveMin} MiB)"
                     return $true
                 }
-                Write-Log "Waiting for GPU VRAM release (${freeMiB} MiB free < ${MinFreeMiB} MiB)..."
+                Write-Log "Waiting for GPU VRAM release (${freeMiB} MiB free < ${effectiveMin} MiB)..."
             } else {
                 return $true
             }
@@ -621,9 +628,9 @@ function Wait-ForGpuVramFree {
         Start-Sleep -Seconds $IntervalSec
     }
     if ($ThrowOnTimeout) {
-        throw "GPU VRAM did not clear above ${MinFreeMiB} MiB after draining; aborting to avoid driver crash."
+        throw "GPU VRAM did not clear above ${effectiveMin} MiB after draining; aborting to avoid driver crash."
     }
-    Write-Log "WARN: GPU VRAM stayed below ${MinFreeMiB} MiB after $MaxChecks checks; continuing cautiously."
+    Write-Log "WARN: GPU VRAM stayed below ${effectiveMin} MiB after $MaxChecks checks; continuing cautiously."
     return $false
 }
 

@@ -829,7 +829,7 @@ public sealed class AutoUpdateService : IDisposable
                 }
 
                 // 7. Cluster & continuous training helpers
-                foreach (string tf in new[] { "cluster_trainer.py", "continuous_trainer.py", "run-training.ps1" })
+                foreach (string tf in new[] { "cluster_trainer.py", "continuous_trainer.py", "train_lora.py", "run-training.ps1" })
                 {
                     string tp = Path.Combine(installRoot, "local-aide", "training-staging", tf);
                     if (File.Exists(tp))
@@ -1385,7 +1385,7 @@ if ($smEntry) {{
     }}
 }}
 
-foreach ($tf in @('cluster_trainer.py','continuous_trainer.py','run-training.ps1')) {{
+foreach ($tf in @('cluster_trainer.py','continuous_trainer.py','train_lora.py','run-training.ps1')) {{
     $tSrc = Get-ChildItem -LiteralPath $extractDir -Filter $tf -Recurse -File | Select-Object -First 1
     if ($tSrc) {{
         [void](Copy-WithRetry $tSrc.FullName (Join-Path $primaryRoot (Join-Path 'local-aide\training-staging' $tf)))

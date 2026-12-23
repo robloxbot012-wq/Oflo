@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1778,6 +1779,8 @@ class ClusterTrainCoordinatorState:
         # round -> {round, adapterVersion, sha256, payloadBase64, format, participatingNodes, droppedNodes}
         self._checkpoints: Dict[int, Dict[str, Any]] = {}
         self._round_events: Dict[int, threading.Event] = {}
+        self._checkpoint_downloads: Dict[int, set] = {}
+        self._checkpoint_download_events: Dict[int, threading.Event] = {}
 
     def verify_bearer(self, auth_header: Optional[str]) -> bool:
         if not self.auth_token:
@@ -1907,6 +1910,39 @@ class ClusterTrainCoordinatorState:
             cp = self._checkpoints.get(int(round_num))
             return dict(cp) if cp is not None else None
 
+    def record_checkpoint_download(self, round_num: int, node_id: str) -> None:
+        with self._lock:
+            dl = self._checkpoint_downloads.setdefault(int(round_num), set())
+            key = node_id.strip() if node_id and node_id.strip() else f"anon-{len(dl) + 1}"
+            dl.add(key)
+            ev = self._checkpoint_download_events.setdefault(int(round_num), threading.Event())
+            ev.set()
+
+    def wait_for_checkpoint_downloads(
+        self,
+        round_num: int,
+        expected_node_ids: Sequence[str],
+        *,
+        timeout_sec: float = 30.0,
+    ) -> set:
+        expected_norm = {str(n).strip().lower() for n in expected_node_ids if str(n).strip()}
+        if not expected_norm:
+            return set()
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while True:
+            with self._lock:
+                seen = set(self._checkpoint_downloads.get(int(round_num), set()))
+                seen_norm = {s.lower() for s in seen}
+                if expected_norm.issubset(seen_norm) or len(seen) >= len(expected_norm):
+                    return seen
+                ev = self._checkpoint_download_events.setdefault(int(round_num), threading.Event())
+                ev.clear()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                with self._lock:
+                    return set(self._checkpoint_downloads.get(int(round_num), set()))
+            ev.wait(timeout=min(0.25, remaining))
+
     def status_snapshot(self) -> Dict[str, Any]:
         with self._lock:
             participants = (self.plan or {}).get("participants", [])
@@ -1982,7 +2018,8 @@ class ClusterTrainHttpServer:
             def do_GET(self) -> None:
                 if not self._require_auth():
                     return
-                path = self.path.split("?", 1)[0].rstrip("/")
+                raw_path, _, raw_query = self.path.partition("?")
+                path = raw_path.rstrip("/")
                 if path == "/oflo/cluster/train/status":
                     self._send_json(200, coord_state.status_snapshot())
                     return
@@ -1998,7 +2035,10 @@ class ClusterTrainHttpServer:
                     if cp is None:
                         self._send_json(404, {"ok": False, "error": f"checkpoint for round {round_num} not ready"})
                         return
+                    qparams = urllib.parse.parse_qs(raw_query)
+                    req_node = (qparams.get("nodeId") or [""])[0]
                     self._send_json(200, cp)
+                    coord_state.record_checkpoint_download(round_num, req_node)
                     return
                 shard_prefix = "/oflo/cluster/train/shard/"
                 if path.startswith(shard_prefix):
@@ -2230,10 +2270,22 @@ class ClusterTrainHttpClient:
         dest_peft_dir: Optional[Union[str, Path]] = None,
         poll_timeout_sec: float = 30.0,
         poll_interval_sec: float = 0.25,
+        node_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         deadline = time.monotonic() + max(0.1, float(poll_timeout_sec))
+        last_err: Optional[Exception] = None
+        endpoint = f"/oflo/cluster/train/checkpoint/{int(round_num)}"
+        if node_id:
+            endpoint += f"?nodeId={urllib.parse.quote(str(node_id), safe='')}"
         while True:
-            code, obj = self._request_json("GET", f"/oflo/cluster/train/checkpoint/{int(round_num)}")
+            try:
+                code, obj = self._request_json("GET", endpoint)
+            except (OSError, urllib.error.URLError) as exc:
+                last_err = exc
+                if time.monotonic() < deadline:
+                    time.sleep(min(poll_interval_sec, max(0.05, deadline - time.monotonic())))
+                    continue
+                raise RuntimeError(f"GET /oflo/cluster/train/checkpoint/{round_num} unreachable: {exc}") from exc
             if code == 200:
                 payload_b64 = str(obj.get("payloadBase64") or "")
                 expected_sha = str(obj.get("sha256") or "")
@@ -2277,7 +2329,13 @@ class ClusterTrainHttpClient:
     ) -> Dict[str, Any]:
         deadline = time.monotonic() + max(0.2, float(poll_timeout_sec))
         while True:
-            code, obj = self._request_json("GET", f"/oflo/cluster/train/shard/{int(round_num)}/{node_id}")
+            try:
+                code, obj = self._request_json("GET", f"/oflo/cluster/train/shard/{int(round_num)}/{node_id}")
+            except (OSError, urllib.error.URLError) as exc:
+                if time.monotonic() < deadline:
+                    time.sleep(min(poll_interval_sec, max(0.05, deadline - time.monotonic())))
+                    continue
+                raise RuntimeError(f"GET /oflo/cluster/train/shard/{round_num}/{node_id} unreachable: {exc}") from exc
             if code == 200:
                 payload_b64 = str(obj.get("payloadBase64") or "")
                 expected_sha = str(obj.get("sha256") or "")
@@ -2383,22 +2441,140 @@ def compute_hardware_training_profile(
     }
 
 
+def _safe_path(raw: Any, fallback: Path) -> Path:
+    if raw is None:
+        return fallback
+    s = str(raw).strip()
+    if not s:
+        return fallback
+    p = Path(s)
+    if os.name == "nt" and p.anchor:
+        try:
+            if not os.path.exists(p.anchor):
+                return fallback
+        except OSError:
+            return fallback
+    return p
+
+
+def ensure_round_dataset(
+    cfg: Mapping[str, Any],
+    dataset_path: Path,
+    train_root: Path,
+    round_num: int,
+) -> Path:
+    """Guarantees a non-empty JSONL training dataset exists for `round_num`.
+
+    Resolution order:
+    1. Existing `dataset_path` if it already has >= 2 valid JSONL rows.
+    2. `dataset_stream.fetch_round_chunk` (exact same streaming fetcher used by `continuous_trainer.py`,
+       so `cleanup-storage.ps1` deleting static `datasets/train.jsonl` NEVER causes empty shards).
+    3. `gold.jsonl` / `datasets/distilled/gold.jsonl` local fallback.
+    4. `prepare_dataset.py` subprocess fallback.
+    """
+    if dataset_path.is_file() and len(_read_jsonl_lines(dataset_path)) >= 2:
+        return dataset_path
+
+    # 2. Stream a fresh round chunk using dataset_stream (same pipeline as continuous_trainer.py)
+    try:
+        import dataset_stream as _ds  # type: ignore
+
+        stream_cfg = dict(cfg)
+        if os.name == "nt":
+            for k, v in list(stream_cfg.items()):
+                if isinstance(v, str) and len(v) >= 3 and v[1] == ":" and v[2] in ("\\", "/"):
+                    p_val = Path(v)
+                    try:
+                        if p_val.anchor and not os.path.exists(p_val.anchor):
+                            # Re-root missing-drive paths (e.g. A:\qwen4-lora\state\...) under train_root
+                            parts = p_val.parts[2:] if len(p_val.parts) > 2 else p_val.parts[1:]
+                            stream_cfg[k] = str(train_root.joinpath(*parts))
+                    except OSError:
+                        pass
+        stream_cfg["state_dir"] = str(train_root / "state")
+        stream_cfg["inbox_dir"] = str(train_root / "datasets" / "inbox")
+        stream_cfg["round_tmp_dir"] = str(_safe_path(stream_cfg.get("round_tmp_dir"), train_root / "state" / "round_tmp"))
+        stream_cfg["gold_dataset_path"] = str(_safe_path(stream_cfg.get("gold_dataset_path"), train_root / "datasets" / "distilled" / "gold.jsonl"))
+        stream_cfg["local_buffer_dir"] = str(_safe_path(stream_cfg.get("local_buffer_dir"), train_root / "state" / "local_buffer"))
+        stream_cfg["hf_home"] = str(_safe_path(stream_cfg.get("hf_home"), train_root / "hf-cache"))
+        out_path, row_count, breakdown = _ds.fetch_round_chunk(
+            stream_cfg,
+            round_num=int(round_num),
+            mark_inbox_consumed=False,
+        )
+        out_p = Path(out_path)
+        if row_count >= 2 and out_p.is_file() and len(_read_jsonl_lines(out_p)) >= 2:
+            log(f"Streamed round {round_num} cluster dataset via dataset_stream: {row_count} rows ({breakdown}) -> {out_p}")
+            return out_p
+    except Exception as exc:
+        log(f"dataset_stream round {round_num} fetch note ({type(exc).__name__}: {exc}); trying local fallbacks...")
+
+    # 3. Local gold.jsonl / existing datasets fallback
+    for cand in (
+        _safe_path(cfg.get("gold_dataset_path"), train_root / "datasets" / "distilled" / "gold.jsonl"),
+        train_root / "gold.jsonl",
+        SCRIPT_DIR / "gold.jsonl",
+        train_root / "datasets" / "distilled" / "gold.jsonl",
+    ):
+        if cand.is_file() and len(_read_jsonl_lines(cand)) >= 2:
+            log(f"Using fallback training dataset for round {round_num}: {cand}")
+            return cand
+
+    # 4. Last-resort prepare_dataset.py invocation
+    prep_script = SCRIPT_DIR / "prepare_dataset.py"
+    if prep_script.is_file():
+        try:
+            env = dict(os.environ)
+            env["LOCAL_AIDE_TRAINING_DIR"] = str(train_root)
+            env["OFLO_TRAINING_DIR"] = str(train_root)
+            subprocess.run([sys.executable, str(prep_script)], env=env, timeout=120, check=False)
+            if dataset_path.is_file() and len(_read_jsonl_lines(dataset_path)) >= 2:
+                return dataset_path
+        except Exception as exc:
+            log(f"prepare_dataset.py fallback warning: {exc}")
+
+    return dataset_path
+
+
 def write_hardware_maximized_config(
     base_config_path: Path,
     profile: Mapping[str, Any],
     dest_path: Path,
+    *,
+    training_root: Optional[Path] = None,
 ) -> Path:
     merged = load_config_safe(base_config_path)
-    merged["batch_size"] = int(profile["batch_size"])
+    bs = int(profile["batch_size"])
+    ga = int(profile["gradient_accumulation_steps"])
+    seq = int(profile["max_seq_len"])
+    merged["batch_size"] = bs
     merged["eval_batch_size"] = int(profile.get("eval_batch_size") or 2)
-    merged["gradient_accumulation_steps"] = int(profile["gradient_accumulation_steps"])
-    merged["max_seq_len"] = int(profile["max_seq_len"])
+    merged["gradient_accumulation_steps"] = ga
+    merged["max_seq_len"] = seq
     merged["lora_r"] = int(profile["lora_r"])
     merged["lora_alpha"] = int(profile["lora_alpha"])
     merged["bf16"] = True
     merged["tf32"] = True
     merged["dataloader_pin_memory"] = True
     merged["gradient_checkpointing"] = True
+
+    # Ensure train_lora.py does not inherit broken drive letters (e.g. missing A:\) on worker PCs
+    root = training_root or default_training_dir()
+    merged["adapters_dir"] = str(_safe_path(merged.get("adapters_dir"), root / "adapters"))
+    merged["status_file"] = str(_safe_path(merged.get("status_file"), root / "state" / "training-status.json"))
+    merged["hf_home"] = str(_safe_path(merged.get("hf_home"), root / "hf-cache"))
+    merged["dataset_train_path"] = str(_safe_path(merged.get("dataset_train_path"), root / "datasets" / "train.jsonl"))
+    merged["dataset_holdout_path"] = str(_safe_path(merged.get("dataset_holdout_path"), root / "datasets" / "holdout.jsonl"))
+
+    # Keep existing 35B/large-model saturation profiles safe if present, otherwise align profiles to maximized hardware
+    model_hint = str(merged.get("base_model_tag") or merged.get("base_model") or "").lower()
+    is_large_30b = any(tok in model_hint for tok in ("35b", "32b", "30b", "70b", "qwen4"))
+    if not is_large_30b:
+        merged["gpu_saturation_profiles"] = [
+            {"name": "cluster-max", "offload_layers": 0, "offload_embedding": False, "batch_size": bs, "grad_accum": ga, "max_seq_len": seq},
+            {"name": "cluster-safe", "offload_layers": 0, "offload_embedding": True, "batch_size": max(1, bs // 2), "grad_accum": min(16, ga * 2), "max_seq_len": max(1024, seq - 256)},
+        ]
+
     atomic_write_json(dest_path, merged)
     return dest_path
 
@@ -2479,7 +2655,7 @@ def _run_local_shard_training_with_retry(
     cur_profile = dict(hw_profile)
     last_rc = 1
     for attempt in range(1, max(1, int(max_attempts)) + 1):
-        write_hardware_maximized_config(base_config_path, cur_profile, node_cfg_path)
+        write_hardware_maximized_config(base_config_path, cur_profile, node_cfg_path, training_root=training_root)
         rc = _run_local_shard_training(
             trainer_script=trainer_script,
             config_path=node_cfg_path,
@@ -3007,12 +3183,15 @@ def run_cli(args: argparse.Namespace) -> int:
     outer_momentum = float(args.outer_momentum) if args.outer_momentum >= 0.0 else tcfg.outer_momentum
     network_mode = normalize_network_link_mode(args.network_mode or tcfg.network_link_mode)
 
-    dataset_path = Path(args.dataset or cfg.get("dataset_train_path") or (train_root / "datasets" / "train.jsonl"))
-    adapters_dir = Path(cfg.get("adapters_dir") or (train_root / "adapters"))
+    dataset_path = _safe_path(args.dataset or cfg.get("dataset_train_path"), train_root / "datasets" / "train.jsonl")
+    adapters_dir = _safe_path(cfg.get("adapters_dir"), train_root / "adapters")
     state_dir = train_root / "state"
-    status_path = Path(args.status_file or cfg.get("status_file") or (state_dir / "training-status.json"))
+    status_path = _safe_path(args.status_file or cfg.get("status_file"), state_dir / "training-status.json")
     cluster_state_path = state_dir / "cluster_training_state.json"
     base_model = str(cfg.get("base_model_tag") or cfg.get("baseModelTag") or cfg.get("ollama_live_tag") or "")
+
+    if not args.dry_run and args.role == "server":
+        dataset_path = ensure_round_dataset(cfg, dataset_path, train_root, round_num=1)
 
     peers = parse_nodes_json(args.nodes_json, cfg=cfg)
     plan = plan_cluster_training_shards(
@@ -3196,6 +3375,7 @@ def run_cli(args: argparse.Namespace) -> int:
                 rd,
                 dest_peft_dir=adapters_dir / f"cluster_synced_r{rd}" / "peft",
                 poll_timeout_sec=args.round_timeout_sec,
+                node_id=local_node_id,
             )
             log(f"Worker {local_node_id} synced round {rd} merged checkpoint ({ckpt['adapterVersion']}).")
         return 0
@@ -3224,9 +3404,15 @@ def run_cli(args: argparse.Namespace) -> int:
         base_adapter_path: Optional[Path] = None
 
         for rd in range(1, max(1, int(args.rounds)) + 1):
+            round_ds = ensure_round_dataset(cfg, dataset_path, train_root, round_num=rd)
+            round_rows = _read_jsonl_lines(round_ds)
+            if not round_rows:
+                raise RuntimeError(
+                    f"Cluster round {rd} has 0 training rows (checked {round_ds}, dataset_stream, and gold.jsonl)."
+                )
             round_plan = plan_cluster_training_shards(
                 peers,
-                dataset_path=dataset_path,
+                dataset_path=round_ds,
                 output_dir=state_dir / "cluster_shards" / f"round_{rd}",
                 training_config=tcfg.to_dict(),
                 round_num=rd,
@@ -3329,6 +3515,21 @@ def run_cli(args: argparse.Namespace) -> int:
                 dropped_nodes=agg["droppedNodes"],
                 merged_adapter_path=agg["mergedPeftDir"],
             )
+            remote_contributors = [
+                c["nodeId"]
+                for c in agg["completedNodes"]
+                if str(c.get("nodeId") or "").lower() != str(server_entry.get("nodeId") or "").lower()
+            ]
+            if remote_contributors:
+                synced_workers = coord_state.wait_for_checkpoint_downloads(
+                    rd,
+                    remote_contributors,
+                    timeout_sec=min(45.0, float(args.round_timeout_sec)),
+                )
+                log(
+                    f"Coordinator round {rd} checkpoint synced to {len(synced_workers)}/{len(remote_contributors)} remote worker(s): "
+                    f"{sorted(synced_workers)}"
+                )
         return 0
     finally:
         coord_state.active = False

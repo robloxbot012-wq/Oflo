@@ -761,9 +761,16 @@ def train(args: argparse.Namespace) -> int:
             max_steps=args.max_steps,
         )
 
-    # Import Unsloth FIRST so all optimizations/patches apply before transformers/trl/peft
-    import unsloth  # noqa: F401
-    from unsloth import FastLanguageModel
+    # Import Unsloth FIRST when installed; fall back cleanly to standard transformers+PEFT on worker GPUs
+    _has_unsloth = False
+    FastLanguageModel = None  # type: ignore
+    try:
+        import unsloth  # noqa: F401
+        from unsloth import FastLanguageModel  # type: ignore
+        _has_unsloth = True
+    except ImportError:
+        log("Unsloth not installed on this PC; using native PyTorch CUDA + transformers + PEFT QLoRA backend.")
+
     import torch
     from transformers import TrainerCallback
     from trl import SFTConfig, SFTTrainer
@@ -843,17 +850,73 @@ def train(args: argparse.Namespace) -> int:
         p_offload_emb = prof.get("offload_embedding", cfg.get("offload_embedding", True))
         log(f"Trying GPU saturation profile [{idx_p + 1}/{len(profiles)}]: {p_name} (offload_layers={p_offload}, offload_embedding={p_offload_emb})")
         try:
-            model, tokenizer, base_label = load_model_unsloth_gguf(
-                cfg=cfg,
-                hf_home=hf_home,
-                status_path=status_path,
-                run_start_ts=run_start_ts,
-                override_base_model=args.base_model,
-                override_gguf_file=args.gguf_file,
-                offload_layers_override=p_offload,
-                offload_embedding_override=p_offload_emb,
-                disable_hf_fallback=not explicit_override,
-            )
+            if _has_unsloth:
+                model, tokenizer, base_label = load_model_unsloth_gguf(
+                    cfg=cfg,
+                    hf_home=hf_home,
+                    status_path=status_path,
+                    run_start_ts=run_start_ts,
+                    override_base_model=args.base_model,
+                    override_gguf_file=args.gguf_file,
+                    offload_layers_override=p_offload,
+                    offload_embedding_override=p_offload_emb,
+                    disable_hf_fallback=not explicit_override,
+                )
+            else:
+                import importlib.util
+                from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+                model_id = str(args.base_model or cfg.get("hf_base_model") or cfg.get("base_model") or "Qwen/Qwen2.5-0.5B-Instruct").strip()
+                base_label = model_id
+                tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+                use_bf16_load = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+                load_dtype = torch.bfloat16 if use_bf16_load else torch.float16
+                has_triton = importlib.util.find_spec("triton") is not None
+                use_4bit = bool(cfg.get("load_in_4bit", True)) and torch.cuda.is_available() and has_triton
+                model = None
+                if use_4bit:
+                    try:
+                        bnb_cfg = BitsAndBytesConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_quant_type="nf4",
+                            bnb_4bit_use_double_quant=True,
+                            bnb_4bit_compute_dtype=load_dtype,
+                        )
+                        q_kwargs: Dict[str, Any] = {
+                            "quantization_config": bnb_cfg,
+                            "device_map": "auto",
+                            "trust_remote_code": True,
+                            "attn_implementation": "sdpa",
+                            "use_kernels": False,
+                        }
+                        try:
+                            model = AutoModelForCausalLM.from_pretrained(model_id, **q_kwargs)
+                        except TypeError:
+                            q_kwargs.pop("use_kernels", None)
+                            model = AutoModelForCausalLM.from_pretrained(model_id, **q_kwargs)
+                    except (ImportError, ModuleNotFoundError, RuntimeError) as q_exc:
+                        log(f"4-bit BitsAndBytes unavailable ({type(q_exc).__name__}: {q_exc}); falling back to native CUDA {load_dtype}.")
+                        model = None
+                if model is None:
+                    load_kwargs: Dict[str, Any] = {
+                        "dtype": load_dtype,
+                        "device_map": "auto" if torch.cuda.is_available() else None,
+                        "trust_remote_code": True,
+                        "attn_implementation": "sdpa",
+                        "use_kernels": False,
+                    }
+                    try:
+                        model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
+                    except TypeError:
+                        load_kwargs.pop("use_kernels", None)
+                        model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
+                if hasattr(model, "set_use_kernels"):
+                    try:
+                        model.set_use_kernels(False)
+                    except Exception:
+                        pass
+                if hasattr(model, "gradient_checkpointing_enable") and bool(cfg.get("gradient_checkpointing", True)):
+                    model.gradient_checkpointing_enable()
             active_profile_idx = idx_p
             active_profile = prof
             batch_size = int(prof.get("batch_size", batch_size))
@@ -912,7 +975,26 @@ def train(args: argparse.Namespace) -> int:
     else:
         peft_kwargs["target_modules"] = target_modules
 
-    model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
+    if _has_unsloth and FastLanguageModel is not None:
+        model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
+    else:
+        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+        if bool(cfg.get("load_in_4bit", True)) and torch.cuda.is_available():
+            try:
+                model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=bool(cfg.get("gradient_checkpointing", True)))
+            except Exception:
+                pass
+        lora_cfg = LoraConfig(
+            r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            use_rslora=use_rslora,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=target_modules,
+        )
+        model = get_peft_model(model, lora_cfg)
 
     if resume_from is not None:
         prior_weights = resume_from / "adapter_model.safetensors"
@@ -976,6 +1058,8 @@ def train(args: argparse.Namespace) -> int:
     peft_dir.mkdir(parents=True, exist_ok=True)
     run_tmp_dir.mkdir(parents=True, exist_ok=True)
 
+    import importlib.util as _ilu
+    _optim_name = "adamw_8bit" if (_has_unsloth or _ilu.find_spec("triton") is not None) else "adamw_torch"
     sft_params = inspect.signature(SFTConfig.__init__).parameters
     sft_kwargs: Dict[str, Any] = {
         "output_dir": str(run_tmp_dir),
@@ -986,7 +1070,7 @@ def train(args: argparse.Namespace) -> int:
         "num_train_epochs": num_train_epochs,
         "max_steps": resolved_max_steps,
         "logging_steps": logging_steps,
-        "optim": "adamw_8bit",
+        "optim": _optim_name,
         "lr_scheduler_type": "cosine",
         "weight_decay": 0.01,
         "bf16": use_bf16,
