@@ -735,27 +735,27 @@ pub struct ConfigSaveResult {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfloSecrets {
-    #[serde(default)]
+    #[serde(default, alias = "HostAuthToken")]
     pub host_auth_token: String,
-    #[serde(default)]
+    #[serde(default, alias = "PairedHostToken")]
     pub paired_host_token: String,
-    #[serde(default)]
+    #[serde(default, alias = "AnthropicApiKey")]
     pub anthropic_api_key: String,
-    #[serde(default)]
+    #[serde(default, alias = "OpenaiApiKey")]
     pub openai_api_key: String,
-    #[serde(default)]
+    #[serde(default, alias = "GeminiApiKey")]
     pub gemini_api_key: String,
-    #[serde(default)]
+    #[serde(default, alias = "XaiApiKey")]
     pub xai_api_key: String,
-    #[serde(default)]
+    #[serde(default, alias = "OpenrouterApiKey")]
     pub openrouter_api_key: String,
-    #[serde(default)]
+    #[serde(default, alias = "DeepseekApiKey")]
     pub deepseek_api_key: String,
-    #[serde(default)]
+    #[serde(default, alias = "GithubAccessToken")]
     pub github_access_token: String,
-    #[serde(default)]
+    #[serde(default, alias = "GithubAuthMode")]
     pub github_auth_mode: String,
-    #[serde(default)]
+    #[serde(default, alias = "GithubLogin")]
     pub github_login: String,
 }
 

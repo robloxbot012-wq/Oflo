@@ -196,5 +196,55 @@
         <Setter Property="FontSize" Value="11"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="CheckBox">
+                    <Grid Background="Transparent" SnapsToDevicePixels="True">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border x:Name="CheckBoxFrame"
+                                Grid.Column="0"
+                                Width="16"
+                                Height="16"
+                                Margin="0,0,8,0"
+                                VerticalAlignment="Center"
+                                CornerRadius="0"
+                                Background="{StaticResource SurfaceWindow}"
+                                BorderBrush="{StaticResource BorderStrong}"
+                                BorderThickness="1"
+                                SnapsToDevicePixels="True">
+                            <Path x:Name="CheckGlyph"
+                                  Data="M 3,8.5 L 6.5,12 L 13,4.5"
+                                  Stroke="{StaticResource SignalLocal}"
+                                  StrokeThickness="2"
+                                  StrokeStartLineCap="Square"
+                                  StrokeEndLineCap="Square"
+                                  StrokeLineJoin="Miter"
+                                  SnapsToDevicePixels="True"
+                                  Visibility="Collapsed"/>
+                        </Border>
+                        <ContentPresenter Grid.Column="1" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" HorizontalAlignment="Left"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="CheckBoxFrame" Property="Background" Value="{StaticResource TintLocalBg}"/>
+                            <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{StaticResource SignalLocal}"/>
+                            <Setter TargetName="CheckGlyph" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{StaticResource BorderActive}"/>
+                            <Setter TargetName="CheckBoxFrame" Property="Background" Value="{StaticResource SurfaceControlHover}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
+    <Style TargetType="CheckBox" BasedOn="{StaticResource TerminalCheckBox}"/>
 </ResourceDictionary>

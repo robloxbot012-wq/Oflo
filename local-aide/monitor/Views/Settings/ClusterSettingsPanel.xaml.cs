@@ -1518,46 +1518,93 @@ public partial class ClusterSettingsPanel : UserControl
 
             var dock = new DockPanel();
 
-            var roleCombo = new ComboBox
+            // Custom inline 3-way pixel-terminal role selector: [ AUTO | BACKBONE | ELASTIC ]
+            string activeRoleKey = (peer.Role ?? "auto").Trim().ToLowerInvariant() switch
             {
-                Width = 128,
-                FontSize = 10.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                IsEnabled = !peer.IsCoordinator
+                "backbone" => "backbone",
+                "helper" or "elastichelper" => "helper",
+                _ => "auto"
             };
-            roleCombo.Items.Add(new ComboBoxItem { Tag = "auto", Content = "Auto" });
-            roleCombo.Items.Add(new ComboBoxItem { Tag = "backbone", Content = "Backbone" });
-            roleCombo.Items.Add(new ComboBoxItem { Tag = "helper", Content = "Elastic Helper" });
-            roleCombo.SelectedIndex = (peer.Role ?? "auto").Trim().ToLowerInvariant() switch
-            {
-                "backbone" => 1,
-                "helper" or "elastichelper" => 2,
-                _ => 0
-            };
-
             var capturedPeer = peer;
-            roleCombo.SelectionChanged += async (_, _) =>
+            var roleSelectorBorder = new Border
             {
-                if (_suppressUiEvents || roleCombo.SelectedItem is not ComboBoxItem sel) return;
-                string reqRole = sel.Tag?.ToString() ?? "auto";
-                var decision = EvaluateWifiBackboneOverride(capturedPeer, reqRole, PromptWifiBackboneConfirm);
-                if (!decision.Allowed)
-                {
-                    _suppressUiEvents = true;
-                    roleCombo.SelectedIndex = 2; // Revert cleanly to Elastic Helper
-                    _suppressUiEvents = false;
-                    SetFeedback(decision.AdvisoryMessage, isError: false);
-                    return;
-                }
-                if (!string.IsNullOrWhiteSpace(decision.AdvisoryMessage))
-                {
-                    WifiOverrideAdvisoryText.Text = decision.AdvisoryMessage;
-                    WifiOverrideAdvisoryBanner.Visibility = Visibility.Visible;
-                }
-                await ApplyPeerRoleOverrideAsync(capturedPeer, reqRole, decision.ManualWifiOverride);
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(1),
+                IsEnabled = !peer.IsCoordinator,
+                Opacity = peer.IsCoordinator ? 0.55 : 1.0
             };
-            DockPanel.SetDock(roleCombo, Dock.Right);
-            dock.Children.Add(roleCombo);
+            roleSelectorBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
+            roleSelectorBorder.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+
+            var roleStack = new StackPanel { Orientation = Orientation.Horizontal };
+            var roleSpecs = new (string Key, string Label)[]
+            {
+                ("auto", "AUTO"),
+                ("backbone", "BACKBONE"),
+                ("helper", "ELASTIC")
+            };
+            var roleButtons = new List<(string Key, Button Btn)>();
+
+            void StyleRoleSegments(string selectedKey)
+            {
+                foreach (var (k, b) in roleButtons)
+                {
+                    bool isSel = string.Equals(k, selectedKey, StringComparison.OrdinalIgnoreCase);
+                    b.SetResourceReference(Control.BackgroundProperty, isSel ? "TerminalInvertBg" : "SurfaceWindow");
+                    b.SetResourceReference(Control.ForegroundProperty, isSel ? "TerminalInvertFg" : "TextSecondary");
+                    b.FontWeight = isSel ? FontWeights.Bold : FontWeights.SemiBold;
+                }
+            }
+
+            foreach (var (roleKey, roleLabel) in roleSpecs)
+            {
+                string capturedRoleKey = roleKey;
+                var segBtn = new Button
+                {
+                    Content = roleLabel,
+                    Padding = new Thickness(7, 3, 7, 3),
+                    MinHeight = 22,
+                    MinWidth = 0,
+                    BorderThickness = new Thickness(0),
+                    FontSize = 9.5,
+                    Cursor = peer.IsCoordinator ? Cursors.Arrow : Cursors.Hand
+                };
+                segBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
+                segBtn.BorderThickness = new Thickness(0);
+                segBtn.Padding = new Thickness(7, 3, 7, 3);
+                segBtn.MinHeight = 22;
+                segBtn.MinWidth = 0;
+                segBtn.FontSize = 9.5;
+                segBtn.Click += async (_, _) =>
+                {
+                    if (_suppressUiEvents || string.Equals(activeRoleKey, capturedRoleKey, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    var decision = EvaluateWifiBackboneOverride(capturedPeer, capturedRoleKey, PromptWifiBackboneConfirm);
+                    if (!decision.Allowed)
+                    {
+                        activeRoleKey = "helper";
+                        StyleRoleSegments(activeRoleKey);
+                        SetFeedback(decision.AdvisoryMessage, isError: false);
+                        return;
+                    }
+                    activeRoleKey = capturedRoleKey;
+                    StyleRoleSegments(activeRoleKey);
+                    if (!string.IsNullOrWhiteSpace(decision.AdvisoryMessage))
+                    {
+                        WifiOverrideAdvisoryText.Text = decision.AdvisoryMessage;
+                        WifiOverrideAdvisoryBanner.Visibility = Visibility.Visible;
+                    }
+                    await ApplyPeerRoleOverrideAsync(capturedPeer, capturedRoleKey, decision.ManualWifiOverride);
+                };
+                roleButtons.Add((capturedRoleKey, segBtn));
+                roleStack.Children.Add(segBtn);
+            }
+            StyleRoleSegments(activeRoleKey);
+            roleSelectorBorder.Child = roleStack;
+            DockPanel.SetDock(roleSelectorBorder, Dock.Right);
+            dock.Children.Add(roleSelectorBorder);
 
             var left = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
             string linkBadge = peer.LinkClass switch

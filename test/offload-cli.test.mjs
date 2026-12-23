@@ -55,7 +55,7 @@ function withTempDir(fn) {
 test("--help and --version exit 0 with expected output", () => {
   const help = runCli(["--help"]);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /offload v2\.4\.1/);
+  assert.match(help.stdout, /offload v2\.4\.2/);
   assert.match(help.stdout, /offload route \[low\|medium\|aggressive\]/);
   assert.match(help.stdout, /offload connect <harness\|all>/);
   assert.match(help.stdout, /--overwrite/);
@@ -63,7 +63,7 @@ test("--help and --version exit 0 with expected output", () => {
 
   const ver = runCli(["--version"]);
   assert.equal(ver.status, 0, ver.stderr);
-  assert.equal(ver.stdout.trim(), "offload 2.4.1");
+  assert.equal(ver.stdout.trim(), "offload 2.4.2");
 });
 
 test("install --dry-run --role server --route aggressive outputs valid plan with zero disk mutations", () => {
@@ -326,7 +326,7 @@ test("npm pack --dry-run succeeds and includes bin/offload.mjs", () => {
   assert.ok(Array.isArray(parsed) && parsed.length === 1);
   const pkg = parsed[0];
   assert.equal(pkg.name, "offload-ai");
-  assert.equal(pkg.version, "2.4.1");
+  assert.equal(pkg.version, "2.4.2");
   const packedPaths = pkg.files.map((f) => f.path);
   assert.ok(packedPaths.includes("bin/offload.mjs"), `bin/offload.mjs missing from pack: ${packedPaths.join(", ")}`);
   assert.ok(packedPaths.includes("harnesses.json"), "harnesses.json missing from pack");
@@ -345,7 +345,7 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
 
     const spec = buildWindowsRegistrationSpec(exePath);
     assert.equal(spec.displayName, "Oflo");
-    assert.equal(spec.displayVersion, "2.4.1");
+    assert.equal(spec.displayVersion, "2.4.2");
     assert.equal(spec.publisher, "Oflo");
     assert.equal(spec.appUserModelId, "Oflo.Desktop");
     assert.equal(spec.description, "Oflo — Local GPU AI Offloading & Training");
@@ -365,7 +365,7 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
       DisplayName: "Oflo",
       DisplayIcon: `${exePath},0`,
       Publisher: "Oflo",
-      DisplayVersion: "2.4.1",
+      DisplayVersion: "2.4.2",
       InstallLocation: distDir,
       NoModify: 1,
       NoRepair: 1,
@@ -380,7 +380,7 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
     const step4 = plan.steps.find((s) => s.id === "startup-and-launch");
     assert.ok(step4?.windowsRegistration);
     assert.equal(step4.windowsRegistration.displayName, "Oflo");
-    assert.equal(step4.windowsRegistration.displayVersion, "2.4.1");
+    assert.equal(step4.windowsRegistration.displayVersion, "2.4.2");
     assert.equal(step4.windowsRegistration.appUserModelId, "Oflo.Desktop");
   });
 });
@@ -391,7 +391,7 @@ test("register-startup.ps1 and build-oflo.ps1 contain Offload Start Menu, App Pa
   assert.match(regPs, /Oflo\.Desktop/);
   assert.match(regPs, /App Paths\\\$aliasExe/);
   assert.match(regPs, /Uninstall\\Oflo/);
-  assert.match(regPs, /DisplayVersion.*2\.4\.1|DisplayVersion = '2\.4\.1'/);
+  assert.match(regPs, /DisplayVersion.*2\.4\.2|DisplayVersion = '2\.4\.2'/);
   assert.match(regPs, /TaskBar/);
   assert.match(regPs, /NoModify/);
   assert.match(regPs, /NoRepair/);
@@ -566,7 +566,7 @@ test("update --overwrite targets taskbar-pinned Oflo/OfloNode installs and bundl
   });
 
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.version, "2.4.1");
+  assert.equal(pkg.version, "2.4.2");
   assert.match(pkg.scripts.update, /offload\.mjs update --overwrite/);
   assert.match(pkg.scripts["update:node"], /offload\.mjs update --node --overwrite/);
   assert.match(pkg.scripts["update:source"], /offload\.mjs update --from-source --overwrite/);

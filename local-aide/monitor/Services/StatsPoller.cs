@@ -631,27 +631,47 @@ public sealed class StatsPoller : IDisposable
         _lastHostContributionReportUtc = DateTime.UtcNow;
         _lastReportedContributeState = contribute;
 
+        string? freshToken = ResolveFreshRemoteToken();
+        if (string.IsNullOrWhiteSpace(freshToken))
+            return false;
+
         var res = await _controlClient.ReportHostContributionAsync(
             report,
             hostIp: effectiveCfg.LanHost.Ip,
             monitorPort: effectiveCfg.LanHost.MonitorPort,
-            bearerToken: _remoteGatewayToken,
+            bearerToken: freshToken,
             ct: ct).ConfigureAwait(false);
         if (res.StatusCode == 401)
         {
-            HandleRemoteUnpairedByServer(effectiveCfg.LanHost.Ip, res.Error);
+            HandleRemoteUnpairedByServer(effectiveCfg.LanHost.Ip, res.Error, freshToken);
             return false;
         }
         return res.Ok;
     }
 
+    private string? ResolveFreshRemoteToken()
+    {
+        try
+        {
+            string stored = (_ofloStore.LoadSecrets().PairedHostToken ?? "").Trim();
+            if (!string.IsNullOrEmpty(stored))
+            {
+                _remoteGatewayToken = stored;
+                return stored;
+            }
+        }
+        catch { }
+        return string.IsNullOrWhiteSpace(_remoteGatewayToken) ? null : _remoteGatewayToken.Trim();
+    }
+
     private void TriggerBackgroundHostContributionReport(OfloConfig cfg, bool contribute)
     {
         if (cfg.LanHost == null) return;
+        string? token = ResolveFreshRemoteToken();
+        if (string.IsNullOrWhiteSpace(token)) return;
         if (Interlocked.CompareExchange(ref _hostContributionInFlight, 1, 0) != 0) return;
         string targetIp = cfg.LanHost.Ip;
         int targetPort = cfg.LanHost.MonitorPort;
-        string? token = _remoteGatewayToken;
         _lastHostContributionReportUtc = DateTime.UtcNow;
         _lastReportedContributeState = contribute;
 
@@ -668,7 +688,7 @@ public sealed class StatsPoller : IDisposable
                     ct: _cts.Token).ConfigureAwait(false);
                 if (res.StatusCode == 401)
                 {
-                    HandleRemoteUnpairedByServer(targetIp, res.Error);
+                    HandleRemoteUnpairedByServer(targetIp, res.Error, token);
                 }
             }
             catch { }
@@ -679,12 +699,22 @@ public sealed class StatsPoller : IDisposable
         });
     }
 
-    private void HandleRemoteUnpairedByServer(string serverIp, string? reason)
+    private void HandleRemoteUnpairedByServer(string serverIp, string? reason, string? rejectedToken = null)
     {
         try
         {
             var cur = _ofloStore.Load();
             if (cur.LanHost == null) return;
+            // Guard against stale in-flight polls from before a fresh ClaimPairAsync wiping a newer pairing
+            if (!string.IsNullOrWhiteSpace(rejectedToken))
+            {
+                string currentToken = (_ofloStore.LoadSecrets().PairedHostToken ?? "").Trim();
+                if (!string.IsNullOrEmpty(currentToken)
+                    && !string.Equals(currentToken, rejectedToken.Trim(), StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
             _ofloStore.UnpairClient(projectCompatFiles: true);
         }
         catch { return; }
@@ -707,40 +737,41 @@ public sealed class StatsPoller : IDisposable
             return true;
         _lastRemotePairStatusCheckUtc = DateTime.UtcNow;
 
+        string? activeToken = ResolveFreshRemoteToken();
         if (RemotePairStatusCheckerOverride != null)
         {
-            int? overrideStatus = await RemotePairStatusCheckerOverride(serverIp, monitorPort, _remoteGatewayToken, _cts.Token);
+            int? overrideStatus = await RemotePairStatusCheckerOverride(serverIp, monitorPort, activeToken, _cts.Token);
             if (overrideStatus == 401)
             {
-                HandleRemoteUnpairedByServer(serverIp, "client_unpaired");
+                HandleRemoteUnpairedByServer(serverIp, "client_unpaired", activeToken);
                 return false;
             }
             return true;
         }
 
-        if (string.IsNullOrWhiteSpace(_remoteGatewayToken))
+        if (string.IsNullOrWhiteSpace(activeToken))
             return true;
 
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, $"http://{serverIp}:{monitorPort}/oflo/pair/status");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _remoteGatewayToken);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", activeToken);
             using var resp = await _http.SendAsync(req, _cts.Token);
             int code = (int)resp.StatusCode;
             if (code == 401)
             {
-                HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.");
+                HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.", activeToken);
                 return false;
             }
             if (code == 404)
             {
                 // Older Server PC without /oflo/pair/status: verify token via /oflo/config
                 using var cfgReq = new HttpRequestMessage(HttpMethod.Get, $"http://{serverIp}:{monitorPort}/oflo/config");
-                cfgReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _remoteGatewayToken);
+                cfgReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", activeToken);
                 using var cfgResp = await _http.SendAsync(cfgReq, _cts.Token);
                 if ((int)cfgResp.StatusCode == 401)
                 {
-                    HandleRemoteUnpairedByServer(serverIp, "Pairing revoked by Server PC.");
+                    HandleRemoteUnpairedByServer(serverIp, "Pairing revoked by Server PC.", activeToken);
                     return false;
                 }
             }

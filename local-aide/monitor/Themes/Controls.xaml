@@ -194,6 +194,273 @@
         </Setter>
     </Style>
 
+    <!-- Bespoke Monochrome Pixel-Terminal CheckBox (Global Default) -->
+    <Style x:Key="TerminalCheckBoxStyle" TargetType="CheckBox">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+        <Setter Property="FontSize" Value="11.5"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="CheckBox">
+                    <Grid Background="Transparent" SnapsToDevicePixels="True">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border x:Name="CheckBoxFrame"
+                                Grid.Column="0"
+                                Width="16"
+                                Height="16"
+                                Margin="0,0,8,0"
+                                VerticalAlignment="Center"
+                                CornerRadius="0"
+                                Background="{DynamicResource SurfaceWindow}"
+                                BorderBrush="{DynamicResource BorderStrong}"
+                                BorderThickness="1"
+                                SnapsToDevicePixels="True">
+                            <Grid>
+                                <!-- Inner crisp pixel-terminal check glyph -->
+                                <Path x:Name="CheckGlyph"
+                                      Data="M 3,8.5 L 6.5,12 L 13,4.5"
+                                      Stroke="{DynamicResource SignalLocal}"
+                                      StrokeThickness="2"
+                                      StrokeStartLineCap="Square"
+                                      StrokeEndLineCap="Square"
+                                      StrokeLineJoin="Miter"
+                                      SnapsToDevicePixels="True"
+                                      Visibility="Collapsed"/>
+                                <!-- Indeterminate pixel bar -->
+                                <Rectangle x:Name="IndeterminateBar"
+                                           Width="8"
+                                           Height="2"
+                                           Fill="{DynamicResource SignalLocal}"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           Visibility="Collapsed"/>
+                            </Grid>
+                        </Border>
+                        <ContentPresenter x:Name="ContentHost"
+                                          Grid.Column="1"
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          HorizontalAlignment="Left"
+                                          RecognizesAccessKey="True"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="CheckBoxFrame" Property="Background" Value="{DynamicResource TintLocalBg}"/>
+                            <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
+                            <Setter TargetName="CheckGlyph" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="{x:Null}">
+                            <Setter TargetName="CheckBoxFrame" Property="Background" Value="{DynamicResource TintLocalBg}"/>
+                            <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
+                            <Setter TargetName="IndeterminateBar" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            <Setter TargetName="CheckBoxFrame" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                        </Trigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsChecked" Value="True"/>
+                                <Condition Property="IsMouseOver" Value="True"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="CheckBoxFrame" Property="Background" Value="{DynamicResource TintLocalBg}"/>
+                            <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                        </MultiTrigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="CheckBox" BasedOn="{StaticResource TerminalCheckBoxStyle}"/>
+
+    <!-- Bespoke Monochrome Pixel-Terminal ComboBoxItem & ComboBox (Global Default) -->
+    <Style x:Key="TerminalComboBoxItemStyle" TargetType="ComboBoxItem">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="Padding" Value="9,6"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ComboBoxItem">
+                    <Border x:Name="Bd"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="Transparent"
+                            BorderThickness="2,0,0,0"
+                            CornerRadius="0"
+                            Padding="{TemplateBinding Padding}"
+                            SnapsToDevicePixels="True">
+                        <DockPanel>
+                            <TextBlock x:Name="SelectedTag"
+                                       DockPanel.Dock="Right"
+                                       Text="●"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="8.5"
+                                       Foreground="{DynamicResource SignalLocal}"
+                                       VerticalAlignment="Center"
+                                       Margin="8,0,0,0"
+                                       Visibility="Collapsed"/>
+                            <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                        </DockPanel>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintLocalBg}"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource SignalLocal}"/>
+                            <Setter Property="FontWeight" Value="Bold"/>
+                            <Setter TargetName="SelectedTag" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsSelected" Value="True"/>
+                                <Condition Property="IsHighlighted" Value="True"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
+                        </MultiTrigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="ComboBoxItem" BasedOn="{StaticResource TerminalComboBoxItemStyle}"/>
+
+    <Style x:Key="TerminalComboBoxStyle" TargetType="ComboBox">
+        <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="MinHeight" Value="30"/>
+        <Setter Property="Padding" Value="9,5"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+        <Setter Property="ItemContainerStyle" Value="{StaticResource TerminalComboBoxItemStyle}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ComboBox">
+                    <Grid SnapsToDevicePixels="True">
+                        <ToggleButton x:Name="ToggleButton"
+                                      Focusable="False"
+                                      Cursor="Hand"
+                                      IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                      ClickMode="Press">
+                            <ToggleButton.Template>
+                                <ControlTemplate TargetType="ToggleButton">
+                                    <Border x:Name="Bd"
+                                            Background="{DynamicResource SurfaceWindow}"
+                                            BorderBrush="{DynamicResource BorderStrong}"
+                                            BorderThickness="1"
+                                            CornerRadius="0"
+                                            SnapsToDevicePixels="True">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="28"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Border x:Name="ChevronCap"
+                                                    Grid.Column="1"
+                                                    Background="{DynamicResource SurfaceControl}"
+                                                    BorderBrush="{DynamicResource BorderHairline}"
+                                                    BorderThickness="1,0,0,0"
+                                                    SnapsToDevicePixels="True">
+                                                <Path x:Name="ChevronPath"
+                                                      Data="M 0,0 L 4,4 L 8,0"
+                                                      Stroke="{DynamicResource TextSecondary}"
+                                                      StrokeThickness="1.6"
+                                                      StrokeStartLineCap="Square"
+                                                      StrokeEndLineCap="Square"
+                                                      HorizontalAlignment="Center"
+                                                      VerticalAlignment="Center"
+                                                      SnapsToDevicePixels="True"/>
+                                            </Border>
+                                        </Grid>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                                            <Setter TargetName="ChevronCap" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                                            <Setter TargetName="ChevronPath" Property="Stroke" Value="{DynamicResource TextPrimary}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsChecked" Value="True">
+                                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                                            <Setter TargetName="ChevronCap" Property="Background" Value="{DynamicResource TintLocalBg}"/>
+                                            <Setter TargetName="ChevronCap" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
+                                            <Setter TargetName="ChevronPath" Property="Data" Value="M 0,4 L 4,0 L 8,4"/>
+                                            <Setter TargetName="ChevronPath" Property="Stroke" Value="{DynamicResource SignalLocal}"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </ToggleButton.Template>
+                        </ToggleButton>
+
+                        <ContentPresenter x:Name="ContentSite"
+                                          IsHitTestVisible="False"
+                                          Content="{TemplateBinding SelectionBoxItem}"
+                                          ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                          ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+                                          Margin="9,5,34,5"
+                                          VerticalAlignment="Center"
+                                          HorizontalAlignment="Left"/>
+
+                        <Popup x:Name="Popup"
+                               Placement="Bottom"
+                               VerticalOffset="2"
+                               IsOpen="{TemplateBinding IsDropDownOpen}"
+                               AllowsTransparency="True"
+                               Focusable="False"
+                               PopupAnimation="None">
+                            <Border x:Name="DropDownBorder"
+                                    MinWidth="{TemplateBinding ActualWidth}"
+                                    MaxHeight="280"
+                                    Background="{DynamicResource SurfaceCardElevated}"
+                                    BorderBrush="{DynamicResource BorderActive}"
+                                    BorderThickness="1"
+                                    CornerRadius="0"
+                                    Padding="2"
+                                    SnapsToDevicePixels="True">
+                                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                </ScrollViewer>
+                            </Border>
+                        </Popup>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="ComboBox" BasedOn="{StaticResource TerminalComboBoxStyle}"/>
+
     <!-- Square Pixel-Terminal Slim ScrollBar -->
     <Style x:Key="AdaptiveScrollThumb" TargetType="Thumb">
         <Setter Property="SnapsToDevicePixels" Value="True"/>

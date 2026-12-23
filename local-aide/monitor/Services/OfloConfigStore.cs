@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 
@@ -13,8 +14,14 @@ namespace LocalAideMonitor.Services;
 
 public sealed class OfloSecrets
 {
+    [JsonPropertyName("hostAuthToken")]
     public string HostAuthToken { get; set; } = "";
+
+    [JsonPropertyName("pairedHostToken")]
     public string PairedHostToken { get; set; } = "";
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 /// <summary>
@@ -402,17 +409,25 @@ public sealed class OfloConfigStore
     {
         lock (_gate)
         {
-            try
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                if (!File.Exists(_secretsPath)) return new OfloSecrets();
-                byte[] encrypted = File.ReadAllBytes(_secretsPath);
-                byte[] plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
-                return JsonSerializer.Deserialize<OfloSecrets>(Encoding.UTF8.GetString(plain)) ?? new OfloSecrets();
+                try
+                {
+                    if (!File.Exists(_secretsPath)) return new OfloSecrets();
+                    byte[] encrypted = File.ReadAllBytes(_secretsPath);
+                    byte[] plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
+                    return JsonSerializer.Deserialize<OfloSecrets>(Encoding.UTF8.GetString(plain), JsonOpts) ?? new OfloSecrets();
+                }
+                catch (IOException) when (attempt < 3)
+                {
+                    System.Threading.Thread.Sleep(25 * (attempt + 1));
+                }
+                catch
+                {
+                    return new OfloSecrets();
+                }
             }
-            catch
-            {
-                return new OfloSecrets();
-            }
+            return new OfloSecrets();
         }
     }
 
@@ -421,23 +436,44 @@ public sealed class OfloConfigStore
         lock (_gate)
         {
             Directory.CreateDirectory(_stateDir);
-            byte[] plain = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(secrets));
+            byte[] plain = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(secrets, JsonOpts));
             byte[] encrypted = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
-            string tmp = _secretsPath + ".tmp";
-            File.WriteAllBytes(tmp, encrypted);
-            File.Move(tmp, _secretsPath, overwrite: true);
+            string tmp = $"{_secretsPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllBytes(tmp, encrypted);
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tmp, _secretsPath, overwrite: true);
+                        break;
+                    }
+                    catch (IOException) when (attempt < 3)
+                    {
+                        System.Threading.Thread.Sleep(25 * (attempt + 1));
+                    }
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
 
             // Keep gateway-token.txt synced on Host for legacy compatibility
             if (!string.IsNullOrWhiteSpace(secrets.HostAuthToken))
             {
+                string gwPath = Path.Combine(_stateDir, "gateway-token.txt");
+                string gwTmp = $"{gwPath}.{Guid.NewGuid():N}.tmp";
                 try
                 {
-                    string gwPath = Path.Combine(_stateDir, "gateway-token.txt");
-                    string gwTmp = gwPath + ".tmp";
-                    File.WriteAllText(gwTmp, secrets.HostAuthToken.Trim());
+                    File.WriteAllText(gwTmp, secrets.HostAuthToken.Trim(), new UTF8Encoding(false));
                     File.Move(gwTmp, gwPath, overwrite: true);
                 }
-                catch { }
+                catch
+                {
+                    try { if (File.Exists(gwTmp)) File.Delete(gwTmp); } catch { }
+                }
             }
         }
     }

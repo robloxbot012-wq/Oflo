@@ -2229,6 +2229,48 @@ public sealed class ClusterUiAndProxyTests
         }
     }
 
+    [Fact]
+    public void OfloSecrets_SurvivesRustCamelCaseInterop_AndWritesCanonicalCamelCase()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"oflo-secrets-interop-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new OfloConfigStore(tempDir);
+            string hostTok = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
+            string pairedTok = "9999888877776666555544443333222211110000aaaabbbbccccddddeeeeffff";
+
+            // 1. C# SaveSecrets writes canonical camelCase JSON (so Rust oflo-mcp never wipes pairedHostToken!)
+            store.SaveSecrets(new OfloSecrets { HostAuthToken = hostTok, PairedHostToken = pairedTok });
+            string binPath = Path.Combine(tempDir, "oflo-secrets.bin");
+            byte[] plainBytes = System.Security.Cryptography.ProtectedData.Unprotect(
+                File.ReadAllBytes(binPath), null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            string rawJson = Encoding.UTF8.GetString(plainBytes);
+            Assert.Contains("\"hostAuthToken\"", rawJson);
+            Assert.Contains("\"pairedHostToken\"", rawJson);
+
+            // 2. When Rust writes camelCase DPAPI secrets (including extra API key fields), C# LoadSecrets reads BOTH tokens intact
+            string rustJson = $"{{\"hostAuthToken\":\"{hostTok}\",\"pairedHostToken\":\"{pairedTok}\",\"openaiApiKey\":\"sk-preserve-me\"}}";
+            byte[] rustEnc = System.Security.Cryptography.ProtectedData.Protect(
+                Encoding.UTF8.GetBytes(rustJson), null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            File.WriteAllBytes(binPath, rustEnc);
+
+            var loaded = store.LoadSecrets();
+            Assert.Equal(hostTok, loaded.HostAuthToken);
+            Assert.Equal(pairedTok, loaded.PairedHostToken);
+
+            // 3. Re-saving from C# preserves unknown Rust secret fields (e.g., openaiApiKey)
+            store.SaveSecrets(loaded);
+            byte[] resavedPlain = System.Security.Cryptography.ProtectedData.Unprotect(
+                File.ReadAllBytes(binPath), null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            Assert.Contains("sk-preserve-me", Encoding.UTF8.GetString(resavedPlain));
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     private sealed class RateLimitThenRedirectHandler : HttpMessageHandler
     {
         private readonly string _tag;
