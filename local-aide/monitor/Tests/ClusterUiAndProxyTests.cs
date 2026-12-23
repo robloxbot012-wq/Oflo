@@ -2454,6 +2454,38 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal(99, maxPct);
     }
 
+    [Fact]
+    public void JStackWorkflowCoordinator_ResolveDisplaySlotCount_HonorsManualFourSlotsOverStaleRouterOne()
+    {
+        var snap = new StatsSnapshot
+        {
+            MaxSlots = 1,
+            RouterStatus = new RouterStatusSnapshot { MaxSlots = 1 }
+        };
+        var manual4Cfg = OfloConfig.Default with
+        {
+            Slots = SlotConfig.DefaultAuto with
+            {
+                Mode = SlotAllocationMode.Manual,
+                ManualCount = 4,
+                ResolvedCount = 4
+            }
+        };
+
+        Assert.Equal(4, JStackWorkflowCoordinator.ResolveDisplaySlotCount(snap, manual4Cfg));
+
+        var autoCfg = OfloConfig.Default with
+        {
+            Slots = SlotConfig.DefaultAuto with
+            {
+                Mode = SlotAllocationMode.Auto,
+                ResolvedCount = 3
+            }
+        };
+        var autoSnap = new StatsSnapshot { MaxSlots = 3, RouterStatus = new RouterStatusSnapshot { MaxSlots = 1 } };
+        Assert.Equal(3, JStackWorkflowCoordinator.ResolveDisplaySlotCount(autoSnap, autoCfg));
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

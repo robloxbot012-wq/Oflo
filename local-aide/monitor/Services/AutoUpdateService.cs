@@ -828,8 +828,8 @@ public sealed class AutoUpdateService : IDisposable
                     }
                 }
 
-                // 7. Cluster training helpers
-                foreach (string tf in new[] { "cluster_trainer.py", "run-training.ps1" })
+                // 7. Cluster & continuous training helpers
+                foreach (string tf in new[] { "cluster_trainer.py", "continuous_trainer.py", "run-training.ps1" })
                 {
                     string tp = Path.Combine(installRoot, "local-aide", "training-staging", tf);
                     if (File.Exists(tp))
@@ -1385,21 +1385,25 @@ if ($smEntry) {{
     }}
 }}
 
-foreach ($tf in @('cluster_trainer.py','run-training.ps1')) {{
+foreach ($tf in @('cluster_trainer.py','continuous_trainer.py','run-training.ps1')) {{
     $tSrc = Get-ChildItem -LiteralPath $extractDir -Filter $tf -Recurse -File | Select-Object -First 1
     if ($tSrc) {{
         [void](Copy-WithRetry $tSrc.FullName (Join-Path $primaryRoot (Join-Path 'local-aide\training-staging' $tf)))
-        # Also sync into any existing active training directories so ServerPC immediately runs the latest cluster trainer
-        $activeTrainDirs = @(
-            (Join-Path $env:USERPROFILE 'oflo\training'),
-            'C:\qwen4-lora',
-            'D:\qwen4-lora'
-        )
+        # Also sync into ALL existing active training directories across every fixed drive (e.g. A:\qwen4-lora, C:\qwen4-lora, ~/oflo/training)
+        $activeTrainDirs = New-Object 'System.Collections.Generic.List[string]'
+        $activeTrainDirs.Add((Join-Path $env:USERPROFILE 'oflo\training'))
+        try {{
+            foreach ($drv in [System.IO.DriveInfo]::GetDrives()) {{
+                if ($drv.IsReady -and $drv.DriveType -eq [System.IO.DriveType]::Fixed) {{
+                    $activeTrainDirs.Add((Join-Path $drv.RootDirectory.FullName 'qwen4-lora'))
+                }}
+            }}
+        }} catch {{ }}
         foreach ($td in $activeTrainDirs) {{
             if (Test-Path -LiteralPath $td) {{
                 [void](Copy-WithRetry $tSrc.FullName (Join-Path $td $tf))
                 $tdScripts = Join-Path $td 'scripts'
-                if ($tf -eq 'cluster_trainer.py' -and (Test-Path -LiteralPath $tdScripts)) {{
+                if ($tf -ne 'run-training.ps1' -and (Test-Path -LiteralPath $tdScripts)) {{
                     [void](Copy-WithRetry $tSrc.FullName (Join-Path $tdScripts $tf))
                 }}
             }}

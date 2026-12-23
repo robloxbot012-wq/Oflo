@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using LocalAideMonitor.Domain;
@@ -32,9 +33,40 @@ public sealed class EngineOrchestratorService
     private readonly SemaphoreSlim _applyGate = new(1, 1);
 
     // Injectable delegates for deterministic rollback & Rust resolver unit tests
+    public Func<long>? EffectiveVramMbProvider { get; set; }
     internal Func<string, string[], CancellationToken, Task<(int ExitCode, string Stderr)>>? SwitchRunnerOverride { get; set; }
     internal Func<int, string, CancellationToken, Task<bool>>? HealthProbeOverride { get; set; }
     internal Func<string?>? RustMcpExeResolverOverride { get; set; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+    internal static long ProbeAvailableSystemRamMb()
+    {
+        try
+        {
+            var mem = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+            if (GlobalMemoryStatusEx(ref mem) && mem.ullAvailPhys > 0)
+                return (long)(mem.ullAvailPhys / (1024UL * 1024UL));
+        }
+        catch { }
+        return 0;
+    }
 
     public EngineOrchestratorService(OfloConfigStore configStore, OllamaCatalogService catalog)
     {
@@ -172,7 +204,10 @@ public sealed class EngineOrchestratorService
                     ErrorDetail: "client_unpaired");
             }
 
-            long gpuVramMb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+            long gpuVramMb = EffectiveVramMbProvider != null ? EffectiveVramMbProvider() : 0;
+            if (gpuVramMb <= 0)
+                gpuVramMb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+            long freeRamMb = ProbeAvailableSystemRamMb();
 
             ActiveModelSelection targetModel = prevConfig.ActiveModel;
             GgufHeaderInfo? gguf = prevConfig.ActiveModel.Gguf;
@@ -213,6 +248,8 @@ public sealed class EngineOrchestratorService
                 targetModel.SizeBytes,
                 gguf,
                 gpuVramMb,
+                logicalCores: Environment.ProcessorCount,
+                freeSystemRamMb: freeRamMb,
                 mode: targetMode,
                 manualCount: targetManual,
                 kvCacheType: targetKv);

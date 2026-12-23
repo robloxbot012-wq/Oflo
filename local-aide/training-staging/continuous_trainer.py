@@ -22,6 +22,7 @@ import argparse
 import contextlib
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace as dc_replace
+import faulthandler
 import gc
 import inspect
 import json
@@ -35,9 +36,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    faulthandler.enable(all_threads=False)
+except Exception:
+    pass
+
 os.environ.setdefault(
     "PYTORCH_CUDA_ALLOC_CONF",
-    "max_split_size_mb:128,garbage_collection_threshold:0.8" if os.name == "nt" else "expandable_segments:True",
+    "max_split_size_mb:64,garbage_collection_threshold:0.7" if os.name == "nt" else "expandable_segments:True",
 )
 os.environ.setdefault("UNSLOTH_GC_PINNED_MAX_GB", "4")
 os.environ.setdefault("PYTHONUTF8", "1")
@@ -1875,7 +1881,9 @@ def run_continuous(args: argparse.Namespace) -> int:
                 gc.collect()
                 try:
                     if torch.cuda.is_available():
+                        torch.cuda.synchronize()
                         torch.cuda.empty_cache()
+                        torch.cuda.ipc_collect()
                 except Exception:
                     pass
 

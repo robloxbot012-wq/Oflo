@@ -578,9 +578,43 @@ public partial class EngineSettingsPanel : UserControl
         if (store == null) return;
 
         var current = store.Load();
-        if (OfloConfigStore.UsesRemoteServerEngine(current))
-            return;
+        bool isRemote = OfloConfigStore.UsesRemoteServerEngine(current);
         var selected = GetSelectedModel();
+
+        int manualClamped = Math.Clamp(_selectedManualSlots, 1, 8);
+        string cleanKv = string.IsNullOrWhiteSpace(_selectedKvType) ? "q8_0" : _selectedKvType;
+        var nextSlots = (current.Slots ?? SlotConfig.DefaultAuto) with
+        {
+            Mode = _selectedMode,
+            ManualCount = manualClamped,
+            ResolvedCount = _selectedMode == SlotAllocationMode.Manual ? manualClamped : (current.Slots?.ResolvedCount ?? 1),
+            KvCacheType = cleanKv
+        };
+
+        if (isRemote)
+        {
+            var remoteCandidate = current with { Slots = nextSlots };
+            if (OfloConfigCanonicalizer.HasSemanticChanges(current, remoteCandidate))
+            {
+                var (saved, changed) = store.SaveConfig(remoteCandidate, projectCompatFiles: true);
+                if (changed) ConfigUpdated?.Invoke(saved);
+                string? modelTag = selected?.Tag;
+                var capturedMode = _selectedMode;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        if (_remoteApplyEngineAsync != null)
+                            await _remoteApplyEngineAsync(modelTag, capturedMode, manualClamped, cleanKv, CancellationToken.None).ConfigureAwait(false);
+                        else
+                            await DefaultRemoteApplyEngineAsync(saved, modelTag, capturedMode, manualClamped, cleanKv, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch { }
+                });
+            }
+            return;
+        }
+
         var nextModel = current.ActiveModel ?? ActiveModelSelection.Empty;
         if (selected != null && !string.IsNullOrWhiteSpace(selected.Tag))
         {
@@ -598,13 +632,6 @@ public partial class EngineSettingsPanel : UserControl
                 Gguf = selected.Gguf ?? nextModel.Gguf
             };
         }
-
-        var nextSlots = (current.Slots ?? SlotConfig.DefaultAuto) with
-        {
-            Mode = _selectedMode,
-            ManualCount = Math.Clamp(_selectedManualSlots, 1, 8),
-            KvCacheType = string.IsNullOrWhiteSpace(_selectedKvType) ? "q8_0" : _selectedKvType
-        };
 
         var candidate = current with { ActiveModel = nextModel, Slots = nextSlots };
         if (OfloConfigCanonicalizer.HasSemanticChanges(current, candidate))

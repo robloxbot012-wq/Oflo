@@ -1621,7 +1621,7 @@ try {
                     "HF_HUB_ETAG_TIMEOUT"             = "10"
                     "TOKENIZERS_PARALLELISM"          = "false"
                     "TQDM_ASCII"                      = " 123456789#"
-                    "PYTORCH_CUDA_ALLOC_CONF"         = "max_split_size_mb:128,garbage_collection_threshold:0.8"
+                    "PYTORCH_CUDA_ALLOC_CONF"         = "max_split_size_mb:64,garbage_collection_threshold:0.7"
                     "UNSLOTH_GC_PINNED_MAX_GB"        = $(if ($cfg -and $null -ne $cfg.gc_pinned_max_gb) { "$($cfg.gc_pinned_max_gb)" } else { "4" })
                     "PYTHONUNBUFFERED"                = "1"
                     "PYTHONUTF8"                      = "1"
@@ -1729,22 +1729,24 @@ try {
                     continue
                 }
 
-                if ($rc -eq 44) {
+                $isNativeCudaAbort = ($rc -in @(3, -1073741819, -1073740791, 3221225477, 3221226505))
+                if ($rc -eq 44 -or ($isNativeCudaAbort -and $continuousProfileIdx -lt $maxProfileIdx)) {
                     if ($continuousProfileIdx -lt $maxProfileIdx) {
                         $continuousProfileIdx++
                         $crashRetries = 0
-                        Write-Log "CUDA OOM step-down requested (exit 44); relaunching continuous_trainer cleanly at profile-index=$continuousProfileIdx/$maxProfileIdx..."
+                        $reasonTag = if ($rc -eq 44) { "CUDA OOM (exit 44)" } else { "Native CUDA/C++ abort (exit $rc)" }
+                        Write-Log "$reasonTag step-down requested; relaunching continuous_trainer cleanly at profile-index=$continuousProfileIdx/$maxProfileIdx..."
                         Update-TrainingStatus -Fields @{
                             state       = "running"
                             stage       = "train_lora"
-                            stageDetail = "CUDA OOM recovery: stepping down to VRAM profile #$continuousProfileIdx..."
+                            stageDetail = "$reasonTag recovery: stepping down to safer VRAM profile #$continuousProfileIdx..."
                         } -IncludeLogTail
                         Stop-ActiveChild
                         Start-Sleep -Seconds 5
                         [void](Wait-ForGpuVramFree -MinFreeMiB 18000 -MaxChecks 10 -IntervalSec 2)
                         continue
                     }
-                    throw "continuous_trainer exhausted all VRAM saturation profiles with CUDA OOM (exit 44)"
+                    throw "continuous_trainer exhausted all VRAM saturation profiles with CUDA OOM (exit $rc)"
                 }
 
                 if ($rc -eq 0) {

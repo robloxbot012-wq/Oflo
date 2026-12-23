@@ -176,6 +176,17 @@ public partial class App : System.Windows.Application
 
         _store = new TelemetryStore(stateDir);
         _poller = new StatsPoller(_store, _ofloStore, _controlClient);
+        _engineOrchestrator.EffectiveVramMbProvider = () =>
+        {
+            var srv = _poller?.HostServer;
+            if (srv != null)
+            {
+                long pooled = srv.ResolveEffectiveContributingVramMb(_ofloStore.Load());
+                if (pooled > 0) return pooled;
+            }
+            long pollerMb = _poller?.Latest?.Gpu?.Available == true ? _poller.Latest.Gpu.VramTotalMb : 0;
+            return pollerMb > 0 ? pollerMb : OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+        };
         _trainingOrchestrator = new TrainingOrchestratorService(
             _ofloStore,
             gpuVramGbProvider: () =>

@@ -674,7 +674,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         {
             perChatMap.TryGetValue(tab.ChatId, out var chatTel);
             var cloudLead = BuildCloudLead(tab, tabs, chatTel, perChatMap);
-            var localSlots = BuildFiveSlots(tab, stats, rollup?.LocalAgents, supDto.SlotLocksActive, chatTel, activeRepoCounts, trainingLockout, quietLockout);
+            var localSlots = BuildFiveSlots(tab, stats, rollup?.LocalAgents, supDto.SlotLocksActive, chatTel, activeRepoCounts, trainingLockout, quietLockout, ofloConfig);
             var activeLeads = BuildActiveCloudLeads(tab, tabs, stats, rollup?.LocalAgents, localSlots, perChatMap);
             var touchedFiles = BuildTouchedFiles(tab, chatTel, rollup?.LocalAgents);
             var logs = BuildChatLogs(tab, chatTel, rollup?.FleetLogs);
@@ -784,15 +784,29 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         return "none";
     }
 
+    internal static int ResolveDisplaySlotCount(StatsSnapshot stats, OfloConfig? ofloConfig)
+    {
+        // When the user explicitly chose Manual slots (e.g. 4 slots), honor that selection immediately
+        // on the Workflow Graph instead of letting a stale router heartbeat clamp the display back to 1.
+        if (ofloConfig?.Slots?.Mode == SlotAllocationMode.Manual
+            && ofloConfig.Slots.ManualCount is >= 1 and <= 8)
+        {
+            return ofloConfig.Slots.ManualCount;
+        }
+        if (stats.MaxSlots is > 0 and <= 8)
+            return stats.MaxSlots;
+        if (ofloConfig?.Slots?.ResolvedCount is > 0 and <= 8)
+            return ofloConfig.Slots.ResolvedCount;
+        if (stats.RouterStatus?.MaxSlots is > 0 and <= 8)
+            return stats.RouterStatus.MaxSlots;
+        return 4;
+    }
+
     private static string BuildActiveSlotsSummary(StatsSnapshot stats, OfloConfig? ofloConfig, bool isClientUnpaired)
     {
         if (isClientUnpaired) return "unpaired";
 
-        int maxSlots = stats.RouterStatus?.MaxSlots is > 0 and <= 8
-            ? stats.RouterStatus.MaxSlots
-            : (stats.MaxSlots is > 0 and <= 8
-                ? stats.MaxSlots
-                : (ofloConfig?.Slots?.ResolvedCount is > 0 and <= 8 ? ofloConfig.Slots.ResolvedCount : 4));
+        int maxSlots = ResolveDisplaySlotCount(stats, ofloConfig);
 
         int routerBusy = stats.RouterStatus?.Slots?.Count(s => s.Busy) ?? 0;
         int busySlots = Math.Clamp(
@@ -1170,11 +1184,10 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         PerChatTelemetryDto? chatTel,
         Dictionary<string, int> activeRepoCounts,
         bool trainingLockout,
-        bool quietLockout)
+        bool quietLockout,
+        OfloConfig? ofloConfig = null)
     {
-        int slotCount = Math.Clamp(
-            stats.RouterStatus?.MaxSlots is > 0 and <= 8 ? stats.RouterStatus.MaxSlots : (stats.MaxSlots is > 0 and <= 8 ? stats.MaxSlots : 5),
-            1, 8);
+        int slotCount = Math.Clamp(ResolveDisplaySlotCount(stats, ofloConfig), 1, 8);
 
         // Normalize llama-router 0-indexed slots (0..slotCount-1) -> 1-indexed (1..slotCount)
         var routerBySlot = new Dictionary<int, RouterSlotInfo>();
