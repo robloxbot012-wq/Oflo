@@ -1238,6 +1238,94 @@ pub enum SessionPhase {
     Complete,
 }
 
+/// Live GPU contribution entry in the active cluster capacity pool.
+/// Strictly populated from Main Server PC + active `OfloNode` PCs + paired Host PCs with
+/// `contributeHostHardware == true` (exact `camelCase` parity with C# `ContributingGpuNodeDto`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributingGpuNode {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub machine_name: String,
+    /// `"server"` | `"host"` | `"node"`
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub gpu_name: String,
+    #[serde(default)]
+    pub vram_total_mb: u64,
+    #[serde(default)]
+    pub vram_used_mb: u64,
+    #[serde(default)]
+    pub ram_total_mb: u64,
+    #[serde(default)]
+    pub util_pct: f64,
+    #[serde(default = "default_true")]
+    pub online: bool,
+    #[serde(default)]
+    pub is_local_machine: bool,
+}
+
+impl Default for ContributingGpuNode {
+    fn default() -> Self {
+        Self {
+            node_id: String::new(),
+            machine_name: String::new(),
+            role: String::new(),
+            gpu_name: String::new(),
+            vram_total_mb: 0,
+            vram_used_mb: 0,
+            ram_total_mb: 0,
+            util_pct: 0.0,
+            online: true,
+            is_local_machine: false,
+        }
+    }
+}
+
+/// Payload sent by a paired Cluster Host PC to `POST /oflo/cluster/peers/contribute`
+/// to upsert (`contributeHostHardware == true`, 30s TTL) or immediately remove
+/// (`contributeHostHardware == false`) its GPU from the Main Server PC's contributing pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HostContributionReport {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default)]
+    pub lan_ip: String,
+    #[serde(default)]
+    pub contribute_host_hardware: bool,
+    #[serde(default)]
+    pub gpu_name: String,
+    #[serde(default)]
+    pub vram_total_mb: u64,
+    #[serde(default)]
+    pub vram_used_mb: u64,
+    #[serde(default)]
+    pub ram_total_mb: u64,
+    #[serde(default)]
+    pub util_pct: f64,
+}
+
+/// Response returned by `POST /oflo/cluster/peers/contribute`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HostContributionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub contributing: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub contributing_nodes: Vec<ContributingGpuNode>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetcodeTelemetry {
@@ -1436,5 +1524,70 @@ mod tests {
         assert!(json.contains("\"networkLinkMode\":\"lan\""));
         assert!(json.contains("\"syncStrategy\":\"syncDdpGloo\""));
         assert_eq!(serde_json::from_str::<ClusterConfig>(&json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn contributing_gpu_node_and_host_contribution_report_serialize_exact_camel_case() {
+        let node = ContributingGpuNode {
+            node_id: "host-workstation".into(),
+            machine_name: "WORKSTATION-PC".into(),
+            role: "host".into(),
+            gpu_name: "RTX 5070 Ti".into(),
+            vram_total_mb: 16_384,
+            vram_used_mb: 2_048,
+            ram_total_mb: 65_536,
+            util_pct: 37.5,
+            online: true,
+            is_local_machine: false,
+        };
+        let n_json = serde_json::to_string(&node).unwrap();
+        for key in [
+            "\"nodeId\":\"host-workstation\"",
+            "\"machineName\":\"WORKSTATION-PC\"",
+            "\"role\":\"host\"",
+            "\"gpuName\":\"RTX 5070 Ti\"",
+            "\"vramTotalMb\":16384",
+            "\"vramUsedMb\":2048",
+            "\"ramTotalMb\":65536",
+            "\"utilPct\":37.5",
+            "\"online\":true",
+            "\"isLocalMachine\":false",
+        ] {
+            assert!(n_json.contains(key), "Missing {key} in {n_json}");
+        }
+        assert_eq!(
+            serde_json::from_str::<ContributingGpuNode>(&n_json).unwrap(),
+            node
+        );
+
+        let report = HostContributionReport {
+            node_id: "host-workstation".into(),
+            machine_name: "WORKSTATION-PC".into(),
+            lan_ip: "192.168.1.25".into(),
+            contribute_host_hardware: true,
+            gpu_name: "RTX 5070 Ti".into(),
+            vram_total_mb: 16_384,
+            vram_used_mb: 2_048,
+            ram_total_mb: 65_536,
+            util_pct: 25.0,
+        };
+        let r_json = serde_json::to_string(&report).unwrap();
+        for key in [
+            "\"nodeId\":\"host-workstation\"",
+            "\"machineName\":\"WORKSTATION-PC\"",
+            "\"lanIp\":\"192.168.1.25\"",
+            "\"contributeHostHardware\":true",
+            "\"gpuName\":\"RTX 5070 Ti\"",
+            "\"vramTotalMb\":16384",
+            "\"vramUsedMb\":2048",
+            "\"ramTotalMb\":65536",
+            "\"utilPct\":25.0",
+        ] {
+            assert!(r_json.contains(key), "Missing {key} in {r_json}");
+        }
+        assert_eq!(
+            serde_json::from_str::<HostContributionReport>(&r_json).unwrap(),
+            report
+        );
     }
 }

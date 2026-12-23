@@ -293,9 +293,10 @@ impl OfloConfigStore {
             .to_path_buf();
         let repo_root = self.resolve_repo_root();
 
-        // Bug 1 fix (LanRouteGuard): When role == Client && lan_host.is_none(),
+        // Bug 1 fix (LanRouteGuard): When role == Client (or Cluster Host) && lan_host.is_none(),
         // NEVER clobber existing valid RFC1918 LAN routes and NEVER delete resolved-endpoint.json!
-        let unpaired_client_guard = cfg.role == OfloRole::Client && cfg.lan_host.is_none();
+        let uses_remote_engine = uses_remote_server_engine(cfg);
+        let unpaired_client_guard = uses_remote_engine && cfg.lan_host.is_none();
 
         if !unpaired_client_guard {
             let resolved_cache = self.state_dir.join("resolved-endpoint.json");
@@ -319,7 +320,7 @@ impl OfloConfigStore {
                 unpaired_client_guard && json_array_has_valid_rfc1918(obj.get("hosts"));
             if !preserve_existing_hosts {
                 let mut hosts = Vec::new();
-                if cfg.role == OfloRole::Client {
+                if uses_remote_engine {
                     if let Some(ref lh) = cfg.lan_host {
                         if !lh.ip.trim().is_empty() {
                             hosts.push(Value::String(lh.ip.clone()));
@@ -375,7 +376,7 @@ impl OfloConfigStore {
                         unpaired_client_guard && json_array_has_valid_rfc1918(la.get("lanHosts"));
                     if !preserve_existing {
                         let mut lan_hosts = Vec::new();
-                        if cfg.role == OfloRole::Client {
+                        if uses_remote_engine {
                             if let Some(ref lh) = cfg.lan_host {
                                 if !lh.ip.trim().is_empty() {
                                     lan_hosts.push(Value::String(lh.ip.clone()));
@@ -391,8 +392,8 @@ impl OfloConfigStore {
             }
         }
 
-        // 5. Project engine-config.json on Host or Standalone only
-        if cfg.role.is_host_or_standalone() {
+        // 5. Project engine-config.json on Standalone, Host, or Cluster Server only (never Client or Cluster Host)
+        if !uses_remote_engine {
             let models_dir = self.resolve_default_ollama_models_dir(Some(cfg));
             let blobs_dir = models_dir.join("blobs");
             for eng_path in dedup_paths([
@@ -671,6 +672,12 @@ impl OfloConfigStore {
         cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
         cfg.routing.max_local_retries = cfg.routing.max_local_retries.clamp(1, 5);
 
+        // Clear stale cluster.enabled whenever role != Cluster so cluster state never leaks onto
+        // Standalone, Host, or Client roles.
+        if cfg.role != OfloRole::Cluster {
+            cfg.cluster.enabled = false;
+        }
+
         // Keep ClusterConfig.node_mode <-> is_coordinator strictly synchronized
         if let Some(p) = prev {
             if cfg.cluster.node_mode != p.cluster.node_mode {
@@ -890,8 +897,23 @@ impl OfloConfigStore {
     }
 }
 
+/// Returns `true` when this PC is the Main Cluster Server (`role == Cluster && node_mode == Server`).
+pub fn is_cluster_server(cfg: &OfloConfig) -> bool {
+    cfg.role == OfloRole::Cluster && cfg.cluster.effective_node_mode().is_server()
+}
+
+/// Returns `true` when this PC is a Cluster Consumer Host (`role == Cluster && node_mode == Host`).
+pub fn is_cluster_consumer_host(cfg: &OfloConfig) -> bool {
+    cfg.role == OfloRole::Cluster && !cfg.cluster.effective_node_mode().is_server()
+}
+
+/// Returns `true` when engine/model operations delegate to a remote Server PC (`Client` or `Cluster Host`).
+pub fn uses_remote_server_engine(cfg: &OfloConfig) -> bool {
+    cfg.role == OfloRole::Client || is_cluster_consumer_host(cfg)
+}
+
 /// Bug 2 fix: Determines whether engine/model operations execute locally, remotely on a paired Host,
-/// or are gated because the machine is an unpaired Client PC.
+/// or are gated because the machine is an unpaired Client or unpaired Cluster Host PC.
 pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
     match cfg.role {
         OfloRole::Standalone | OfloRole::Host => EngineTargetMode::Local,
@@ -906,7 +928,7 @@ pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
                     EngineTargetMode::ClientUnpaired
                 }
             } else {
-                EngineTargetMode::Local
+                EngineTargetMode::ClientUnpaired
             }
         }
         OfloRole::Client => match &cfg.lan_host {
@@ -918,9 +940,11 @@ pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
     }
 }
 
-/// Client-safe remote Host config merge: updates Host-authoritative fields (`active_model`, `slots`,
-/// `training`, `routing`, `config_version`) WITHOUT clobbering Client-local `role`, `lan_host`,
-/// `last_known_lan_host`, `connected_harnesses`, `opted_out_harnesses`, or `machine_name`!
+/// Client-safe remote Host config merge: updates Host/Server-authoritative fields (`active_model`,
+/// `slots`, `training`, `routing`, `config_version`) WITHOUT clobbering Client-local or Cluster-Host-local
+/// `role`, `lan_host`, `last_known_lan_host`, `connected_harnesses`, `opted_out_harnesses`,
+/// `machine_name`, or Cluster Host's local `cluster` settings (`node_mode`, `is_coordinator`,
+/// `contribute_host_hardware`, `network_link_mode`, `transport_mode`)!
 pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> OfloConfig {
     let mut merged = local.clone();
     merged.active_model = remote.active_model.clone();
@@ -930,6 +954,16 @@ pub fn merge_remote_host_config(local: &OfloConfig, remote: &OfloConfig) -> Oflo
     merged.config_version = local.config_version.max(remote.config_version);
     merged.connected_harnesses = local.connected_harnesses.clone();
     merged.opted_out_harnesses = local.opted_out_harnesses.clone();
+    if is_cluster_consumer_host(local) {
+        merged.role = local.role;
+        merged.lan_host = local.lan_host.clone();
+        merged.last_known_lan_host = local.last_known_lan_host.clone();
+        merged.cluster.node_mode = local.cluster.node_mode;
+        merged.cluster.is_coordinator = local.cluster.is_coordinator;
+        merged.cluster.contribute_host_hardware = local.cluster.contribute_host_hardware;
+        merged.cluster.network_link_mode = local.cluster.network_link_mode;
+        merged.cluster.transport_mode = local.cluster.transport_mode;
+    }
     merged
 }
 
@@ -1324,6 +1358,154 @@ mod cluster_config_tests {
         assert_eq!(
             projected_sa["clusterTraining"]["enabled"],
             Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn resolve_engine_target_mode_cluster_host_never_returns_local_and_sanitize_clears_cluster_enabled()
+    {
+        let tmp = TempDir::new().unwrap();
+        let store = OfloConfigStore::new(tmp.path().join("state"), None);
+
+        // 1. Unpaired Cluster Host -> ClientUnpaired (NEVER Local!)
+        let mut host_unpaired = OfloConfig::default();
+        host_unpaired.role = OfloRole::Cluster;
+        host_unpaired.cluster.enabled = true;
+        host_unpaired.cluster.set_node_mode(ClusterMachineRole::Host);
+        host_unpaired.lan_host = None;
+        assert_eq!(
+            resolve_engine_target_mode(&host_unpaired),
+            EngineTargetMode::ClientUnpaired
+        );
+
+        // 2. Paired Cluster Host (RFC1918) -> RemotePaired
+        let mut host_rfc1918 = host_unpaired.clone();
+        host_rfc1918.lan_host = Some(LanHostBinding {
+            ip: "192.168.1.10".into(),
+            host_name: "SERVER-PC".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        });
+        assert_eq!(
+            resolve_engine_target_mode(&host_rfc1918),
+            EngineTargetMode::RemotePaired
+        );
+
+        // 3. Paired Cluster Host (Direct Ethernet 169.254.x.x) -> RemotePaired when allows_wired_link_local()
+        let mut host_direct = host_unpaired.clone();
+        host_direct.cluster.set_transport_mode(ClusterTransportMode::EthernetDirect);
+        host_direct.lan_host = Some(LanHostBinding {
+            ip: "169.254.42.10".into(),
+            host_name: "SERVER-DIRECT".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        });
+        assert_eq!(
+            resolve_engine_target_mode(&host_direct),
+            EngineTargetMode::RemotePaired
+        );
+
+        // 169.254.x.x rejected when transport mode is EthernetSwitch -> ClientUnpaired
+        let mut host_switch = host_direct.clone();
+        host_switch.cluster.set_transport_mode(ClusterTransportMode::EthernetSwitch);
+        assert_eq!(
+            resolve_engine_target_mode(&host_switch),
+            EngineTargetMode::ClientUnpaired
+        );
+
+        // Tailscale IP on Cluster Host -> ClientUnpaired
+        let mut host_ts = host_direct.clone();
+        host_ts.lan_host = Some(LanHostBinding {
+            ip: "100.64.0.1".into(),
+            host_name: "TS".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        });
+        assert_eq!(
+            resolve_engine_target_mode(&host_ts),
+            EngineTargetMode::ClientUnpaired
+        );
+
+        // 4. Cluster Server -> Local
+        let mut server_cfg = host_unpaired.clone();
+        server_cfg.cluster.set_node_mode(ClusterMachineRole::Server);
+        assert_eq!(
+            resolve_engine_target_mode(&server_cfg),
+            EngineTargetMode::Local
+        );
+
+        // 5. sanitize clears cluster.enabled = false whenever role != Cluster
+        for role in [OfloRole::Standalone, OfloRole::Host, OfloRole::Client] {
+            let mut stale = OfloConfig::default();
+            stale.role = role;
+            stale.cluster.enabled = true;
+            let saved = store.save(stale, false).unwrap();
+            assert!(
+                !saved.config.cluster.enabled,
+                "cluster.enabled must be cleared for role {role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_remote_host_config_server_dictates_model_while_preserving_cluster_host_locals() {
+        let mut local = OfloConfig::default();
+        local.role = OfloRole::Cluster;
+        local.machine_name = "HOST-WORKSTATION".into();
+        local.config_version = 42; // Newer local version must STILL adopt Server PC's active_model!
+        local.active_model.tag = "stale-local-host:7b".into();
+        local.cluster.enabled = true;
+        local.cluster.set_node_mode(ClusterMachineRole::Host);
+        local.cluster.contribute_host_hardware = false;
+        local.cluster.set_transport_mode(ClusterTransportMode::EthernetDirect);
+        let binding = LanHostBinding {
+            ip: "169.254.42.10".into(),
+            host_name: "MAIN-SERVER".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        };
+        local.lan_host = Some(binding.clone());
+        local.last_known_lan_host = Some(binding);
+
+        let mut remote = OfloConfig::default();
+        remote.role = OfloRole::Cluster;
+        remote.machine_name = "MAIN-SERVER".into();
+        remote.config_version = 7;
+        remote.active_model.tag = "qwen3-coder:30b-server".into();
+        remote.active_model.digest = "sha256:serverauthoritative".into();
+        remote.cluster.enabled = true;
+        remote.cluster.set_node_mode(ClusterMachineRole::Server);
+        remote.cluster.contribute_host_hardware = true;
+        remote.cluster.set_transport_mode(ClusterTransportMode::MixedLan);
+        remote.lan_host = None;
+        remote.last_known_lan_host = None;
+
+        let merged = merge_remote_host_config(&local, &remote);
+        assert_eq!(merged.active_model.tag, "qwen3-coder:30b-server");
+        assert_eq!(merged.active_model.digest, "sha256:serverauthoritative");
+        assert_eq!(merged.role, OfloRole::Cluster);
+        assert_eq!(
+            merged.lan_host.as_ref().map(|h| h.ip.as_str()),
+            Some("169.254.42.10")
+        );
+        assert_eq!(
+            merged.last_known_lan_host.as_ref().map(|h| h.ip.as_str()),
+            Some("169.254.42.10")
+        );
+        assert_eq!(merged.cluster.node_mode, ClusterMachineRole::Host);
+        assert!(!merged.cluster.is_coordinator);
+        assert!(!merged.cluster.contribute_host_hardware);
+        assert_eq!(
+            merged.cluster.network_link_mode,
+            ClusterNetworkLinkMode::Ethernet
+        );
+        assert_eq!(
+            merged.cluster.transport_mode,
+            ClusterTransportMode::EthernetDirect
         );
     }
 }

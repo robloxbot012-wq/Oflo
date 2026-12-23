@@ -588,22 +588,28 @@
             </StackPanel>
         </Border>
 
-        <!-- LAN CLUSTER QUICK-CONNECT CARD (OfloRole.Cluster) -->
+        <!-- LAN CLUSTER CONNECT & PAIR CARD (OfloRole.Cluster) -->
         <Border x:Name="ClusterCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10" Visibility="Collapsed">
             <StackPanel>
                 <DockPanel Margin="0,0,0,8">
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="ClusterQuickServerSettingsBtn"
-                                Content="[ SERVER SETTINGS → ]"
-                                Style="{DynamicResource AppleSecondaryButton}"
-                                Padding="9,4"
-                                MinHeight="26"
-                                FontSize="10"
+                        <Border x:Name="ClusterRoleStatusBadge"
+                                Background="{DynamicResource TintLocalBg}"
+                                BorderBrush="{DynamicResource SignalLocal}"
+                                BorderThickness="1"
+                                CornerRadius="0"
+                                Padding="7,2"
                                 Margin="0,0,6,0"
-                                motion:FluidBehaviors.PressScaleEnabled="True"
-                                Click="GoToServerTab_Click"/>
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="ClusterRoleStatusBadgeText"
+                                       Text="CLUSTER ROLE: SERVER"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource SignalLocal}"/>
+                        </Border>
                         <Button x:Name="OpenClusterSettingsBtn"
-                                Content="[ CLUSTER SETTINGS → ]"
+                                Content="[ OPEN CLUSTER SETTINGS → ]"
                                 Style="{DynamicResource ApplePrimaryButton}"
                                 Padding="9,4"
                                 MinHeight="26"
@@ -612,10 +618,10 @@
                                 Click="OpenClusterSettings_Click"/>
                     </StackPanel>
                     <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
-                        <TextBlock Text="[ LAN CLUSTER — CHOOSE THIS PC'S CLUSTER ROLE ]"
+                        <TextBlock Text="[ LAN CLUSTER — CONNECT &amp; PAIR ]"
                                    Style="{DynamicResource TypeCaption}"/>
                         <TextBlock x:Name="ClusterQuickSummaryText"
-                                   Text="Pick SERVER (Main AI Server) or HOST (Workstation Host with optional GPU &amp; RAM contribution)."
+                                   Text="Switch Server/Host role, toggle GPU &amp; RAM contribution, or configure LAN vs Direct Ethernet in CLUSTER settings."
                                    Style="{DynamicResource TypeCallout}"
                                    FontSize="11"
                                    Margin="0,2,0,0"
@@ -623,90 +629,7 @@
                     </StackPanel>
                 </DockPanel>
 
-                <!-- Crisp SERVER | HOST Switch -->
-                <Grid Margin="0,0,0,8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="8"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-
-                    <Button x:Name="ClusterMainServerBtn"
-                            Grid.Column="0"
-                            Tag="Server"
-                            Style="{StaticResource RoleCardButtonStyle}"
-                            AutomationProperties.Name="Cluster Server"
-                            motion:FluidBehaviors.PressScaleEnabled="True"
-                            Click="ClusterNodeKind_Click">
-                        <StackPanel>
-                            <DockPanel Margin="0,0,0,4">
-                                <Border x:Name="ClusterServerBadge"
-                                        DockPanel.Dock="Right"
-                                        Background="{DynamicResource TerminalInvertBg}"
-                                        BorderBrush="{DynamicResource BorderActive}"
-                                        BorderThickness="1"
-                                        CornerRadius="0"
-                                        Padding="5,1"
-                                        VerticalAlignment="Center">
-                                    <TextBlock x:Name="ClusterServerBadgeText"
-                                               Text="[ SELECTED ]"
-                                               Style="{DynamicResource TypeCaption}"
-                                               FontSize="9.5"
-                                               Foreground="{DynamicResource TerminalInvertFg}"/>
-                                </Border>
-                                <TextBlock x:Name="ClusterServerTitle"
-                                           Text="SERVER"
-                                           Style="{DynamicResource TypeHeadline}"
-                                           VerticalAlignment="Center"/>
-                            </DockPanel>
-                            <TextBlock x:Name="ClusterServerSubtitle"
-                                       Text="Main AI Server — runs and coordinates the primary model and cluster pool."
-                                       Style="{DynamicResource TypeCallout}"
-                                       FontSize="10.5"
-                                       LineHeight="14"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-                    </Button>
-
-                    <Button x:Name="ClusterWorkerNodeBtn"
-                            Grid.Column="2"
-                            Tag="Host"
-                            Style="{StaticResource RoleCardButtonStyle}"
-                            AutomationProperties.Name="Cluster Host"
-                            motion:FluidBehaviors.PressScaleEnabled="True"
-                            Click="ClusterNodeKind_Click">
-                        <StackPanel>
-                            <DockPanel Margin="0,0,0,4">
-                                <Border x:Name="ClusterHostBadge"
-                                        DockPanel.Dock="Right"
-                                        Background="{DynamicResource SurfaceCard}"
-                                        BorderBrush="{DynamicResource BorderHairline}"
-                                        BorderThickness="1"
-                                        CornerRadius="0"
-                                        Padding="5,1"
-                                        VerticalAlignment="Center">
-                                    <TextBlock x:Name="ClusterHostBadgeText"
-                                               Text="[ SELECT ]"
-                                               Style="{DynamicResource TypeCaption}"
-                                               FontSize="9.5"
-                                               Foreground="{DynamicResource TextTertiary}"/>
-                                </Border>
-                                <TextBlock x:Name="ClusterHostTitle"
-                                           Text="HOST"
-                                           Style="{DynamicResource TypeHeadline}"
-                                           VerticalAlignment="Center"/>
-                            </DockPanel>
-                            <TextBlock x:Name="ClusterHostSubtitle"
-                                       Text="Workstation Host — where you use Oflo/IDEs, with optional GPU &amp; RAM contribution to the cluster."
-                                       Style="{DynamicResource TypeCallout}"
-                                       FontSize="10.5"
-                                       LineHeight="14"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-                    </Button>
-                </Grid>
-
-                <!-- Network Link Readout -->
+                <!-- Current Cluster Link & Role Readout (read-only summary; all cluster controls live in CLUSTER tab) -->
                 <Border Background="{DynamicResource SurfaceWindow}"
                         BorderBrush="{DynamicResource BorderHairline}"
                         BorderThickness="1"
@@ -715,11 +638,11 @@
                         Margin="0,0,0,8">
                     <StackPanel>
                         <TextBlock x:Name="ClusterQuickNicText"
-                                   Text="Network Link: LAN · Auto (Prefer Physical Wired Ethernet)"
+                                   Text="Link Mode: LAN · Auto (Prefer Physical Wired Ethernet)"
                                    Style="{DynamicResource TypeBody}"
                                    FontSize="11"/>
                         <TextBlock x:Name="ClusterQuickGuidanceText"
-                                   Text="Switch LAN vs Direct Ethernet (169.254.0.0/16) in SERVER settings; manage Peers, Drives &amp; Roofline in CLUSTER settings."
+                                   Text="All Cluster Role (Server/Host), Host Hardware Contribution, LAN/Ethernet Link, and Hardware Settings live in the CLUSTER tab."
                                    Style="{DynamicResource TypeCaption}"
                                    FontSize="10"
                                    Margin="0,2,0,0"
@@ -727,52 +650,8 @@
                     </StackPanel>
                 </Border>
 
-                <!-- HOST Section: Contribute Hardware Toggle + Peer/Server PIN Pairing -->
+                <!-- HOST Section: Scan LAN + Manual IP / 6-Digit PIN Pairing -->
                 <StackPanel x:Name="ClusterWorkerJoinGrid" Visibility="Collapsed">
-                    <Border Background="{DynamicResource SurfaceWindow}"
-                            BorderBrush="{DynamicResource BorderStrong}"
-                            BorderThickness="1"
-                            CornerRadius="0"
-                            Padding="10,8"
-                            Margin="0,0,0,8">
-                        <StackPanel>
-                            <DockPanel>
-                                <Border x:Name="ClusterContributePill"
-                                        DockPanel.Dock="Right"
-                                        Background="{DynamicResource TintLocalBg}"
-                                        BorderBrush="{DynamicResource SignalLocal}"
-                                        BorderThickness="1"
-                                        CornerRadius="0"
-                                        Padding="6,1"
-                                        VerticalAlignment="Center"
-                                        Margin="8,0,0,0">
-                                    <TextBlock x:Name="ClusterContributePillText"
-                                               Text="CONTRIBUTING"
-                                               Style="{DynamicResource TypeCaption}"
-                                               FontSize="9.5"
-                                               FontWeight="Bold"
-                                               Foreground="{DynamicResource SignalLocal}"/>
-                                </Border>
-                                <CheckBox x:Name="ClusterContributeHostBox"
-                                          Content="CONTRIBUTE HOST GPU &amp; RAM TO CLUSTER"
-                                          IsChecked="True"
-                                          Foreground="{DynamicResource TextPrimary}"
-                                          FontFamily="{StaticResource MonoFontFamily}"
-                                          FontSize="11"
-                                          FontWeight="SemiBold"
-                                          VerticalAlignment="Center"
-                                          Checked="ClusterContributeHost_Changed"
-                                          Unchecked="ClusterContributeHost_Changed"/>
-                            </DockPanel>
-                            <TextBlock x:Name="ClusterContributeHintText"
-                                       Text="ON — This Workstation Host lends its local GPU &amp; RAM to both cluster inference and cluster training. Synced 1-to-1 with SERVER settings."
-                                       Style="{DynamicResource TypeCaption}"
-                                       FontSize="10"
-                                       Margin="0,4,0,0"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-                    </Border>
-
                     <!-- Paired Cluster Server Banner (shown when Host is paired) -->
                     <Border x:Name="ClusterPairedServerBanner"
                             Background="{DynamicResource TintLocalBg}"
@@ -782,16 +661,58 @@
                             Padding="10,6"
                             Margin="0,0,0,8"
                             Visibility="Collapsed">
-                        <TextBlock x:Name="ClusterPairedServerText"
-                                   Text=""
-                                   Style="{DynamicResource TypeBody}"
-                                   FontSize="11"
-                                   Foreground="{DynamicResource SignalLocal}"
-                                   TextWrapping="Wrap"/>
+                        <DockPanel>
+                            <Button x:Name="ClusterUnpairBtn"
+                                    DockPanel.Dock="Right"
+                                    Content="[ UNPAIR ]"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    Padding="8,2"
+                                    MinHeight="22"
+                                    FontSize="10"
+                                    VerticalAlignment="Center"
+                                    Click="UnpairClusterHost_Click"/>
+                            <TextBlock x:Name="ClusterPairedServerText"
+                                       Text=""
+                                       Style="{DynamicResource TypeBody}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource SignalLocal}"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,8,0"
+                                       TextWrapping="Wrap"/>
+                        </DockPanel>
                     </Border>
 
-                    <!-- Peer/Server PIN Pairing -->
-                    <Grid Margin="0,0,0,6">
+                    <!-- LAN Scan Bar for Main Cluster Server -->
+                    <DockPanel Margin="0,0,0,6">
+                        <Button x:Name="ClusterScanLanBtn"
+                                DockPanel.Dock="Right"
+                                Content="[ SCAN LAN FOR MAIN SERVER ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="9,3"
+                                MinHeight="24"
+                                FontSize="10"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="ClusterScanLan_Click"/>
+                        <TextBlock Text="CONNECT TO MAIN SERVER PC (RFC1918 LAN OR DIRECT ETHERNET 169.254.X.X)"
+                                   Style="{DynamicResource TypeCaption}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,10,0"
+                                   TextWrapping="Wrap"/>
+                    </DockPanel>
+
+                    <Border x:Name="ClusterDiscoveredServersBorder"
+                            Background="{DynamicResource SurfaceWindow}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="8,6"
+                            Margin="0,0,0,8"
+                            Visibility="Collapsed">
+                        <StackPanel x:Name="ClusterDiscoveredServersPanel"/>
+                    </Border>
+
+                    <!-- Manual IP + 6-Digit PIN + Connect -->
+                    <Grid Margin="0,0,0,4">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="1.2*"/>
                             <ColumnDefinition Width="8"/>
@@ -809,29 +730,52 @@
                         </StackPanel>
                         <Button x:Name="ClusterJoinNowBtn"
                                 Grid.Column="4"
-                                Content="[ JOIN CLUSTER ]"
+                                Content="[ CONNECT ]"
                                 Style="{DynamicResource ApplePrimaryButton}"
                                 VerticalAlignment="Bottom"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
                                 Click="ClusterJoinNow_Click"/>
                     </Grid>
                 </StackPanel>
 
-                <!-- SERVER Section: Pairing PIN Bar -->
-                <DockPanel x:Name="ClusterCoordPinBar">
-                    <Button DockPanel.Dock="Right"
-                            Content="[ GENERATE 6-DIGIT PIN ]"
-                            Style="{DynamicResource AppleSecondaryButton}"
-                            Padding="9,3"
-                            MinHeight="24"
-                            FontSize="10.5"
-                            Click="GeneratePin_Click"/>
-                    <TextBlock x:Name="ClusterCoordPinSummaryText"
-                               Text="Generate a 6-digit PIN for your Workstation Host or dedicated OfloNode PCs to pair with this Main AI Server."
-                               Style="{DynamicResource TypeCaption}"
-                               VerticalAlignment="Center"
-                               Margin="0,0,10,0"
-                               TextWrapping="Wrap"/>
-                </DockPanel>
+                <!-- SERVER Section: Local IPs + Pairing PIN Bar -->
+                <StackPanel x:Name="ClusterCoordPinBar">
+                    <Border Background="{DynamicResource SurfaceWindow}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="10,6"
+                            Margin="0,0,0,8">
+                        <DockPanel>
+                            <TextBlock Text="MAIN SERVER IPS"
+                                       Style="{DynamicResource TypeCaption}"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,12,0"/>
+                            <TextBox x:Name="ClusterLocalIpsBox"
+                                     Style="{DynamicResource SelectableReadOnlyText}"
+                                     Text="Scanning LAN / Ethernet interfaces..."
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource TextPrimary}"/>
+                        </DockPanel>
+                    </Border>
+                    <DockPanel>
+                        <Button x:Name="ClusterGeneratePinBtn"
+                                DockPanel.Dock="Right"
+                                Content="[ GENERATE 6-DIGIT PIN ]"
+                                Style="{DynamicResource ApplePrimaryButton}"
+                                Padding="9,3"
+                                MinHeight="26"
+                                FontSize="10.5"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="GeneratePin_Click"/>
+                        <TextBlock x:Name="ClusterCoordPinSummaryText"
+                                   Text="Generate a 6-digit PIN for your Workstation Host PC or dedicated OfloNode PCs to connect to this Main AI Server."
+                                   Style="{DynamicResource TypeCaption}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,10,0"
+                                   TextWrapping="Wrap"/>
+                    </DockPanel>
+                </StackPanel>
             </StackPanel>
         </Border>
 

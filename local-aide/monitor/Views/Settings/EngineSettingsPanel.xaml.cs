@@ -270,10 +270,13 @@ public partial class EngineSettingsPanel : UserControl
         ApplyRoutingPolicyToUi(saved.Routing);
         ConfigUpdated?.Invoke(saved);
 
-        if (OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
+        if (OfloConfigStore.UsesRemoteServerEngine(saved)
+            && OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
         {
             RoutingSyncFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalCloud");
-            RoutingSyncFeedbackText.Text = "Syncing to GPU Server...";
+            RoutingSyncFeedbackText.Text = OfloConfigStore.IsClusterConsumerHost(saved)
+                ? "Syncing to Main Server PC..."
+                : "Syncing to GPU Server...";
             _ = SyncRoutingPolicyRemoteAsync(store, saved.Routing);
         }
         else
@@ -330,18 +333,29 @@ public partial class EngineSettingsPanel : UserControl
         RoutingSyncFeedbackText.Text = "";
         var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
 
-        // Bug 2 fix: When CLIENT PC is unpaired, short-circuit local Ollama/GPU scanning completely
-        // and display the crisp centered monochrome gate card so the user never edits the wrong PC.
+        // When a remote-engine PC (CLIENT PC or Cluster Host PC) is unpaired, short-circuit local
+        // Ollama/GPU scanning completely so models are never duplicated locally on the wrong machine.
         if (targetMode == EngineTargetMode.ClientUnpaired)
         {
             StopTimers();
             UnpairedClientGateCard.Visibility = Visibility.Visible;
             EngineControlsPanel.Visibility = Visibility.Collapsed;
 
+            bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
+            if (UnpairedGateBadgeText != null)
+                UnpairedGateBadgeText.Text = isClusterHost ? "[ CLUSTER HOST · NOT PAIRED ]" : "[ CLIENT PC · NOT PAIRED ]";
+            if (UnpairedGateTitleText != null)
+                UnpairedGateTitleText.Text = isClusterHost ? "PAIR WITH YOUR MAIN SERVER PC" : "NOT PAIRED TO GPU SERVER";
+            if (UnpairedGateBodyText != null)
+                UnpairedGateBodyText.Text = isClusterHost
+                    ? "Pair with your Main Server PC on CONNECT to browse and download models. Models and slots run strictly on your Main Server PC so zero duplicate models are downloaded locally."
+                    : "Local PC Ollama models and GPU slots are hidden while this PC is configured as a CLIENT PC so you never accidentally edit the wrong computer. Pair your GPU Server over private LAN to browse, pull, and configure its models & slots.";
+
             if (cfg.LastKnownLanHost != null && !string.IsNullOrWhiteSpace(cfg.LastKnownLanHost.Ip))
             {
                 UnpairedLastHostBox.Visibility = Visibility.Visible;
-                UnpairedLastHostText.Text = $"Last known GPU Server: {cfg.LastKnownLanHost.HostName} ({cfg.LastKnownLanHost.Ip})";
+                string hostKind = isClusterHost ? "Main Server PC" : "GPU Server";
+                UnpairedLastHostText.Text = $"Last known {hostKind}: {cfg.LastKnownLanHost.HostName} ({cfg.LastKnownLanHost.Ip})";
                 ReconnectLastHostGateBtn.Visibility = Visibility.Visible;
             }
             else
@@ -415,9 +429,24 @@ public partial class EngineSettingsPanel : UserControl
     {
         if (targetMode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
         {
-            EngineTargetBadgeText.Text = $"PAIRED GPU SERVER ({cfg.LanHost.Ip})";
-            EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "SignalCloud");
-            EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalCloud");
+            if (OfloConfigStore.IsClusterConsumerHost(cfg))
+            {
+                EngineTargetBadgeText.Text = $"UNIFIED SERVER PC MODELS ({cfg.LanHost.Ip})";
+                EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+                EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+            }
+            else
+            {
+                EngineTargetBadgeText.Text = $"PAIRED GPU SERVER ({cfg.LanHost.Ip})";
+                EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "SignalCloud");
+                EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalCloud");
+            }
+        }
+        else if (OfloConfigStore.IsClusterServer(cfg))
+        {
+            EngineTargetBadgeText.Text = "CLUSTER MAIN SERVER (LOCAL)";
+            EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+            EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
         }
         else if (cfg.Role == OfloRole.Host)
         {
@@ -456,26 +485,38 @@ public partial class EngineSettingsPanel : UserControl
 
             if (targetMode == EngineTargetMode.ClientPaired)
             {
-                GpuVramHeaderText.Text = $"Fetching installed Ollama models from {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})...";
+                bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
+                GpuVramHeaderText.Text = isClusterHost
+                    ? $"Fetching unified models from Main Server PC {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})..."
+                    : $"Fetching installed Ollama models from {cfg.LanHost!.HostName} ({cfg.LanHost.Ip})...";
                 if (_remoteFetchModelsAsync != null)
                 {
                     models = await _remoteFetchModelsAsync(CancellationToken.None);
+                    long polledVram = App.Instance?.StatsPoller?.Latest?.Gpu is { Available: true, VramTotalMb: > 0 } lg ? lg.VramTotalMb : 0;
+                    if (polledVram > 0 && gen == Volatile.Read(ref _loadModelsGeneration))
+                        _gpuTotalVramMb = polledVram;
                 }
                 else
                 {
                     var (remoteModels, remoteVramMb) = await DefaultRemoteFetchModelsAsync(cfg, forceRefresh, CancellationToken.None);
                     models = remoteModels;
+                    if (remoteVramMb <= 0 && App.Instance?.StatsPoller?.Latest?.Gpu is { Available: true, VramTotalMb: > 0 } lg)
+                        remoteVramMb = lg.VramTotalMb;
                     if (remoteVramMb > 0 && gen == Volatile.Read(ref _loadModelsGeneration))
                         _gpuTotalVramMb = remoteVramMb;
                 }
             }
-            else
+            else if (!OfloConfigStore.UsesRemoteServerEngine(cfg))
             {
                 long probedVram = await Task.Run(() =>
                     _gpuVramMbProvider != null ? _gpuVramMbProvider() : OllamaCatalogService.ProbeLocalGpuTotalVramMb());
                 if (gen != Volatile.Read(ref _loadModelsGeneration)) return;
                 _gpuTotalVramMb = probedVram;
                 models = await Task.Run(() => _catalog.ScanInstalledModels(_gpuTotalVramMb, modelsDirOverride: null, forceRefresh: forceRefresh));
+            }
+            else
+            {
+                return;
             }
 
             if (gen != Volatile.Read(ref _loadModelsGeneration)) return;
@@ -501,9 +542,19 @@ public partial class EngineSettingsPanel : UserControl
 
             string vramLabel = _gpuTotalVramMb > 0 ? $"{_gpuTotalVramMb / 1024.0:0.0} GB GPU VRAM" : "GPU VRAM probe unavailable";
             string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
-            GpuVramHeaderText.Text = targetMode == EngineTargetMode.ClientPaired
-                ? $"{models.Count} model{(models.Count == 1 ? "" : "s")} on {hostName} · {vramLabel}"
-                : $"{models.Count} model{(models.Count == 1 ? "" : "s")} installed locally · {vramLabel}";
+            if (OfloConfigStore.IsClusterConsumerHost(cfg))
+            {
+                string poolNote = (cfg.Cluster?.ContributeHostHardware == true)
+                    ? "pooled Server + Host + Nodes"
+                    : "Server + cluster-only Nodes";
+                GpuVramHeaderText.Text = $"{models.Count} unified model{(models.Count == 1 ? "" : "s")} on Main Server {hostName} · {vramLabel} ({poolNote})";
+            }
+            else
+            {
+                GpuVramHeaderText.Text = targetMode == EngineTargetMode.ClientPaired
+                    ? $"{models.Count} model{(models.Count == 1 ? "" : "s")} on {hostName} · {vramLabel}"
+                    : $"{models.Count} model{(models.Count == 1 ? "" : "s")} installed locally · {vramLabel}";
+            }
 
             RecalculateVramPreview();
         }
@@ -527,6 +578,8 @@ public partial class EngineSettingsPanel : UserControl
         if (store == null) return;
 
         var current = store.Load();
+        if (OfloConfigStore.UsesRemoteServerEngine(current))
+            return;
         var selected = GetSelectedModel();
         var nextModel = current.ActiveModel ?? ActiveModelSelection.Empty;
         if (selected != null && !string.IsNullOrWhiteSpace(selected.Tag))
@@ -953,27 +1006,32 @@ public partial class EngineSettingsPanel : UserControl
 
         if (forceRefresh && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
         {
-            try
+            bool allowDirect = OfloConfigStore.IsClusterConsumerHost(cfg)
+                && (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+            if (LanAddressPolicy.TryValidateClusterLanIp(cfg.LanHost.Ip, allowDirect, out string safeIp, out _))
             {
-                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-                string token = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
-                using var req = new System.Net.Http.HttpRequestMessage(
-                    System.Net.Http.HttpMethod.Get,
-                    $"http://{cfg.LanHost.Ip}:{cfg.LanHost.MonitorPort}/oflo/models?refresh=1");
-                if (!string.IsNullOrWhiteSpace(token))
-                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-                using var resp = await http.SendAsync(req, ct);
-                if (resp.IsSuccessStatusCode)
+                try
                 {
-                    string json = await resp.Content.ReadAsStringAsync(ct);
-                    var parsed = System.Text.Json.JsonSerializer.Deserialize<OfloModelsResponse>(
-                        json,
-                        new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    if (parsed != null)
-                        return (parsed.Models ?? new List<OllamaModelDescriptor>(), parsed.GpuVramTotalMb);
+                    using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+                    string token = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
+                    using var req = new System.Net.Http.HttpRequestMessage(
+                        System.Net.Http.HttpMethod.Get,
+                        $"http://{safeIp}:{cfg.LanHost.MonitorPort}/oflo/models?refresh=1");
+                    if (!string.IsNullOrWhiteSpace(token))
+                        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    using var resp = await http.SendAsync(req, ct);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        string json = await resp.Content.ReadAsStringAsync(ct);
+                        var parsed = System.Text.Json.JsonSerializer.Deserialize<OfloModelsResponse>(
+                            json,
+                            new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                        if (parsed != null)
+                            return (parsed.Models ?? new List<OllamaModelDescriptor>(), parsed.GpuVramTotalMb);
+                    }
                 }
+                catch { }
             }
-            catch { }
         }
 
         OfloControlClient? owned = null;

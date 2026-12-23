@@ -4,8 +4,48 @@
              xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
              SnapsToDevicePixels="True"
              UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="ClusterChoiceCardStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,8"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="CardBd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="0"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CardBd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                                <Setter TargetName="CardBd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
     <StackPanel>
-        <!-- Card 1: Master Auto-First Transport & Hardware Pooling Header -->
+        <!-- Card 1: Cluster Role (SERVER | HOST) & Host Hardware Contribution -->
         <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
             <StackPanel>
                 <Grid Margin="0,0,0,8">
@@ -15,10 +55,10 @@
                     </Grid.ColumnDefinitions>
 
                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
-                        <TextBlock Text="[ LAN CLUSTER — AUTO-FIRST HARDWARE POOLING ]"
+                        <TextBlock Text="[ 1. CLUSTER ROLE &amp; HOST HARDWARE CONTRIBUTION ]"
                                    Style="{DynamicResource TypeCaption}"/>
                         <TextBlock x:Name="ClusterSubtitleText"
-                                   Text="Pools GPUs, host RAM, and fastest NVMe across private LAN PCs with lossless speculative rollback."
+                                   Text="Single unified home for Cluster Role (Server/Host), Host GPU &amp; RAM contribution, LAN/Ethernet link mode, and Hardware Settings."
                                    Style="{DynamicResource TypeCallout}"
                                    FontSize="11"
                                    Margin="0,2,0,0"
@@ -72,122 +112,359 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- Synced Cluster Machine Role (SERVER | HOST) & Host Contribution Strip -->
-                <Border Background="{DynamicResource SurfaceWindow}"
-                        BorderBrush="{DynamicResource BorderHairline}"
-                        BorderThickness="1"
-                        CornerRadius="0"
-                        Padding="10,7"
-                        Margin="0,0,0,8">
-                    <StackPanel>
-                        <DockPanel Margin="0,0,0,4">
-                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button x:Name="ClusterRoleServerBtn"
-                                        Content="[ SERVER ]"
-                                        Tag="Server"
-                                        Style="{DynamicResource AppleSecondaryButton}"
-                                        Padding="8,2"
-                                        MinHeight="24"
-                                        FontSize="10"
-                                        Margin="0,0,4,0"
-                                        Click="ClusterRoleBtn_Click"/>
-                                <Button x:Name="ClusterRoleHostBtn"
-                                        Content="[ HOST ]"
-                                        Tag="Host"
-                                        Style="{DynamicResource AppleSecondaryButton}"
-                                        Padding="8,2"
-                                        MinHeight="24"
-                                        FontSize="10"
-                                        Click="ClusterRoleBtn_Click"/>
-                            </StackPanel>
-                            <TextBlock x:Name="ClusterRoleSummaryText"
-                                       Text="MACHINE ROLE: SERVER (Main AI Server)"
-                                       Style="{DynamicResource TypeCaption}"
-                                       Foreground="{DynamicResource TextPrimary}"
-                                       VerticalAlignment="Center"/>
-                        </DockPanel>
-                        <CheckBox x:Name="ClusterContributeHostBox"
-                                  Content="Contribute this Host's GPU &amp; RAM to cluster inference &amp; cluster training"
-                                  IsChecked="True"
-                                  Visibility="Collapsed"
-                                  Foreground="{DynamicResource TextPrimary}"
-                                  FontFamily="{StaticResource MonoFontFamily}"
-                                  FontSize="11"
-                                  Margin="0,3,0,0"
-                                  Checked="ClusterContributeHost_Changed"
-                                  Unchecked="ClusterContributeHost_Changed"/>
-                    </StackPanel>
-                </Border>
+                <!-- Prominent SERVER | HOST Role Cards -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
 
-                <!-- Transport / Ethernet Sync Mode -->
-                <Border Background="{DynamicResource SurfaceWindow}"
-                        BorderBrush="{DynamicResource BorderHairline}"
+                    <Button x:Name="ClusterRoleServerBtn"
+                            Grid.Column="0"
+                            Tag="Server"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Cluster Role Server"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterRoleBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterRoleServerBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource TerminalInvertBg}"
+                                        BorderBrush="{DynamicResource BorderActive}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterRoleServerBadgeText"
+                                               Text="[ SELECTED ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TerminalInvertFg}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterRoleServerTitle"
+                                           Text="SERVER"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterRoleServerTagline"
+                                       Text="MAIN AI SERVER"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Dictates the unified model catalog &amp; downloads, runs Halda layer placement, and coordinates the cluster GPU pool."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="14"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClusterRoleHostBtn"
+                            Grid.Column="2"
+                            Tag="Host"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Cluster Role Host"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterRoleBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterRoleHostBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterRoleHostBadgeText"
+                                               Text="[ SELECT ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterRoleHostTitle"
+                                           Text="HOST"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterRoleHostTagline"
+                                       Text="WORKSTATION HOST"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Your daily workstation. Always uses the Main Server PC's unified models (zero duplicate local downloads) with optional GPU &amp; RAM pooling."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="14"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- Contribute Host Hardware Toggle (Visible when HOST is selected) -->
+                <Border x:Name="ClusterContributeHostPanel"
+                        Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderStrong}"
                         BorderThickness="1"
                         CornerRadius="0"
                         Padding="10,8"
-                        Margin="0,0,0,8">
+                        Visibility="Collapsed">
                     <StackPanel>
-                        <DockPanel Margin="0,0,0,6">
-                            <Border x:Name="NicBadgeBorder"
+                        <DockPanel>
+                            <Border x:Name="ClusterContributeStatusBadge"
                                     DockPanel.Dock="Right"
-                                    Background="{DynamicResource SurfaceCard}"
-                                    BorderBrush="{DynamicResource BorderStrong}"
+                                    Background="{DynamicResource TintLocalBg}"
+                                    BorderBrush="{DynamicResource SignalLocal}"
                                     BorderThickness="1"
                                     CornerRadius="0"
                                     Padding="6,1"
-                                    VerticalAlignment="Center">
-                                <TextBlock x:Name="NicReadoutText"
-                                           Text="SCANNING NICS..."
+                                    VerticalAlignment="Center"
+                                    Margin="8,0,0,0">
+                                <TextBlock x:Name="ClusterContributeStatusText"
+                                           Text="POOL ON"
                                            Style="{DynamicResource TypeCaption}"
-                                           FontSize="10"/>
+                                           FontSize="9.5"
+                                           FontWeight="Bold"
+                                           Foreground="{DynamicResource SignalLocal}"/>
                             </Border>
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="LINK MODE &amp; TRANSPORT"
-                                           Style="{DynamicResource TypeCaption}"
-                                           VerticalAlignment="Center"
-                                           Margin="0,0,10,0"/>
-                                <Button x:Name="ClusterLinkLanBtn"
-                                        Content="[ LAN ]"
-                                        Tag="Lan"
-                                        Style="{DynamicResource AppleSecondaryButton}"
-                                        Padding="7,1"
-                                        MinHeight="22"
-                                        FontSize="9.5"
-                                        Margin="0,0,4,0"
-                                        Click="ClusterNetworkLinkBtn_Click"/>
-                                <Button x:Name="ClusterLinkEthBtn"
-                                        Content="[ ETHERNET ]"
-                                        Tag="Ethernet"
-                                        Style="{DynamicResource AppleSecondaryButton}"
-                                        Padding="7,1"
-                                        MinHeight="22"
-                                        FontSize="9.5"
-                                        Click="ClusterNetworkLinkBtn_Click"/>
-                            </StackPanel>
+                            <CheckBox x:Name="ClusterContributeHostBox"
+                                      Content="CONTRIBUTE THIS PC'S GPU &amp; RAM TO CLUSTER"
+                                      IsChecked="True"
+                                      Foreground="{DynamicResource TextPrimary}"
+                                      FontFamily="{StaticResource MonoFontFamily}"
+                                      FontSize="11"
+                                      FontWeight="SemiBold"
+                                      VerticalAlignment="Center"
+                                      Checked="ClusterContributeHost_Changed"
+                                      Unchecked="ClusterContributeHost_Changed"/>
                         </DockPanel>
-
-                        <ComboBox x:Name="TransportModeCombo"
-                                  FontFamily="{StaticResource MonoFontFamily}"
-                                  FontSize="11.5"
-                                  Padding="6,4"
-                                  SelectionChanged="TransportModeCombo_SelectionChanged">
-                            <ComboBoxItem Tag="Auto" Content="Auto (Prefer Wired Ethernet — allows Direct Cable 169.254.x.x)"/>
-                            <ComboBoxItem Tag="EthernetDirect" Content="Direct Ethernet-to-Ethernet Cable (RFC 3927 169.254.0.0/16 + Wi-Fi Internet)"/>
-                            <ComboBoxItem Tag="EthernetSwitch" Content="Wired Ethernet Switch (RFC1918 Wired NICs Only)"/>
-                            <ComboBoxItem Tag="MixedLan" Content="Mixed LAN (Wired Backbone + Wi-Fi Elastic Helpers)"/>
-                        </ComboBox>
-
-                        <TextBlock x:Name="TransportHintText"
-                                   Text="Auto pins Backbone activation traffic to physical wired Ethernet so internet Wi-Fi never throttles tensors. Public IPs and Tailscale CGNAT (100.64.0.0/10) are always blocked."
+                        <TextBlock x:Name="ClusterContributeHintText"
+                                   Text="ON — Pools THIS PC's GPU &amp; RAM alongside the Main Server PC + contributing PCs with combined VRAM. OFF — shows ONLY the Main Server PC + dedicated cluster-only PCs (zero local Host GPU metrics)."
                                    Style="{DynamicResource TypeCaption}"
                                    FontSize="10"
-                                   Margin="0,5,0,0"
+                                   Margin="0,4,0,0"
                                    TextWrapping="Wrap"/>
                     </StackPanel>
                 </Border>
 
-                <!-- Auto-First Automation Toggles (All Default ON) -->
-                <UniformGrid Columns="2" Margin="0,0,0,2">
+                <!-- Main Server Role Info Strip (Visible when SERVER is selected) -->
+                <Border x:Name="ClusterServerPrimaryNote"
+                        Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="10,6"
+                        Visibility="Visible">
+                    <TextBlock x:Name="ClusterRoleSummaryText"
+                               Text="MACHINE ROLE: SERVER (Main AI Server) — Always contributes primary GPU &amp; RAM and dictates the unified model catalog for all paired Host PCs."
+                               Style="{DynamicResource TypeCaption}"
+                               FontSize="10"
+                               TextWrapping="Wrap"/>
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 2: Network Link Mode (LAN | ETHERNET) & Fine-Grained Transport -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                    <Border x:Name="NicBadgeBorder"
+                            DockPanel.Dock="Right"
+                            Background="{DynamicResource SurfaceCard}"
+                            BorderBrush="{DynamicResource BorderStrong}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="6,2"
+                            VerticalAlignment="Center"
+                            Margin="10,0,0,0">
+                        <TextBlock x:Name="NicReadoutText"
+                                   Text="SCANNING NICS..."
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontSize="10"/>
+                    </Border>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="[ 2. NETWORK LINK MODE — LAN / ETHERNET ]"
+                                   Style="{DynamicResource TypeCaption}"/>
+                        <TextBlock Text="Choose private mixed LAN or dedicated physical wired Ethernet (direct cable 169.254.0.0/16 or wired switch)."
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="10.5"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <!-- Prominent LAN | ETHERNET Switch -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Button x:Name="ClusterLinkLanBtn"
+                            Grid.Column="0"
+                            Tag="Lan"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Cluster Network Link LAN"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterNetworkLinkBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterLinkLanBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource TerminalInvertBg}"
+                                        BorderBrush="{DynamicResource BorderActive}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterLinkLanBadgeText"
+                                               Text="[ SELECTED ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TerminalInvertFg}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterLinkLanTitle"
+                                           Text="LAN"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterLinkLanTagline"
+                                       Text="MIXED LAN (WI-FI + WIRED)"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Private RFC1918 LAN across Wi-Fi &amp; wired Ethernet. Auto prefers wired Backbone links while letting Wi-Fi peers join."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="14"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClusterLinkEthBtn"
+                            Grid.Column="2"
+                            Tag="Ethernet"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Cluster Network Link Ethernet"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterNetworkLinkBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterLinkEthBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterLinkEthBadgeText"
+                                               Text="[ SELECT ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterLinkEthTitle"
+                                           Text="ETHERNET"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterLinkEthTagline"
+                                       Text="DIRECT CABLE / WIRED SWITCH"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Direct Ethernet-to-Ethernet cable (169.254.0.0/16) or Wired Switch. Keeps Wi-Fi free for internet."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10.5"
+                                       LineHeight="14"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- Fine-grained Transport Selector -->
+                <TextBlock Text="TRANSPORT POLICY" Style="{DynamicResource TypeCaption}" FontSize="9.5" Margin="0,0,0,4"/>
+                <ComboBox x:Name="TransportModeCombo"
+                          FontFamily="{StaticResource MonoFontFamily}"
+                          FontSize="11.5"
+                          Padding="6,4"
+                          SelectionChanged="TransportModeCombo_SelectionChanged">
+                    <ComboBoxItem Tag="Auto" Content="Auto (Prefer Wired Ethernet — allows Direct Cable 169.254.x.x)"/>
+                    <ComboBoxItem Tag="EthernetDirect" Content="Direct Ethernet-to-Ethernet Cable (RFC 3927 169.254.0.0/16 + Wi-Fi Internet)"/>
+                    <ComboBoxItem Tag="EthernetSwitch" Content="Wired Ethernet Switch (RFC1918 Wired NICs Only)"/>
+                    <ComboBoxItem Tag="MixedLan" Content="Mixed LAN (Wired Backbone + Wi-Fi Elastic Helpers)"/>
+                </ComboBox>
+
+                <TextBlock x:Name="TransportHintText"
+                           Text="Auto pins Backbone activation traffic to physical wired Ethernet so internet Wi-Fi never throttles tensors. Public IPs and Tailscale CGNAT (100.64.0.0/10) are always blocked."
+                           Style="{DynamicResource TypeCaption}"
+                           FontSize="10"
+                           Margin="0,5,0,0"
+                           TextWrapping="Wrap"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 3: Hardware Settings (Fastest-Drive Routing + Auto Halda / Netcode / Binary Relay) -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,6">
+                    <CheckBox x:Name="AutoFastestDriveBox"
+                              DockPanel.Dock="Right"
+                              Content="Auto (Fastest Drive)"
+                              IsChecked="True"
+                              VerticalAlignment="Center"
+                              Foreground="{DynamicResource SignalLocal}"
+                              FontFamily="{StaticResource MonoFontFamily}"
+                              FontSize="11"
+                              FontWeight="SemiBold"
+                              Checked="FastestDriveMode_Changed"
+                              Unchecked="FastestDriveMode_Changed"/>
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Text="[ 3. HARDWARE SETTINGS — FASTEST-DRIVE &amp; AUTO ENGINE ]"
+                                   Style="{DynamicResource TypeCaption}"/>
+                        <TextBlock x:Name="DriveRoutingSummaryText"
+                                   Text="Auto benchmarks fixed NVMe/SATA/HDD volumes on the Main Server PC and stages models &amp; Engram tables on the fastest eligible drive."
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="11"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <ComboBox x:Name="ManualDriveCombo"
+                          FontFamily="{StaticResource MonoFontFamily}"
+                          FontSize="11"
+                          Padding="6,4"
+                          Margin="0,2,0,8"
+                          IsEnabled="False"
+                          SelectionChanged="ManualDriveCombo_SelectionChanged"/>
+
+                <Border x:Name="DriveLowSpaceBanner"
+                        Background="{DynamicResource TintWarningBg}"
+                        BorderBrush="{DynamicResource SignalWarning}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="8,5"
+                        Margin="0,0,0,8"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="DriveLowSpaceText"
+                               Text=""
+                               Style="{DynamicResource TypeCallout}"
+                               Foreground="{DynamicResource SignalWarning}"
+                               FontSize="11"
+                               TextWrapping="Wrap"/>
+                </Border>
+
+                <!-- Auto-First Hardware Automation Toggles (All Default ON) -->
+                <UniformGrid Columns="2" Margin="0,2,0,2">
                     <CheckBox x:Name="AutoRolesBox"
                               Content="Auto Node Roles (Wired=Backbone, Wi-Fi=Helper)"
                               IsChecked="True"
@@ -228,59 +505,7 @@
             </StackPanel>
         </Border>
 
-        <!-- Card 2: Fastest Drive Routing on Main Server PC -->
-        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
-            <StackPanel>
-                <DockPanel Margin="0,0,0,6">
-                    <CheckBox x:Name="AutoFastestDriveBox"
-                              DockPanel.Dock="Right"
-                              Content="Auto (Fastest Drive)"
-                              IsChecked="True"
-                              VerticalAlignment="Center"
-                              Foreground="{DynamicResource SignalLocal}"
-                              FontFamily="{StaticResource MonoFontFamily}"
-                              FontSize="11"
-                              FontWeight="SemiBold"
-                              Checked="FastestDriveMode_Changed"
-                              Unchecked="FastestDriveMode_Changed"/>
-                    <StackPanel Margin="0,0,10,0">
-                        <TextBlock Text="[ FASTEST-DRIVE MODEL &amp; ENGRAM ROUTING — MAIN SERVER PC ]"
-                                   Style="{DynamicResource TypeCaption}"/>
-                        <TextBlock x:Name="DriveRoutingSummaryText"
-                                   Text="Auto benchmarks fixed NVMe/SATA/HDD volumes and stages models &amp; Engram tables on the fastest eligible drive."
-                                   Style="{DynamicResource TypeCallout}"
-                                   FontSize="11"
-                                   Margin="0,2,0,0"
-                                   TextWrapping="Wrap"/>
-                    </StackPanel>
-                </DockPanel>
-
-                <ComboBox x:Name="ManualDriveCombo"
-                          FontFamily="{StaticResource MonoFontFamily}"
-                          FontSize="11"
-                          Padding="6,4"
-                          Margin="0,2,0,6"
-                          IsEnabled="False"
-                          SelectionChanged="ManualDriveCombo_SelectionChanged"/>
-
-                <Border x:Name="DriveLowSpaceBanner"
-                        Background="{DynamicResource TintWarningBg}"
-                        BorderBrush="{DynamicResource SignalWarning}"
-                        BorderThickness="1"
-                        CornerRadius="0"
-                        Padding="8,5"
-                        Visibility="Collapsed">
-                    <TextBlock x:Name="DriveLowSpaceText"
-                               Text=""
-                               Style="{DynamicResource TypeCallout}"
-                               Foreground="{DynamicResource SignalWarning}"
-                               FontSize="11"
-                               TextWrapping="Wrap"/>
-                </Border>
-            </StackPanel>
-        </Border>
-
-        <!-- Card 3: Peer Pool Table (Wired Backbone vs Hot-Swappable Elastic Helpers) -->
+        <!-- Card 4: Contributing Peer Pool & Roofline Projection + Lifecycle -->
         <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
             <StackPanel>
                 <DockPanel Margin="0,0,0,6">
@@ -289,10 +514,27 @@
                                Text="0 peers online"
                                Style="{DynamicResource TypeCaption}"
                                VerticalAlignment="Center"/>
-                    <TextBlock Text="[ CLUSTER PEER POOL — BACKBONE &amp; ELASTIC HELPERS ]"
+                    <TextBlock Text="[ CONTRIBUTING PEER POOL — BACKBONE &amp; ELASTIC HELPERS ]"
                                Style="{DynamicResource TypeCaption}"
                                VerticalAlignment="Center"/>
                 </DockPanel>
+
+                <!-- Active Contributing GPU Pool Capacity Summary -->
+                <Border x:Name="ContributingPoolSummaryBanner"
+                        Background="{DynamicResource TintLocalBg}"
+                        BorderBrush="{DynamicResource SignalLocal}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="8,5"
+                        Margin="0,0,0,8"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="ContributingPoolSummaryText"
+                               Text=""
+                               Style="{DynamicResource TypeCaption}"
+                               Foreground="{DynamicResource SignalLocal}"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap"/>
+                </Border>
 
                 <Border Background="{DynamicResource SurfaceWindow}"
                         BorderBrush="{DynamicResource BorderHairline}"
@@ -301,7 +543,7 @@
                         Padding="8,6"
                         Margin="0,0,0,8">
                     <StackPanel x:Name="PeerListPanel">
-                        <TextBlock Text="Scanning LAN peers... Pair additional PCs via [ CONNECT -> LAN CLUSTER ] or install OfloNode on dedicated cluster PCs."
+                        <TextBlock Text="Scanning LAN peers... Connect your Host PC via [ CONNECT -> LAN CLUSTER ] or install OfloNode on dedicated cluster PCs."
                                    Style="{DynamicResource TypeCallout}"
                                    FontSize="11"
                                    TextWrapping="Wrap"/>
@@ -325,7 +567,7 @@
             </StackPanel>
         </Border>
 
-        <!-- Card 4: Roofline Projection, Live Telemetry & 1-Click Actions -->
+        <!-- Card 5: Roofline Projection, Live Telemetry & 1-Click Actions -->
         <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,6">
             <StackPanel>
                 <TextBlock Text="[ ROOFLINE PROJECTION &amp; CLUSTER LIFECYCLE ]"

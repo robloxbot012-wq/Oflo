@@ -331,6 +331,7 @@ public sealed class StatsSnapshot
     [JsonPropertyName("serverMode")] public ServerModeSnapshot? ServerMode { get; set; }
     [JsonPropertyName("routerStatus")] public RouterStatusSnapshot? RouterStatus { get; set; }
     [JsonPropertyName("cluster")] public NetcodeTelemetryDto? Cluster { get; set; }
+    [JsonPropertyName("contributingNodes")] public List<ContributingGpuNodeDto> ContributingNodes { get; set; } = new();
     [JsonPropertyName("configVersion")] public long ConfigVersion { get; set; }
 }
 

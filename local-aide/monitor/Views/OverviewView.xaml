@@ -16,8 +16,49 @@
                 <RowDefinition Height="0.85*" MinHeight="178"/>
             </Grid.RowDefinitions>
 
-            <!-- Row 0: Signature Centerpiece: Local vs Cloud Energy Balance Rail -->
-            <controls:EnergyBalanceBar x:Name="BalanceBar" Grid.Row="0" Margin="0,0,0,10"/>
+            <!-- Row 0: Signature Centerpiece: Local vs Cloud Energy Balance Rail + Collapsible Cluster GPU Pool Strip -->
+            <StackPanel Grid.Row="0" Margin="0,0,0,10">
+                <controls:EnergyBalanceBar x:Name="BalanceBar"/>
+
+                <Border x:Name="ClusterGpuPoolBanner"
+                        Style="{DynamicResource AppleCardStyle}"
+                        BorderBrush="{DynamicResource SignalLocal}"
+                        Padding="12,7"
+                        Margin="0,8,0,0"
+                        Visibility="Collapsed">
+                    <DockPanel>
+                        <Border x:Name="ClusterGpuPoolVramBadge"
+                                DockPanel.Dock="Right"
+                                Background="{DynamicResource TintLocalBg}"
+                                BorderBrush="{DynamicResource SignalLocal}"
+                                BorderThickness="1"
+                                CornerRadius="0"
+                                Padding="7,2"
+                                VerticalAlignment="Center"
+                                Margin="10,0,0,0">
+                            <TextBlock x:Name="ClusterGpuPoolVramBadgeText"
+                                       Text="0.0 GB VRAM"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="10"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource SignalLocal}"/>
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="ClusterGpuPoolHeadline"
+                                       Text="[ CLUSTER CONTRIBUTING GPU POOL ]"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource SignalLocal}"/>
+                            <TextBlock x:Name="ClusterGpuPoolDetail"
+                                       Text=""
+                                       Style="{DynamicResource TypeBody}"
+                                       FontSize="11.5"
+                                       Margin="0,2,0,0"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+            </StackPanel>
 
             <!-- Row 1: 4 Headline KPI Cards -->
             <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,0,10">

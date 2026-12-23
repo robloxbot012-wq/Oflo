@@ -98,7 +98,7 @@ public sealed class TrainingOrchestratorService
         CancellationToken ct = default)
     {
         var cfg = configOverride ?? _configStore.Load();
-        if (cfg.Role == OfloRole.Client)
+        if (OfloConfigStore.UsesRemoteServerEngine(cfg))
             return ScheduleSupervisorAction.Noop;
 
         var action = _scheduleSupervisor.EvaluateTick(
@@ -333,7 +333,7 @@ public sealed class TrainingOrchestratorService
             datasetsOverride: preNormalized.Datasets);
         var finalSelection = preNormalized with { LastAdvisorSnapshot = recommendation };
 
-        if (current.Role == OfloRole.Client)
+        if (OfloConfigStore.UsesRemoteServerEngine(current))
         {
             if (RemoteApplyDelegate != null)
             {
@@ -343,25 +343,28 @@ public sealed class TrainingOrchestratorService
                     if (!ok)
                     {
                         string err = string.IsNullOrWhiteSpace(remoteMsg)
-                            ? "Host PC rejected training config update."
+                            ? "Server PC rejected training config update."
                             : remoteMsg;
                         return (false, err, current);
                     }
 
                     var mirrored = _configStore.Save(current with { Training = finalSelection }, projectCompatFiles: true);
                     string okMsg = string.IsNullOrWhiteSpace(remoteMsg)
-                        ? $"Synced {TrainingMethodAdvisor.ToMethodKey(finalSelection.Method).ToUpperInvariant()} config to Host PC."
+                        ? $"Synced {TrainingMethodAdvisor.ToMethodKey(finalSelection.Method).ToUpperInvariant()} config to Server PC."
                         : remoteMsg;
                     return (true, okMsg, mirrored);
                 }
                 catch (Exception ex)
                 {
-                    return (false, $"Remote Host sync failed: {ex.Message}", current);
+                    return (false, $"Remote Server sync failed: {ex.Message}", current);
                 }
             }
 
             var localClientSave = _configStore.Save(current with { Training = finalSelection }, projectCompatFiles: true);
-            return (true, "Saved locally (Client mode — pair Host PC to sync).", localClientSave);
+            string unpairedMsg = OfloConfigStore.IsClusterConsumerHost(current)
+                ? "Saved locally (Cluster Host — pair Main Server PC to sync)."
+                : "Saved locally (Client mode — pair Host PC to sync).";
+            return (true, unpairedMsg, localClientSave);
         }
 
         return ApplySelectionLocal(finalSelection);

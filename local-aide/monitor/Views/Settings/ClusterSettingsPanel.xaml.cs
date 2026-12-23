@@ -256,43 +256,89 @@ public partial class ClusterSettingsPanel : UserControl
         return changed ? saved : cur;
     }
 
+    private static void StyleChoiceCard(
+        Button cardBtn,
+        Border badge,
+        TextBlock badgeText,
+        TextBlock title,
+        TextBlock tagline,
+        bool selected)
+    {
+        if (selected)
+        {
+            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceControl");
+            cardBtn.SetResourceReference(Control.BorderBrushProperty, "BorderActive");
+            cardBtn.BorderThickness = new Thickness(2);
+            cardBtn.Padding = new Thickness(9, 7, 9, 7);
+            badge.SetResourceReference(Border.BackgroundProperty, "TerminalInvertBg");
+            badge.SetResourceReference(Border.BorderBrushProperty, "BorderActive");
+            badgeText.Text = "[ SELECTED ]";
+            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TerminalInvertFg");
+            title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+            tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        }
+        else
+        {
+            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceWindow");
+            cardBtn.SetResourceReference(Control.BorderBrushProperty, "BorderHairline");
+            cardBtn.BorderThickness = new Thickness(1);
+            cardBtn.Padding = new Thickness(10, 8, 10, 8);
+            badge.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
+            badge.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            badgeText.Text = "[ SELECT ]";
+            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
+            title.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
+        }
+    }
+
     private void UpdateRoleAndLinkToggleVisuals(ClusterConfigDto cluster)
     {
-        bool isServer = cluster.NodeMode == ClusterMachineRole.Server;
+        bool isServer = cluster.EffectiveIsServer();
         if (ClusterRoleServerBtn != null && ClusterRoleHostBtn != null)
         {
-            ClusterRoleServerBtn.SetResourceReference(Control.BackgroundProperty, isServer ? "TerminalInvertBg" : "SurfaceWindow");
-            ClusterRoleServerBtn.SetResourceReference(Control.BorderBrushProperty, isServer ? "BorderActive" : "BorderHairline");
-            ClusterRoleServerBtn.SetResourceReference(Control.ForegroundProperty, isServer ? "TerminalInvertFg" : "TextSecondary");
-
-            ClusterRoleHostBtn.SetResourceReference(Control.BackgroundProperty, !isServer ? "TerminalInvertBg" : "SurfaceWindow");
-            ClusterRoleHostBtn.SetResourceReference(Control.BorderBrushProperty, !isServer ? "BorderActive" : "BorderHairline");
-            ClusterRoleHostBtn.SetResourceReference(Control.ForegroundProperty, !isServer ? "TerminalInvertFg" : "TextSecondary");
+            StyleChoiceCard(ClusterRoleServerBtn, ClusterRoleServerBadge, ClusterRoleServerBadgeText, ClusterRoleServerTitle, ClusterRoleServerTagline, isServer);
+            StyleChoiceCard(ClusterRoleHostBtn, ClusterRoleHostBadge, ClusterRoleHostBadgeText, ClusterRoleHostTitle, ClusterRoleHostTagline, !isServer);
         }
+
+        if (ClusterContributeHostPanel != null)
+            ClusterContributeHostPanel.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
+        if (ClusterServerPrimaryNote != null)
+            ClusterServerPrimaryNote.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
+
         if (ClusterRoleSummaryText != null)
         {
             ClusterRoleSummaryText.Text = isServer
-                ? "MACHINE ROLE: SERVER (Main AI Server)"
+                ? "MACHINE ROLE: SERVER (Main AI Server) — Always contributes primary GPU & RAM and dictates the unified model catalog for all paired Host PCs."
                 : (cluster.ContributeHostHardware
                     ? "MACHINE ROLE: HOST (Contributing GPU & RAM)"
                     : "MACHINE ROLE: HOST (Consume Only — GPU Excluded)");
         }
+
         if (ClusterContributeHostBox != null)
         {
-            ClusterContributeHostBox.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
             ClusterContributeHostBox.IsChecked = cluster.ContributeHostHardware;
+        }
+        if (ClusterContributeStatusBadge != null && ClusterContributeStatusText != null)
+        {
+            bool contrib = cluster.ContributeHostHardware;
+            ClusterContributeStatusText.Text = contrib ? "POOL ON" : "EXCLUDED";
+            ClusterContributeStatusBadge.SetResourceReference(Border.BackgroundProperty, contrib ? "TintLocalBg" : "TintWarningBg");
+            ClusterContributeStatusBadge.SetResourceReference(Border.BorderBrushProperty, contrib ? "SignalLocal" : "SignalWarning");
+            ClusterContributeStatusText.SetResourceReference(TextBlock.ForegroundProperty, contrib ? "SignalLocal" : "SignalWarning");
+        }
+        if (ClusterContributeHintText != null)
+        {
+            ClusterContributeHintText.Text = cluster.ContributeHostHardware
+                ? "ON — Pools THIS PC's GPU & RAM alongside the Main Server PC + contributing PCs with combined VRAM. Changes take effect immediately."
+                : "OFF — Dashboard, Local Inference, and pool show ONLY the Main Server PC + dedicated cluster-only PCs (OfloNode). Your local Host PC GPU & RAM are strictly excluded.";
         }
 
         bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
         if (ClusterLinkLanBtn != null && ClusterLinkEthBtn != null)
         {
-            ClusterLinkLanBtn.SetResourceReference(Control.BackgroundProperty, !isEth ? "TerminalInvertBg" : "SurfaceWindow");
-            ClusterLinkLanBtn.SetResourceReference(Control.BorderBrushProperty, !isEth ? "BorderActive" : "BorderHairline");
-            ClusterLinkLanBtn.SetResourceReference(Control.ForegroundProperty, !isEth ? "TerminalInvertFg" : "TextSecondary");
-
-            ClusterLinkEthBtn.SetResourceReference(Control.BackgroundProperty, isEth ? "TerminalInvertBg" : "SurfaceWindow");
-            ClusterLinkEthBtn.SetResourceReference(Control.BorderBrushProperty, isEth ? "BorderActive" : "BorderHairline");
-            ClusterLinkEthBtn.SetResourceReference(Control.ForegroundProperty, isEth ? "TerminalInvertFg" : "TextSecondary");
+            StyleChoiceCard(ClusterLinkLanBtn, ClusterLinkLanBadge, ClusterLinkLanBadgeText, ClusterLinkLanTitle, ClusterLinkLanTagline, !isEth);
+            StyleChoiceCard(ClusterLinkEthBtn, ClusterLinkEthBadge, ClusterLinkEthBadgeText, ClusterLinkEthTitle, ClusterLinkEthTagline, isEth);
         }
     }
 
@@ -300,16 +346,37 @@ public partial class ClusterSettingsPanel : UserControl
     {
         if (ClusterTrainingSummaryPill == null || ClusterTrainingSummaryPillText == null) return;
         var train = cluster.Training ?? ClusterTrainingConfigDto.Default;
-        bool active = (cfg.Role == OfloRole.Cluster || cluster.Enabled) && train.Enabled;
+        bool active = cfg.Role == OfloRole.Cluster && train.Enabled;
         ClusterTrainingSummaryPill.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
         if (active)
         {
             string strat = train.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "Sync DDP" : "DiLoCo";
-            string hostNote = cluster.NodeMode == ClusterMachineRole.Host && !cluster.ContributeHostHardware
+            string hostNote = !cluster.EffectiveIsServer() && !cluster.ContributeHostHardware
                 ? " · Host excl."
                 : "";
             ClusterTrainingSummaryPillText.Text = $"TRAIN POOL: {strat} ({train.SyncEverySteps}st){hostNote}";
         }
+    }
+
+    private static void PushHostContributionAndRefreshPoller(OfloConfig saved)
+    {
+        var poller = App.Instance?.StatsPoller;
+        if (poller == null) return;
+        poller.ReloadOfloConfig();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (OfloConfigStore.IsClusterConsumerHost(saved))
+                    await poller.NotifyHostContributionChangedAsync(saved).ConfigureAwait(false);
+            }
+            catch { }
+            try
+            {
+                poller.RequestSync(forceRefresh: true);
+            }
+            catch { }
+        });
     }
 
     private void ClusterRoleBtn_Click(object sender, RoutedEventArgs e)
@@ -330,11 +397,12 @@ public partial class ClusterSettingsPanel : UserControl
                 UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
             }
             finally { _suppressUiEvents = false; }
+            PushHostContributionAndRefreshPoller(saved);
             ConfigUpdated?.Invoke(saved);
             SetFeedback(
                 _nodeMode == ClusterMachineRole.Server
-                    ? "Cluster role set to SERVER (Main AI Server)."
-                    : "Cluster role set to HOST (Workstation Host).",
+                    ? "Cluster role set to SERVER (Main AI Server — dictates unified models & coordinates pool)."
+                    : "Cluster role set to HOST (Workstation Host — syncs unified models & metrics from Main Server PC).",
                 isError: false);
         }
     }
@@ -355,11 +423,12 @@ public partial class ClusterSettingsPanel : UserControl
                 UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
             }
             finally { _suppressUiEvents = false; }
+            PushHostContributionAndRefreshPoller(saved);
             ConfigUpdated?.Invoke(saved);
             SetFeedback(
                 _contributeHostHardware
-                    ? "Host GPU & RAM contribution ON (synced with SERVER & TRAINING settings)."
-                    : "Host GPU & RAM contribution OFF (excluded from cluster inference & training).",
+                    ? "Host GPU & RAM contribution ON — pooling this PC with Main Server PC + contributing nodes immediately."
+                    : "Host GPU & RAM contribution OFF — showing ONLY Main Server PC + cluster-only PCs immediately.",
                 isError: false);
         }
     }
@@ -621,6 +690,7 @@ public partial class ClusterSettingsPanel : UserControl
             RenderDrives(status.LocalDrives, cfg.Cluster.FastestDrivePolicy, status.DriveSelection, cfg.ActiveModel?.SizeBytes ?? 0);
 
         RenderPeers(status.Peers ?? new List<ClusterPeerDto>());
+        RenderContributingPoolSummary(status.ContributingNodes, status.Peers);
 
         var roof = status.ActivePlan?.Roofline;
         var tel = status.Telemetry;
@@ -762,6 +832,30 @@ public partial class ClusterSettingsPanel : UserControl
         }
 
         WifiOverrideAdvisoryBanner.Visibility = anyWifiBackbone ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void RenderContributingPoolSummary(
+        List<ContributingGpuNodeDto>? contributingNodes,
+        List<ClusterPeerDto>? peers)
+    {
+        if (ContributingPoolSummaryBanner == null || ContributingPoolSummaryText == null) return;
+        if (contributingNodes is { Count: > 0 })
+        {
+            ContributingPoolSummaryBanner.Visibility = Visibility.Visible;
+            ContributingPoolSummaryText.Text = $"CONTRIBUTING POOL: {LocalInferenceView.FormatContributingNodesSummary(contributingNodes, null)}";
+            return;
+        }
+        if (peers is { Count: > 0 })
+        {
+            var active = peers.Where(p => p.IsContributingToPool).ToList();
+            long totalVramMb = active.Sum(p => p.EffectiveVramTotalMb);
+            int excludedCount = peers.Count - active.Count;
+            string exclSuffix = excludedCount > 0 ? $" · {excludedCount} Host excluded" : "";
+            ContributingPoolSummaryBanner.Visibility = Visibility.Visible;
+            ContributingPoolSummaryText.Text = $"CONTRIBUTING POOL: {active.Count} active node(s) · {totalVramMb / 1024.0:0.0} GB VRAM{exclSuffix}";
+            return;
+        }
+        ContributingPoolSummaryBanner.Visibility = Visibility.Collapsed;
     }
 
     private bool PromptWifiBackboneConfirm(ClusterPeerDto peer)

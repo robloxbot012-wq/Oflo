@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -844,7 +846,7 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal(2, poolOff.IncludedParticipants.Count);
         Assert.Single(poolOff.ExcludedParticipants);
         Assert.Equal("WorkstationHost", poolOff.ExcludedParticipants[0].HostName);
-        Assert.Contains("Server Settings", poolOff.ExcludedParticipants[0].ExcludeReason ?? "");
+        Assert.Contains("Cluster Settings", poolOff.ExcludedParticipants[0].ExcludeReason ?? "");
         Assert.Equal(16384 + 24576, poolOff.CombinedVramMb);
         Assert.DoesNotContain(poolOff.IncludedParticipants, p => p.HostName == "WorkstationHost");
 
@@ -998,6 +1000,454 @@ public sealed class ClusterUiAndProxyTests
             try { mockDaemon?.Stop(); } catch { }
             try { Directory.Delete(tempDir, true); } catch { }
         }
+    }
+
+    [Fact]
+    public void SettingsSheet_ShouldShowClusterTab_StrictlyRequiresClusterRole_AndClearsEnabledOnRoleLeave()
+    {
+        var clusterEnabledTrue = ClusterConfigDto.Default with { Enabled = true };
+
+        // Strictly FALSE for Standalone, Host, and Client EVEN IF stale Cluster.Enabled == true!
+        Assert.False(SettingsSheet.ShouldShowClusterTab(OfloConfig.Default with { Role = OfloRole.Standalone, Cluster = clusterEnabledTrue }));
+        Assert.False(SettingsSheet.ShouldShowClusterTab(OfloConfig.Default with { Role = OfloRole.Host, Cluster = clusterEnabledTrue }));
+        Assert.False(SettingsSheet.ShouldShowClusterTab(OfloConfig.Default with { Role = OfloRole.Client, Cluster = clusterEnabledTrue }));
+
+        // Strictly TRUE ONLY when Role == OfloRole.Cluster (both Server and Host)
+        var clusterServer = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Server }
+        };
+        var clusterHost = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host, ContributeHostHardware = false }
+        };
+        Assert.True(SettingsSheet.ShouldShowClusterTab(clusterServer));
+        Assert.True(SettingsSheet.ShouldShowClusterTab(clusterHost));
+
+        // Persisting a switch away from OfloRole.Cluster clears Cluster.Enabled = false automatically
+        string dir = CreateTempDir("cluster-tab-clear");
+        try
+        {
+            var store = new OfloConfigStore(dir);
+            store.Save(clusterHost, projectCompatFiles: false);
+            Assert.True(store.Load().Cluster.Enabled);
+
+            var switched = store.Save(store.Load() with { Role = OfloRole.Standalone }, projectCompatFiles: false);
+            Assert.Equal(OfloRole.Standalone, switched.Role);
+            Assert.False(switched.Cluster.Enabled);
+            Assert.False(SettingsSheet.ShouldShowClusterTab(switched));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ClusterHost_ResolveEngineTargetMode_AndServerDictatesModel_NeverFallsBackToLocalEngine()
+    {
+        // Cluster Server -> LocalEngine
+        var clusterServer = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Server }
+        };
+        Assert.True(OfloConfigStore.IsClusterServer(clusterServer));
+        Assert.False(OfloConfigStore.IsClusterConsumerHost(clusterServer));
+        Assert.False(OfloConfigStore.UsesRemoteServerEngine(clusterServer));
+        Assert.Equal(EngineTargetMode.LocalEngine, OfloConfigStore.ResolveEngineTargetMode(clusterServer));
+
+        // Cluster Host UNPAIRED -> ClientUnpaired (NEVER LocalEngine!)
+        var unpairedHost = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            LanHost = null,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host, ContributeHostHardware = true }
+        };
+        Assert.True(OfloConfigStore.IsClusterConsumerHost(unpairedHost));
+        Assert.True(OfloConfigStore.UsesRemoteServerEngine(unpairedHost));
+        Assert.Equal(EngineTargetMode.ClientUnpaired, OfloConfigStore.ResolveEngineTargetMode(unpairedHost));
+
+        // Cluster Host paired RFC1918 -> ClientPaired
+        var pairedRfc1918 = unpairedHost with
+        {
+            LanHost = new LanHostBinding("192.168.1.50", "MainServerPC", 11434, 11435, DateTimeOffset.UtcNow)
+        };
+        Assert.Equal(EngineTargetMode.ClientPaired, OfloConfigStore.ResolveEngineTargetMode(pairedRfc1918));
+
+        // Cluster Host paired wired Direct Ethernet 169.254.x.x -> ClientPaired under Auto & EthernetDirect
+        var pairedDirect = unpairedHost with
+        {
+            LanHost = new LanHostBinding("169.254.10.1", "MainServerPC", 11434, 11435, DateTimeOffset.UtcNow),
+            Cluster = unpairedHost.Cluster with { TransportMode = ClusterTransportMode.EthernetDirect }
+        };
+        Assert.Equal(EngineTargetMode.ClientPaired, OfloConfigStore.ResolveEngineTargetMode(pairedDirect));
+        Assert.Equal(EngineTargetMode.ClientPaired, OfloConfigStore.ResolveEngineTargetMode(pairedDirect with
+        {
+            Cluster = pairedDirect.Cluster with { TransportMode = ClusterTransportMode.Auto }
+        }));
+
+        // EthernetSwitch disables 169.254 link-local -> ClientUnpaired (still NEVER LocalEngine!)
+        Assert.Equal(EngineTargetMode.ClientUnpaired, OfloConfigStore.ResolveEngineTargetMode(pairedDirect with
+        {
+            Cluster = pairedDirect.Cluster with { TransportMode = ClusterTransportMode.EthernetSwitch }
+        }));
+
+        // Tailscale CGNAT 100.64.x.x -> ClientUnpaired (NEVER LocalEngine!)
+        Assert.Equal(EngineTargetMode.ClientUnpaired, OfloConfigStore.ResolveEngineTargetMode(unpairedHost with
+        {
+            LanHost = new LanHostBinding("100.64.10.5", "TailscaleBox", 11434, 11435, DateTimeOffset.UtcNow)
+        }));
+
+        // MergeRemoteHostConfig: Main Server PC ALWAYS dictates ActiveModel even when local Host ConfigVersion is higher,
+        // while strictly preserving Host's Role, LanHost, Cluster role/contribute/link settings, and local ServerMode!
+        var localHostCfg = pairedDirect with
+        {
+            ConfigVersion = 42,
+            UpdatedUtc = DateTimeOffset.UtcNow,
+            ActiveModel = ActiveModelSelection.Empty with { Tag = "stale-local-host-model:7b" },
+            ServerMode = ServerModeConfig.Default with { Level = "Aggressive" },
+            Cluster = pairedDirect.Cluster with
+            {
+                Enabled = true,
+                NodeMode = ClusterMachineRole.Host,
+                ContributeHostHardware = false,
+                TransportMode = ClusterTransportMode.EthernetDirect
+            }
+        };
+        var remoteServerCfg = OfloConfig.Default with
+        {
+            ConfigVersion = 5,
+            UpdatedUtc = DateTimeOffset.UtcNow.AddMinutes(-10),
+            Role = OfloRole.Cluster,
+            ActiveModel = ActiveModelSelection.Empty with { Tag = "qwen2.5-coder:32b", Quant = "Q4_K_M" },
+            Slots = SlotConfig.DefaultAuto with { ResolvedCount = 4 },
+            ServerMode = ServerModeConfig.Default with { Level = "Low" },
+            Cluster = ClusterConfigDto.Default with
+            {
+                Enabled = true,
+                NodeMode = ClusterMachineRole.Server,
+                ContributeHostHardware = true,
+                TransportMode = ClusterTransportMode.MixedLan
+            }
+        };
+
+        var merged = OfloConfigStore.MergeRemoteHostConfig(localHostCfg, remoteServerCfg);
+        Assert.Equal("qwen2.5-coder:32b", merged.ActiveModel.Tag);
+        Assert.Equal(OfloRole.Cluster, merged.Role);
+        Assert.Equal("169.254.10.1", merged.LanHost!.Ip);
+        Assert.Equal(ClusterMachineRole.Host, merged.Cluster.NodeMode);
+        Assert.False(merged.Cluster.IsCoordinator);
+        Assert.False(merged.Cluster.ContributeHostHardware);
+        Assert.Equal(ClusterTransportMode.EthernetDirect, merged.Cluster.TransportMode);
+        Assert.Equal("aggressive", merged.ServerMode.Level);
+        Assert.Equal(ServerModeLevel.Aggressive, merged.ServerMode.ParsedLevel);
+    }
+
+    [Fact]
+    public async Task StatsPoller_AndLanStatsServer_ContributingOnlyGpuMetrics_ExcludeOptedOutHost_AndPoolWhenEnabled()
+    {
+        string serverDir = CreateTempDir("srv-contrib");
+        string hostDir = CreateTempDir("host-contrib");
+        try
+        {
+            // 1. Live Cluster Main Server PC (RTX 5080 16GB) + dedicated OfloNode PC (RTX 3090 24GB)
+            var srvConfigStore = new OfloConfigStore(serverDir);
+            string authToken = srvConfigStore.EnsureHostAuthToken();
+            srvConfigStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "MainServerPC",
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Server,
+                    TransportMode = ClusterTransportMode.Auto
+                }
+            }, projectCompatFiles: false);
+
+            var srvTelemetry = new TelemetryStore(serverDir);
+            using var server = new LanStatsServer(
+                srvTelemetry,
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: srvConfigStore,
+                pairingManager: new LanPairingManager(srvConfigStore));
+            server.LocalGpuForTesting = new GpuInfo
+            {
+                Available = true,
+                Name = "RTX 5080",
+                VramTotalMb = 16384,
+                VramUsedMb = 4096,
+                UtilizationPct = 25,
+                TempC = 54
+            };
+            server.ClusterPeersProviderOverride = () => new List<ClusterPeerDto>
+            {
+                new()
+                {
+                    NodeId = "oflonode-rig1",
+                    HostName = "OfloNode-Rig",
+                    LanIp = "192.168.1.30",
+                    NodeMode = "node",
+                    ContributeHostHardware = true,
+                    Online = true,
+                    Healthy = true,
+                    VramTotalMb = 24576,
+                    Gpus = new List<GpuDeviceSpecDto>
+                    {
+                        new() { Name = "RTX 3090", VramTotalMb = 24576, VramFreeMb = 20480 }
+                    }
+                }
+            };
+
+            IPAddress? simulatedPeer = IPAddress.Parse("192.168.1.25");
+            bool simulatedWiredNic = true;
+            server.RemoteIpResolverOverride = _ => simulatedPeer;
+            server.PhysicalWiredNicCheckOverride = _ => simulatedWiredNic;
+            server.Start();
+            await Task.Delay(120);
+            int serverPort = server.BoundPort;
+            Assert.True(serverPort > 0);
+
+            // Verify auth + LAN boundary on POST /oflo/cluster/peers/contribute
+            using var rawHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            string probePayload = JsonSerializer.Serialize(new HostContributionReportDto
+            {
+                NodeId = "host-workstation",
+                MachineName = "WorkstationHost",
+                LanIp = "192.168.1.25",
+                ContributeHostHardware = true,
+                GpuName = "HostLocal-RTX5070Ti",
+                VramTotalMb = 12288,
+                VramUsedMb = 2048,
+                RamTotalMb = 65536,
+                UtilPct = 40
+            });
+
+            // 401 without Bearer
+            using (var unauthResp = await rawHttp.PostAsync(
+                $"http://127.0.0.1:{serverPort}/oflo/cluster/peers/contribute",
+                new StringContent(probePayload, Encoding.UTF8, "application/json")))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+            }
+
+            // 403 from Tailscale 100.64.0.10 even with valid Bearer
+            simulatedPeer = IPAddress.Parse("100.64.0.10");
+            using (var tsReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{serverPort}/oflo/cluster/peers/contribute"))
+            {
+                tsReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
+                tsReq.Content = new StringContent(probePayload, Encoding.UTF8, "application/json");
+                using var tsResp = await rawHttp.SendAsync(tsReq);
+                Assert.Equal(HttpStatusCode.Forbidden, tsResp.StatusCode);
+            }
+
+            // Restore RFC1918 peer and verify Tailscale report.LanIp ("100.64.5.5") in JSON body is strictly rejected with 403!
+            simulatedPeer = IPAddress.Parse("192.168.1.25");
+            string tailscaleBodyPayload = JsonSerializer.Serialize(new HostContributionReportDto
+            {
+                NodeId = "host-workstation",
+                MachineName = "WorkstationHost",
+                LanIp = "100.64.5.5",
+                ContributeHostHardware = true,
+                GpuName = "HostLocal-RTX5070Ti",
+                VramTotalMb = 12288,
+                VramUsedMb = 2048,
+                RamTotalMb = 65536,
+                UtilPct = 40
+            });
+            using (var tsBodyReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{serverPort}/oflo/cluster/peers/contribute"))
+            {
+                tsBodyReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", authToken);
+                tsBodyReq.Content = new StringContent(tailscaleBodyPayload, Encoding.UTF8, "application/json");
+                using var tsBodyResp = await rawHttp.SendAsync(tsBodyReq);
+                Assert.Equal(HttpStatusCode.Forbidden, tsBodyResp.StatusCode);
+            }
+
+            // 2. Configure Cluster Workstation Host StatsPoller with distinctive local GPU ("HostLocal-RTX5070Ti", 12288 MiB)
+            var hostConfigStore = new OfloConfigStore(hostDir);
+            var hostSecrets = hostConfigStore.LoadSecrets();
+            hostSecrets.PairedHostToken = authToken;
+            hostConfigStore.SaveSecrets(hostSecrets);
+
+            var unpairedHostCfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "WorkstationHost",
+                LanHost = null,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Host,
+                    ContributeHostHardware = false,
+                    TransportMode = ClusterTransportMode.Auto
+                }
+            };
+            hostConfigStore.Save(unpairedHostCfg, projectCompatFiles: false);
+
+            using var rerouteHttp = new HttpClient(new LoopbackRerouteHandler(serverPort)) { Timeout = TimeSpan.FromSeconds(5) };
+            using var hostControlClient = new OfloControlClient(hostConfigStore, rerouteHttp);
+            var hostTelemetry = new TelemetryStore(hostDir);
+            using var poller = new StatsPoller(hostTelemetry, hostConfigStore, hostControlClient)
+            {
+                LocalGpuProbeOverride = () => new GpuInfo
+                {
+                    Available = true,
+                    Name = "HostLocal-RTX5070Ti",
+                    VramTotalMb = 12288,
+                    VramUsedMb = 2048,
+                    UtilizationPct = 40,
+                    TempC = 60
+                },
+                LocalRamMbProbeOverride = () => 65536,
+                RemoteStatsFetcherOverride = async (host, port, bearer, ct) =>
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{serverPort}/stats");
+                    if (!string.IsNullOrWhiteSpace(bearer))
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                    using var resp = await rawHttp.SendAsync(req, ct);
+                    if (!resp.IsSuccessStatusCode) return null;
+                    string json = await resp.Content.ReadAsStringAsync(ct);
+                    return JsonSerializer.Deserialize<StatsSnapshot>(json);
+                }
+            };
+
+            // Case A: Unpaired Cluster Host -> NEVER leaks local Host GPU and NEVER promotes to _hostServer!
+            var snapUnpaired = await poller.PollOnceAsync();
+            Assert.False(poller.IsServerHostMode);
+            Assert.False(snapUnpaired.Gpu.Available);
+            Assert.Empty(snapUnpaired.ContributingNodes);
+            Assert.DoesNotContain("HostLocal-RTX5070Ti", snapUnpaired.Gpu.Name, StringComparison.OrdinalIgnoreCase);
+
+            // Case B: Paired Cluster Host with Contribute = OFF -> shows ONLY Main Server PC + OfloNode (40960 MiB), ZERO local Host GPU!
+            var pairedOffCfg = unpairedHostCfg with
+            {
+                LanHost = new LanHostBinding("192.168.1.50", "MainServerPC", 11434, serverPort, DateTimeOffset.UtcNow),
+                Cluster = unpairedHostCfg.Cluster with { ContributeHostHardware = false }
+            };
+            hostConfigStore.Save(pairedOffCfg, projectCompatFiles: false);
+            poller.ReloadOfloConfig();
+
+            var snapOff = await poller.PollOnceAsync();
+            Assert.False(poller.IsServerHostMode);
+            Assert.True(snapOff.Gpu.Available);
+            Assert.Equal(2, snapOff.ContributingNodes.Count);
+            Assert.Equal(16384 + 24576, snapOff.Gpu.VramTotalMb);
+            Assert.DoesNotContain(snapOff.ContributingNodes, n => n.Role.Equals("host", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain("HostLocal-RTX5070Ti", snapOff.Gpu.Name, StringComparison.OrdinalIgnoreCase);
+
+            string summaryOff = LocalInferenceView.FormatContributingNodesSummary(snapOff.ContributingNodes, snapOff.Gpu);
+            Assert.Contains("[SERVER] RTX 5080", summaryOff);
+            Assert.Contains("[NODE] RTX 3090", summaryOff);
+            Assert.DoesNotContain("HostLocal-RTX5070Ti", summaryOff);
+
+            // Case C: Toggle Contribute = ON -> immediately pushes Host contribution & pools Server + OfloNode + Host (53248 MiB) with ZERO double-counting!
+            var pairedOnCfg = pairedOffCfg with
+            {
+                Cluster = pairedOffCfg.Cluster with { ContributeHostHardware = true }
+            };
+            hostConfigStore.Save(pairedOnCfg, projectCompatFiles: false);
+            poller.ReloadOfloConfig();
+            Assert.True(await poller.NotifyHostContributionChangedAsync(pairedOnCfg));
+
+            var snapOn1 = await poller.PollOnceAsync();
+            var snapOn2 = await poller.PollOnceAsync(); // Repeat poll verifies zero double-counting!
+            Assert.Equal(3, snapOn1.ContributingNodes.Count);
+            Assert.Equal(3, snapOn2.ContributingNodes.Count);
+            Assert.Equal(16384 + 24576 + 12288, snapOn1.Gpu.VramTotalMb);
+            Assert.Equal(16384 + 24576 + 12288, snapOn2.Gpu.VramTotalMb);
+            Assert.Single(snapOn2.ContributingNodes, n => n.Role.Equals("host", StringComparison.OrdinalIgnoreCase) && n.IsLocalMachine);
+
+            string summaryOn = OverviewView.FormatOverviewClusterSummary(snapOn2);
+            Assert.Contains("[SERVER] RTX 5080", summaryOn);
+            Assert.Contains("[NODE] RTX 3090", summaryOn);
+            Assert.Contains("[HOST] HostLocal-RTX5070Ti", summaryOn);
+            Assert.Contains("52.0 GB pooled", summaryOn);
+
+            // Verify Server PC's /oflo/models exposes pooled contributing VRAM (53248 MiB)
+            var modelsRes = await hostControlClient.GetModelsAsync("192.168.1.50", serverPort, authToken);
+            Assert.True(modelsRes.Ok, modelsRes.Error);
+            Assert.Equal(16384 + 24576 + 12288, modelsRes.Data!.GpuVramTotalMb);
+
+            // Case D: Toggle Contribute ON -> OFF -> IMMEDIATELY removes local Host GPU from both Server and Host!
+            hostConfigStore.Save(pairedOffCfg, projectCompatFiles: false);
+            poller.ReloadOfloConfig();
+            Assert.True(await poller.NotifyHostContributionChangedAsync(pairedOffCfg));
+
+            var snapRemoved = await poller.PollOnceAsync();
+            Assert.Equal(2, snapRemoved.ContributingNodes.Count);
+            Assert.Equal(16384 + 24576, snapRemoved.Gpu.VramTotalMb);
+            Assert.DoesNotContain(snapRemoved.ContributingNodes, n => n.Role.Equals("host", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain("HostLocal-RTX5070Ti", snapRemoved.Gpu.Name, StringComparison.OrdinalIgnoreCase);
+
+            var srvSnapAfterRemove = server.GetSnapshot();
+            Assert.Equal(2, srvSnapAfterRemove.ContributingNodes.Count);
+            Assert.Equal(16384 + 24576, srvSnapAfterRemove.Gpu.VramTotalMb);
+        }
+        finally
+        {
+            try { Directory.Delete(serverDir, true); } catch { }
+            try { Directory.Delete(hostDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SettingsPanels_UiOwnership_ConsolidatesClusterControlsStrictlyInClusterTab()
+    {
+        const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+        var connectFields = typeof(ConnectSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+        var serverFields = typeof(ServerSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+        var clusterFields = typeof(ClusterSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+
+        // 1. ConnectSettingsPanel MUST NOT own Cluster Role (Server/Host) switches or Contribute Host GPU toggles
+        Assert.DoesNotContain("ClusterMainServerBtn", connectFields);
+        Assert.DoesNotContain("ClusterWorkerNodeBtn", connectFields);
+        Assert.DoesNotContain("ClusterModeServerBtn", connectFields);
+        Assert.DoesNotContain("ClusterModeHostBtn", connectFields);
+        Assert.DoesNotContain("ClusterModeSwitchGrid", connectFields);
+        Assert.DoesNotContain("ClusterContributeHostBox", connectFields);
+        Assert.DoesNotContain("ClusterContributeBox", connectFields);
+        Assert.DoesNotContain("ClusterContributeToggleBtn", connectFields);
+        // ConnectSettingsPanel DOES keep clean Cluster Connect/Pair + Open Cluster Settings navigation
+        Assert.Contains("ClusterRoleStatusBadge", connectFields);
+        Assert.Contains("OpenClusterSettingsBtn", connectFields);
+        Assert.Contains("ClusterCoordIpBox", connectFields);
+        Assert.Contains("ClusterCoordPinBox", connectFields);
+        Assert.Contains("ClusterJoinNowBtn", connectFields);
+        Assert.Contains("ClusterScanLanBtn", connectFields);
+
+        // 2. ServerSettingsPanel MUST NOT own Network Link (LAN/Ethernet) or Cluster Role / Contribute controls
+        Assert.DoesNotContain("NetworkLinkCard", serverFields);
+        Assert.DoesNotContain("NetworkLanCardBtn", serverFields);
+        Assert.DoesNotContain("NetworkEthernetCardBtn", serverFields);
+        Assert.DoesNotContain("ClusterRoleCard", serverFields);
+        Assert.DoesNotContain("ServerClusterServerBtn", serverFields);
+        Assert.DoesNotContain("ServerClusterHostBtn", serverFields);
+        Assert.DoesNotContain("ServerContributeHostToggle", serverFields);
+        // ServerSettingsPanel DOES stay laser-focused on Windows Server Mode (Low/Medium/Aggressive + Restore)
+        Assert.Contains("LevelLowCardBtn", serverFields);
+        Assert.Contains("LevelMediumCardBtn", serverFields);
+        Assert.Contains("LevelAggressiveCardBtn", serverFields);
+        Assert.Contains("ApplyServerModeBtn", serverFields);
+        Assert.Contains("RestoreDesktopBtn", serverFields);
+
+        // 3. ClusterSettingsPanel IS the single unified home for ALL cluster controls
+        Assert.Contains("ClusterRoleServerBtn", clusterFields);
+        Assert.Contains("ClusterRoleHostBtn", clusterFields);
+        Assert.Contains("ClusterContributeHostBox", clusterFields);
+        Assert.Contains("ClusterLinkLanBtn", clusterFields);
+        Assert.Contains("ClusterLinkEthBtn", clusterFields);
+        Assert.Contains("TransportModeCombo", clusterFields);
+        Assert.Contains("AutoFastestDriveBox", clusterFields);
+        Assert.Contains("AutoHaldaBox", clusterFields);
+        Assert.Contains("AutoNetcodeBox", clusterFields);
+        Assert.Contains("AutoBinaryRelayBox", clusterFields);
+        Assert.Contains("PeerListPanel", clusterFields);
+        Assert.Contains("StartClusterBtn", clusterFields);
     }
 
     private sealed class LoopbackRerouteHandler : HttpMessageHandler

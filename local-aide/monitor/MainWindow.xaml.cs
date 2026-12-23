@@ -299,13 +299,29 @@ public partial class MainWindow : Window
     {
         if (cfg.Role == OfloRole.Cluster)
         {
-            bool isCoord = cfg.Cluster?.IsCoordinator ?? true;
-            SidebarRoleText.Text = isCoord ? "ROLE: LAN CLUSTER" : "ROLE: CLUSTER NODE";
-            SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, "SignalLocal");
-            SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, "SignalLocal");
-            SidebarRoleBtn.ToolTip = isCoord
-                ? "This PC is the Main Server PC for LAN Cluster hardware pooling (:11438). Click to configure."
-                : "This PC is a LAN Cluster Worker node. Click to manage cluster settings.";
+            bool isServer = OfloConfigStore.IsClusterServer(cfg);
+            if (isServer)
+            {
+                SidebarRoleText.Text = "ROLE: CLUSTER SERVER";
+                SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, "SignalLocal");
+                SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, "SignalLocal");
+                SidebarRoleBtn.ToolTip = "This PC is the Main Server PC for LAN Cluster (:11438). Dictates unified models & coordinates the cluster pool.";
+            }
+            else
+            {
+                bool paired = OfloConfigStore.ResolveEngineTargetMode(cfg) == EngineTargetMode.ClientPaired;
+                bool contrib = cfg.Cluster?.ContributeHostHardware == true;
+                SidebarRoleText.Text = contrib ? "ROLE: CLUSTER HOST (POOL)" : "ROLE: CLUSTER HOST";
+                SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, paired ? "SignalLocal" : "SignalWarning");
+                SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, paired ? "SignalLocal" : "SignalWarning");
+                string serverNote = paired && cfg.LanHost != null
+                    ? $"Connected to Main Server PC {cfg.LanHost.Ip}"
+                    : "Not paired to Main Server PC yet";
+                string contribNote = contrib
+                    ? "Contributing local GPU & RAM to cluster pool."
+                    : "Consume-only (showing Server PC + cluster-only GPUs only).";
+                SidebarRoleBtn.ToolTip = $"Cluster Workstation Host — {serverNote}. {contribNote}";
+            }
         }
         else if (cfg.Role == OfloRole.Host)
         {
@@ -432,6 +448,7 @@ public partial class MainWindow : Window
     private void OnLocalSnapshot(StatsSnapshot s)
     {
         LocalPanel.RenderSnapshot(s);
+        OverviewPanel.UpdateLocalSnapshot(s);
 
         if (s.ActiveSlots > 0)
         {
@@ -475,7 +492,29 @@ public partial class MainWindow : Window
         }
 
         SideLiveMetrics.Text = $"{s.ActiveSlots}/{s.MaxSlots} slots · {s.CurrentTps:0.0} t/s";
-        SideGpuMetrics.Text = s.Gpu.Available ? $"GPU {s.Gpu.UtilizationPct}% · {s.Gpu.TempC:0.#}°C" : "GPU unavailable";
+        var contribNodes = s.ContributingNodes;
+        if (contribNodes != null && contribNodes.Count > 1 && s.Gpu.Available)
+        {
+            SideGpuMetrics.Text = $"Pool {contribNodes.Count} GPUs · {s.Gpu.UtilizationPct}% · {s.Gpu.VramTotalMb / 1024.0:0.#}GB";
+            SideGpuMetrics.ToolTip = Views.LocalInferenceView.FormatContributingNodesSummary(contribNodes, s.Gpu);
+        }
+        else if (contribNodes != null && contribNodes.Count == 1 && s.Gpu.Available)
+        {
+            SideGpuMetrics.Text = $"GPU {s.Gpu.UtilizationPct}% · {s.Gpu.VramTotalMb / 1024.0:0.#}GB";
+            SideGpuMetrics.ToolTip = Views.LocalInferenceView.FormatContributingNodesSummary(contribNodes, s.Gpu);
+        }
+        else if (!s.Gpu.Available
+                 && !string.IsNullOrWhiteSpace(s.Gpu.Name)
+                 && !string.Equals(s.Gpu.Name, "Unavailable", StringComparison.OrdinalIgnoreCase))
+        {
+            SideGpuMetrics.Text = s.Gpu.Name;
+            SideGpuMetrics.ToolTip = s.Gpu.Name;
+        }
+        else
+        {
+            SideGpuMetrics.Text = s.Gpu.Available ? $"GPU {s.Gpu.UtilizationPct}% · {s.Gpu.TempC:0.#}°C" : "GPU unavailable";
+            SideGpuMetrics.ToolTip = null;
+        }
     }
 
     private void RenderCloudAndGitHub()

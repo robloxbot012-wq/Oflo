@@ -139,7 +139,7 @@ public partial class TrainingSettingsPanel : UserControl
         if (store == null) return;
 
         var currentCfg = store.Load();
-        bool isPairedClient = currentCfg.Role == OfloRole.Client
+        bool isPairedRemote = OfloConfigStore.UsesRemoteServerEngine(currentCfg)
             && OfloConfigStore.ResolveEngineTargetMode(currentCfg) == EngineTargetMode.ClientPaired;
 
         var sched = BuildCurrentScheduleConfig();
@@ -170,7 +170,7 @@ public partial class TrainingSettingsPanel : UserControl
             _hasUnsavedEdits = false;
             if (changed)
                 ConfigUpdated?.Invoke(savedCfg);
-            if (isPairedClient)
+            if (isPairedRemote)
             {
                 _ = Task.Run(async () =>
                 {
@@ -434,7 +434,7 @@ public partial class TrainingSettingsPanel : UserControl
             return;
 
         var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-        bool inClusterMode = cfg.Role == OfloRole.Cluster || cluster.Enabled;
+        bool inClusterMode = cfg.Role == OfloRole.Cluster;
 
         ClusterTrainingEnableToggle.IsEnabled = inClusterMode;
         ClusterTrainingEnableToggle.IsChecked = inClusterMode && _clusterTrainEnabled;
@@ -532,13 +532,13 @@ public partial class TrainingSettingsPanel : UserControl
             if (pool.ExcludedParticipants.Count > 0)
             {
                 string exclText = string.Join("; ", pool.ExcludedParticipants.Select(e =>
-                    $"{e.HostName} [HOST EXCLUDED — {e.ExcludeReason ?? "Contribute Host GPU & RAM is OFF in Server Settings"}]"));
+                    $"{e.HostName} [HOST EXCLUDED — {e.ExcludeReason ?? "Contribute Host GPU & RAM is OFF in Cluster Settings"}]"));
                 ClusterTrainExcludedHostNotice.Text = $"EXCLUDED: {exclText}";
                 ClusterTrainExcludedHostNotice.Visibility = Visibility.Visible;
             }
-            else if (cluster.NodeMode == ClusterMachineRole.Host && !cluster.ContributeHostHardware)
+            else if (OfloConfigStore.IsClusterConsumerHost(cfg) && !cluster.ContributeHostHardware)
             {
-                ClusterTrainExcludedHostNotice.Text = "EXCLUDED: This Workstation Host GPU is excluded because 'Contribute Host GPU & RAM' is OFF in SERVER settings.";
+                ClusterTrainExcludedHostNotice.Text = "EXCLUDED: This Workstation Host GPU is excluded because 'Contribute this PC's GPU & RAM to Cluster' is OFF in CLUSTER settings.";
                 ClusterTrainExcludedHostNotice.Visibility = Visibility.Visible;
             }
             else
@@ -554,7 +554,24 @@ public partial class TrainingSettingsPanel : UserControl
         if (!IsInitialized || ScheduleTargetBadge == null || ScheduleTargetBadgeText == null) return;
 
         var mode = OfloConfigStore.ResolveEngineTargetMode(cfg);
-        if (mode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
+        if (OfloConfigStore.IsClusterConsumerHost(cfg))
+        {
+            if (mode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
+            {
+                ScheduleTargetBadgeText.Text = $"UNIFIED SERVER PC ({cfg.LanHost.Ip})";
+                ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
+                ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+                ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            }
+            else
+            {
+                ScheduleTargetBadgeText.Text = "CLUSTER HOST (UNPAIRED)";
+                ScheduleTargetBadge.Background = TryFindBrush("TintWarningBg", Brushes.Transparent);
+                ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalWarning", Brushes.Orange);
+                ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalWarning", Brushes.Orange);
+            }
+        }
+        else if (mode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
         {
             ScheduleTargetBadgeText.Text = $"PAIRED GPU SERVER ({cfg.LanHost.Ip})";
             ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
@@ -568,18 +585,12 @@ public partial class TrainingSettingsPanel : UserControl
             ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalWarning", Brushes.Orange);
             ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalWarning", Brushes.Orange);
         }
-        else if (cfg.Role == OfloRole.Cluster)
+        else if (OfloConfigStore.IsClusterServer(cfg))
         {
-            var cl = cfg.Cluster ?? ClusterConfigDto.Default;
-            bool isServer = cl.NodeMode == ClusterMachineRole.Server;
-            ScheduleTargetBadgeText.Text = isServer
-                ? "CLUSTER SERVER (MULTI-GPU)"
-                : (cl.ContributeHostHardware ? "CLUSTER HOST (POOL ON)" : "CLUSTER HOST (EXCLUDED)");
-            string key = isServer || cl.ContributeHostHardware ? "SignalLocal" : "SignalWarning";
-            string tint = isServer || cl.ContributeHostHardware ? "TintLocalBg" : "TintWarningBg";
-            ScheduleTargetBadge.Background = TryFindBrush(tint, Brushes.Transparent);
-            ScheduleTargetBadge.BorderBrush = TryFindBrush(key, Brushes.LightGreen);
-            ScheduleTargetBadgeText.Foreground = TryFindBrush(key, Brushes.LightGreen);
+            ScheduleTargetBadgeText.Text = "CLUSTER SERVER (MULTI-GPU)";
+            ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
+            ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
         }
         else if (cfg.Role == OfloRole.Host)
         {
@@ -809,7 +820,7 @@ public partial class TrainingSettingsPanel : UserControl
                 return;
             }
 
-            if (currentCfg.Role == OfloRole.Client
+            if (OfloConfigStore.UsesRemoteServerEngine(currentCfg)
                 && OfloConfigStore.ResolveEngineTargetMode(currentCfg) == EngineTargetMode.ClientPaired)
             {
                 bool remoteOk = false;
@@ -830,11 +841,12 @@ public partial class TrainingSettingsPanel : UserControl
                     }
                 }
 
+                string remoteTargetName = OfloConfigStore.IsClusterConsumerHost(currentCfg) ? "Main Server PC" : "GPU Server";
                 if (!remoteOk)
                 {
                     SetFeedback(
                         string.IsNullOrWhiteSpace(remoteMsg)
-                            ? "ERROR: GPU Server rejected training schedule update."
+                            ? $"ERROR: {remoteTargetName} rejected training schedule update."
                             : $"ERROR: {remoteMsg}",
                         "SignalDanger");
                     return;
@@ -843,7 +855,7 @@ public partial class TrainingSettingsPanel : UserControl
                 var (mirroredCfg, changed) = cfgStore.SaveConfig(candidate, projectCompatFiles: true);
                 _hasUnsavedEdits = false;
                 SetFeedback(
-                    changed ? $"{nounTitle} saved & synced to GPU Server" : $"No changes — {noun} unchanged",
+                    changed ? $"{nounTitle} saved & synced to {remoteTargetName}" : $"No changes — {noun} unchanged",
                     changed ? "SignalLocal" : "TextSecondary");
                 if (changed)
                     ConfigUpdated?.Invoke(mirroredCfg);
@@ -858,8 +870,8 @@ public partial class TrainingSettingsPanel : UserControl
                 }
                 else
                 {
-                    string msg = currentCfg.Role == OfloRole.Client
-                        ? $"{nounTitle} saved locally (pair GPU Server to sync)"
+                    string msg = OfloConfigStore.UsesRemoteServerEngine(currentCfg)
+                        ? $"{nounTitle} saved locally (pair {(OfloConfigStore.IsClusterConsumerHost(currentCfg) ? "Main Server PC" : "GPU Server")} to sync)"
                         : $"{nounTitle} saved";
                     SetFeedback(msg, "SignalLocal");
                     ConfigUpdated?.Invoke(savedCfg);
@@ -1068,7 +1080,7 @@ public partial class TrainingSettingsPanel : UserControl
         if (changed) ConfigUpdated?.Invoke(saved);
         RefreshAdvisorSummary();
 
-        if (saved.Role == OfloRole.Client
+        if (OfloConfigStore.UsesRemoteServerEngine(saved)
             && OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
         {
             var client = ResolveControlClient();
@@ -1078,11 +1090,11 @@ public partial class TrainingSettingsPanel : UserControl
                 {
                     var remoteRes = await client.ApplyTrainingConfigAsync(updatedTraining, ct: CancellationToken.None);
                     if (!remoteRes.Ok)
-                        SetFeedback($"Saved locally (Host sync failed: {remoteRes.Error})", "SignalWarning");
+                        SetFeedback($"Saved locally (Server sync failed: {remoteRes.Error})", "SignalWarning");
                 }
                 catch (Exception ex)
                 {
-                    SetFeedback($"Saved locally (Host sync error: {ex.Message})", "SignalWarning");
+                    SetFeedback($"Saved locally (Server sync error: {ex.Message})", "SignalWarning");
                 }
             }
         }

@@ -6,9 +6,10 @@ use crate::cluster::models::{
     ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
     ClusterTrainDeltaUploadResponse, ClusterTrainingActionResponse, ClusterTrainingPlan,
     ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, ClusterTransportMode,
-    DriveSelectionResult, GpuDeviceSpec, LinkClass, MoEModelProfile, NetcodeTelemetry,
-    NodeHardwareProfile, PlacementPlan, SessionPhase, StorageDriveProfile, WorkerLease,
-    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT,
+    ContributingGpuNode, DriveSelectionResult, GpuDeviceSpec, HostContributionReport,
+    HostContributionResponse, LinkClass, MoEModelProfile, NetcodeTelemetry, NodeHardwareProfile,
+    PlacementPlan, SessionPhase, StorageDriveProfile, WorkerLease, DEFAULT_CLUSTER_DAEMON_PORT,
+    DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT,
 };
 use crate::cluster::profiler::{probe_local_node_hardware, GOODPUT_PROBE_BYTES};
 use crate::cluster::roofline::{find_preset, preset_qwen3_30b_a3b_iq4_xs, RooflineParams};
@@ -20,7 +21,7 @@ use crate::gguf;
 use crate::lan_pairing::{constant_time_eq, LanPairingManager};
 use crate::lan_policy;
 use crate::lan_server::{is_process_alive, TrainingLockState};
-use crate::models::{OfloConfig, ServerModeActionKind};
+use crate::models::{GpuInfo, OfloConfig, ServerModeActionKind};
 use crate::server_mode::ServerModeController;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
@@ -32,7 +33,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const MAX_CLUSTER_DELTA_BYTES: usize = 64 * 1024 * 1024;
+pub const HOST_CONTRIBUTION_TTL_SECS: i64 = 30;
 
 // ============================================================================
 // Pure-Rust RFC 4648 Base64 Codec (Zero Extra Crate Dependencies)
@@ -420,6 +422,8 @@ pub struct ClusterStatusSnapshot {
     pub active_nic_ip: String,
     pub active_link_speed_mbps: u64,
     pub peers: Vec<ClusterPeerSummary>,
+    #[serde(default)]
+    pub contributing_nodes: Vec<ContributingGpuNode>,
     pub local_drives: Vec<StorageDriveProfile>,
     pub drive_selection: Option<DriveSelectionResult>,
     pub active_plan: Option<PlacementPlan>,
@@ -744,6 +748,22 @@ impl Default for ActiveClusterTrainingRuntime {
     }
 }
 
+fn is_non_loopback_ip_str(ip: &str) -> bool {
+    let trimmed = ip.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .parse::<IpAddr>()
+            .ok()
+            .is_some_and(|a| !lan_policy::is_loopback(a))
+}
+
+#[derive(Debug, Clone)]
+struct ReportedHostContribution {
+    node: ContributingGpuNode,
+    lan_ip: String,
+    expires_at_utc: DateTime<Utc>,
+}
+
 pub struct ClusterSupervisorState {
     pub node_id: String,
     pub config_store: Arc<OfloConfigStore>,
@@ -754,6 +774,7 @@ pub struct ClusterSupervisorState {
     pub bound_port: Mutex<u16>,
     pub local_profile: Mutex<NodeHardwareProfile>,
     pub peers: Mutex<BTreeMap<String, NodeHardwareProfile>>,
+    host_contributions: Mutex<BTreeMap<String, ReportedHostContribution>>,
     pub active: Mutex<bool>,
     pub cluster_epoch: Mutex<u64>,
     pub active_plan: Mutex<Option<PlacementPlan>>,
@@ -810,6 +831,7 @@ impl ClusterSupervisorState {
             bound_port: Mutex::new(DEFAULT_CLUSTER_DAEMON_PORT),
             local_profile: Mutex::new(local_profile),
             peers: Mutex::new(BTreeMap::new()),
+            host_contributions: Mutex::new(BTreeMap::new()),
             active: Mutex::new(false),
             cluster_epoch: Mutex::new(0),
             active_plan: Mutex::new(None),
@@ -976,6 +998,571 @@ impl ClusterSupervisorState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(peer.node_id.clone(), peer);
+    }
+
+    /// Removes any reported Host GPU contributions whose 30s TTL has expired.
+    pub fn prune_expired_host_contributions(&self, now: DateTime<Utc>) -> usize {
+        let mut map = self
+            .host_contributions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|_, entry| entry.expires_at_utc > now);
+        before.saturating_sub(map.len())
+    }
+
+    /// Upserts (`contributeHostHardware == true`, 30s TTL) or immediately removes
+    /// (`contributeHostHardware == false`) a paired Host PC's live GPU contribution.
+    pub fn record_host_contribution_at(
+        &self,
+        report: &HostContributionReport,
+        remote_ip: IpAddr,
+        now: DateTime<Utc>,
+    ) -> Result<(String, bool), (StatusCode, String)> {
+        let cfg = self.config_store.load();
+        let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local()
+            && self.has_physical_wired_link_local_nic();
+        let clean_lan_ip = if report.lan_ip.trim().is_empty() {
+            lan_policy::normalize_ip(remote_ip).to_string()
+        } else {
+            lan_policy::validate_cluster_peer_ip(&report.lan_ip, allow_ll)
+                .map_err(|err| (StatusCode::FORBIDDEN, err))?
+        };
+
+        let node_id = if !report.node_id.trim().is_empty() {
+            report.node_id.trim().to_string()
+        } else if !report.machine_name.trim().is_empty() {
+            let slug: String = report
+                .machine_name
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if slug.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "nodeId or machineName is required.".to_string(),
+                ));
+            }
+            format!("host-{slug}")
+        } else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "nodeId or machineName is required.".to_string(),
+            ));
+        };
+
+        let key = node_id.to_ascii_lowercase();
+        let machine_name = if report.machine_name.trim().is_empty() {
+            node_id.clone()
+        } else {
+            report.machine_name.trim().to_string()
+        };
+        let machine_name_lower = machine_name.to_ascii_lowercase();
+        let has_explicit_machine_name = !report.machine_name.trim().is_empty();
+        let is_non_loopback_ip = is_non_loopback_ip_str(&clean_lan_ip);
+
+        if report.contribute_host_hardware {
+            let clamped_used = if report.vram_total_mb > 0 {
+                report.vram_used_mb.min(report.vram_total_mb)
+            } else {
+                report.vram_used_mb
+            };
+            let clamped_util = if report.util_pct.is_finite() {
+                report.util_pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let node = ContributingGpuNode {
+                node_id: node_id.clone(),
+                machine_name: machine_name.clone(),
+                role: "host".to_string(),
+                gpu_name: report.gpu_name.trim().to_string(),
+                vram_total_mb: report.vram_total_mb,
+                vram_used_mb: clamped_used,
+                ram_total_mb: report.ram_total_mb,
+                util_pct: clamped_util,
+                online: true,
+                is_local_machine: false,
+            };
+            {
+                let mut map = self
+                    .host_contributions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.retain(|k, entry| {
+                    if entry.expires_at_utc <= now {
+                        return false;
+                    }
+                    if k == &key || entry.node.node_id.eq_ignore_ascii_case(&node_id) {
+                        return false;
+                    }
+                    if is_non_loopback_ip && entry.lan_ip == clean_lan_ip {
+                        return false;
+                    }
+                    if has_explicit_machine_name
+                        && entry.node.machine_name.eq_ignore_ascii_case(&machine_name)
+                    {
+                        return false;
+                    }
+                    true
+                });
+                map.insert(
+                    key.clone(),
+                    ReportedHostContribution {
+                        node,
+                        lan_ip: clean_lan_ip.clone(),
+                        expires_at_utc: now + ChronoDuration::seconds(HOST_CONTRIBUTION_TTL_SECS),
+                    },
+                );
+            }
+            // Keep any already-registered Host peer profile synchronized
+            {
+                let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                for peer in peers.values_mut() {
+                    if peer.is_coordinator {
+                        continue;
+                    }
+                    let id_match = peer.node_id.eq_ignore_ascii_case(&node_id);
+                    let ip_match = is_non_loopback_ip && peer.lan_ip.trim() == clean_lan_ip;
+                    let machine_match = has_explicit_machine_name
+                        && !peer.host_name.trim().is_empty()
+                        && peer.host_name.trim().to_ascii_lowercase() == machine_name_lower;
+                    if id_match || ip_match || machine_match {
+                        peer.node_mode = ClusterMachineRole::Host;
+                        peer.contribute_host_hardware = true;
+                        peer.online = true;
+                        if report.ram_total_mb > 0 {
+                            peer.ram_total_mb = report.ram_total_mb;
+                        }
+                        if report.vram_total_mb > 0 {
+                            let vram_free = report.vram_total_mb.saturating_sub(clamped_used);
+                            if let Some(first_gpu) = peer.gpus.first_mut() {
+                                if !report.gpu_name.trim().is_empty() {
+                                    first_gpu.name = report.gpu_name.trim().to_string();
+                                }
+                                first_gpu.vram_total_mb = report.vram_total_mb;
+                                first_gpu.vram_free_mb = vram_free;
+                            } else {
+                                peer.gpus.push(GpuDeviceSpec {
+                                    index: 0,
+                                    name: report.gpu_name.trim().to_string(),
+                                    vram_total_mb: report.vram_total_mb,
+                                    vram_free_mb: vram_free,
+                                    ..GpuDeviceSpec::default()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((node_id, true))
+        } else {
+            // Immediate removal from contributing pool!
+            {
+                let mut map = self
+                    .host_contributions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.retain(|k, entry| {
+                    if entry.expires_at_utc <= now {
+                        return false;
+                    }
+                    if k == &key || entry.node.node_id.eq_ignore_ascii_case(&node_id) {
+                        return false;
+                    }
+                    if is_non_loopback_ip && entry.lan_ip == clean_lan_ip {
+                        return false;
+                    }
+                    if has_explicit_machine_name
+                        && entry.node.machine_name.eq_ignore_ascii_case(&machine_name)
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+            // Mark any registered non-coordinator peer entry as non-contributing immediately
+            {
+                let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                for peer in peers.values_mut() {
+                    if peer.is_coordinator {
+                        continue;
+                    }
+                    let id_match = peer.node_id.eq_ignore_ascii_case(&node_id);
+                    let ip_match = is_non_loopback_ip && peer.lan_ip.trim() == clean_lan_ip;
+                    let machine_match = has_explicit_machine_name
+                        && !peer.host_name.trim().is_empty()
+                        && peer.host_name.trim().to_ascii_lowercase() == machine_name_lower;
+                    if id_match || ip_match || machine_match {
+                        peer.node_mode = ClusterMachineRole::Host;
+                        peer.contribute_host_hardware = false;
+                    }
+                }
+            }
+            Ok((node_id, false))
+        }
+    }
+
+    /// Populates the active contributing GPU pool strictly from:
+    /// 1. Main Server PC (always included on Server; excluded if local PC is an opted-out Host)
+    /// 2. Active cluster-only `OfloNode` PCs
+    /// 3. Paired Host PCs ONLY where `contributeHostHardware == true` (with 30s TTL)
+    /// Guarantees zero double-counting by deduplicating on case-insensitive `nodeId`, non-loopback
+    /// `lanIp`, and `machineName` across registered peers and live Host contribution reports.
+    pub fn build_contributing_nodes_with_local_gpu(
+        &self,
+        local_gpu_override: Option<&GpuInfo>,
+        now: DateTime<Utc>,
+    ) -> Vec<ContributingGpuNode> {
+        let reported_snapshot: BTreeMap<String, ReportedHostContribution> = {
+            let mut map = self
+                .host_contributions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, entry| entry.expires_at_utc > now);
+            map.clone()
+        };
+
+        let cfg = self.config_store.load();
+        let nodes = self.collect_all_nodes();
+        let mut out: Vec<ContributingGpuNode> = Vec::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut seen_ips: BTreeSet<String> = BTreeSet::new();
+        let mut seen_machines: BTreeSet<String> = BTreeSet::new();
+        let mut matched_report_keys: BTreeSet<String> = BTreeSet::new();
+
+        let is_overridden_excluded = |node_id: &str, lan_ip: &str| -> bool {
+            cfg.cluster.peer_overrides.iter().any(|ov| {
+                let matched = (!ov.node_id.is_empty() && ov.node_id.eq_ignore_ascii_case(node_id))
+                    || (!ov.lan_ip.is_empty() && !lan_ip.is_empty() && ov.lan_ip == lan_ip);
+                if !matched {
+                    return false;
+                }
+                ov.contribute_host_hardware == Some(false)
+                    || ov.preferred_role.as_deref().is_some_and(|r| {
+                        r.eq_ignore_ascii_case("disabled") || r.eq_ignore_ascii_case("offline")
+                    })
+            })
+        };
+
+        if let Some(local) = nodes.first() {
+            let eff_mode = local.effective_node_mode();
+            if eff_mode.is_server() || local.contributes_hardware() {
+                let role = if eff_mode.is_server() {
+                    "server".to_string()
+                } else {
+                    "host".to_string()
+                };
+                let (gpu_name, vram_total_mb, vram_used_mb, util_pct) = match local_gpu_override {
+                    Some(g) if g.available || g.vram_total_mb > 0 => {
+                        let name = if !g.name.trim().is_empty()
+                            && !g.name.eq_ignore_ascii_case("unavailable")
+                        {
+                            g.name.trim().to_string()
+                        } else {
+                            local
+                                .gpus
+                                .first()
+                                .map(|dev| dev.name.clone())
+                                .unwrap_or_default()
+                        };
+                        let total = if g.vram_total_mb > 0 {
+                            g.vram_total_mb as u64
+                        } else {
+                            local.total_vram_mb()
+                        };
+                        let used = g.vram_used_mb.max(0) as u64;
+                        let util = g.utilization_pct.clamp(0, 100) as f64;
+                        (name, total, used, util)
+                    }
+                    _ => {
+                        let name = local
+                            .gpus
+                            .first()
+                            .map(|dev| dev.name.clone())
+                            .unwrap_or_default();
+                        let total = local.total_vram_mb();
+                        let used: u64 = local
+                            .gpus
+                            .iter()
+                            .map(|dev| dev.vram_total_mb.saturating_sub(dev.vram_free_mb))
+                            .sum();
+                        (name, total, used, 0.0)
+                    }
+                };
+                let machine_name = if local.host_name.trim().is_empty() {
+                    cfg.machine_name.clone()
+                } else {
+                    local.host_name.clone()
+                };
+                seen_ids.insert(local.node_id.to_ascii_lowercase());
+                if is_non_loopback_ip_str(&local.lan_ip) {
+                    seen_ips.insert(local.lan_ip.trim().to_string());
+                }
+                if !machine_name.trim().is_empty() {
+                    seen_machines.insert(machine_name.trim().to_ascii_lowercase());
+                }
+                out.push(ContributingGpuNode {
+                    node_id: local.node_id.clone(),
+                    machine_name,
+                    role,
+                    gpu_name,
+                    vram_total_mb,
+                    vram_used_mb,
+                    ram_total_mb: local.ram_total_mb,
+                    util_pct,
+                    online: true,
+                    is_local_machine: true,
+                });
+            }
+        }
+
+        // Registered online peers (OfloNode PCs + contributing Host PCs)
+        for peer in nodes.iter().skip(1) {
+            if !peer.online {
+                continue;
+            }
+            if is_overridden_excluded(&peer.node_id, &peer.lan_ip) {
+                continue;
+            }
+            let is_dedicated_node = !peer.is_coordinator
+                && (peer.node_id.to_ascii_lowercase().contains("node")
+                    || peer.host_name.to_ascii_lowercase().contains("node")
+                    || peer.node_id.to_ascii_lowercase().starts_with("backbone"));
+            let eff_mode = peer.effective_node_mode();
+            let contributes = if eff_mode.is_server() {
+                true
+            } else if is_dedicated_node {
+                peer.contributes_hardware()
+            } else {
+                peer.contribute_host_hardware
+            };
+            if !contributes {
+                continue;
+            }
+
+            let key = peer.node_id.to_ascii_lowercase();
+            let peer_ip_trimmed = peer.lan_ip.trim();
+            let peer_ip_non_lo = is_non_loopback_ip_str(peer_ip_trimmed);
+            let peer_host_trimmed = peer.host_name.trim();
+            let peer_host_lower = peer_host_trimmed.to_ascii_lowercase();
+
+            // Match any live Host contribution report by nodeId, non-loopback lanIp, or machineName
+            let matched_live = reported_snapshot
+                .get(&key)
+                .map(|v| (key.clone(), v))
+                .or_else(|| {
+                    reported_snapshot
+                        .iter()
+                        .find(|(rk, contrib)| {
+                            if matched_report_keys.contains(*rk) {
+                                return false;
+                            }
+                            let ip_hit =
+                                peer_ip_non_lo && contrib.lan_ip.trim() == peer_ip_trimmed;
+                            let machine_hit = !peer_host_lower.is_empty()
+                                && contrib
+                                    .node
+                                    .machine_name
+                                    .trim()
+                                    .eq_ignore_ascii_case(peer_host_trimmed);
+                            ip_hit || machine_hit
+                        })
+                        .map(|(rk, v)| (rk.clone(), v))
+                });
+
+            let already_seen = seen_ids.contains(&key)
+                || (peer_ip_non_lo && seen_ips.contains(peer_ip_trimmed))
+                || (!peer_host_lower.is_empty() && seen_machines.contains(&peer_host_lower));
+            if already_seen {
+                if let Some((ref rk, _)) = matched_live {
+                    matched_report_keys.insert(rk.clone());
+                }
+                continue;
+            }
+
+            let role = if eff_mode.is_server() {
+                "server".to_string()
+            } else if is_dedicated_node {
+                "node".to_string()
+            } else {
+                "host".to_string()
+            };
+
+            seen_ids.insert(key);
+            if peer_ip_non_lo {
+                seen_ips.insert(peer_ip_trimmed.to_string());
+            }
+            if !peer_host_lower.is_empty() {
+                seen_machines.insert(peer_host_lower);
+            }
+
+            if let Some((rk, live)) = matched_live {
+                matched_report_keys.insert(rk);
+                seen_ids.insert(live.node.node_id.to_ascii_lowercase());
+                if is_non_loopback_ip_str(&live.lan_ip) {
+                    seen_ips.insert(live.lan_ip.trim().to_string());
+                }
+                if !live.node.machine_name.trim().is_empty() {
+                    seen_machines.insert(live.node.machine_name.trim().to_ascii_lowercase());
+                }
+                let mut entry = live.node.clone();
+                entry.role = role;
+                entry.is_local_machine = false;
+                if entry.gpu_name.is_empty() {
+                    entry.gpu_name = peer
+                        .gpus
+                        .first()
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default();
+                }
+                if entry.vram_total_mb == 0 {
+                    entry.vram_total_mb = peer.total_vram_mb();
+                }
+                if entry.ram_total_mb == 0 {
+                    entry.ram_total_mb = peer.ram_total_mb;
+                }
+                out.push(entry);
+            } else {
+                let gpu_name = peer
+                    .gpus
+                    .first()
+                    .map(|g| g.name.clone())
+                    .unwrap_or_default();
+                let vram_total_mb = peer.total_vram_mb();
+                let vram_used_mb: u64 = peer
+                    .gpus
+                    .iter()
+                    .map(|g| g.vram_total_mb.saturating_sub(g.vram_free_mb))
+                    .sum();
+                out.push(ContributingGpuNode {
+                    node_id: peer.node_id.clone(),
+                    machine_name: if peer_host_trimmed.is_empty() {
+                        peer.node_id.clone()
+                    } else {
+                        peer.host_name.clone()
+                    },
+                    role,
+                    gpu_name,
+                    vram_total_mb,
+                    vram_used_mb,
+                    ram_total_mb: peer.ram_total_mb,
+                    util_pct: 0.0,
+                    online: true,
+                    is_local_machine: false,
+                });
+            }
+        }
+
+        // Active Host GPU contributions reported via POST /oflo/cluster/peers/contribute
+        for (key, contrib) in &reported_snapshot {
+            if matched_report_keys.contains(key) {
+                continue;
+            }
+            if is_overridden_excluded(&contrib.node.node_id, &contrib.lan_ip) {
+                continue;
+            }
+            let contrib_id_lower = contrib.node.node_id.to_ascii_lowercase();
+            let contrib_ip_trimmed = contrib.lan_ip.trim();
+            let contrib_ip_non_lo = is_non_loopback_ip_str(contrib_ip_trimmed);
+            let contrib_machine_lower = contrib.node.machine_name.trim().to_ascii_lowercase();
+            if seen_ids.contains(key)
+                || seen_ids.contains(&contrib_id_lower)
+                || (contrib_ip_non_lo && seen_ips.contains(contrib_ip_trimmed))
+                || (!contrib_machine_lower.is_empty()
+                    && seen_machines.contains(&contrib_machine_lower))
+            {
+                continue;
+            }
+            seen_ids.insert(key.clone());
+            seen_ids.insert(contrib_id_lower);
+            if contrib_ip_non_lo {
+                seen_ips.insert(contrib_ip_trimmed.to_string());
+            }
+            if !contrib_machine_lower.is_empty() {
+                seen_machines.insert(contrib_machine_lower);
+            }
+            out.push(contrib.node.clone());
+        }
+
+        out
+    }
+
+    pub fn build_contributing_nodes(&self) -> Vec<ContributingGpuNode> {
+        self.build_contributing_nodes_with_local_gpu(None, Utc::now())
+    }
+
+    /// Computes pooled `GpuInfo` across all active contributing nodes (Server PC + active OfloNode
+    /// PCs + Host PCs with `contributeHostHardware == true`). Single-node clusters preserve the
+    /// Server PC's exact GPU name & metrics; multi-GPU pools aggregate VRAM and weighted util%.
+    pub fn build_pooled_gpu_summary(
+        &self,
+        local_gpu: &GpuInfo,
+        now: DateTime<Utc>,
+    ) -> (GpuInfo, Vec<ContributingGpuNode>) {
+        let nodes = self.build_contributing_nodes_with_local_gpu(Some(local_gpu), now);
+        let gpu_nodes: Vec<&ContributingGpuNode> = nodes
+            .iter()
+            .filter(|n| n.online && (n.vram_total_mb > 0 || !n.gpu_name.trim().is_empty()))
+            .collect();
+
+        if gpu_nodes.is_empty() {
+            return (local_gpu.clone(), nodes);
+        }
+        if gpu_nodes.len() == 1 {
+            let only = gpu_nodes[0];
+            if only.is_local_machine && (local_gpu.available || local_gpu.vram_total_mb > 0) {
+                return (local_gpu.clone(), nodes);
+            }
+            let single = GpuInfo {
+                available: only.vram_total_mb > 0 || !only.gpu_name.trim().is_empty(),
+                name: if only.gpu_name.trim().is_empty() {
+                    only.machine_name.clone()
+                } else {
+                    only.gpu_name.clone()
+                },
+                utilization_pct: only.util_pct.round().clamp(0.0, 100.0) as i32,
+                vram_used_mb: only.vram_used_mb.min(i32::MAX as u64) as i32,
+                vram_total_mb: only.vram_total_mb.min(i32::MAX as u64) as i32,
+                temp_c: local_gpu.temp_c,
+            };
+            return (single, nodes);
+        }
+
+        let total_vram: u64 = gpu_nodes.iter().map(|n| n.vram_total_mb).sum();
+        let used_vram: u64 = gpu_nodes.iter().map(|n| n.vram_used_mb).sum();
+        let util_pct = if total_vram > 0 {
+            let weighted: f64 = gpu_nodes
+                .iter()
+                .map(|n| n.util_pct * (n.vram_total_mb as f64))
+                .sum();
+            (weighted / (total_vram as f64)).round().clamp(0.0, 100.0) as i32
+        } else {
+            let avg: f64 =
+                gpu_nodes.iter().map(|n| n.util_pct).sum::<f64>() / (gpu_nodes.len() as f64);
+            avg.round().clamp(0.0, 100.0) as i32
+        };
+        let names: Vec<String> = gpu_nodes
+            .iter()
+            .map(|n| {
+                if n.gpu_name.trim().is_empty() {
+                    n.machine_name.clone()
+                } else {
+                    n.gpu_name.trim().to_string()
+                }
+            })
+            .collect();
+        let pooled = GpuInfo {
+            available: true,
+            name: format!("{} GPUs pooled ({})", gpu_nodes.len(), names.join(" + ")),
+            utilization_pct: util_pct,
+            vram_used_mb: used_vram.min(i32::MAX as u64) as i32,
+            vram_total_mb: total_vram.min(i32::MAX as u64) as i32,
+            temp_c: local_gpu.temp_c,
+        };
+        (pooled, nodes)
     }
 
     pub fn current_epoch(&self) -> u64 {
@@ -1253,6 +1840,8 @@ impl ClusterSupervisorState {
             None
         };
 
+        let contributing_nodes = self.build_contributing_nodes();
+
         ClusterStatusSnapshot {
             active,
             daemon_online: true,
@@ -1266,6 +1855,7 @@ impl ClusterSupervisorState {
             active_nic_ip: nic_ip,
             active_link_speed_mbps: nic_speed,
             peers,
+            contributing_nodes,
             local_drives: local.storage_drives,
             drive_selection,
             active_plan: plan,
@@ -1569,6 +2159,10 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
         .route("/oflo/cluster/stop", post(handle_cluster_stop))
         .route("/oflo/cluster/rebalance", post(handle_cluster_rebalance))
         .route("/oflo/cluster/role", post(handle_cluster_role))
+        .route(
+            "/oflo/cluster/peers/contribute",
+            post(handle_cluster_peer_contribute),
+        )
         .route("/oflo/cluster/worker/lease", post(handle_worker_lease))
         .route("/oflo/cluster/worker/stop", post(handle_worker_stop))
         // Multi-GPU / Multi-PC Cluster Training control plane routes
@@ -1631,7 +2225,9 @@ pub async fn start_cluster_daemon(
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         loop {
             interval.tick().await;
-            let _ = reaper_state.reap_expired_worker_lease(Utc::now()).await;
+            let now = Utc::now();
+            let _ = reaper_state.reap_expired_worker_lease(now).await;
+            let _ = reaper_state.prune_expired_host_contributions(now);
         }
     });
 
@@ -1929,6 +2525,46 @@ async fn handle_cluster_role(
         plan: None,
     })
     .into_response()
+}
+
+async fn handle_cluster_peer_contribute(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<HostContributionReport>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    match st.record_host_contribution_at(&req, addr.ip(), Utc::now()) {
+        Ok((node_id, contributing)) => {
+            let contributing_nodes = st.build_contributing_nodes();
+            let message = if contributing {
+                format!(
+                    "Host peer '{node_id}' added to active contributing GPU pool ({}s TTL).",
+                    HOST_CONTRIBUTION_TTL_SECS
+                )
+            } else {
+                format!("Host peer '{node_id}' removed from active contributing GPU pool.")
+            };
+            Json(HostContributionResponse {
+                ok: true,
+                node_id,
+                contributing,
+                message,
+                contributing_nodes,
+            })
+            .into_response()
+        }
+        Err((status, detail)) => (
+            status,
+            Json(json!({
+                "ok": false,
+                "error": detail,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_worker_lease(
@@ -3703,5 +4339,568 @@ mod tests {
 
         let _ = lan_tx.send(());
         let _ = lan_handle.await;
+    }
+
+    #[tokio::test]
+    async fn host_contribution_endpoint_upsert_remove_ttl_pooled_metrics_and_security_boundaries() {
+        use crate::lan_server::{start_lan_server, LanServerState};
+        use crate::models::OfloRole;
+        use crate::ollama::OllamaCatalogService;
+        use crate::telemetry::TelemetryStore;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let host_token = store.ensure_host_auth_token().unwrap();
+
+        let mut server_cfg = OfloConfig::default();
+        server_cfg.role = OfloRole::Cluster;
+        server_cfg.machine_name = "MAIN-SERVER".into();
+        server_cfg.cluster.enabled = true;
+        server_cfg.cluster.set_node_mode(ClusterMachineRole::Server);
+        server_cfg
+            .cluster
+            .set_transport_mode(ClusterTransportMode::EthernetDirect);
+        store.save(server_cfg, false).unwrap();
+
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let sm = Arc::new(ServerModeController::new(None, Some(state_dir.clone())));
+        let mut lan_state_inner = LanServerState::new(
+            Arc::new(TelemetryStore::new(&state_dir, None)),
+            Arc::clone(&store),
+            Arc::clone(&pairing),
+            Arc::new(OllamaCatalogService::new(Arc::clone(&store))),
+            Arc::clone(&sm),
+        );
+        // Set live Server PC GPU info
+        *lan_state_inner.latest_gpu.lock().unwrap() = GpuInfo {
+            available: true,
+            name: "RTX 5080".into(),
+            utilization_pct: 20,
+            vram_used_mb: 4_096,
+            vram_total_mb: 16_384,
+            temp_c: 55.0,
+        };
+        // Set wired NIC override for cluster supervisor
+        let mut sup_inner = ClusterSupervisorState::new(
+            Arc::clone(&store),
+            Arc::clone(&pairing),
+            Arc::clone(&sm),
+        );
+        sup_inner.wired_link_local_nic_override = Some(true);
+        {
+            let mut local = sup_inner.local_profile.lock().unwrap();
+            local.node_id = "server-main".into();
+            local.host_name = "MAIN-SERVER".into();
+            local.lan_ip = "192.168.1.10".into();
+            local.is_coordinator = true;
+            local.node_mode = ClusterMachineRole::Server;
+            local.contribute_host_hardware = true;
+            local.ram_total_mb = 65_536;
+            local.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 5080".into(),
+                vram_total_mb: 16_384,
+                vram_free_mb: 12_288,
+                mem_bw_gbps: 960.0,
+                compute_tflops_fp16: 120.0,
+                pcie_gen: 5,
+                pcie_lanes: 16,
+                bw_provenance: "measured".into(),
+            }];
+        }
+        // Register an active cluster-only OfloNode peer + an opted-out Host peer
+        sup_inner.register_peer(NodeHardwareProfile {
+            node_id: "oflo-node-1".into(),
+            host_name: "OFLO-NODE-1".into(),
+            lan_ip: "192.168.1.30".into(),
+            is_coordinator: false,
+            node_mode: ClusterMachineRole::Host,
+            contribute_host_hardware: true,
+            link_class: LinkClass::WiredEthernet,
+            gpus: vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 4070".into(),
+                vram_total_mb: 12_288,
+                vram_free_mb: 10_240,
+                ..GpuDeviceSpec::default()
+            }],
+            ram_total_mb: 32_768,
+            online: true,
+            ..NodeHardwareProfile::default()
+        });
+        sup_inner.register_peer(NodeHardwareProfile {
+            node_id: "host-opted-out".into(),
+            host_name: "OPTED-OUT-HOST".into(),
+            lan_ip: "192.168.1.40".into(),
+            is_coordinator: false,
+            node_mode: ClusterMachineRole::Host,
+            contribute_host_hardware: false,
+            link_class: LinkClass::WiredEthernet,
+            gpus: vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 4060".into(),
+                vram_total_mb: 8_192,
+                vram_free_mb: 8_000,
+                ..GpuDeviceSpec::default()
+            }],
+            ram_total_mb: 32_768,
+            online: true,
+            ..NodeHardwareProfile::default()
+        });
+        lan_state_inner.cluster_supervisor = Arc::new(sup_inner);
+        let lan_state = Arc::new(lan_state_inner);
+        let sup = Arc::clone(&lan_state.cluster_supervisor);
+
+        // Start BOTH :11435 mounted LAN server AND :11438 cluster daemon
+        let (lan_addr, lan_tx, lan_handle) = start_lan_server(Arc::clone(&lan_state), 0)
+            .await
+            .unwrap();
+        let (daemon_addr, daemon_tx, daemon_handle) =
+            start_cluster_daemon(Arc::clone(&sup), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                .await
+                .unwrap();
+
+        let client = OfloControlClient::new(Some(Arc::clone(&store)));
+
+        // 1. Baseline: ONLY Server PC + active OfloNode PC appear (opted-out Host strictly excluded!)
+        let status0 = client
+            .get_cluster_status("127.0.0.1", Some(daemon_addr.port()), None, true)
+            .await
+            .data
+            .unwrap();
+        assert_eq!(status0.contributing_nodes.len(), 2);
+        assert!(status0
+            .contributing_nodes
+            .iter()
+            .any(|n| n.node_id == "server-main" && n.role == "server" && n.is_local_machine));
+        assert!(status0
+            .contributing_nodes
+            .iter()
+            .any(|n| n.node_id == "oflo-node-1" && n.role == "node" && !n.is_local_machine));
+        assert!(status0
+            .contributing_nodes
+            .iter()
+            .all(|n| n.node_id != "host-opted-out"));
+
+        // 2. Host PC reports contributeHostHardware == true via mounted :11435 route
+        let host_report_on = HostContributionReport {
+            node_id: "host-workstation".into(),
+            machine_name: "WORKSTATION-PC".into(),
+            lan_ip: "192.168.1.25".into(),
+            contribute_host_hardware: true,
+            gpu_name: "RTX 5070 Ti".into(),
+            vram_total_mb: 16_384,
+            vram_used_mb: 2_048,
+            ram_total_mb: 65_536,
+            util_pct: 40.0,
+        };
+        let up_res = client
+            .report_host_contribution(
+                &host_report_on,
+                Some("127.0.0.1"),
+                Some(lan_addr.port()),
+                Some(&host_token),
+                Some(true),
+            )
+            .await;
+        assert!(up_res.ok, "contribute ON failed: {}", up_res.error);
+        let up_body = up_res.data.unwrap();
+        assert!(up_body.ok);
+        assert!(up_body.contributing);
+        assert_eq!(up_body.contributing_nodes.len(), 3);
+        assert!(up_body
+            .contributing_nodes
+            .iter()
+            .any(|n| n.node_id == "host-workstation"
+                && n.role == "host"
+                && n.vram_total_mb == 16_384));
+
+        // Repeat heartbeat updates in-place with ZERO double-counting!
+        let mut host_report_update = host_report_on.clone();
+        host_report_update.vram_used_mb = 3_072;
+        let up_res2 = client
+            .report_host_contribution(
+                &host_report_update,
+                Some("127.0.0.1"),
+                Some(daemon_addr.port()),
+                Some(&host_token),
+                Some(true),
+            )
+            .await
+            .data
+            .unwrap();
+        assert_eq!(up_res2.contributing_nodes.len(), 3);
+        assert_eq!(
+            up_res2
+                .contributing_nodes
+                .iter()
+                .find(|n| n.node_id == "host-workstation")
+                .unwrap()
+                .vram_used_mb,
+            3_072
+        );
+
+        // /stats on :11435 reflects pooled VRAM (16384 + 12288 + 16384 = 45056) & contributingNodes
+        let http = reqwest::Client::new();
+        let stats_val: Value = http
+            .get(format!("http://127.0.0.1:{}/stats", lan_addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats_val["gpu"]["vramTotalMb"].as_i64(), Some(45_056));
+        assert_eq!(
+            stats_val["contributingNodes"].as_array().map(Vec::len),
+            Some(3)
+        );
+
+        // /oflo/models and shared effective_vram_total_mb (used by /oflo/model & /oflo/slots) report exact pooled VRAM
+        let loaded_server_cfg = store.load();
+        assert_eq!(lan_state.effective_vram_total_mb(&loaded_server_cfg, true), 45_056);
+        let models_res = client
+            .get_models(Some("127.0.0.1"), Some(lan_addr.port()), Some(&host_token))
+            .await;
+        assert!(models_res.ok, "get_models failed: {}", models_res.error);
+        assert_eq!(models_res.data.unwrap().gpu_vram_total_mb, 45_056);
+
+        // 3. Host PC toggles contributeHostHardware == false -> IMMEDIATELY removed!
+        let mut host_report_off = host_report_on.clone();
+        host_report_off.contribute_host_hardware = false;
+        let off_res = client
+            .report_host_contribution(
+                &host_report_off,
+                Some("127.0.0.1"),
+                Some(lan_addr.port()),
+                Some(&host_token),
+                Some(true),
+            )
+            .await;
+        assert!(off_res.ok, "contribute OFF failed: {}", off_res.error);
+        let off_body = off_res.data.unwrap();
+        assert!(off_body.ok);
+        assert!(!off_body.contributing);
+        assert_eq!(off_body.contributing_nodes.len(), 2);
+        assert!(off_body
+            .contributing_nodes
+            .iter()
+            .all(|n| n.node_id != "host-workstation"));
+        assert_eq!(lan_state.effective_vram_total_mb(&loaded_server_cfg, true), 28_672);
+
+        // Verify /stats immediately reverted to Server + OfloNode ONLY (16384 + 12288 = 28672)
+        let stats_after_off: Value = http
+            .get(format!("http://127.0.0.1:{}/stats", lan_addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats_after_off["gpu"]["vramTotalMb"].as_i64(), Some(28_672));
+        assert_eq!(
+            stats_after_off["contributingNodes"].as_array().map(Vec::len),
+            Some(2)
+        );
+
+        // 4. Deterministic 30s TTL expiry verification
+        let t0 = Utc::now();
+        sup.record_host_contribution_at(
+            &host_report_on,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25)),
+            t0,
+        )
+        .unwrap();
+        let before_expiry =
+            sup.build_contributing_nodes_with_local_gpu(None, t0 + ChronoDuration::seconds(29));
+        assert!(before_expiry
+            .iter()
+            .any(|n| n.node_id == "host-workstation"));
+        let after_expiry =
+            sup.build_contributing_nodes_with_local_gpu(None, t0 + ChronoDuration::seconds(31));
+        assert!(after_expiry
+            .iter()
+            .all(|n| n.node_id != "host-workstation"));
+
+        // 5. Security boundary checks on handle_cluster_peer_contribute:
+        //    Tailscale 100.64.0.1 -> 403, public 8.8.8.8 -> 403, unauth RFC1918 -> 401,
+        //    RFC1918 + Bearer -> 200, wired 169.254/16 + Bearer -> 200, non-wired 169.254/16 -> 403
+        let empty_hdrs = HeaderMap::new();
+        let mut valid_hdrs = HeaderMap::new();
+        valid_hdrs.insert(
+            "authorization",
+            format!("Bearer {host_token}").parse().unwrap(),
+        );
+        let ts_addr = SocketAddr::new("100.64.0.1".parse().unwrap(), 52000);
+        let pub_addr = SocketAddr::new("8.8.8.8".parse().unwrap(), 52001);
+        let rfc_addr = SocketAddr::new("192.168.1.25".parse().unwrap(), 52002);
+        let ll_addr = SocketAddr::new("169.254.42.9".parse().unwrap(), 52003);
+
+        assert_eq!(
+            handle_cluster_peer_contribute(
+                ConnectInfo(ts_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup)),
+                Json(host_report_on.clone()),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_cluster_peer_contribute(
+                ConnectInfo(pub_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup)),
+                Json(host_report_on.clone()),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_cluster_peer_contribute(
+                ConnectInfo(rfc_addr),
+                empty_hdrs,
+                State(Arc::clone(&sup)),
+                Json(host_report_on.clone()),
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            handle_cluster_peer_contribute(
+                ConnectInfo(rfc_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup)),
+                Json(host_report_on.clone()),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        let mut ll_report = host_report_on.clone();
+        ll_report.lan_ip = "169.254.42.9".into();
+        assert_eq!(
+            handle_cluster_peer_contribute(
+                ConnectInfo(ll_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup)),
+                Json(ll_report.clone()),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        // Tailscale IP inside JSON body -> 403 Forbidden
+        let mut bad_body = host_report_on.clone();
+        bad_body.lan_ip = "100.64.5.5".into();
+        assert_eq!(
+            handle_cluster_peer_contribute(
+                ConnectInfo(rfc_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup)),
+                Json(bad_body),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 169.254.0.0/16 WITHOUT physical wired link-local NIC -> 403 Forbidden
+        let sup_no_ll = make_test_supervisor(&tmp, Some(false), false);
+        assert_eq!(
+            handle_cluster_peer_contribute(
+                ConnectInfo(ll_addr),
+                valid_hdrs,
+                State(sup_no_ll),
+                Json(ll_report),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Client-side Tailscale rejection returns 403 before touching network
+        let ts_client_res = client
+            .report_host_contribution(
+                &host_report_on,
+                Some("100.64.0.9"),
+                Some(lan_addr.port()),
+                Some(&host_token),
+                Some(true),
+            )
+            .await;
+        assert!(!ts_client_res.ok);
+        assert_eq!(ts_client_res.status_code, 403);
+
+        let _ = daemon_tx.send(());
+        let _ = daemon_handle.await;
+        let _ = lan_tx.send(());
+        let _ = lan_handle.await;
+    }
+
+    #[test]
+    fn mismatched_peer_node_id_vs_host_report_deduplicates_with_zero_double_counting_and_nonlocal_single_node_gpu()
+    {
+        use crate::models::OfloRole;
+
+        let tmp = TempDir::new().unwrap();
+        let sup = make_test_supervisor(&tmp, Some(true), false);
+
+        // Configure Server PC
+        {
+            let mut cfg = sup.config_store.load();
+            cfg.role = OfloRole::Cluster;
+            cfg.machine_name = "MAIN-SERVER".into();
+            cfg.cluster.enabled = true;
+            cfg.cluster.set_node_mode(ClusterMachineRole::Server);
+            sup.config_store.save(cfg, false).unwrap();
+
+            let mut local = sup.local_profile.lock().unwrap();
+            local.node_id = "server-main".into();
+            local.host_name = "MAIN-SERVER".into();
+            local.lan_ip = "192.168.1.10".into();
+            local.is_coordinator = true;
+            local.node_mode = ClusterMachineRole::Server;
+            local.contribute_host_hardware = true;
+            local.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 5080".into(),
+                vram_total_mb: 16_384,
+                vram_free_mb: 12_288,
+                ..GpuDeviceSpec::default()
+            }];
+        }
+
+        // Register paired Host PC in `self.peers` under `node_id = "pc-workstation"`
+        sup.register_peer(NodeHardwareProfile {
+            node_id: "pc-workstation".into(),
+            host_name: "WORKSTATION".into(),
+            lan_ip: "192.168.1.25".into(),
+            is_coordinator: false,
+            node_mode: ClusterMachineRole::Host,
+            contribute_host_hardware: false,
+            link_class: LinkClass::WiredEthernet,
+            gpus: vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 5070 Ti".into(),
+                vram_total_mb: 16_384,
+                vram_free_mb: 14_336,
+                ..GpuDeviceSpec::default()
+            }],
+            ram_total_mb: 65_536,
+            online: true,
+            ..NodeHardwareProfile::default()
+        });
+
+        let t0 = Utc::now();
+        let server_gpu = GpuInfo {
+            available: true,
+            name: "RTX 5080".into(),
+            utilization_pct: 10,
+            vram_used_mb: 4_096,
+            vram_total_mb: 16_384,
+            temp_c: 52.0,
+        };
+
+        // C# StatsPoller posts contribute=true with a DIFFERENT nodeId ("host-workstation") but matching IP & machineName
+        let report_on = HostContributionReport {
+            node_id: "host-workstation".into(),
+            machine_name: "WORKSTATION".into(),
+            lan_ip: "192.168.1.25".into(),
+            contribute_host_hardware: true,
+            gpu_name: "RTX 5070 Ti".into(),
+            vram_total_mb: 16_384,
+            vram_used_mb: 2_048,
+            ram_total_mb: 65_536,
+            util_pct: 30.0,
+        };
+        sup.record_host_contribution_at(
+            &report_on,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25)),
+            t0,
+        )
+        .unwrap();
+
+        let (pooled_on, nodes_on) = sup.build_pooled_gpu_summary(&server_gpu, t0);
+        // Strictly 2 nodes (Server + Workstation ONCE), ZERO double-counting!
+        assert_eq!(nodes_on.len(), 2, "Expected 2 unique nodes, got {nodes_on:?}");
+        assert_eq!(pooled_on.vram_total_mb, 32_768);
+        assert_eq!(pooled_on.vram_used_mb, 6_144);
+        assert!(pooled_on.name.starts_with("2 GPUs pooled"));
+
+        // Toggling OFF with mismatched nodeId immediately removes BOTH host_contributions AND peer flag
+        let mut report_off = report_on.clone();
+        report_off.contribute_host_hardware = false;
+        sup.record_host_contribution_at(
+            &report_off,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25)),
+            t0 + ChronoDuration::seconds(1),
+        )
+        .unwrap();
+        let (pooled_off, nodes_off) =
+            sup.build_pooled_gpu_summary(&server_gpu, t0 + ChronoDuration::seconds(1));
+        assert_eq!(nodes_off.len(), 1);
+        assert_eq!(nodes_off[0].node_id, "server-main");
+        assert_eq!(pooled_off.vram_total_mb, 16_384);
+        assert_eq!(pooled_off.name, "RTX 5080");
+
+        // Verify single-node non-local branch in build_pooled_gpu_summary never returns local_gpu
+        let tmp_host = TempDir::new().unwrap();
+        let sup_host = make_test_supervisor(&tmp_host, Some(true), false);
+        {
+            let mut cfg = sup_host.config_store.load();
+            cfg.role = OfloRole::Cluster;
+            cfg.machine_name = "OPTED-OUT-HOST".into();
+            cfg.cluster.enabled = true;
+            cfg.cluster.set_node_mode(ClusterMachineRole::Host);
+            cfg.cluster.contribute_host_hardware = false;
+            sup_host.config_store.save(cfg, false).unwrap();
+
+            let mut local = sup_host.local_profile.lock().unwrap();
+            local.node_id = "host-local".into();
+            local.host_name = "OPTED-OUT-HOST".into();
+            local.lan_ip = "192.168.1.25".into();
+            local.is_coordinator = false;
+            local.node_mode = ClusterMachineRole::Host;
+            local.contribute_host_hardware = false;
+        }
+        sup_host.register_peer(NodeHardwareProfile {
+            node_id: "server-remote".into(),
+            host_name: "REMOTE-SERVER".into(),
+            lan_ip: "192.168.1.10".into(),
+            is_coordinator: true,
+            node_mode: ClusterMachineRole::Server,
+            contribute_host_hardware: true,
+            gpus: vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 5090".into(),
+                vram_total_mb: 32_768,
+                vram_free_mb: 28_000,
+                ..GpuDeviceSpec::default()
+            }],
+            online: true,
+            ..NodeHardwareProfile::default()
+        });
+        let local_host_gpu = GpuInfo {
+            available: true,
+            name: "RTX 4060".into(),
+            utilization_pct: 80,
+            vram_used_mb: 4_000,
+            vram_total_mb: 8_192,
+            temp_c: 70.0,
+        };
+        let (remote_only_gpu, remote_only_nodes) =
+            sup_host.build_pooled_gpu_summary(&local_host_gpu, t0);
+        assert_eq!(remote_only_nodes.len(), 1);
+        assert!(!remote_only_nodes[0].is_local_machine);
+        assert_eq!(remote_only_gpu.name, "RTX 5090");
+        assert_eq!(remote_only_gpu.vram_total_mb, 32_768);
     }
 }

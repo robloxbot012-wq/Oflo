@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -103,6 +104,7 @@ public partial class SettingsSheet : UserControl
             TrainingTabPanel.RefreshFromConfig();
             ServerTabPanel.RefreshView();
             ClusterTabPanel.RefreshView();
+            TriggerImmediatePollerRefresh(cfg);
             OfloConfigChanged?.Invoke(cfg);
         };
 
@@ -146,8 +148,11 @@ public partial class SettingsSheet : UserControl
         {
             RebuildTabStrip(cfg, force: false);
             ConnectTabPanel.RefreshFromConfig();
-            ServerTabPanel.RefreshView();
+            EngineTabPanel.RefreshView();
             TrainingTabPanel.RefreshFromConfig();
+            ServerTabPanel.RefreshView();
+            ClusterTabPanel.RefreshView();
+            TriggerImmediatePollerRefresh(cfg);
             OfloConfigChanged?.Invoke(cfg);
         };
 
@@ -178,7 +183,28 @@ public partial class SettingsSheet : UserControl
 
     public static bool ShouldShowClusterTab(OfloConfig cfg)
     {
-        return cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true;
+        return cfg.Role == OfloRole.Cluster;
+    }
+
+    private static void TriggerImmediatePollerRefresh(OfloConfig cfg)
+    {
+        var poller = App.Instance?.StatsPoller;
+        if (poller == null) return;
+        poller.ReloadOfloConfig();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (OfloConfigStore.IsClusterConsumerHost(cfg))
+                    await poller.NotifyHostContributionChangedAsync(cfg).ConfigureAwait(false);
+            }
+            catch { }
+            try
+            {
+                poller.RequestSync(forceRefresh: true);
+            }
+            catch { }
+        });
     }
 
     private void RebuildTabStrip(OfloConfig cfg, bool force)
@@ -247,7 +273,19 @@ public partial class SettingsSheet : UserControl
         }
 
         if (!_tabs.Any(t => string.Equals(t.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase)))
+        {
             _activeTabKey = "connect";
+            if (ConnectTabPanel != null && ClusterTabPanel != null)
+            {
+                ConnectTabPanel.Visibility = Visibility.Visible;
+                HarnessesTabPanel.Visibility = Visibility.Collapsed;
+                EngineTabPanel.Visibility = Visibility.Collapsed;
+                TrainingTabPanel.Visibility = Visibility.Collapsed;
+                ServerTabPanel.Visibility = Visibility.Collapsed;
+                ClusterTabPanel.Visibility = Visibility.Collapsed;
+                GeneralTabPanel.Visibility = Visibility.Collapsed;
+            }
+        }
 
         UpdateTabButtonStyles();
         Dispatcher.BeginInvoke(new Action(UpdateTabOverflowIndicators), System.Windows.Threading.DispatcherPriority.Loaded);

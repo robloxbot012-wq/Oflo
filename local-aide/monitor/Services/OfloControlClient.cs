@@ -168,10 +168,19 @@ public sealed class OfloControlClient : IDisposable
         return true;
     }
 
+    private bool ShouldAllowClusterWiredLinkLocalForRemoteCalls()
+    {
+        if (_configStore == null) return false;
+        var cfg = _configStore.Load();
+        return OfloConfigStore.IsClusterConsumerHost(cfg)
+            && (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+    }
+
     private bool TryResolveTarget(
         string? hostIpOverride,
         int? monitorPortOverride,
         string? bearerTokenOverride,
+        bool allowEthernetDirectLinkLocal,
         out Uri? baseUri,
         out string normalizedIp,
         out int resolvedPort,
@@ -200,7 +209,10 @@ public sealed class OfloControlClient : IDisposable
         if (port <= 0) port = LanStatsServer.DefaultPort;
         resolvedPort = port;
 
-        if (!LanAddressPolicy.TryValidateManualLanIp(rawIp, out normalizedIp, out error))
+        bool validIp = allowEthernetDirectLinkLocal
+            ? LanAddressPolicy.TryValidateClusterLanIp(rawIp, allowEthernetDirectLinkLocal: true, out normalizedIp, out error)
+            : LanAddressPolicy.TryValidateManualLanIp(rawIp, out normalizedIp, out error);
+        if (!validIp)
             return false;
 
         baseUri = new Uri($"http://{normalizedIp}:{resolvedPort}", UriKind.Absolute);
@@ -211,9 +223,18 @@ public sealed class OfloControlClient : IDisposable
         }
         else if (_configStore != null)
         {
-            string stored = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
+            var secrets = _configStore.LoadSecrets();
+            string stored = (secrets.PairedHostToken ?? "").Trim();
             if (!string.IsNullOrEmpty(stored))
+            {
                 token = stored;
+            }
+            else if (allowEthernetDirectLinkLocal)
+            {
+                string hostTok = (secrets.HostAuthToken ?? "").Trim();
+                if (!string.IsNullOrEmpty(hostTok))
+                    token = hostTok;
+            }
         }
 
         return true;
@@ -320,7 +341,8 @@ public sealed class OfloControlClient : IDisposable
                     {
                         Enabled = true,
                         NodeMode = ClusterMachineRole.Host,
-                        ContributeHostHardware = existingCluster.ContributeHostHardware
+                        ContributeHostHardware = existingCluster.ContributeHostHardware,
+                        TransportMode = existingCluster.TransportMode
                     }
                 };
             }
@@ -328,6 +350,24 @@ public sealed class OfloControlClient : IDisposable
         }
 
         return result;
+    }
+
+    public Task<OfloApiResult<StatsSnapshot>> GetStatsAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendJsonAsync<StatsSnapshot>(
+            HttpMethod.Get,
+            "/stats",
+            bodyObj: null,
+            includeBearer: true,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct);
     }
 
     public Task<OfloApiResult<OfloConfig>> GetConfigAsync(
@@ -365,6 +405,14 @@ public sealed class OfloControlClient : IDisposable
             timeout: TimeSpan.FromSeconds(15),
             ct: ct);
     }
+
+    public Task<OfloApiResult<OfloModelPullStartResponse>> PullModelAsync(
+        string tag,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+        => TriggerModelPullAsync(tag, hostIp, monitorPort, bearerToken, ct);
 
     public Task<OfloApiResult<OfloModelPullStartResponse>> TriggerModelPullAsync(
         string tag,
@@ -830,6 +878,35 @@ public sealed class OfloControlClient : IDisposable
             ct: ct);
     }
 
+    public Task<OfloApiResult<HostContributionAckDto>> ReportHostContributionAsync(
+        HostContributionReportDto report,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        if (report == null) throw new ArgumentNullException(nameof(report));
+        if (string.IsNullOrWhiteSpace(hostIp) && _configStore != null)
+        {
+            var cfg = _configStore.Load();
+            if (OfloConfigStore.IsClusterConsumerHost(cfg) && cfg.LanHost == null)
+            {
+                return Task.FromResult(OfloApiResult<HostContributionAckDto>.Fail(
+                    400,
+                    "Cluster Host is not paired with a Main Server PC."));
+            }
+        }
+        return SendClusterJsonAsync<HostContributionAckDto>(
+            HttpMethod.Post,
+            "/oflo/cluster/peers/contribute",
+            bodyObj: report,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct);
+    }
+
     // ── Multi-GPU Cluster Training Control Plane (/oflo/cluster/train/*) ──
 
     public Task<OfloApiResult<ClusterTrainingStatusSnapshot>> GetClusterTrainingStatusAsync(
@@ -917,7 +994,7 @@ public sealed class OfloControlClient : IDisposable
         if (string.IsNullOrWhiteSpace(effectiveHost) && _configStore != null)
         {
             var cfg = _configStore.Load();
-            if (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true))
+            if (OfloConfigStore.IsClusterServer(cfg))
             {
                 effectiveHost = "127.0.0.1";
                 if (effectivePort <= 0)
@@ -974,7 +1051,7 @@ public sealed class OfloControlClient : IDisposable
             hostIpOverride,
             monitorPortOverride,
             bearerTokenOverride,
-            allowEthernetDirectLinkLocal: false,
+            allowEthernetDirectLinkLocal: ShouldAllowClusterWiredLinkLocalForRemoteCalls(),
             timeout: timeout,
             ct: ct);
     }
@@ -991,36 +1068,16 @@ public sealed class OfloControlClient : IDisposable
         TimeSpan timeout,
         CancellationToken ct)
     {
-        Uri? baseUri;
-        string? token;
-        string policyError;
-        if (allowEthernetDirectLinkLocal)
-        {
-            string rawIp = hostIpOverride ?? "127.0.0.1";
-            int port = monitorPortOverride is >= 1 and <= 65535
-                ? monitorPortOverride.Value
-                : LanStatsServer.DefaultPort;
-            if (!LanAddressPolicy.TryValidateClusterLanIp(rawIp, allowEthernetDirectLinkLocal: true, out var normIp, out policyError))
-                return OfloApiResult<T>.Fail(403, policyError);
-
-            baseUri = new Uri($"http://{normIp}:{port}", UriKind.Absolute);
-            token = !string.IsNullOrWhiteSpace(bearerTokenOverride)
-                ? bearerTokenOverride.Trim()
-                : (_configStore != null
-                    ? ((_configStore.LoadSecrets().PairedHostToken ?? "").Trim() is { Length: > 0 } pt
-                        ? pt
-                        : (_configStore.LoadSecrets().HostAuthToken ?? "").Trim())
-                    : null);
-        }
-        else if (!TryResolveTarget(
+        if (!TryResolveTarget(
                 hostIpOverride,
                 monitorPortOverride,
                 bearerTokenOverride,
-                out baseUri,
+                allowEthernetDirectLinkLocal,
+                out var baseUri,
                 out _,
                 out _,
-                out token,
-                out policyError))
+                out var token,
+                out var policyError))
         {
             return OfloApiResult<T>.Fail(403, policyError);
         }

@@ -1,14 +1,14 @@
 use crate::cluster::models::{
     ClusterMachineRole, ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
     ClusterTrainDeltaUploadResponse, ClusterTrainingActionResponse, ClusterTrainingPlan,
-    ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, NodeHardwareProfile, PlacementPlan,
-    DEFAULT_CLUSTER_DAEMON_PORT,
+    ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, HostContributionReport,
+    HostContributionResponse, NodeHardwareProfile, PlacementPlan, DEFAULT_CLUSTER_DAEMON_PORT,
 };
 use crate::cluster::supervisor::{
     ClusterActionResponse, ClusterPlanRequest, ClusterRebalanceRequest, ClusterRoleUpdateRequest,
     ClusterStatusSnapshot, WorkerLeaseRequest, WorkerLeaseResponse,
 };
-use crate::config::{merge_remote_host_config, OfloConfigStore};
+use crate::config::{is_cluster_consumer_host, merge_remote_host_config, OfloConfigStore};
 use crate::lan_policy;
 use crate::models::{
     EngineApplyResult, LanHostBinding, ModelPullState, OfloApplyModelRequest,
@@ -77,10 +77,13 @@ impl OfloControlClient {
     ) -> Result<(String, Option<String>), String> {
         let mut raw_ip = host_ip_override.map(str::to_string);
         let mut port = monitor_port_override.unwrap_or(0);
+        let mut allow_wired_link_local = false;
 
-        if raw_ip.as_deref().unwrap_or("").trim().is_empty() {
-            if let Some(ref store) = self.config_store {
-                let cfg = store.load();
+        if let Some(ref store) = self.config_store {
+            let cfg = store.load();
+            allow_wired_link_local = is_cluster_consumer_host(&cfg)
+                && cfg.cluster.transport_mode.allows_wired_link_local();
+            if raw_ip.as_deref().unwrap_or("").trim().is_empty() {
                 if let Some(ref lh) = cfg.lan_host {
                     raw_ip = Some(lh.ip.clone());
                     if port == 0 {
@@ -92,7 +95,11 @@ impl OfloControlClient {
         if port == 0 {
             port = 11435;
         }
-        let norm_ip = lan_policy::validate_manual_lan_ip(raw_ip.as_deref().unwrap_or(""))?;
+        let norm_ip = if allow_wired_link_local {
+            lan_policy::validate_cluster_peer_ip(raw_ip.as_deref().unwrap_or(""), true)?
+        } else {
+            lan_policy::validate_manual_lan_ip(raw_ip.as_deref().unwrap_or(""))?
+        };
         let base_url = format!("http://{norm_ip}:{port}");
 
         let token = if let Some(b) = bearer_override.filter(|s| !s.trim().is_empty()) {
@@ -707,6 +714,53 @@ impl OfloControlClient {
         .await
     }
 
+    /// Reports a paired Cluster Host PC's live GPU contribution state (`contributeHostHardware = true`
+    /// to join/refresh with 30s TTL, or `false` to immediately remove) to the Main Server PC's
+    /// `POST /oflo/cluster/peers/contribute` endpoint (`:11435` or `:11438`).
+    pub async fn report_host_contribution(
+        &self,
+        report: &HostContributionReport,
+        host_ip: Option<&str>,
+        port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: Option<bool>,
+    ) -> OfloApiResult<HostContributionResponse> {
+        let mut resolved_ip = host_ip.map(str::trim).unwrap_or("").to_string();
+        let mut resolved_port = port.unwrap_or(0);
+        let mut cfg_allow_ll = false;
+
+        if let Some(ref store) = self.config_store {
+            let cfg = store.load();
+            cfg_allow_ll =
+                cfg.role == OfloRole::Cluster && cfg.cluster.transport_mode.allows_wired_link_local();
+            if resolved_ip.is_empty() {
+                if let Some(ref lh) = cfg.lan_host {
+                    resolved_ip = lh.ip.clone();
+                    if resolved_port == 0 {
+                        resolved_port = lh.monitor_port;
+                    }
+                }
+            }
+        }
+        if resolved_port == 0 {
+            resolved_port = 11435;
+        }
+        let allow_ll = allow_wired_link_local.unwrap_or(cfg_allow_ll);
+
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/peers/contribute",
+            Some(report),
+            true,
+            &resolved_ip,
+            resolved_port,
+            bearer,
+            allow_ll,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
     pub async fn post_worker_lease(
         &self,
         req: &WorkerLeaseRequest,
@@ -991,5 +1045,54 @@ fn extract_error_msg(raw: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         raw.chars().take(240).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::models::ClusterTransportMode;
+    use chrono::Utc;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_target_allows_wired_link_local_only_for_cluster_host_and_blocks_tailscale() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(OfloConfigStore::new(tmp.path().join("state"), None));
+
+        // 1. Cluster Host with EthernetDirect allows 169.254.x.x and RFC1918, rejects Tailscale/public
+        let mut cfg = OfloConfig::default();
+        cfg.role = OfloRole::Cluster;
+        cfg.cluster.enabled = true;
+        cfg.cluster.set_node_mode(ClusterMachineRole::Host);
+        cfg.cluster.set_transport_mode(ClusterTransportMode::EthernetDirect);
+        cfg.lan_host = Some(LanHostBinding {
+            ip: "169.254.42.10".into(),
+            host_name: "SERVER-DIRECT".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        });
+        store.save(cfg.clone(), false).unwrap();
+
+        let client = OfloControlClient::new(Some(Arc::clone(&store)));
+        let (url, _) = client.resolve_target(None, None, None).unwrap();
+        assert_eq!(url, "http://169.254.42.10:11435");
+        assert!(client.resolve_target(Some("192.168.1.10"), None, None).is_ok());
+        assert!(client.resolve_target(Some("100.64.0.1"), None, None).is_err());
+        assert!(client.resolve_target(Some("8.8.8.8"), None, None).is_err());
+
+        // 2. Switching Cluster Host to EthernetSwitch rejects 169.254.x.x
+        let mut sw = store.load();
+        sw.cluster.set_transport_mode(ClusterTransportMode::EthernetSwitch);
+        store.save(sw, false).unwrap();
+        assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_err());
+        assert!(client.resolve_target(Some("192.168.1.10"), None, None).is_ok());
+
+        // 3. Regular Client role strictly rejects 169.254.x.x
+        let mut cl = OfloConfig::default();
+        cl.role = OfloRole::Client;
+        store.save(cl, false).unwrap();
+        assert!(client.resolve_target(Some("169.254.42.10"), None, None).is_err());
     }
 }

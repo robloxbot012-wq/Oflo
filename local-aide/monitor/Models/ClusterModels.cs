@@ -49,6 +49,71 @@ public sealed class CamelCaseEnumConverter<T> : JsonConverter<T> where T : struc
     }
 }
 
+/// <summary>
+/// Serializes integer percentages/metrics cleanly as JSON integers while tolerating
+/// floating-point or stringified numeric values during cross-language deserialization.
+/// </summary>
+public sealed class RoundedInt32JsonConverter : JsonConverter<int>
+{
+    public override int Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number)
+        {
+            if (reader.TryGetInt32(out int iv)) return iv;
+            if (reader.TryGetDouble(out double dv) && double.IsFinite(dv))
+                return (int)Math.Round(dv);
+        }
+        else if (reader.TokenType == JsonTokenType.String)
+        {
+            string? s = reader.GetString();
+            if (int.TryParse(s, out int iv)) return iv;
+            if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double dv)
+                && double.IsFinite(dv))
+                return (int)Math.Round(dv);
+        }
+        return 0;
+    }
+
+    public override void Write(Utf8JsonWriter writer, int value, JsonSerializerOptions options)
+        => writer.WriteNumberValue(value);
+}
+
+public sealed record ContributingGpuNodeDto
+{
+    [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
+    [JsonPropertyName("machineName")] public string MachineName { get; init; } = "";
+    [JsonPropertyName("role")] public string Role { get; init; } = "server";
+    [JsonPropertyName("gpuName")] public string GpuName { get; init; } = "";
+    [JsonPropertyName("vramTotalMb")] public long VramTotalMb { get; init; }
+    [JsonPropertyName("vramUsedMb")] public long VramUsedMb { get; init; }
+    [JsonPropertyName("ramTotalMb")] public long RamTotalMb { get; init; }
+    [JsonPropertyName("utilPct"), JsonConverter(typeof(RoundedInt32JsonConverter))] public int UtilPct { get; init; }
+    [JsonPropertyName("online")] public bool Online { get; init; } = true;
+    [JsonPropertyName("isLocalMachine")] public bool IsLocalMachine { get; init; }
+}
+
+public sealed record HostContributionReportDto
+{
+    [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
+    [JsonPropertyName("machineName")] public string MachineName { get; init; } = "";
+    [JsonPropertyName("lanIp")] public string LanIp { get; init; } = "";
+    [JsonPropertyName("contributeHostHardware")] public bool ContributeHostHardware { get; init; }
+    [JsonPropertyName("gpuName")] public string GpuName { get; init; } = "";
+    [JsonPropertyName("vramTotalMb")] public long VramTotalMb { get; init; }
+    [JsonPropertyName("vramUsedMb")] public long VramUsedMb { get; init; }
+    [JsonPropertyName("ramTotalMb")] public long RamTotalMb { get; init; }
+    [JsonPropertyName("utilPct"), JsonConverter(typeof(RoundedInt32JsonConverter))] public int UtilPct { get; init; }
+}
+
+public sealed record HostContributionAckDto
+{
+    [JsonPropertyName("ok")] public bool Ok { get; init; }
+    [JsonPropertyName("message")] public string Message { get; init; } = "";
+    [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
+    [JsonPropertyName("contributing")] public bool Contributing { get; init; }
+    [JsonPropertyName("contributingNodes")] public List<ContributingGpuNodeDto> ContributingNodes { get; init; } = new();
+}
+
 [JsonConverter(typeof(CamelCaseEnumConverter<ClusterMachineRole>))]
 public enum ClusterMachineRole
 {
@@ -485,6 +550,12 @@ public sealed record ClusterConfigDto
     [JsonIgnore] public bool NetcodeAuto => AutoSpeculativeNetcode;
     [JsonIgnore] public bool BinaryRelayAuto => AutoBinaryRelay;
 
+    /// <summary>
+    /// Returns true when this node is configured as the Main Cluster Server coordinator
+    /// (as opposed to a Cluster Consumer Host workstation).
+    /// </summary>
+    public bool EffectiveIsServer() => NodeMode == ClusterMachineRole.Server && IsCoordinator;
+
     public static ClusterConfigDto Default { get; } = new();
 }
 
@@ -499,6 +570,7 @@ public sealed record ClusterStatusSnapshot
     [JsonPropertyName("activeNicIp")] public string ActiveNicIp { get; init; } = "";
     [JsonPropertyName("activeLinkSpeedMbps")] public long ActiveLinkSpeedMbps { get; init; }
     [JsonPropertyName("peers")] public List<ClusterPeerDto> Peers { get; init; } = new();
+    [JsonPropertyName("contributingNodes")] public List<ContributingGpuNodeDto> ContributingNodes { get; init; } = new();
     [JsonPropertyName("localDrives")] public List<StorageDriveProfileDto> LocalDrives { get; init; } = new();
     [JsonPropertyName("driveSelection")] public DriveSelectionResultDto? DriveSelection { get; init; }
     [JsonPropertyName("activePlan")] public PlacementPlanDto? ActivePlan { get; init; }
@@ -661,7 +733,7 @@ public static class ClusterTrainingParticipantPlanner
                     if (!peerContrib)
                     {
                         included = false;
-                        excludeReason = "Host GPU contribution is OFF in Server Settings";
+                        excludeReason = "Host GPU contribution is OFF in Cluster Settings";
                     }
                     else if (!allowHostInTraining)
                     {
@@ -720,7 +792,7 @@ public static class ClusterTrainingParticipantPlanner
             bool included = !isHost || (cluster.ContributeHostHardware && allowHostInTraining);
             string? reason = !included
                 ? (!cluster.ContributeHostHardware
-                    ? "Host GPU contribution is OFF in Server Settings"
+                    ? "Host GPU contribution is OFF in Cluster Settings"
                     : "Host GPU excluded from Cluster Training")
                 : null;
             rawList.Insert(0, new ClusterTrainParticipantDto

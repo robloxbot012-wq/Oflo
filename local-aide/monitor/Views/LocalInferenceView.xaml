@@ -44,7 +44,7 @@
 
             <Border Style="{DynamicResource AppleCardStyle}" Margin="6,0,0,0">
                 <StackPanel>
-                    <TextBlock Text="HOST GPU" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="KpiGpuTitle" Text="HOST GPU" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" Margin="0,6,0,2">
                         <TextBox x:Name="KpiGpu" Style="{DynamicResource SelectableReadOnlyText}" Text="0%" FontFamily="{StaticResource DisplayFontFamily}" FontSize="28" FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimary}"/>
                         <TextBox x:Name="KpiTemp" Style="{DynamicResource SelectableReadOnlyText}" Text="" FontSize="12.5" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Bottom" Margin="6,0,0,5"/>

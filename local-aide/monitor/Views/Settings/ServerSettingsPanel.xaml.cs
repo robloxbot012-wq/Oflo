@@ -19,11 +19,6 @@ public partial class ServerSettingsPanel : UserControl
     private Func<CancellationToken, Task<ServerModeSnapshot?>>? _statusOverrideAsync;
 
     private ServerModeLevel _selectedLevel = ServerModeLevel.Medium;
-    private ClusterNetworkLinkMode _selectedNetworkLinkMode = ClusterNetworkLinkMode.Lan;
-    private ClusterTransportMode _syncedTransportMode = ClusterTransportMode.Auto;
-    private ClusterMachineRole _selectedClusterRole = ClusterMachineRole.Server;
-    private bool _contributeHostHardware = true;
-    private bool _suppressUiEvents;
     private bool _hasPendingLocalEdits;
     private ServerModeSnapshot? _lastSnap;
     private string _gpuNameOverride = "";
@@ -33,12 +28,8 @@ public partial class ServerSettingsPanel : UserControl
 
     public ServerSettingsPanel()
     {
-        _suppressUiEvents = true;
         InitializeComponent();
         UpdateLevelCardVisuals();
-        UpdateNetworkLinkVisuals();
-        UpdateClusterRoleVisuals(OfloConfig.Default);
-        _suppressUiEvents = false;
     }
 
     public void Configure(
@@ -67,8 +58,7 @@ public partial class ServerSettingsPanel : UserControl
     }
 
     /// <summary>
-    /// Flushes any pending local Server Settings edits (ServerMode level, LAN/Ethernet link mode,
-    /// Cluster Server/Host switch, and Host GPU &amp; RAM contribution toggle) when SettingsSheet closes.
+    /// Flushes any pending local Windows Server Mode level edits when SettingsSheet closes.
     /// </summary>
     public bool TryCommitPendingLocalChanges()
     {
@@ -93,49 +83,29 @@ public partial class ServerSettingsPanel : UserControl
 
     private void SyncStateFromConfig(OfloConfig cfg)
     {
-        _suppressUiEvents = true;
-        try
-        {
-            _selectedLevel = (cfg.ServerMode ?? ServerModeConfig.Default).ParsedLevel;
-            var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-            _syncedTransportMode = cluster.TransportMode;
-            _selectedNetworkLinkMode = cluster.NetworkLinkMode;
-            _selectedClusterRole = cluster.NodeMode;
-            _contributeHostHardware = cluster.ContributeHostHardware;
-
-            if (ServerContributeHostToggle != null)
-                ServerContributeHostToggle.IsChecked = _contributeHostHardware;
-
-            _hasPendingLocalEdits = false;
-            UpdateLevelCardVisuals();
-            UpdateNetworkLinkVisuals();
-            UpdateClusterRoleVisuals(cfg);
-        }
-        finally
-        {
-            _suppressUiEvents = false;
-        }
+        _selectedLevel = (cfg.ServerMode ?? ServerModeConfig.Default).ParsedLevel;
+        _hasPendingLocalEdits = false;
+        UpdateLevelCardVisuals();
     }
 
     private OfloConfig BuildUpdatedConfig(OfloConfig cur)
     {
-        var curCluster = cur.Cluster ?? ClusterConfigDto.Default;
-        var resolvedTransport = _selectedNetworkLinkMode.ToTransportMode(_syncedTransportMode);
-        var nextCluster = curCluster with
-        {
-            NetworkLinkMode = _selectedNetworkLinkMode,
-            TransportMode = resolvedTransport,
-            NodeMode = cur.Role == OfloRole.Cluster ? _selectedClusterRole : curCluster.NodeMode,
-            ContributeHostHardware = cur.Role == OfloRole.Cluster ? _contributeHostHardware : curCluster.ContributeHostHardware
-        };
         return cur with
         {
             ServerMode = (cur.ServerMode ?? ServerModeConfig.Default) with
             {
                 Level = ServerModeConfig.ToLevelString(_selectedLevel)
-            },
-            Cluster = nextCluster
+            }
         };
+    }
+
+    private static bool ShouldRunServerModeLocally(OfloConfig cfg)
+    {
+        // Windows Server Mode runs locally on Standalone, GPU Server (Host), and LAN Cluster
+        // (including Cluster Workstation Host PCs, which run their own local Windows Server Mode).
+        return cfg.Role == OfloRole.Standalone
+            || cfg.Role == OfloRole.Host
+            || cfg.Role == OfloRole.Cluster;
     }
 
     private void PersistServerSettingsImmediate(bool projectCompatFiles = true)
@@ -184,164 +154,6 @@ public partial class ServerSettingsPanel : UserControl
 
         string label = nextLevel.ToString().ToUpperInvariant();
         SetFeedback($"Selected {label} level — click [ {(IsCurrentlyActive() ? "APPLY LEVEL" : "ENABLE SERVER MODE")} ] to apply.", "TextSecondary");
-    }
-
-    private void NetworkLinkMode_Click(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _suppressUiEvents || sender is not FrameworkElement fe || fe.Tag is not string raw)
-            return;
-
-        var nextMode = string.Equals(raw, "Ethernet", StringComparison.OrdinalIgnoreCase)
-            ? ClusterNetworkLinkMode.Ethernet
-            : ClusterNetworkLinkMode.Lan;
-
-        _selectedNetworkLinkMode = nextMode;
-        _syncedTransportMode = nextMode.ToTransportMode(_syncedTransportMode);
-        _hasPendingLocalEdits = true;
-        UpdateNetworkLinkVisuals();
-        PersistServerSettingsImmediate(projectCompatFiles: true);
-
-        SetFeedback($"Network link mode set to {nextMode.ToDisplayLabel()}.", "SignalLocal");
-    }
-
-    private void ClusterRoleSwitch_Click(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _suppressUiEvents || sender is not FrameworkElement fe || fe.Tag is not string raw)
-            return;
-
-        var nextRole = string.Equals(raw, "Host", StringComparison.OrdinalIgnoreCase)
-            ? ClusterMachineRole.Host
-            : ClusterMachineRole.Server;
-
-        _selectedClusterRole = nextRole;
-        _hasPendingLocalEdits = true;
-        var cur = (_configStore ?? App.Instance?.OfloConfigStore)?.Load() ?? OfloConfig.Default;
-        UpdateClusterRoleVisuals(cur with
-        {
-            Cluster = (cur.Cluster ?? ClusterConfigDto.Default) with
-            {
-                NodeMode = nextRole,
-                ContributeHostHardware = _contributeHostHardware
-            }
-        });
-        PersistServerSettingsImmediate(projectCompatFiles: true);
-
-        SetFeedback(
-            nextRole == ClusterMachineRole.Server
-                ? "Cluster role set to SERVER (Main AI Server)."
-                : "Cluster role set to HOST (Workstation Host).",
-            "SignalLocal");
-    }
-
-    private void ContributeHostToggle_Changed(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _suppressUiEvents || ServerContributeHostToggle == null)
-            return;
-
-        _contributeHostHardware = ServerContributeHostToggle.IsChecked != false;
-        _hasPendingLocalEdits = true;
-        var cur = (_configStore ?? App.Instance?.OfloConfigStore)?.Load() ?? OfloConfig.Default;
-        UpdateClusterRoleVisuals(cur with
-        {
-            Cluster = (cur.Cluster ?? ClusterConfigDto.Default) with
-            {
-                NodeMode = _selectedClusterRole,
-                ContributeHostHardware = _contributeHostHardware
-            }
-        });
-        PersistServerSettingsImmediate(projectCompatFiles: true);
-
-        SetFeedback(
-            _contributeHostHardware
-                ? "Host GPU & RAM contribution ON (inference + multi-GPU cluster training)."
-                : "Host GPU & RAM contribution OFF (Host consumes cluster without lending local GPU/RAM).",
-            _contributeHostHardware ? "SignalLocal" : "SignalWarning");
-    }
-
-    private void UpdateNetworkLinkVisuals()
-    {
-        if (!IsInitialized || NetworkLanCardBtn == null || NetworkEthernetCardBtn == null) return;
-
-        bool isEth = _selectedNetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
-        StyleLevelCard(NetworkLanCardBtn, NetworkLanBadge, NetworkLanBadgeText, NetworkLanTitle, NetworkLanTagline,
-            selected: !isEth, isActiveLive: false, activeKey: "SignalLocal", activeTint: "TintLocalBg");
-        StyleLevelCard(NetworkEthernetCardBtn, NetworkEthernetBadge, NetworkEthernetBadgeText, NetworkEthernetTitle, NetworkEthernetTagline,
-            selected: isEth, isActiveLive: false, activeKey: "SignalLocal", activeTint: "TintLocalBg");
-
-        if (NetworkTransportSyncText != null)
-        {
-            var resolved = _selectedNetworkLinkMode.ToTransportMode(_syncedTransportMode);
-            NetworkTransportSyncText.Text = $"Synced Cluster Transport: {resolved.ToDisplayLabel()}";
-        }
-
-        if (ServerNetworkNicBadgeText != null)
-        {
-            var ifaces = LanAddressPolicy.GetLocalClusterInterfaces();
-            if (ifaces.Count == 0)
-            {
-                ServerNetworkNicBadgeText.Text = "LOOPBACK (127.0.0.1)";
-                ServerNetworkNicBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
-            }
-            else
-            {
-                var pref = ifaces[0];
-                string kind = pref.LinkClass == ClusterLinkClass.WiredEthernet
-                    ? (pref.IsLinkLocal ? "DIRECT ETH" : "WIRED ETH")
-                    : "WI-FI";
-                string spd = pref.SpeedMbps >= 1000 ? $"{pref.SpeedMbps / 1000.0:0.#}G" : $"{pref.SpeedMbps}M";
-                ServerNetworkNicBadgeText.Text = $"{kind} · {pref.Address} ({spd})";
-                ServerNetworkNicBadgeText.SetResourceReference(
-                    TextBlock.ForegroundProperty,
-                    pref.LinkClass == ClusterLinkClass.WiredEthernet ? "SignalLocal" : "SignalWarning");
-            }
-        }
-    }
-
-    private void UpdateClusterRoleVisuals(OfloConfig cfg)
-    {
-        if (!IsInitialized || ClusterRoleCard == null) return;
-
-        bool isCluster = cfg.Role == OfloRole.Cluster;
-        ClusterRoleCard.Visibility = isCluster ? Visibility.Visible : Visibility.Collapsed;
-        if (!isCluster) return;
-
-        bool isServer = _selectedClusterRole == ClusterMachineRole.Server;
-        StyleLevelCard(ServerClusterServerBtn, ServerClusterServerBadge, ServerClusterServerBadgeText, ServerClusterServerTitle, ServerClusterServerTagline,
-            selected: isServer, isActiveLive: false, activeKey: "SignalLocal", activeTint: "TintLocalBg");
-        StyleLevelCard(ServerClusterHostBtn, ServerClusterHostBadge, ServerClusterHostBadgeText, ServerClusterHostTitle, ServerClusterHostTagline,
-            selected: !isServer, isActiveLive: false, activeKey: "SignalLocal", activeTint: "TintLocalBg");
-
-        if (ServerContributeHostPanel != null)
-            ServerContributeHostPanel.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
-        if (ServerPrimaryContribNote != null)
-            ServerPrimaryContribNote.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
-
-        if (ServerClusterRolePill != null && ServerClusterRolePillText != null)
-        {
-            ServerClusterRolePillText.Text = isServer
-                ? "SERVER"
-                : (_contributeHostHardware ? "HOST · POOL ON" : "HOST · CONSUME ONLY");
-            string tone = isServer || _contributeHostHardware ? "SignalLocal" : "SignalWarning";
-            string tint = isServer || _contributeHostHardware ? "TintLocalBg" : "TintWarningBg";
-            ServerClusterRolePill.SetResourceReference(Border.BackgroundProperty, tint);
-            ServerClusterRolePill.SetResourceReference(Border.BorderBrushProperty, tone);
-            ServerClusterRolePillText.SetResourceReference(TextBlock.ForegroundProperty, tone);
-        }
-
-        if (ServerContributeStatusBadge != null && ServerContributeStatusText != null)
-        {
-            ServerContributeStatusText.Text = _contributeHostHardware ? "POOL ON" : "EXCLUDED";
-            ServerContributeStatusBadge.SetResourceReference(Border.BackgroundProperty, _contributeHostHardware ? "TintLocalBg" : "TintWarningBg");
-            ServerContributeStatusBadge.SetResourceReference(Border.BorderBrushProperty, _contributeHostHardware ? "SignalLocal" : "SignalWarning");
-            ServerContributeStatusText.SetResourceReference(TextBlock.ForegroundProperty, _contributeHostHardware ? "SignalLocal" : "SignalWarning");
-        }
-
-        if (ServerContributeHintText != null)
-        {
-            ServerContributeHintText.Text = _contributeHostHardware
-                ? "ON — This Host contributes its GPU & RAM to both cluster inference (Halda Backbone/Helpers) AND multi-GPU cluster training."
-                : "OFF — This Host consumes the cluster only; its local GPU & RAM are excluded from cluster inference AND cluster training.";
-        }
     }
 
     private bool IsCurrentlyActive()
@@ -462,8 +274,9 @@ public partial class ServerSettingsPanel : UserControl
 
     private async Task RefreshStatusAsync(OfloConfig cfg)
     {
-        var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
-        if (targetMode == EngineTargetMode.ClientUnpaired)
+        bool runLocally = ShouldRunServerModeLocally(cfg);
+        var targetMode = runLocally ? EngineTargetMode.LocalEngine : OfloConfigStore.ResolveEngineTargetMode(cfg);
+        if (!runLocally && targetMode == EngineTargetMode.ClientUnpaired)
         {
             _lastSnap = null;
             RenderUnpaired();
@@ -477,7 +290,7 @@ public partial class ServerSettingsPanel : UserControl
             {
                 snap = await _statusOverrideAsync(CancellationToken.None);
             }
-            else if (targetMode == EngineTargetMode.ClientPaired)
+            else if (!runLocally && targetMode == EngineTargetMode.ClientPaired)
             {
                 OfloControlClient? owned = null;
                 try
@@ -525,20 +338,25 @@ public partial class ServerSettingsPanel : UserControl
 
     private void RenderSnapshot(OfloConfig cfg, ServerModeSnapshot? snap)
     {
-        var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
+        bool runLocally = ShouldRunServerModeLocally(cfg);
+        var targetMode = runLocally ? EngineTargetMode.LocalEngine : OfloConfigStore.ResolveEngineTargetMode(cfg);
         string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
-        string targetLabel = targetMode == EngineTargetMode.ClientPaired
+        string targetLabel = !runLocally && targetMode == EngineTargetMode.ClientPaired
             ? $"Remote GPU Server: {hostName} ({cfg.LanHost!.Ip}:11435)"
             : cfg.Role switch
             {
                 OfloRole.Host => $"Local GPU Server: {cfg.MachineName}",
-                OfloRole.Cluster => (cfg.Cluster?.NodeMode == ClusterMachineRole.Host
-                    ? $"Cluster Workstation Host: {cfg.MachineName}"
+                OfloRole.Cluster => (OfloConfigStore.IsClusterConsumerHost(cfg)
+                    ? $"Cluster Workstation Host (Local Windows Server Mode): {cfg.MachineName}"
                     : $"Cluster Main AI Server: {cfg.MachineName}"),
                 _ => $"This PC Only (Local): {cfg.MachineName}"
             };
 
-        var pollerGpu = App.Instance?.StatsPoller?.Latest?.Gpu;
+        // On Cluster Consumer Host, StatsPoller.Latest reflects the remote Main Server PC (not this PC),
+        // so only fall back to StatsPoller GPU when StatsPoller is polling this local machine.
+        var pollerGpu = !OfloConfigStore.IsClusterConsumerHost(cfg)
+            ? App.Instance?.StatsPoller?.Latest?.Gpu
+            : null;
         if (snap == null)
         {
             StatusPillText.Text = "UNREACHABLE";
@@ -682,8 +500,9 @@ public partial class ServerSettingsPanel : UserControl
         if (store == null || _busy) return;
 
         var cfg = store.Load();
-        var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
-        if (targetMode == EngineTargetMode.ClientUnpaired)
+        bool runLocally = ShouldRunServerModeLocally(cfg);
+        var targetMode = runLocally ? EngineTargetMode.LocalEngine : OfloConfigStore.ResolveEngineTargetMode(cfg);
+        if (!runLocally && targetMode == EngineTargetMode.ClientUnpaired)
         {
             SetFeedback("Pair a GPU Server before changing Server Mode.", "SignalDanger");
             return;
@@ -698,7 +517,7 @@ public partial class ServerSettingsPanel : UserControl
         try
         {
             ServerModeOperationResult res;
-            if (targetMode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
+            if (!runLocally && targetMode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
             {
                 OfloControlClient? owned = null;
                 try

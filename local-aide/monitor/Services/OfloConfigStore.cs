@@ -218,6 +218,15 @@ public sealed class OfloConfigStore
         return (saved, changed);
     }
 
+    public static bool IsClusterServer(OfloConfig? cfg)
+        => cfg != null && cfg.Role == OfloRole.Cluster && (cfg.Cluster ?? ClusterConfigDto.Default).EffectiveIsServer();
+
+    public static bool IsClusterConsumerHost(OfloConfig? cfg)
+        => cfg != null && cfg.Role == OfloRole.Cluster && !(cfg.Cluster ?? ClusterConfigDto.Default).EffectiveIsServer();
+
+    public static bool UsesRemoteServerEngine(OfloConfig? cfg)
+        => cfg != null && (cfg.Role == OfloRole.Client || IsClusterConsumerHost(cfg));
+
     public static EngineTargetMode ResolveEngineTargetMode(OfloConfig? cfg)
     {
         if (cfg == null) return EngineTargetMode.LocalEngine;
@@ -228,23 +237,41 @@ public sealed class OfloConfigStore
                 ? EngineTargetMode.ClientPaired
                 : EngineTargetMode.ClientUnpaired;
         }
+        if (IsClusterConsumerHost(cfg))
+        {
+            bool allowDirect = (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+            return cfg.LanHost != null
+                   && LanAddressPolicy.TryValidateClusterLanIp(cfg.LanHost.Ip, allowDirect, out _, out _)
+                ? EngineTargetMode.ClientPaired
+                : EngineTargetMode.ClientUnpaired;
+        }
         return EngineTargetMode.LocalEngine;
     }
 
     /// <summary>
-    /// Merges remote Host fields into a local Client config without clobbering newer local settings
-    /// or Client-local Role, LanHost, LastKnownLanHost, ConnectedHarnesses, or OptedOutHarnesses.
+    /// Merges remote Host/Server fields into a local Client or Cluster Consumer Host config.
+    /// On a Cluster Consumer Host, the Main Server PC's ActiveModel always wins authoritatively
+    /// while preserving Host-local Role, LanHost, LastKnownLanHost, Cluster node/contribution/link
+    /// settings, ServerMode, ConnectedHarnesses, and OptedOutHarnesses.
     /// </summary>
     public static OfloConfig MergeRemoteHostConfig(OfloConfig local, OfloConfig remote)
     {
         if (local == null) throw new ArgumentNullException(nameof(local));
         if (remote == null) return local;
 
+        bool isClusterHost = IsClusterConsumerHost(local);
         bool remoteIsNewer = remote.ConfigVersion > local.ConfigVersion
             || (remote.ConfigVersion == local.ConfigVersion && remote.UpdatedUtc > local.UpdatedUtc);
 
         ActiveModelSelection mergedModel;
-        if (remoteIsNewer)
+        if (isClusterHost)
+        {
+            // Main Server PC ALWAYS dictates the active model on a paired Cluster Consumer Host.
+            mergedModel = !string.IsNullOrWhiteSpace(remote.ActiveModel?.Tag)
+                ? remote.ActiveModel!
+                : (local.ActiveModel ?? remote.ActiveModel ?? ActiveModelSelection.Empty);
+        }
+        else if (remoteIsNewer)
         {
             mergedModel = !string.IsNullOrWhiteSpace(remote.ActiveModel?.Tag)
                 ? remote.ActiveModel!
@@ -259,22 +286,39 @@ public sealed class OfloConfigStore
                     : (local.ActiveModel ?? ActiveModelSelection.Empty));
         }
 
+        var localCluster = local.Cluster ?? ClusterConfigDto.Default;
+        var baseCluster = remoteIsNewer
+            ? (remote.Cluster ?? localCluster)
+            : localCluster;
+        var mergedCluster = isClusterHost
+            ? baseCluster with
+            {
+                Enabled = localCluster.Enabled,
+                NodeMode = localCluster.NodeMode,
+                ContributeHostHardware = localCluster.ContributeHostHardware,
+                TransportMode = localCluster.TransportMode
+            }
+            : baseCluster;
+
+        bool adoptRemoteSlots = remoteIsNewer
+            || (isClusterHost && !string.IsNullOrWhiteSpace(remote.ActiveModel?.Tag));
+
         return Sanitize(local with
         {
             SchemaVersion = Math.Max(2, Math.Max(local.SchemaVersion, remote.SchemaVersion)),
             ConfigVersion = Math.Max(local.ConfigVersion, remote.ConfigVersion),
             ActiveModel = mergedModel,
-            Slots = remoteIsNewer ? (remote.Slots ?? local.Slots) : (local.Slots ?? remote.Slots),
+            Slots = adoptRemoteSlots ? (remote.Slots ?? local.Slots) : (local.Slots ?? remote.Slots),
             Training = remoteIsNewer ? (remote.Training ?? local.Training) : (local.Training ?? remote.Training),
             Routing = remoteIsNewer
                 ? (remote.Routing ?? local.Routing ?? new RoutingPolicyConfig())
                 : (local.Routing ?? remote.Routing ?? new RoutingPolicyConfig()),
-            ServerMode = remoteIsNewer
-                ? (remote.ServerMode ?? local.ServerMode ?? ServerModeConfig.Default)
-                : (local.ServerMode ?? remote.ServerMode ?? ServerModeConfig.Default),
-            Cluster = remoteIsNewer
-                ? (remote.Cluster ?? local.Cluster ?? ClusterConfigDto.Default)
-                : (local.Cluster ?? remote.Cluster ?? ClusterConfigDto.Default),
+            ServerMode = isClusterHost
+                ? (local.ServerMode ?? ServerModeConfig.Default)
+                : (remoteIsNewer
+                    ? (remote.ServerMode ?? local.ServerMode ?? ServerModeConfig.Default)
+                    : (local.ServerMode ?? remote.ServerMode ?? ServerModeConfig.Default)),
+            Cluster = mergedCluster,
             ConnectedHarnesses = local.ConnectedHarnesses ?? new List<string>(),
             OptedOutHarnesses = local.OptedOutHarnesses ?? new List<string>()
         });
@@ -443,7 +487,7 @@ public sealed class OfloConfigStore
         int clampedResolved = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
         var rawClusterEarly = cfg.Cluster ?? ClusterConfigDto.Default;
         bool allowDirectLinkLocalForLanHost =
-            (cfg.Role == OfloRole.Cluster || rawClusterEarly.Enabled)
+            cfg.Role == OfloRole.Cluster
             && rawClusterEarly.TransportMode.AllowsWiredLinkLocal();
         var cleanHost = cfg.LanHost;
         if (cleanHost != null)
@@ -523,6 +567,7 @@ public sealed class OfloConfigStore
         };
         var cleanCluster = rawCluster with
         {
+            Enabled = cfg.Role == OfloRole.Cluster && rawCluster.Enabled,
             NodeMode = rawCluster.NodeMode,
             NetworkLinkMode = rawCluster.TransportMode.ToNetworkLinkMode(),
             TransportMode = rawCluster.TransportMode,
@@ -631,7 +676,7 @@ public sealed class OfloConfigStore
             else
             {
                 var hosts = new JsonArray();
-                if (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                if (UsesRemoteServerEngine(cfg) && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
                     hosts.Add(cfg.LanHost.Ip);
                 hosts.Add("127.0.0.1");
                 obj["hosts"] = hosts;
@@ -689,7 +734,7 @@ public sealed class OfloConfigStore
                 else
                 {
                     var lanHosts = new JsonArray();
-                    if (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                    if (UsesRemoteServerEngine(cfg) && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
                         lanHosts.Add(cfg.LanHost.Ip);
                     lanHosts.Add("127.0.0.1");
                     la["lanHosts"] = lanHosts;
@@ -700,8 +745,8 @@ public sealed class OfloConfigStore
         }
         catch { }
 
-        // 5. Project engine-config.json on Host or Standalone
-        if (cfg.Role != OfloRole.Client)
+        // 5. Project engine-config.json only when running a local engine (never on Client or Cluster Host)
+        if (!UsesRemoteServerEngine(cfg))
         {
             foreach (var engPath in new[]
             {

@@ -17,12 +17,13 @@ pub use models::{
     ClusterTrainDeltaUploadResponse, ClusterTrainParticipant, ClusterTrainSyncStrategy,
     ClusterTrainingActionResponse, ClusterTrainingConfig, ClusterTrainingPlan,
     ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, ClusterTransportMode,
-    DriveSelectionResult, ElasticCapability, FastestDrivePolicy, GpuDeviceSpec, LinkClass,
-    MoEModelProfile, NetcodeTelemetry, NodeHardwareProfile, NodePlacementAssignment,
-    PeerLinkMetrics, PlacementPlan, RooflineEstimate, SessionPhase, StorageBusType,
-    StorageDriveProfile, TensorOverrideRule, WorkerLease, DEFAULT_CLUSTER_DAEMON_PORT,
-    DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_BACKEND_PORT,
-    DEFAULT_RPC_GUARD_PORT, DEFAULT_VERIFYD_PORT,
+    ContributingGpuNode, DriveSelectionResult, ElasticCapability, FastestDrivePolicy,
+    GpuDeviceSpec, HostContributionReport, HostContributionResponse, LinkClass, MoEModelProfile,
+    NetcodeTelemetry, NodeHardwareProfile, NodePlacementAssignment, PeerLinkMetrics, PlacementPlan,
+    RooflineEstimate, SessionPhase, StorageBusType, StorageDriveProfile, TensorOverrideRule,
+    WorkerLease, DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_CLUSTER_LEASE_TTL_MS,
+    DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT,
+    DEFAULT_VERIFYD_PORT,
 };
 pub use netcode::controller::{adaptive_helper_timeout_ms, HelperCircuitBreaker, OnlineKController};
 pub use netcode::engram_prefetch::{EngramPrefetchHook, NoopEngramPrefetcher, OsEngramPrefetcher};

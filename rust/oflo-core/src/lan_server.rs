@@ -1,10 +1,11 @@
+use crate::cluster::models::ContributingGpuNode;
 use crate::cluster::supervisor::{build_cluster_router, ClusterSupervisorState};
 use crate::config::{write_atomic, OfloConfigStore};
 use crate::lan_pairing::{constant_time_eq, LanPairingManager, PairClaimOutcome};
 use crate::lan_policy;
 use crate::models::{
     EngineApplyResult, GpuInfo, ModelPullState, OfloApplyModelRequest, OfloApplySlotsRequest,
-    OfloHostInfo, OfloModelPullRequest, OfloModelPullStartResponse, OfloModelsResponse,
+    OfloConfig, OfloHostInfo, OfloModelPullRequest, OfloModelPullStartResponse, OfloModelsResponse,
     OfloRevokeResponse, OfloRoutingConfigResponse, OfloTrainingConfigResponse, OllamaModelInfo,
     PairClaimRequest, PauseForQueryState, RoutingMode, ServerModeActionRequest,
     ServerModeApplyRequest, ServerModeLevel, StatsSnapshot, TelemetryEvent,
@@ -339,9 +340,41 @@ impl LanServerState {
         sup.tick(&cfg.training.schedule, now_local, lock_state.pid_alive, query_busy)
     }
 
-    pub fn build_stats_snapshot(&self) -> StatsSnapshot {
+    /// Returns the effective total VRAM (MiB) used for model fit & slot calculations:
+    /// on a Cluster Server, aggregates pooled contributing VRAM across Server + active OfloNode
+    /// PCs + contributing Host PCs; otherwise uses local GPU VRAM (optionally probing when 0).
+    pub fn effective_vram_total_mb(&self, cfg: &OfloConfig, fallback_probe: bool) -> i64 {
+        let local_gpu = self
+            .latest_gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if crate::config::is_cluster_server(cfg) {
+            let pooled = self
+                .cluster_supervisor
+                .build_pooled_gpu_summary(&local_gpu, Utc::now())
+                .0;
+            if pooled.vram_total_mb > 0 {
+                return pooled.vram_total_mb as i64;
+            }
+        }
+        if local_gpu.vram_total_mb > 0 {
+            local_gpu.vram_total_mb as i64
+        } else if fallback_probe {
+            slots::probe_local_gpu_total_vram_mb()
+        } else {
+            0
+        }
+    }
+
+    /// Builds `StatsSnapshot` and (on Cluster Server) `contributingNodes` atomically from a single
+    /// `config_store.load()` and timestamped `build_pooled_gpu_summary` call so `gpu` and
+    /// `contributingNodes` never drift across TTL edges.
+    pub fn build_stats_snapshot_with_contributing(
+        &self,
+    ) -> (StatsSnapshot, Option<Vec<ContributingGpuNode>>) {
         let lock_state = self.evaluate_training_lock_state();
-        let gpu = self
+        let local_gpu = self
             .latest_gpu
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -354,6 +387,14 @@ impl LanServerState {
         let online = *self.ollama_online.lock().unwrap_or_else(|e| e.into_inner())
             || lock_state.active_locked;
         let cfg = self.config_store.load();
+        let (gpu, contributing_opt) = if crate::config::is_cluster_server(&cfg) {
+            let (pooled, nodes) = self
+                .cluster_supervisor
+                .build_pooled_gpu_summary(&local_gpu, Utc::now());
+            (pooled, Some(nodes))
+        } else {
+            (local_gpu, None)
+        };
         let mut snap = self
             .store
             .build_snapshot("oflo-host", &cfg.machine_name, online, gpu, models);
@@ -371,7 +412,11 @@ impl LanServerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        snap
+        (snap, contributing_opt)
+    }
+
+    pub fn build_stats_snapshot(&self) -> StatsSnapshot {
+        self.build_stats_snapshot_with_contributing().0
     }
 
     pub fn build_host_info(&self) -> OfloHostInfo {
@@ -557,14 +602,63 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
 // Route Handlers
 // ============================================================================
 
+fn check_strict_oflo_or_cluster_auth(
+    st: &LanServerState,
+    remote_ip: IpAddr,
+    headers: &HeaderMap,
+    expected_token: Option<&str>,
+) -> Result<(), Response> {
+    check_lan_or_cluster_pairing_boundary(st, remote_ip)?;
+    if lan_policy::is_loopback(remote_ip) {
+        return Ok(());
+    }
+    let expected = expected_token.unwrap_or("").trim();
+    if expected.len() < 24 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "host_token_not_configured" })),
+        )
+            .into_response());
+    }
+    let provided = extract_bearer_token(headers).unwrap_or_default();
+    if provided.is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "bearer_token_required" })),
+        )
+            .into_response());
+    }
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid_bearer_token" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 async fn handle_stats(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(st): State<Arc<LanServerState>>,
 ) -> Response {
-    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+    if let Err(resp) =
+        check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr)))
+    {
         return resp;
     }
-    Json(st.build_stats_snapshot()).into_response()
+    let (snap, contributing_opt) = st.build_stats_snapshot_with_contributing();
+    if let Some(contributing) = contributing_opt {
+        if let Ok(mut val) = serde_json::to_value(&snap) {
+            if let Some(obj) = val.as_object_mut() {
+                if let Ok(nodes_val) = serde_json::to_value(&contributing) {
+                    obj.insert("contributingNodes".to_string(), nodes_val);
+                }
+            }
+            return Json(val).into_response();
+        }
+    }
+    Json(snap).into_response()
 }
 
 fn check_lan_or_cluster_pairing_boundary(st: &LanServerState, remote_ip: IpAddr) -> Result<(), Response> {
@@ -667,7 +761,7 @@ async fn handle_oflo_config(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     if !lan_policy::is_loopback(ip) {
@@ -683,7 +777,7 @@ async fn handle_oflo_get_routing(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     if !lan_policy::is_loopback(ip) {
@@ -700,7 +794,7 @@ async fn handle_oflo_set_routing(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     if !lan_policy::is_loopback(ip) {
@@ -786,23 +880,20 @@ async fn handle_oflo_models(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let force_refresh = query
         .refresh
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let vram_mb = st
-        .latest_gpu
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .vram_total_mb as i64;
+    let cfg = st.config_store.load();
+    let vram_mb = st.effective_vram_total_mb(&cfg, false);
     let models = st
         .catalog
         .scan_installed_models_async(vram_mb, None, force_refresh)
         .await;
-    let active_tag = st.config_store.load().active_model.tag;
+    let active_tag = cfg.active_model.tag;
     Json(OfloModelsResponse {
         models,
         active_model_tag: active_tag,
@@ -819,7 +910,7 @@ async fn handle_oflo_model_pull(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     match st.catalog.try_start_pull_model(&req.tag) {
@@ -857,7 +948,7 @@ async fn handle_oflo_pull_status(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let state: ModelPullState = st.catalog.get_pull_state();
@@ -872,18 +963,11 @@ async fn handle_oflo_apply_model(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
-    let vram_mb = {
-        let g = st.latest_gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.vram_total_mb > 0 {
-            g.vram_total_mb as i64
-        } else {
-            slots::probe_local_gpu_total_vram_mb()
-        }
-    };
     let prev = st.config_store.load();
+    let vram_mb = st.effective_vram_total_mb(&prev, true);
     let Some(found) = st.catalog.find_by_tag(&req.tag, vram_mb, None) else {
         return (
             StatusCode::NOT_FOUND,
@@ -961,18 +1045,11 @@ async fn handle_oflo_apply_slots(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let prev = st.config_store.load();
-    let vram_mb = {
-        let g = st.latest_gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.vram_total_mb > 0 {
-            g.vram_total_mb as i64
-        } else {
-            slots::probe_local_gpu_total_vram_mb()
-        }
-    };
+    let vram_mb = st.effective_vram_total_mb(&prev, true);
     let manual = req.manual_count.unwrap_or(prev.slots.manual_count).clamp(1, 8);
     let kv = req
         .kv_cache_type
@@ -1014,7 +1091,7 @@ async fn handle_oflo_training_advisor(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let cfg = st.config_store.load();
@@ -1049,7 +1126,7 @@ async fn handle_oflo_training_config(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let mut cfg = st.config_store.load();

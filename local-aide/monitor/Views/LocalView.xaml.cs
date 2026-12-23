@@ -254,7 +254,10 @@ public partial class LocalView : UserControl
             StatusLabel.Text = "Host Offline";
         }
 
-        string gpuName = s.Gpu.Available ? s.Gpu.Name : "GPU unavailable";
+        string contribText = LocalInferenceView.FormatContributingNodesSummary(s.ContributingNodes, s.Gpu);
+        string gpuName = !string.IsNullOrWhiteSpace(contribText)
+            ? contribText
+            : (s.Gpu.Available ? s.Gpu.Name : "GPU unavailable");
         string loadedStr = s.LoadedModels.Count > 0
             ? string.Join(", ", s.LoadedModels.Select(m => $"{m.Name} ({m.SizeVramMb / 1024.0:0.0}GB)"))
             : "Idle in VRAM";
@@ -462,7 +465,11 @@ public partial class LocalView : UserControl
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state"));
         cfg ??= cfgStore.Load();
 
-        if (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+        bool usesRemote = OfloConfigStore.UsesRemoteServerEngine(cfg);
+        bool allowDirect = OfloConfigStore.IsClusterConsumerHost(cfg)
+            && (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+
+        if (usesRemote && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
             hosts.Add(cfg.LanHost.Ip);
 
         var src = _lastSnap.Source ?? "";
@@ -472,7 +479,7 @@ public partial class LocalView : UserControl
         {
             var parsed = src.Substring(openParen + 1, closeParen - openParen - 1).Trim();
             if (!string.IsNullOrWhiteSpace(parsed)
-                && Domain.LanAddressPolicy.TryValidateManualLanIp(parsed, out var norm, out _)
+                && Domain.LanAddressPolicy.TryValidateClusterLanIp(parsed, allowDirect, out var norm, out _)
                 && !hosts.Contains(norm))
                 hosts.Add(norm);
         }
@@ -480,8 +487,8 @@ public partial class LocalView : UserControl
         if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip) && !hosts.Contains(cfg.LanHost.Ip))
             hosts.Add(cfg.LanHost.Ip);
 
-        // Only fall back to local loopback when not explicitly paired to a remote GPU server
-        if (hosts.Count == 0 || cfg.Role != OfloRole.Client)
+        // Only fall back to local loopback when not running as a remote-engine Client / Cluster Host
+        if (hosts.Count == 0 || !usesRemote)
         {
             if (!hosts.Contains("127.0.0.1")) hosts.Add("127.0.0.1");
         }

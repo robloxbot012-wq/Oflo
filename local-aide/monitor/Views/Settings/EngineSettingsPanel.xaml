@@ -390,18 +390,21 @@
                         Padding="9,3"
                         HorizontalAlignment="Center"
                         Margin="0,0,0,12">
-                    <TextBlock Text="[ CLIENT PC · NOT PAIRED ]"
+                    <TextBlock x:Name="UnpairedGateBadgeText"
+                               Text="[ CLIENT PC · NOT PAIRED ]"
                                Style="{DynamicResource TypeCaption}"
                                Foreground="{DynamicResource SignalWarning}"/>
                 </Border>
 
-                <TextBlock Text="NOT PAIRED TO GPU SERVER"
+                <TextBlock x:Name="UnpairedGateTitleText"
+                           Text="NOT PAIRED TO GPU SERVER"
                            Style="{DynamicResource TypeLargeTitle}"
                            HorizontalAlignment="Center"
                            TextAlignment="Center"
                            Margin="0,0,0,8"/>
 
-                <TextBlock Text="Local PC Ollama models and GPU slots are hidden while this PC is configured as a CLIENT PC so you never accidentally edit the wrong computer. Pair your GPU Server over private LAN to browse, pull, and configure its models &amp; slots."
+                <TextBlock x:Name="UnpairedGateBodyText"
+                           Text="Local PC Ollama models and GPU slots are hidden while this PC is configured as a CLIENT PC so you never accidentally edit the wrong computer. Pair your GPU Server over private LAN to browse, pull, and configure its models &amp; slots."
                            Style="{DynamicResource TypeCallout}"
                            TextAlignment="Center"
                            TextWrapping="Wrap"

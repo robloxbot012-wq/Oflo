@@ -47,17 +47,42 @@ public partial class LocalInferenceView : UserControl
         SetText(KpiSavedSub, $"Today: {Formatters.FormatCount(s.TodayTokensSaved)} • {s.TotalCalls} calls");
 
         double vramPct = (s.Gpu.Available && s.Gpu.VramTotalMb > 0) ? (s.Gpu.VramUsedMb * 100.0 / s.Gpu.VramTotalMb) : 0;
+        var contribNodes = s.ContributingNodes ?? new List<ContributingGpuNodeDto>();
+        if (KpiGpuTitle != null)
+        {
+            KpiGpuTitle.Text = contribNodes.Count > 1
+                ? "CLUSTER GPU POOL"
+                : (contribNodes.Count == 1
+                   && string.Equals(contribNodes[0].Role, "server", StringComparison.OrdinalIgnoreCase)
+                   && !contribNodes[0].IsLocalMachine
+                    ? "SERVER GPU"
+                    : "HOST GPU");
+        }
         SetText(KpiGpu, s.Gpu.Available ? $"{s.Gpu.UtilizationPct}%" : "—");
         SetText(KpiTemp, (s.Gpu.Available && s.Gpu.TempC > 0.1) ? $"{s.Gpu.TempC:0.0}°C" : "");
         string gpuStateTag = (s.Gpu.Available && s.Gpu.UtilizationPct == 0 && vramPct >= 40) ? " (VRAM idle)" : "";
-        SetText(KpiGpuSub, s.Gpu.Available
-            ? $"VRAM {s.Gpu.VramUsedMb / 1024.0:0.0}/{s.Gpu.VramTotalMb / 1024.0:0.0}GB ({vramPct:0}%){gpuStateTag}"
-            : $"Cache hit: {s.CacheHitRatePct:0.0}%");
+        string contribSummary = FormatContributingNodesSummary(contribNodes, s.Gpu);
+        if (s.Gpu.Available)
+        {
+            string nodeCountTag = contribNodes.Count > 1 ? $" • {contribNodes.Count} GPUs" : "";
+            SetText(KpiGpuSub, $"VRAM {s.Gpu.VramUsedMb / 1024.0:0.0}/{s.Gpu.VramTotalMb / 1024.0:0.0}GB ({vramPct:0}%){nodeCountTag}{gpuStateTag}");
+            KpiGpuSub.ToolTip = string.IsNullOrWhiteSpace(contribSummary) ? null : contribSummary;
+        }
+        else if (!string.IsNullOrWhiteSpace(s.Gpu.Name) && !string.Equals(s.Gpu.Name, "Unavailable", StringComparison.OrdinalIgnoreCase))
+        {
+            SetText(KpiGpuSub, s.Gpu.Name);
+            KpiGpuSub.ToolTip = s.Gpu.Name;
+        }
+        else
+        {
+            SetText(KpiGpuSub, $"Cache hit: {s.CacheHitRatePct:0.0}%");
+            KpiGpuSub.ToolTip = null;
+        }
 
         TpsChartLabel.Text = $"Now {s.CurrentTps:0.0} • Peak {s.PeakTps:0.0} tok/s";
         GpuChartLabel.Text = $"GPU {(s.Gpu.Available ? s.Gpu.UtilizationPct : 0)}% • VRAM {vramPct:0.0}%";
 
-        RenderClusterTelemetryStrip(s.Cluster);
+        RenderClusterTelemetryStrip(s);
         DrawCharts(s);
         RenderActiveTasks(s);
         RenderModeBreakdown(s.ModeBreakdown);
@@ -71,35 +96,124 @@ public partial class LocalInferenceView : UserControl
             $"Live {t.LiveTps:0.0} / Pred {t.PredictedTps:0.0} tok/s • α {t.EmaAcceptanceAlpha * 100:0}% • Saguaro {t.PrespecHitRate * 100:0}% • k*={t.CurrentK} • {t.Rollbacks} rollbacks • {t.ActiveBackboneNodes} Backbone / {t.ActiveHelperNodes} Helpers");
     }
 
-    private void RenderClusterTelemetryStrip(NetcodeTelemetryDto? cluster)
+    public static string FormatContributingNodesSummary(
+        IReadOnlyList<ContributingGpuNodeDto>? nodes,
+        GpuInfo? gpu = null)
+    {
+        if (nodes != null && nodes.Count > 0)
+        {
+            var active = nodes.Where(n => n != null && n.Online).ToList();
+            if (active.Count == 0)
+                active = nodes.Where(n => n != null).ToList();
+
+            var parts = new List<string>(active.Count);
+            long totalVramMb = 0;
+            foreach (var n in active)
+            {
+                string roleTag = (n.Role ?? "server").Trim().ToLowerInvariant() switch
+                {
+                    "host" => "[HOST]",
+                    "node" => "[NODE]",
+                    _ => "[SERVER]"
+                };
+                string label = !string.IsNullOrWhiteSpace(n.GpuName)
+                    ? n.GpuName.Trim()
+                    : (!string.IsNullOrWhiteSpace(n.MachineName) ? n.MachineName.Trim() : "GPU");
+                string vram = n.VramTotalMb > 0
+                    ? string.Create(CultureInfo.InvariantCulture, $" {n.VramTotalMb / 1024.0:0.#}GB")
+                    : "";
+                parts.Add($"{roleTag} {label}{vram}");
+                totalVramMb += Math.Max(0L, n.VramTotalMb);
+            }
+
+            string joined = string.Join(" + ", parts);
+            if (active.Count > 1 && totalVramMb > 0)
+            {
+                return string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{joined} ({totalVramMb / 1024.0:0.0} GB pooled)");
+            }
+            return joined;
+        }
+
+        if (gpu != null && !gpu.Available && !string.IsNullOrWhiteSpace(gpu.Name)
+            && !string.Equals(gpu.Name, "Unavailable", StringComparison.OrdinalIgnoreCase))
+        {
+            return gpu.Name.Trim();
+        }
+
+        return "";
+    }
+
+    private void RenderClusterTelemetryStrip(StatsSnapshot s)
     {
         if (ClusterTelemetryStrip == null) return;
-        if (cluster == null || !cluster.Active)
+        var cluster = s.Cluster;
+        var contribNodes = s.ContributingNodes ?? new List<ContributingGpuNodeDto>();
+        bool meshActive = cluster != null && cluster.Active;
+        bool hasContrib = contribNodes.Count > 0;
+        bool isClusterWaiting = !s.Gpu.Available
+            && (s.Source ?? "").StartsWith("cluster-", StringComparison.OrdinalIgnoreCase);
+
+        if (!meshActive && !hasContrib && !isClusterWaiting)
         {
             ClusterTelemetryStrip.Visibility = Visibility.Collapsed;
             return;
         }
 
         ClusterTelemetryStrip.Visibility = Visibility.Visible;
-        bool degraded = !string.IsNullOrWhiteSpace(cluster.DegradedReason);
-        ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, degraded ? "SignalDanger" : "SignalLocal");
-        ClusterMeshHeadlineText.Text = degraded
-            ? $"[ LAN CLUSTER MESH · EPOCH {cluster.ClusterEpoch} · DEGRADED ]"
-            : $"[ LAN CLUSTER MESH · EPOCH {cluster.ClusterEpoch} · {cluster.Phase.ToString().ToUpperInvariant()} ]";
-        ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, degraded ? "SignalDanger" : "SignalLocal");
-        ClusterVerifyBadgeText.Text = string.IsNullOrWhiteSpace(cluster.VerifyBackend) ? "oflo-verifyd" : cluster.VerifyBackend;
-        SetText(ClusterMeshMetricsText, FormatClusterTelemetrySummary(cluster));
+        if (meshActive && cluster != null)
+        {
+            bool degraded = !string.IsNullOrWhiteSpace(cluster.DegradedReason);
+            ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, degraded ? "SignalDanger" : "SignalLocal");
+            ClusterMeshHeadlineText.Text = degraded
+                ? $"[ LAN CLUSTER MESH · EPOCH {cluster.ClusterEpoch} · DEGRADED ]"
+                : $"[ LAN CLUSTER MESH · EPOCH {cluster.ClusterEpoch} · {cluster.Phase.ToString().ToUpperInvariant()} ]";
+            ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, degraded ? "SignalDanger" : "SignalLocal");
+            ClusterVerifyBadgeText.Text = string.IsNullOrWhiteSpace(cluster.VerifyBackend) ? "oflo-verifyd" : cluster.VerifyBackend;
+            string contribSuffix = hasContrib ? $" • {FormatContributingNodesSummary(contribNodes, s.Gpu)}" : "";
+            SetText(ClusterMeshMetricsText, FormatClusterTelemetrySummary(cluster) + contribSuffix);
 
-        if (degraded)
-        {
-            ClusterMeshDegradedText.Text = cluster.DegradedReason!;
-            ClusterMeshDegradedText.Visibility = Visibility.Visible;
+            if (degraded)
+            {
+                ClusterMeshDegradedText.Text = cluster.DegradedReason!;
+                ClusterMeshDegradedText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ClusterMeshDegradedText.Text = "";
+                ClusterMeshDegradedText.Visibility = Visibility.Collapsed;
+            }
+            return;
         }
-        else
+
+        if (hasContrib)
         {
+            ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+            ClusterMeshHeadlineText.Text = contribNodes.Count > 1
+                ? $"[ CLUSTER CONTRIBUTING GPU POOL · {contribNodes.Count} GPUS POOLED ]"
+                : (contribNodes[0].IsLocalMachine
+                    ? "[ CLUSTER GPU POOL · 1 ACTIVE GPU ]"
+                    : "[ CLUSTER SERVER GPU · SERVER + NODES ONLY ]");
+            ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+            long sumVramMb = contribNodes.Sum(n => Math.Max(0L, n.VramTotalMb));
+            ClusterVerifyBadgeText.Text = sumVramMb > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{sumVramMb / 1024.0:0.0} GB VRAM")
+                : $"{contribNodes.Count} GPU";
+            SetText(ClusterMeshMetricsText, FormatContributingNodesSummary(contribNodes, s.Gpu));
             ClusterMeshDegradedText.Text = "";
             ClusterMeshDegradedText.Visibility = Visibility.Collapsed;
+            return;
         }
+
+        // Unpaired / offline Cluster Host waiting for Main Server PC (zero local PC GPU leak)
+        ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+        ClusterMeshHeadlineText.Text = "[ CLUSTER HOST · WAITING FOR MAIN SERVER PC ]";
+        ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+        ClusterVerifyBadgeText.Text = "OFFLINE";
+        SetText(ClusterMeshMetricsText, FormatContributingNodesSummary(contribNodes, s.Gpu));
+        ClusterMeshDegradedText.Text = "";
+        ClusterMeshDegradedText.Visibility = Visibility.Collapsed;
     }
 
     public void DrawCharts(StatsSnapshot s)

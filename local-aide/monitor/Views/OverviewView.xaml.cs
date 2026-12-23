@@ -25,6 +25,7 @@ public partial class OverviewView : UserControl
     private CloudDashboardSnapshot _lastCloudSnap = CloudDashboardSnapshot.Empty;
     private GitHubSnapshot _lastGhSnap = GitHubSnapshot.Empty;
     private TimeWindow _lastWindow = TimeWindow.Days7;
+    private StatsSnapshot? _lastStatsSnap;
     private ModelPricingService? _fallbackPricing;
 
     private string _cachedTelemetryPath = "";
@@ -45,7 +46,87 @@ public partial class OverviewView : UserControl
         Unloaded += (_, _) => ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
     }
 
-    private void OnThemeChanged(AppAppearance _) => Render(_lastCloudSnap, _lastGhSnap, _lastWindow);
+    private void OnThemeChanged(AppAppearance _)
+    {
+        Render(_lastCloudSnap, _lastGhSnap, _lastWindow);
+        if (_lastStatsSnap != null)
+            RenderClusterGpuPoolBanner(_lastStatsSnap);
+    }
+
+    public static string FormatOverviewClusterSummary(StatsSnapshot? snap)
+    {
+        if (snap == null) return "";
+        if (snap.ContributingNodes is { Count: > 0 })
+            return LocalInferenceView.FormatContributingNodesSummary(snap.ContributingNodes, snap.Gpu);
+        if (!snap.Gpu.Available
+            && (snap.Source ?? "").StartsWith("cluster-", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(snap.Gpu.Name))
+        {
+            return snap.Gpu.Name.Trim();
+        }
+        return "";
+    }
+
+    public void UpdateLocalSnapshot(StatsSnapshot snap)
+    {
+        _lastStatsSnap = snap;
+        RenderClusterGpuPoolBanner(snap);
+    }
+
+    private void RenderClusterGpuPoolBanner(StatsSnapshot snap)
+    {
+        if (ClusterGpuPoolBanner == null || ClusterGpuPoolHeadline == null || ClusterGpuPoolDetail == null)
+            return;
+
+        var nodes = snap.ContributingNodes ?? new List<ContributingGpuNodeDto>();
+        bool isClusterOffline = !snap.Gpu.Available
+            && (snap.Source ?? "").StartsWith("cluster-", StringComparison.OrdinalIgnoreCase);
+
+        if (nodes.Count == 0 && !isClusterOffline)
+        {
+            ClusterGpuPoolBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ClusterGpuPoolBanner.Visibility = Visibility.Visible;
+        if (nodes.Count > 0)
+        {
+            bool multi = nodes.Count > 1;
+            ClusterGpuPoolBanner.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+            ClusterGpuPoolHeadline.Text = multi
+                ? $"[ CLUSTER CONTRIBUTING GPU POOL · {nodes.Count} GPUS POOLED ]"
+                : (nodes[0].IsLocalMachine
+                    ? "[ CLUSTER GPU POOL · 1 ACTIVE GPU ]"
+                    : "[ CLUSTER SERVER GPU · SERVER + NODES ONLY ]");
+            ClusterGpuPoolHeadline.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+
+            string summary = FormatOverviewClusterSummary(snap);
+            string utilPart = snap.Gpu.Available
+                ? string.Create(CultureInfo.InvariantCulture, $"  ·  UTIL {snap.Gpu.UtilizationPct}% ({snap.Gpu.VramUsedMb / 1024.0:0.0}/{snap.Gpu.VramTotalMb / 1024.0:0.0} GB)")
+                : "";
+            ClusterGpuPoolDetail.Text = summary + utilPart;
+
+            long totalVramMb = nodes.Sum(n => Math.Max(0L, n.VramTotalMb));
+            if (totalVramMb <= 0 && snap.Gpu.Available) totalVramMb = snap.Gpu.VramTotalMb;
+            ClusterGpuPoolVramBadgeText.Text = totalVramMb > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{totalVramMb / 1024.0:0.0} GB VRAM")
+                : $"{nodes.Count} GPU";
+            ClusterGpuPoolVramBadge.SetResourceReference(Border.BackgroundProperty, "TintLocalBg");
+            ClusterGpuPoolVramBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+            ClusterGpuPoolVramBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+        }
+        else
+        {
+            ClusterGpuPoolBanner.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+            ClusterGpuPoolHeadline.Text = "[ CLUSTER HOST · WAITING FOR MAIN SERVER PC ]";
+            ClusterGpuPoolHeadline.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+            ClusterGpuPoolDetail.Text = FormatOverviewClusterSummary(snap);
+            ClusterGpuPoolVramBadgeText.Text = "WAITING";
+            ClusterGpuPoolVramBadge.SetResourceReference(Border.BackgroundProperty, "TintWarningBg");
+            ClusterGpuPoolVramBadge.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+            ClusterGpuPoolVramBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+        }
+    }
 
     private void OpenCloud_Click(object sender, RoutedEventArgs e) => NavigateRequested?.Invoke(NavSection.Cloud);
 

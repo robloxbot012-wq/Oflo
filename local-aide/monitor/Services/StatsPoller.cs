@@ -61,6 +61,12 @@ public sealed class StatsPoller : IDisposable
     private string? _remoteGatewayUrl;
     private string? _remoteGatewayToken;
     private DateTime _lastConfigLoadUtc = DateTime.MinValue;
+    private readonly ServerModeController _localServerModeController = new();
+    private DateTime _lastHostContributionReportUtc = DateTime.MinValue;
+    private bool? _lastReportedContributeState;
+    private int _hostContributionInFlight = 0;
+    private GpuInfo? _cachedLocalContribGpu;
+    private DateTime _cachedLocalContribGpuUtc = DateTime.MinValue;
 
     public event Action<StatsSnapshot>? SnapshotUpdated;
     public event Action<OfloConfig>? RemoteConfigSynced;
@@ -70,6 +76,9 @@ public sealed class StatsPoller : IDisposable
     /// Optional test override to intercept poll execution and verify coalesced RequestSync behavior.
     /// </summary>
     internal Func<CancellationToken, Task<StatsSnapshot>>? PollOverrideAsync { get; set; }
+    internal Func<GpuInfo>? LocalGpuProbeOverride { get; set; }
+    internal Func<long>? LocalRamMbProbeOverride { get; set; }
+    internal Func<string, int, string?, CancellationToken, Task<StatsSnapshot?>>? RemoteStatsFetcherOverride { get; set; }
     public bool IsServerHostMode => _hostServer != null;
     public OfloConfigStore OfloConfigStore => _ofloStore;
     public LanStatsServer? HostServer => _hostServer;
@@ -261,12 +270,23 @@ public sealed class StatsPoller : IDisposable
         ServerModeActionKind action,
         CancellationToken ct = default)
     {
-        // Strict host isolation: execute locally ONLY when running in Host Mode.
-        // Client machines NEVER invoke local Server Mode against themselves;
-        // they forward strictly to the Host over authenticated LAN HTTP (:11435).
+        // Execute locally on Standalone, Host, and Cluster (including Cluster Consumer Host,
+        // because the Host PC manages its own local Windows Server Mode).
+        // Pure Client PCs NEVER invoke local Server Mode against themselves;
+        // they forward strictly to the paired Host over authenticated LAN HTTP (:11435).
         if (_hostServer != null)
         {
             var res = await _hostServer.HandleServerModeActionAsync(action, ct);
+            _ = PollOnceAsync();
+            return res;
+        }
+
+        var currentCfg = _ofloStore.Load();
+        if (currentCfg.Role == OfloRole.Standalone
+            || currentCfg.Role == OfloRole.Host
+            || currentCfg.Role == OfloRole.Cluster)
+        {
+            var res = await _localServerModeController.ExecuteActionAsync(action, ct);
             _ = PollOnceAsync();
             return res;
         }
@@ -393,29 +413,42 @@ public sealed class StatsPoller : IDisposable
         {
             var hostList = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            void AddLan(string? raw)
+
+            var ofloCfg = _ofloStore.Load();
+            bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(ofloCfg);
+            bool allowDirect = isClusterHost
+                && (ofloCfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+
+            void AddLan(string? raw, bool allowClusterDirect)
             {
-                if (Domain.LanAddressPolicy.TryValidateManualLanIp(raw, out var norm, out _) && seen.Add(norm))
+                bool valid = allowClusterDirect
+                    ? Domain.LanAddressPolicy.TryValidateClusterLanIp(raw, allowEthernetDirectLinkLocal: true, out var norm, out _)
+                    : Domain.LanAddressPolicy.TryValidateManualLanIp(raw, out norm, out _);
+                if (valid && seen.Add(norm))
                     hostList.Add(norm);
             }
 
-            // 1. Authoritative Oflo config (LAN-only paired host + DPAPI token)
-            var ofloCfg = _ofloStore.Load();
-            if (ofloCfg.Role == OfloRole.Client && ofloCfg.LanHost != null)
+            // 1. Authoritative Oflo config (LAN-only paired host/server + DPAPI token)
+            bool hasExplicitPairing = OfloConfigStore.UsesRemoteServerEngine(ofloCfg) && ofloCfg.LanHost != null;
+            if (hasExplicitPairing)
             {
-                AddLan(ofloCfg.LanHost.Ip);
+                AddLan(ofloCfg.LanHost!.Ip, allowDirect);
             }
 
             string? tok = _ofloStore.LoadSecrets().PairedHostToken;
             if (string.IsNullOrWhiteSpace(tok))
                 tok = Environment.GetEnvironmentVariable("LOCAL_AIDE_TOKEN");
 
-            // 2. Fallback to local-aide/config.json LAN hosts (excluding Tailscale)
+            // 2. Fallback to local-aide/config.json LAN hosts ONLY when NOT explicitly paired
+            //    and NOT an unpaired Cluster Host (which must strictly target its paired Main Server PC).
             if (File.Exists(_configPath))
             {
                 using var doc = JsonDocument.Parse(TelemetryStore.StripUtf8Bom(File.ReadAllText(_configPath, Encoding.UTF8)));
-                foreach (var h in ParseConfiguredHosts(doc.RootElement))
-                    AddLan(h);
+                if (!hasExplicitPairing && !isClusterHost)
+                {
+                    foreach (var h in ParseConfiguredHosts(doc.RootElement))
+                        AddLan(h, allowClusterDirect: false);
+                }
                 if (string.IsNullOrWhiteSpace(tok) && doc.RootElement.TryGetProperty("remoteToken", out var t) && t.ValueKind == JsonValueKind.String)
                     tok = t.GetString();
             }
@@ -427,35 +460,247 @@ public sealed class StatsPoller : IDisposable
         catch { }
     }
 
+    public static string BuildLocalHostNodeId(OfloConfig? cfg)
+    {
+        string machine = !string.IsNullOrWhiteSpace(cfg?.MachineName)
+            ? cfg!.MachineName.Trim()
+            : Environment.MachineName;
+        return $"host-{machine.ToLowerInvariant()}";
+    }
+
+    internal static string ResolveBestLocalClusterIp(OfloConfig cfg)
+    {
+        try
+        {
+            var ifaces = Domain.LanAddressPolicy.GetLocalClusterInterfaces();
+            bool preferWired = (cfg.Cluster ?? ClusterConfigDto.Default).NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+
+            string targetRaw = (cfg.LanHost?.Ip ?? "").Trim();
+            if (!string.IsNullOrEmpty(targetRaw) && System.Net.IPAddress.TryParse(targetRaw, out var targetIp))
+            {
+                if (targetIp.IsIPv4MappedToIPv6) targetIp = targetIp.MapToIPv4();
+                if (Domain.LanAddressPolicy.IsLoopback(targetIp))
+                    return "127.0.0.1";
+
+                if (Domain.LanAddressPolicy.IsApipaLinkLocal(targetIp))
+                {
+                    // Match wired RFC 3927 169.254.0.0/16 subnet class ONLY when Server is on 169.254/16.
+                    foreach (var iface in ifaces)
+                    {
+                        if (iface.IsLinkLocal && iface.LinkClass == ClusterLinkClass.WiredEthernet)
+                            return iface.Address.ToString();
+                    }
+                    return "";
+                }
+
+                if (Domain.LanAddressPolicy.IsRfc1918Lan(targetIp))
+                {
+                    // Match RFC1918 subnet class ONLY (never report an APIPA 169.254.x.x NIC to an RFC1918 Server!).
+                    if (preferWired)
+                    {
+                        foreach (var iface in ifaces)
+                        {
+                            if (!iface.IsLinkLocal && iface.LinkClass == ClusterLinkClass.WiredEthernet)
+                                return iface.Address.ToString();
+                        }
+                    }
+                    foreach (var iface in ifaces)
+                    {
+                        if (!iface.IsLinkLocal)
+                            return iface.Address.ToString();
+                    }
+                    return "";
+                }
+            }
+
+            if (preferWired)
+            {
+                foreach (var iface in ifaces)
+                {
+                    if (!iface.IsLinkLocal && iface.LinkClass == ClusterLinkClass.WiredEthernet)
+                        return iface.Address.ToString();
+                }
+            }
+            foreach (var iface in ifaces)
+            {
+                if (!iface.IsLinkLocal)
+                    return iface.Address.ToString();
+            }
+            return "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private GpuInfo ProbeLocalGpuForContribution(bool forceRefresh = false)
+    {
+        if (LocalGpuProbeOverride != null)
+            return LocalGpuProbeOverride() ?? new GpuInfo();
+
+        if (!forceRefresh
+            && _cachedLocalContribGpu != null
+            && (DateTime.UtcNow - _cachedLocalContribGpuUtc).TotalSeconds < 2.0)
+        {
+            return _cachedLocalContribGpu;
+        }
+
+        var queried = LanStatsServer.QueryNvidiaSmi();
+        _cachedLocalContribGpu = queried;
+        _cachedLocalContribGpuUtc = DateTime.UtcNow;
+        return queried;
+    }
+
+    private long ProbeLocalRamMb()
+    {
+        if (LocalRamMbProbeOverride != null)
+            return Math.Max(0L, LocalRamMbProbeOverride());
+        return LanStatsServer.GetLocalTotalRamMb();
+    }
+
+    private HostContributionReportDto BuildHostContributionReport(OfloConfig cfg, bool contribute, bool forceGpuProbe = false)
+    {
+        string machine = !string.IsNullOrWhiteSpace(cfg.MachineName)
+            ? cfg.MachineName.Trim()
+            : Environment.MachineName;
+        string nodeId = BuildLocalHostNodeId(cfg);
+        string lanIp = ResolveBestLocalClusterIp(cfg);
+
+        if (!contribute)
+        {
+            return new HostContributionReportDto
+            {
+                NodeId = nodeId,
+                MachineName = machine,
+                LanIp = lanIp,
+                ContributeHostHardware = false,
+                GpuName = "",
+                VramTotalMb = 0,
+                VramUsedMb = 0,
+                RamTotalMb = 0,
+                UtilPct = 0
+            };
+        }
+
+        var gpu = ProbeLocalGpuForContribution(forceRefresh: forceGpuProbe);
+        return new HostContributionReportDto
+        {
+            NodeId = nodeId,
+            MachineName = machine,
+            LanIp = lanIp,
+            ContributeHostHardware = true,
+            GpuName = gpu.Available ? gpu.Name : "",
+            VramTotalMb = gpu.Available ? Math.Max(0L, gpu.VramTotalMb) : 0,
+            VramUsedMb = gpu.Available ? Math.Clamp(gpu.VramUsedMb, 0, Math.Max(0, gpu.VramTotalMb)) : 0,
+            RamTotalMb = ProbeLocalRamMb(),
+            UtilPct = gpu.Available ? Math.Clamp(gpu.UtilizationPct, 0, 100) : 0
+        };
+    }
+
+    /// <summary>
+    /// Immediately pushes this Cluster Consumer Host's current ContributeHostHardware state and
+    /// live local GPU telemetry (or immediate opt-out removal) to the paired Main Server PC.
+    /// </summary>
+    public async Task<bool> NotifyHostContributionChangedAsync(OfloConfig? cfg = null, CancellationToken ct = default)
+    {
+        _lastConfigLoadUtc = DateTime.MinValue;
+        RefreshRemoteConfigIfNeeded();
+
+        var effectiveCfg = cfg ?? _ofloStore.Load();
+        if (!OfloConfigStore.IsClusterConsumerHost(effectiveCfg))
+            return false;
+
+        if (OfloConfigStore.ResolveEngineTargetMode(effectiveCfg) != EngineTargetMode.ClientPaired
+            || effectiveCfg.LanHost == null)
+        {
+            return false;
+        }
+
+        bool contribute = (effectiveCfg.Cluster ?? ClusterConfigDto.Default).ContributeHostHardware;
+        var report = BuildHostContributionReport(effectiveCfg, contribute, forceGpuProbe: contribute);
+
+        _lastRemoteSnap = null;
+        _lastRemoteSnapUtc = DateTime.MinValue;
+        _lastHostContributionReportUtc = DateTime.UtcNow;
+        _lastReportedContributeState = contribute;
+
+        var res = await _controlClient.ReportHostContributionAsync(
+            report,
+            hostIp: effectiveCfg.LanHost.Ip,
+            monitorPort: effectiveCfg.LanHost.MonitorPort,
+            bearerToken: _remoteGatewayToken,
+            ct: ct).ConfigureAwait(false);
+        return res.Ok;
+    }
+
+    private void TriggerBackgroundHostContributionReport(OfloConfig cfg, bool contribute)
+    {
+        if (cfg.LanHost == null) return;
+        if (Interlocked.CompareExchange(ref _hostContributionInFlight, 1, 0) != 0) return;
+        string targetIp = cfg.LanHost.Ip;
+        int targetPort = cfg.LanHost.MonitorPort;
+        string? token = _remoteGatewayToken;
+        _lastHostContributionReportUtc = DateTime.UtcNow;
+        _lastReportedContributeState = contribute;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var report = BuildHostContributionReport(cfg, contribute);
+                await _controlClient.ReportHostContributionAsync(
+                    report,
+                    hostIp: targetIp,
+                    monitorPort: targetPort,
+                    bearerToken: token,
+                    ct: _cts.Token).ConfigureAwait(false);
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _hostContributionInFlight, 0);
+            }
+        });
+    }
+
     public void ReloadOfloConfig()
     {
         _lastConfigLoadUtc = DateTime.MinValue;
         RefreshRemoteConfigIfNeeded();
         var cfg = _ofloStore.Load();
-        bool isServerCoordinator = cfg.Role == OfloRole.Host
-            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true));
+        if (OfloConfigStore.UsesRemoteServerEngine(cfg))
+        {
+            if (_hostServer != null)
+            {
+                var old = _hostServer;
+                _hostServer = null;
+                try { old.Dispose(); } catch { }
+            }
+            _activeServerHost = "";
+            _lastRemoteSnap = null;
+            _lastRemoteSnapUtc = DateTime.MinValue;
+            _consecutiveRemoteFailures = 0;
+            _lastSyncedRemoteConfigVersion = 0;
+            return;
+        }
+
+        bool isServerCoordinator = cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg);
         if (isServerCoordinator && _hostServer == null)
         {
             PromoteToHostMode();
-        }
-        else if (cfg.Role == OfloRole.Client && _hostServer != null)
-        {
-            var old = _hostServer;
-            _hostServer = null;
-            try { old.Dispose(); } catch { }
         }
     }
 
     public void Start()
     {
         var cfg = _ofloStore.Load();
-        bool isServerCoordinator = cfg.Role == OfloRole.Host
-            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true));
+        bool isServerCoordinator = cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg);
         if (isServerCoordinator)
         {
             PromoteToHostMode();
         }
-        else if (cfg.Role != OfloRole.Client)
+        else if (!OfloConfigStore.UsesRemoteServerEngine(cfg))
         {
             string trainStateDir = Path.Combine(_ofloStore.ResolveTrainingDir(cfg), "state");
             if (Directory.Exists(trainStateDir))
@@ -629,10 +874,19 @@ public sealed class StatsPoller : IDisposable
 
     private async Task TryPromoteToHostModeAsync(CancellationToken ct)
     {
-        if (_hostServer != null) return;
         var cfg = _ofloStore.Load();
-        if (cfg.Role == OfloRole.Client) return;
-        if (cfg.Role == OfloRole.Host)
+        if (OfloConfigStore.UsesRemoteServerEngine(cfg))
+        {
+            if (_hostServer != null)
+            {
+                var old = _hostServer;
+                _hostServer = null;
+                try { old.Dispose(); } catch { }
+            }
+            return;
+        }
+        if (_hostServer != null) return;
+        if (cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg))
         {
             PromoteToHostMode();
             return;
@@ -684,22 +938,27 @@ public sealed class StatsPoller : IDisposable
         long expectedMinVersion,
         CancellationToken ct = default)
     {
+        var local = _ofloStore.Load();
+        if (!OfloConfigStore.UsesRemoteServerEngine(local))
+            return false;
+
         var res = await _controlClient.GetConfigAsync(hostIp, monitorPort, _remoteGatewayToken, ct);
         if (!res.Ok || res.Data == null)
             return false;
 
         var remote = res.Data;
-        var local = _ofloStore.Load();
         bool localIsNewer = local.ConfigVersion > remote.ConfigVersion
             || (local.ConfigVersion == remote.ConfigVersion && local.UpdatedUtc > remote.UpdatedUtc);
         var merged = OfloConfigStore.MergeRemoteHostConfig(local, remote);
 
         var (saved, _) = _ofloStore.SaveConfig(merged, projectCompatFiles: true);
-        _lastSyncedRemoteConfigVersion = Math.Max(remote.ConfigVersion, expectedMinVersion);
+        _lastSyncedRemoteConfigVersion = remote.ConfigVersion > 0
+            ? remote.ConfigVersion
+            : expectedMinVersion;
 
         if (localIsNewer && local.Role == OfloRole.Client)
         {
-            // Push locally saved settings that were changed while Host was unreachable so Host catches up
+            // Push locally saved Client settings that were changed while Host was unreachable
             _ = Task.Run(async () =>
             {
                 try
@@ -803,9 +1062,8 @@ public sealed class StatsPoller : IDisposable
             return;
         }
 
-        // Honor explicit Host role immediately and NEVER promote when Role == Client.
-        if (_hostServer == null)
-            await TryPromoteToHostModeAsync(_cts.Token);
+        // Honor explicit Host / Cluster Server role immediately and NEVER promote when UsesRemoteServerEngine(cfg).
+        await TryPromoteToHostModeAsync(_cts.Token);
 
         StatsSnapshot snap;
         if (_hostServer != null)
@@ -827,12 +1085,14 @@ public sealed class StatsPoller : IDisposable
                     _ = Task.Run(() => SyncLossHistoryAsync());
                 }
 
-                // Auto-sync updated active model, slots, and training config whenever Host bumps ConfigVersion
+                // Auto-sync updated active model, slots, and training config whenever Server/Host bumps ConfigVersion
                 if (snap.ConfigVersion > 0 && !string.IsNullOrWhiteSpace(_lastRemoteHostIp))
                 {
                     var localCfg = _ofloStore.Load();
-                    bool shouldSync = snap.ConfigVersion > localCfg.ConfigVersion
-                        || (_lastSyncedRemoteConfigVersion > 0 && snap.ConfigVersion > _lastSyncedRemoteConfigVersion);
+                    bool shouldSync = OfloConfigStore.IsClusterConsumerHost(localCfg)
+                        ? (_lastSyncedRemoteConfigVersion == 0 || snap.ConfigVersion != _lastSyncedRemoteConfigVersion)
+                        : (snap.ConfigVersion > localCfg.ConfigVersion
+                           || (_lastSyncedRemoteConfigVersion > 0 && snap.ConfigVersion > _lastSyncedRemoteConfigVersion));
                     if (shouldSync)
                     {
                         string syncHost = _lastRemoteHostIp!;
@@ -861,6 +1121,8 @@ public sealed class StatsPoller : IDisposable
     private async Task<RouterStatusSnapshot?> ProbeRouterStatusAsync(StatsSnapshot snap)
     {
         var candidates = new List<string>();
+        var cfg = _ofloStore.Load();
+        bool usesRemote = OfloConfigStore.UsesRemoteServerEngine(cfg);
         if (_hostServer != null)
         {
             candidates.Add("127.0.0.1");
@@ -874,6 +1136,8 @@ public sealed class StatsPoller : IDisposable
                 if (!string.IsNullOrWhiteSpace(h) && !candidates.Contains(h))
                     candidates.Add(h);
             }
+            if (usesRemote && !string.Equals(cfg.LanHost?.Ip, "127.0.0.1", StringComparison.OrdinalIgnoreCase))
+                candidates.RemoveAll(h => string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
         }
 
         foreach (var host in candidates)
@@ -897,21 +1161,241 @@ public sealed class StatsPoller : IDisposable
         return null;
     }
 
+    private static bool MatchesLocalHostNode(ContributingGpuNodeDto? node, string localHostNodeId, string localMachineName)
+    {
+        if (node == null) return false;
+        if (!string.IsNullOrWhiteSpace(node.NodeId)
+            && string.Equals(node.NodeId.Trim(), localHostNodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return string.Equals(node.Role, "host", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(node.MachineName)
+            && string.Equals(node.MachineName.Trim(), localMachineName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private StatsSnapshot ApplyClusterHostContributionProjection(StatsSnapshot remote, OfloConfig cfg, bool contribute)
+    {
+        string localMachine = !string.IsNullOrWhiteSpace(cfg.MachineName)
+            ? cfg.MachineName.Trim()
+            : Environment.MachineName;
+        string localNodeId = BuildLocalHostNodeId(cfg);
+
+        var existingNodes = remote.ContributingNodes ?? new List<ContributingGpuNodeDto>();
+
+        if (!contribute)
+        {
+            // Contribute == OFF: STRICTLY exclude this local Host PC from ContributingNodes & pooled GPU!
+            bool hadLocalHost = false;
+            var filtered = new List<ContributingGpuNodeDto>(existingNodes.Count);
+            foreach (var n in existingNodes)
+            {
+                if (MatchesLocalHostNode(n, localNodeId, localMachine))
+                {
+                    hadLocalHost = true;
+                    continue;
+                }
+                filtered.Add(n with { IsLocalMachine = false });
+            }
+
+            remote.ContributingNodes = filtered;
+            if (hadLocalHost)
+            {
+                remote.Gpu = filtered.Count > 0
+                    ? LanStatsServer.AggregatePooledGpu(filtered, new GpuInfo { Available = false })
+                    : new GpuInfo { Available = false, Name = "Server GPU" };
+            }
+            return remote;
+        }
+
+        // Contribute == ON: normalize IsLocalMachine flags and ensure THIS Host is included exactly once!
+        bool alreadyIncludesThisHost = false;
+        var normalized = new List<ContributingGpuNodeDto>(existingNodes.Count + 2);
+        foreach (var n in existingNodes)
+        {
+            bool isThisHost = MatchesLocalHostNode(n, localNodeId, localMachine);
+            if (isThisHost) alreadyIncludesThisHost = true;
+            normalized.Add(n with { IsLocalMachine = isThisHost });
+        }
+
+        if (alreadyIncludesThisHost)
+        {
+            remote.ContributingNodes = normalized;
+            remote.Gpu = LanStatsServer.AggregatePooledGpu(normalized, remote.Gpu);
+            return remote;
+        }
+
+        // First poll before Server ingested our heartbeat (or Server didn't return ContributingNodes):
+        // merge local Host GPU capacity cleanly once with zero double-counting.
+        var localGpu = ProbeLocalGpuForContribution();
+        if (localGpu.Available && localGpu.VramTotalMb > 0)
+        {
+            if (normalized.Count == 0 && remote.Gpu != null && remote.Gpu.Available && remote.Gpu.VramTotalMb > 0)
+            {
+                string srvName = !string.IsNullOrWhiteSpace(remote.ServerHost)
+                    ? remote.ServerHost.Trim()
+                    : (cfg.LanHost?.HostName ?? cfg.LanHost?.Ip ?? "ServerPC");
+                normalized.Add(new ContributingGpuNodeDto
+                {
+                    NodeId = $"server-{srvName.ToLowerInvariant()}",
+                    MachineName = srvName,
+                    Role = "server",
+                    GpuName = remote.Gpu.Name,
+                    VramTotalMb = remote.Gpu.VramTotalMb,
+                    VramUsedMb = remote.Gpu.VramUsedMb,
+                    RamTotalMb = 0,
+                    UtilPct = Math.Clamp(remote.Gpu.UtilizationPct, 0, 100),
+                    Online = true,
+                    IsLocalMachine = false
+                });
+            }
+
+            normalized.Add(new ContributingGpuNodeDto
+            {
+                NodeId = localNodeId,
+                MachineName = localMachine,
+                Role = "host",
+                GpuName = localGpu.Name,
+                VramTotalMb = Math.Max(0L, localGpu.VramTotalMb),
+                VramUsedMb = Math.Clamp(localGpu.VramUsedMb, 0, Math.Max(0, localGpu.VramTotalMb)),
+                RamTotalMb = ProbeLocalRamMb(),
+                UtilPct = Math.Clamp(localGpu.UtilizationPct, 0, 100),
+                Online = true,
+                IsLocalMachine = true
+            });
+            remote.ContributingNodes = normalized;
+            remote.Gpu = LanStatsServer.AggregatePooledGpu(normalized, localGpu);
+        }
+        else
+        {
+            remote.ContributingNodes = normalized;
+        }
+
+        return remote;
+    }
+
+    private static StatsSnapshot BuildDisconnectedClusterHostSnapshot(OfloConfig cfg, string reason)
+    {
+        string targetHost = cfg.LanHost != null
+            ? (!string.IsNullOrWhiteSpace(cfg.LanHost.HostName) ? cfg.LanHost.HostName : cfg.LanHost.Ip)
+            : "";
+        return new StatsSnapshot
+        {
+            GeneratedUtc = DateTime.UtcNow,
+            Source = cfg.LanHost != null ? $"cluster-server-offline ({cfg.LanHost.Ip})" : "cluster-unpaired",
+            SourceKind = SnapshotSourceKind.CachedFallback,
+            ServerOnline = false,
+            ServerHost = targetHost,
+            MaxSlots = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8),
+            Gpu = new GpuInfo
+            {
+                Available = false,
+                Name = reason
+            },
+            LoadedModels = new List<OllamaModelInfo>(),
+            ContributingNodes = new List<ContributingGpuNodeDto>()
+        };
+    }
+
+    private async Task<StatsSnapshot?> FetchRemoteStatsSnapshotAsync(string host, int monitorPort)
+    {
+        if (RemoteStatsFetcherOverride != null)
+            return await RemoteStatsFetcherOverride(host, monitorPort, _remoteGatewayToken, _cts.Token);
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"http://{host}:{monitorPort}/stats");
+        if (!string.IsNullOrWhiteSpace(_remoteGatewayToken))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _remoteGatewayToken);
+        using var resp = await _http.SendAsync(req, _cts.Token);
+        if (!resp.IsSuccessStatusCode) return null;
+        var json = await resp.Content.ReadAsStringAsync(_cts.Token);
+        return JsonSerializer.Deserialize<StatsSnapshot>(json);
+    }
+
     private async Task<StatsSnapshot> FetchFromHostOrFallbackAsync()
     {
         RefreshRemoteConfigIfNeeded();
+        var ofloCfg = _ofloStore.Load();
+        bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(ofloCfg);
+        bool contributeHost = (ofloCfg.Cluster ?? ClusterConfigDto.Default).ContributeHostHardware;
+
+        if (isClusterHost)
+        {
+            if (OfloConfigStore.ResolveEngineTargetMode(ofloCfg) != EngineTargetMode.ClientPaired
+                || ofloCfg.LanHost == null)
+            {
+                _activeServerHost = "";
+                return BuildDisconnectedClusterHostSnapshot(ofloCfg, "Waiting for Main Server PC connection");
+            }
+
+            // Push Host contribution status to Main Server PC:
+            // - Immediately on state transitions (e.g. startup/connect or OFF <-> ON toggle)
+            // - Throttled every ~5s while Contribute=ON (to keep Server's 30s TTL & live VRAM fresh)
+            bool stateChanged = !_lastReportedContributeState.HasValue
+                || _lastReportedContributeState.Value != contributeHost;
+            double secsSinceReport = (DateTime.UtcNow - _lastHostContributionReportUtc).TotalSeconds;
+            if (stateChanged)
+            {
+                try
+                {
+                    await NotifyHostContributionChangedAsync(ofloCfg, _cts.Token);
+                }
+                catch { }
+            }
+            else if (contributeHost && secsSinceReport >= 5.0)
+            {
+                TriggerBackgroundHostContributionReport(ofloCfg, true);
+            }
+            else if (!contributeHost && secsSinceReport >= 15.0)
+            {
+                TriggerBackgroundHostContributionReport(ofloCfg, false);
+            }
+
+            string serverIp = ofloCfg.LanHost.Ip;
+            int monitorPort = ResolveMonitorPortForHost(serverIp);
+            try
+            {
+                var remote = await FetchRemoteStatsSnapshotAsync(serverIp, monitorPort);
+                if (remote != null)
+                {
+                    _consecutiveRemoteFailures = 0;
+                    _lastRemoteHostIp = serverIp;
+                    _activeServerHost = serverIp;
+                    remote.Source = $"lan-host ({serverIp})";
+                    remote.SourceKind = SnapshotSourceKind.RemoteLanHost;
+                    remote = ApplyClusterHostContributionProjection(remote, ofloCfg, contributeHost);
+                    _lastRemoteSnap = remote;
+                    _lastRemoteSnapUtc = DateTime.UtcNow;
+                    TriggerBackgroundTelemetrySync(serverIp);
+                    return remote;
+                }
+            }
+            catch { }
+
+            _consecutiveRemoteFailures++;
+            if (_lastRemoteSnap != null
+                && _lastReportedContributeState == contributeHost
+                && _consecutiveRemoteFailures < 3
+                && (DateTime.UtcNow - _lastRemoteSnapUtc).TotalSeconds < 6)
+            {
+                return _lastRemoteSnap;
+            }
+
+            // NEVER leak local PC nvidia-smi GPU metrics when Server PC is unreachable!
+            return BuildDisconnectedClusterHostSnapshot(ofloCfg, $"Server PC unreachable ({serverIp})");
+        }
+
         var hosts = _remoteHosts;
         foreach (var host in hosts)
         {
             try
             {
                 int monitorPort = ResolveMonitorPortForHost(host);
-                var json = await _http.GetStringAsync($"http://{host}:{monitorPort}/stats");
-                var remote = JsonSerializer.Deserialize<StatsSnapshot>(json);
+                var remote = await FetchRemoteStatsSnapshotAsync(host, monitorPort);
                 if (remote != null)
                 {
                     _consecutiveRemoteFailures = 0;
                     _lastRemoteHostIp = host;
+                    _activeServerHost = host;
                     remote.Source = $"lan-host ({host})";
                     remote.SourceKind = SnapshotSourceKind.RemoteLanHost;
                     _lastRemoteSnap = remote;

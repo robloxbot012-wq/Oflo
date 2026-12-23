@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -50,9 +51,22 @@ public sealed class LanStatsServer : IDisposable
     internal string RouterStatusUrlOverride { get; set; } = "http://127.0.0.1:11434/router/status";
     internal string ClusterDaemonBaseUrlOverride { get; set; } = "http://127.0.0.1:11438";
     internal Func<IPAddress?, bool>? PhysicalWiredNicCheckOverride { get; set; }
+    internal Func<IReadOnlyList<ClusterPeerDto>?>? ClusterPeersProviderOverride { get; set; }
     private readonly HttpClient _clusterProxyHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
     internal bool BackgroundServicesEnabled => _enableBackgroundServices;
     internal int BoundPort => (Volatile.Read(ref _listener)?.LocalEndpoint as IPEndPoint)?.Port ?? _port;
+
+    internal sealed record RecordedHostContribution(
+        HostContributionReportDto Report,
+        DateTimeOffset RecordedUtc);
+
+    internal static readonly TimeSpan HostContributionTtl = TimeSpan.FromSeconds(30);
+    private readonly ConcurrentDictionary<string, RecordedHostContribution> _hostContributions =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _optedOutHosts =
+        new(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyList<ClusterPeerDto>? _cachedClusterPeers;
+    private DateTimeOffset _lastClusterPeerRefreshUtc = DateTimeOffset.MinValue;
 
     public OfloConfigStore? OfloConfigStore { get; set; }
     public LanPairingManager? PairingManager { get; set; }
@@ -62,6 +76,11 @@ public sealed class LanStatsServer : IDisposable
     public Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? TrainingApplyOverride { get; set; }
 
     private GpuInfo _latestGpu = new();
+    internal GpuInfo LocalGpuForTesting
+    {
+        get => _latestGpu;
+        set => _latestGpu = value ?? new GpuInfo();
+    }
     private List<OllamaModelInfo> _latestModels = new();
     private bool _ollamaOnline;
 
@@ -191,7 +210,7 @@ public sealed class LanStatsServer : IDisposable
         if (cfg == null) return true;
         return cfg.Role == OfloRole.Host
             || cfg.Role == OfloRole.Standalone
-            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true));
+            || OfloConfigStore.IsClusterServer(cfg);
     }
 
     private string ResolveTrainingRootDir()
@@ -431,14 +450,475 @@ public sealed class LanStatsServer : IDisposable
         catch { }
     }
 
+    internal static long GetLocalTotalRamMb()
+    {
+        try
+        {
+            long bytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            return bytes > 0 ? bytes / (1024L * 1024L) : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    internal static string FormatShortGpuLabel(string? raw)
+    {
+        string s = (raw ?? "").Trim();
+        if (string.IsNullOrEmpty(s)) return "GPU";
+        if (s.StartsWith("NVIDIA GeForce ", StringComparison.OrdinalIgnoreCase))
+            s = s["NVIDIA GeForce ".Length..].Trim();
+        else if (s.StartsWith("NVIDIA ", StringComparison.OrdinalIgnoreCase))
+            s = s["NVIDIA ".Length..].Trim();
+        else if (s.StartsWith("AMD Radeon ", StringComparison.OrdinalIgnoreCase))
+            s = s["AMD Radeon ".Length..].Trim();
+        return string.IsNullOrEmpty(s) ? "GPU" : s;
+    }
+
+    public static GpuInfo AggregatePooledGpu(
+        IReadOnlyList<ContributingGpuNodeDto>? nodes,
+        GpuInfo? fallbackLocalGpu = null)
+    {
+        var fallback = fallbackLocalGpu ?? new GpuInfo();
+        if (nodes == null || nodes.Count == 0)
+            return fallback;
+
+        var active = nodes
+            .Where(n => n != null && n.Online && (n.VramTotalMb > 0 || !string.IsNullOrWhiteSpace(n.GpuName)))
+            .ToList();
+        if (active.Count == 0)
+            return fallback;
+
+        if (active.Count == 1)
+        {
+            var only = active[0];
+            return new GpuInfo
+            {
+                Available = only.VramTotalMb > 0 || !string.IsNullOrWhiteSpace(only.GpuName),
+                Name = string.IsNullOrWhiteSpace(only.GpuName) ? fallback.Name : only.GpuName.Trim(),
+                VramTotalMb = (int)Math.Min(int.MaxValue, Math.Max(0L, only.VramTotalMb)),
+                VramUsedMb = (int)Math.Min(int.MaxValue, Math.Max(0L, only.VramUsedMb)),
+                UtilizationPct = Math.Clamp(only.UtilPct, 0, 100),
+                TempC = only.IsLocalMachine && fallback.Available ? fallback.TempC : 0.0
+            };
+        }
+
+        long totalVram = active.Sum(n => Math.Max(0L, n.VramTotalMb));
+        long usedVram = active.Sum(n => Math.Clamp(n.VramUsedMb, 0L, Math.Max(0L, n.VramTotalMb)));
+        double weightedUtil = totalVram > 0
+            ? active.Sum(n => Math.Clamp(n.UtilPct, 0, 100) * (double)Math.Max(0L, n.VramTotalMb)) / totalVram
+            : active.Average(n => Math.Clamp(n.UtilPct, 0, 100));
+
+        var labels = active.Take(3).Select(n => FormatShortGpuLabel(n.GpuName)).ToList();
+        string gpuList = string.Join(" + ", labels);
+        if (active.Count > 3)
+            gpuList += $" + {active.Count - 3} more";
+
+        return new GpuInfo
+        {
+            Available = totalVram > 0 || active.Any(n => !string.IsNullOrWhiteSpace(n.GpuName)),
+            Name = $"{active.Count} GPUs pooled ({gpuList})",
+            VramTotalMb = (int)Math.Min(int.MaxValue, totalVram),
+            VramUsedMb = (int)Math.Min(int.MaxValue, usedVram),
+            UtilizationPct = Math.Clamp((int)Math.Round(weightedUtil), 0, 100),
+            TempC = fallback.Available ? fallback.TempC : 0.0
+        };
+    }
+
+    private void PruneExpiredHostContributions(DateTimeOffset now)
+    {
+        foreach (var kv in _hostContributions)
+        {
+            if ((now - kv.Value.RecordedUtc) > HostContributionTtl)
+                _hostContributions.TryRemove(kv.Key, out _);
+        }
+        foreach (var kv in _optedOutHosts)
+        {
+            if ((now - kv.Value) > HostContributionTtl)
+                _optedOutHosts.TryRemove(kv.Key, out _);
+        }
+    }
+
+    private bool IsHostExplicitlyOptedOut(string? nodeId, string? machineName, string? lanIp, DateTimeOffset now)
+    {
+        if (!string.IsNullOrWhiteSpace(nodeId)
+            && _optedOutHosts.TryGetValue(nodeId.Trim(), out var ts1)
+            && (now - ts1) <= HostContributionTtl)
+        {
+            return true;
+        }
+        if (!string.IsNullOrWhiteSpace(machineName)
+            && _optedOutHosts.TryGetValue($"name:{machineName.Trim()}", out var ts2)
+            && (now - ts2) <= HostContributionTtl)
+        {
+            return true;
+        }
+        string cleanIp = (lanIp ?? "").Trim();
+        if (!string.IsNullOrEmpty(cleanIp)
+            && !string.Equals(cleanIp, "127.0.0.1", StringComparison.Ordinal)
+            && _optedOutHosts.TryGetValue($"ip:{cleanIp}", out var ts3)
+            && (now - ts3) <= HostContributionTtl)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    internal List<ContributingGpuNodeDto> BuildClusterContributingNodes(OfloConfig? cfg)
+    {
+        var result = new List<ContributingGpuNodeDto>();
+        if (!OfloConfigStore.IsClusterServer(cfg))
+            return result;
+
+        var now = UtcNow();
+        PruneExpiredHostContributions(now);
+
+        string serverMachine = !string.IsNullOrWhiteSpace(cfg?.MachineName)
+            ? cfg!.MachineName.Trim()
+            : Environment.MachineName;
+        string serverNodeId = $"server-{serverMachine.ToLowerInvariant()}";
+
+        var seenNodeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenHostMachines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenHostIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenDedicatedNodeMachines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // (a) Main Server PC (always included when GPU is available)
+        if (_latestGpu.Available || _latestGpu.VramTotalMb > 0)
+        {
+            seenNodeIds.Add(serverNodeId);
+            result.Add(new ContributingGpuNodeDto
+            {
+                NodeId = serverNodeId,
+                MachineName = serverMachine,
+                Role = "server",
+                GpuName = !string.IsNullOrWhiteSpace(_latestGpu.Name) ? _latestGpu.Name.Trim() : "Server GPU",
+                VramTotalMb = Math.Max(0L, _latestGpu.VramTotalMb),
+                VramUsedMb = Math.Clamp(_latestGpu.VramUsedMb, 0, Math.Max(0, _latestGpu.VramTotalMb)),
+                RamTotalMb = GetLocalTotalRamMb(),
+                UtilPct = Math.Clamp(_latestGpu.UtilizationPct, 0, 100),
+                Online = true,
+                IsLocalMachine = true
+            });
+        }
+
+        // Collect live reported Host contributions (only where ContributeHostHardware == true)
+        var contributingHosts = new List<ContributingGpuNodeDto>();
+        foreach (var kv in _hostContributions)
+        {
+            var entry = kv.Value;
+            if ((now - entry.RecordedUtc) > HostContributionTtl)
+            {
+                _hostContributions.TryRemove(kv.Key, out _);
+                continue;
+            }
+            var r = entry.Report;
+            if (!r.ContributeHostHardware) continue;
+            string nodeId = !string.IsNullOrWhiteSpace(r.NodeId) ? r.NodeId.Trim() : kv.Key;
+            if (string.Equals(nodeId, serverNodeId, StringComparison.OrdinalIgnoreCase)) continue;
+            string machine = !string.IsNullOrWhiteSpace(r.MachineName) ? r.MachineName.Trim() : nodeId;
+            if (r.VramTotalMb <= 0 && string.IsNullOrWhiteSpace(r.GpuName)) continue;
+            if (!seenNodeIds.Add(nodeId)) continue;
+            seenHostMachines.Add(machine);
+            string reportIp = (r.LanIp ?? "").Trim();
+            if (!string.IsNullOrEmpty(reportIp) && !string.Equals(reportIp, "127.0.0.1", StringComparison.Ordinal))
+                seenHostIps.Add(reportIp);
+
+            contributingHosts.Add(new ContributingGpuNodeDto
+            {
+                NodeId = nodeId,
+                MachineName = machine,
+                Role = "host",
+                GpuName = string.IsNullOrWhiteSpace(r.GpuName) ? "Host GPU" : r.GpuName.Trim(),
+                VramTotalMb = Math.Max(0L, r.VramTotalMb),
+                VramUsedMb = Math.Clamp(r.VramUsedMb, 0L, Math.Max(0L, r.VramTotalMb)),
+                RamTotalMb = Math.Max(0L, r.RamTotalMb),
+                UtilPct = Math.Clamp(r.UtilPct, 0, 100),
+                Online = true,
+                IsLocalMachine = false
+            });
+        }
+
+        // (b) Active cluster-only OfloNode peers & (c) contributing Host peers from cluster supervisor
+        var dedicatedNodes = new List<ContributingGpuNodeDto>();
+        var peers = ClusterPeersProviderOverride != null
+            ? ClusterPeersProviderOverride()
+            : Volatile.Read(ref _cachedClusterPeers);
+        if (peers != null && peers.Count > 0)
+        {
+            foreach (var peer in peers)
+            {
+                if (peer == null || !peer.Online || !peer.Healthy) continue;
+                if (peer.IsEffectiveCoordinator) continue;
+                if (string.Equals(peer.LanIp, "127.0.0.1", StringComparison.OrdinalIgnoreCase)) continue;
+
+                string peerNodeId = !string.IsNullOrWhiteSpace(peer.NodeId)
+                    ? peer.NodeId.Trim()
+                    : (!string.IsNullOrWhiteSpace(peer.HostName) ? peer.HostName.Trim() : (peer.LanIp ?? "").Trim());
+                string peerMachine = !string.IsNullOrWhiteSpace(peer.HostName) ? peer.HostName.Trim() : peerNodeId;
+
+                if (string.Equals(peerNodeId, serverNodeId, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!peer.IsHostNode && string.Equals(peerMachine, serverMachine, StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (peer.IsHostNode)
+                {
+                    string peerIp = (peer.LanIp ?? "").Trim();
+                    if (!peer.ContributeHostHardware) continue;
+                    if (IsHostExplicitlyOptedOut(peerNodeId, peerMachine, peerIp, now)) continue;
+                    if (seenHostMachines.Contains(peerMachine)) continue;
+                    if (!string.IsNullOrEmpty(peerIp) && seenHostIps.Contains(peerIp)) continue;
+                    if (!seenNodeIds.Add(peerNodeId)) continue;
+                    seenHostMachines.Add(peerMachine);
+                    if (!string.IsNullOrEmpty(peerIp)) seenHostIps.Add(peerIp);
+                }
+                else
+                {
+                    if (!seenNodeIds.Add(peerNodeId)) continue;
+                    if (!seenDedicatedNodeMachines.Add(peerMachine)) continue;
+                }
+
+                long totalMb = peer.EffectiveVramTotalMb;
+                long usedMb = 0;
+                string gpuName = "";
+                if (peer.Gpus is { Count: > 0 })
+                {
+                    foreach (var g in peer.Gpus)
+                    {
+                        if (g.VramTotalMb > 0 && g.VramFreeMb > 0 && g.VramFreeMb <= g.VramTotalMb)
+                            usedMb += (g.VramTotalMb - g.VramFreeMb);
+                    }
+                    var gpuNames = peer.Gpus
+                        .Select(g => (g.Name ?? "").Trim())
+                        .Where(n => !string.IsNullOrEmpty(n))
+                        .ToList();
+                    gpuName = gpuNames.Count > 0 ? string.Join(" + ", gpuNames) : "";
+                }
+                if (totalMb <= 0 && string.IsNullOrWhiteSpace(gpuName)) continue;
+
+                var dto = new ContributingGpuNodeDto
+                {
+                    NodeId = peerNodeId,
+                    MachineName = peerMachine,
+                    Role = peer.IsHostNode ? "host" : "node",
+                    GpuName = string.IsNullOrWhiteSpace(gpuName)
+                        ? (totalMb > 0 ? $"{totalMb / 1024.0:0.#} GB GPU" : "Cluster GPU")
+                        : gpuName,
+                    VramTotalMb = Math.Max(0L, totalMb),
+                    VramUsedMb = Math.Clamp(usedMb, 0L, Math.Max(0L, totalMb)),
+                    RamTotalMb = Math.Max(0L, peer.RamTotalMb),
+                    UtilPct = 0,
+                    Online = true,
+                    IsLocalMachine = false
+                };
+                if (peer.IsHostNode)
+                    contributingHosts.Add(dto);
+                else
+                    dedicatedNodes.Add(dto);
+            }
+        }
+
+        dedicatedNodes.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.MachineName, b.MachineName));
+        contributingHosts.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.MachineName, b.MachineName));
+        result.AddRange(dedicatedNodes);
+        result.AddRange(contributingHosts);
+        return result;
+    }
+
+    internal long ResolveEffectiveContributingVramMb(OfloConfig? cfg)
+    {
+        if (OfloConfigStore.IsClusterServer(cfg))
+        {
+            var nodes = BuildClusterContributingNodes(cfg);
+            if (nodes.Count > 0)
+            {
+                long pooled = nodes.Sum(n => Math.Max(0L, n.VramTotalMb));
+                if (pooled > 0) return pooled;
+            }
+        }
+        return _latestGpu.VramTotalMb > 0 ? _latestGpu.VramTotalMb : 0;
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleHostContributionBody(
+        IPAddress? remoteIp,
+        string bodyPart,
+        IReadOnlyDictionary<string, string>? headers = null)
+    {
+        if (string.IsNullOrWhiteSpace(bodyPart))
+            return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_host_contribution_report\"}");
+
+        HostContributionReportDto? report;
+        try
+        {
+            report = JsonSerializer.Deserialize<HostContributionReportDto>(bodyPart, _jsonOpts);
+        }
+        catch
+        {
+            return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_host_contribution_report\"}");
+        }
+
+        if (report == null
+            || (string.IsNullOrWhiteSpace(report.NodeId) && string.IsNullOrWhiteSpace(report.MachineName)))
+        {
+            return ("400 Bad Request", "{\"ok\":false,\"error\":\"node_id_or_machine_name_required\"}");
+        }
+
+        string machineName = !string.IsNullOrWhiteSpace(report.MachineName)
+            ? report.MachineName.Trim()
+            : report.NodeId.Trim();
+        string nodeId = !string.IsNullOrWhiteSpace(report.NodeId)
+            ? report.NodeId.Trim()
+            : $"host-{machineName.ToLowerInvariant()}";
+        string rawReportIp = (report.LanIp ?? "").Trim();
+        string lanIp;
+        if (!string.IsNullOrEmpty(rawReportIp))
+        {
+            var clusterCfg = OfloConfigStore?.Load().Cluster ?? ClusterConfigDto.Default;
+            bool allowDirect = clusterCfg.TransportMode.AllowsWiredLinkLocal();
+            if (!LanAddressPolicy.TryValidateClusterLanIp(rawReportIp, allowDirect, out string normReportIp, out _))
+                return ("403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+
+            if (IPAddress.TryParse(normReportIp, out var parsedReportIp)
+                && LanAddressPolicy.IsApipaLinkLocal(parsedReportIp))
+            {
+                bool onPhysicalWiredNic = PhysicalWiredNicCheckOverride != null
+                    ? PhysicalWiredNicCheckOverride(parsedReportIp)
+                    : LanAddressPolicy.HasLocalPhysicalWiredLinkLocalNic();
+                if (!onPhysicalWiredNic)
+                    return ("403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+            }
+            lanIp = normReportIp;
+        }
+        else
+        {
+            lanIp = remoteIp != null
+                ? (remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp).ToString()
+                : "";
+        }
+
+        long cleanTotal = Math.Max(0L, report.VramTotalMb);
+        long cleanUsed = Math.Clamp(report.VramUsedMb, 0L, cleanTotal);
+        var normalized = report with
+        {
+            NodeId = nodeId,
+            MachineName = machineName,
+            LanIp = lanIp,
+            VramTotalMb = cleanTotal,
+            VramUsedMb = cleanUsed,
+            RamTotalMb = Math.Max(0L, report.RamTotalMb),
+            UtilPct = Math.Clamp(report.UtilPct, 0, 100)
+        };
+
+        var now = UtcNow();
+        PruneExpiredHostContributions(now);
+
+        bool hasNonLoopbackIp = !string.IsNullOrEmpty(lanIp) && !string.Equals(lanIp, "127.0.0.1", StringComparison.Ordinal);
+        if (normalized.ContributeHostHardware)
+        {
+            _optedOutHosts.TryRemove(nodeId, out _);
+            _optedOutHosts.TryRemove($"name:{machineName}", out _);
+            if (hasNonLoopbackIp) _optedOutHosts.TryRemove($"ip:{lanIp}", out _);
+            foreach (var kv in _hostContributions)
+            {
+                if (!string.Equals(kv.Key, nodeId, StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(kv.Value.Report.MachineName, machineName, StringComparison.OrdinalIgnoreCase)
+                        || (hasNonLoopbackIp && string.Equals(kv.Value.Report.LanIp, lanIp, StringComparison.OrdinalIgnoreCase))))
+                {
+                    _hostContributions.TryRemove(kv.Key, out _);
+                }
+            }
+            _hostContributions[nodeId] = new RecordedHostContribution(normalized, now);
+        }
+        else
+        {
+            _hostContributions.TryRemove(nodeId, out _);
+            foreach (var kv in _hostContributions)
+            {
+                if (string.Equals(kv.Value.Report.NodeId, nodeId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(kv.Value.Report.MachineName, machineName, StringComparison.OrdinalIgnoreCase)
+                    || (hasNonLoopbackIp && string.Equals(kv.Value.Report.LanIp, lanIp, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _hostContributions.TryRemove(kv.Key, out _);
+                }
+            }
+            _optedOutHosts[nodeId] = now;
+            _optedOutHosts[$"name:{machineName}"] = now;
+            if (hasNonLoopbackIp) _optedOutHosts[$"ip:{lanIp}"] = now;
+        }
+
+        // Best-effort forward to local Rust cluster supervisor (:11438) when active
+        if (_enableBackgroundServices
+            || !string.Equals(ClusterDaemonBaseUrlOverride, "http://127.0.0.1:11438", StringComparison.OrdinalIgnoreCase))
+        {
+            string forwardBody = JsonSerializer.Serialize(normalized);
+            var hdrs = headers ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var fwdCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                    fwdCts.CancelAfter(TimeSpan.FromSeconds(2));
+                    await ProxyClusterRequestAsync("POST", "/oflo/cluster/peers/contribute", forwardBody, hdrs, fwdCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch { }
+            });
+        }
+
+        var contributingNodes = BuildClusterContributingNodes(OfloConfigStore?.Load());
+        var ack = new HostContributionAckDto
+        {
+            Ok = true,
+            Message = normalized.ContributeHostHardware
+                ? $"Host '{machineName}' added to contributing GPU pool."
+                : $"Host '{machineName}' removed from contributing GPU pool.",
+            NodeId = nodeId,
+            Contributing = normalized.ContributeHostHardware,
+            ContributingNodes = contributingNodes
+        };
+        return ("200 OK", JsonSerializer.Serialize(ack));
+    }
+
+    private async Task RefreshClusterPeersCacheAsync(CancellationToken ct)
+    {
+        try
+        {
+            string baseUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(600));
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/oflo/cluster/status");
+            string? token = ResolveExpectedHostToken();
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            using var resp = await _http.SendAsync(req, timeoutCts.Token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                Volatile.Write(ref _cachedClusterPeers, null);
+                return;
+            }
+            string body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+            var parsed = JsonSerializer.Deserialize<ClusterStatusSnapshot>(body, _jsonOpts);
+            Volatile.Write(ref _cachedClusterPeers, parsed?.Peers);
+        }
+        catch
+        {
+            Volatile.Write(ref _cachedClusterPeers, null);
+        }
+    }
+
     public StatsSnapshot GetSnapshot()
     {
         var trainingStatus = ReadTrainingStatus();
         var lockState = EvaluateTrainingLockState();
         bool isTrainingActive = lockState.ActiveLocked;
         bool serverOnline = _ollamaOnline || isTrainingActive;
-        var snap = _store.BuildSnapshot("serverpc-host", Environment.MachineName, serverOnline, _latestGpu, _latestModels);
         var ofloCfg = OfloConfigStore?.Load();
+        var contributingNodes = BuildClusterContributingNodes(ofloCfg);
+        var effectiveGpu = contributingNodes.Count > 0
+            ? AggregatePooledGpu(contributingNodes, _latestGpu)
+            : _latestGpu;
+        var snap = _store.BuildSnapshot("serverpc-host", Environment.MachineName, serverOnline, effectiveGpu, _latestModels);
+        snap.ContributingNodes = contributingNodes;
         if (ofloCfg != null)
         {
             snap.ConfigVersion = ofloCfg.ConfigVersion;
@@ -2839,7 +3319,22 @@ public sealed class LanStatsServer : IDisposable
             try
             {
                 await RefreshHardwareOnceAsync(ct);
-                _store.SampleTick(_latestGpu);
+                var cfgNow = OfloConfigStore?.Load();
+                if (OfloConfigStore.IsClusterServer(cfgNow))
+                {
+                    var now = UtcNow();
+                    if ((now - _lastClusterPeerRefreshUtc).TotalSeconds >= 3)
+                    {
+                        _lastClusterPeerRefreshUtc = now;
+                        await RefreshClusterPeersCacheAsync(ct);
+                    }
+                    var nodes = BuildClusterContributingNodes(cfgNow);
+                    _store.SampleTick(nodes.Count > 0 ? AggregatePooledGpu(nodes, _latestGpu) : _latestGpu);
+                }
+                else
+                {
+                    _store.SampleTick(_latestGpu);
+                }
 
                 if (IsHostOrStandaloneRole())
                 {
@@ -2954,7 +3449,7 @@ public sealed class LanStatsServer : IDisposable
         return list;
     }
 
-    private static GpuInfo QueryNvidiaSmi()
+    internal static GpuInfo QueryNvidiaSmi()
     {
         try
         {
@@ -3189,9 +3684,14 @@ public sealed class LanStatsServer : IDisposable
     internal static (bool Allowed, string HttpStatus, string ErrorJson) AuthorizeStrictOfloRequest(
         IPAddress? remoteIp,
         IReadOnlyDictionary<string, string> headers,
-        string? expectedToken)
+        string? expectedToken,
+        bool allowEthernetDirectLinkLocal = false,
+        bool peerOnPhysicalWiredNic = false)
     {
-        if (!IsTrustedLanOrLoopback(remoteIp))
+        bool lanAllowed = allowEthernetDirectLinkLocal
+            ? LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowEthernetDirectLinkLocal: true, peerOnPhysicalWiredNic: peerOnPhysicalWiredNic)
+            : IsTrustedLanOrLoopback(remoteIp);
+        if (!lanAllowed)
             return (false, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
         if (IsLoopbackIp(remoteIp))
             return (true, "200 OK", "");
@@ -3248,7 +3748,7 @@ public sealed class LanStatsServer : IDisposable
     private (bool AllowDirectLinkLocal, bool PeerOnPhysicalWiredNic) ResolveClusterDirectEthernetContext(IPAddress? remoteIp)
     {
         var cfg = OfloConfigStore?.Load();
-        bool isClusterHost = cfg != null && (cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true);
+        bool isClusterHost = cfg != null && cfg.Role == OfloRole.Cluster;
         bool allowDirect = isClusterHost && (cfg!.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
         bool wired = !LanAddressPolicy.IsApipaLinkLocal(remoteIp)
             || (PhysicalWiredNicCheckOverride != null
@@ -3330,9 +3830,10 @@ public sealed class LanStatsServer : IDisposable
                 return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"ollama_catalog_unavailable\"}");
             bool forceRefresh = rawQuery.Contains("refresh=1", StringComparison.OrdinalIgnoreCase)
                 || rawQuery.Contains("refresh=true", StringComparison.OrdinalIgnoreCase);
-            long vramMb = _latestGpu.VramTotalMb > 0 ? _latestGpu.VramTotalMb : 0;
+            var cfg = OfloConfigStore?.Load();
+            long vramMb = ResolveEffectiveContributingVramMb(cfg);
             var models = catalog.ScanInstalledModels(vramMb, modelsDirOverride: null, forceRefresh: forceRefresh).ToList();
-            string activeTag = OfloConfigStore?.Load().ActiveModel.Tag ?? "";
+            string activeTag = cfg?.ActiveModel.Tag ?? "";
             return ("200 OK", JsonSerializer.Serialize(new OfloModelsResponse(models, activeTag, vramMb)));
         }
 
@@ -3868,22 +4369,33 @@ public sealed class LanStatsServer : IDisposable
                     {
                         PairingManager?.TouchClientLastSeen(remoteIp);
                     }
+                    if (method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                        && cleanPath.Equals("/oflo/cluster/peers/contribute", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var (contribStatus, contribJson) = HandleHostContributionBody(remoteIp, bodyPart, req.Headers);
+                        await WriteResponseAsync(stream, contribStatus, contribJson);
+                        return;
+                    }
                     var (proxyStatus, proxyJson) = await ProxyClusterRequestAsync(method, path, bodyPart, req.Headers, _cts.Token);
                     await WriteResponseAsync(stream, proxyStatus, proxyJson);
                     return;
                 }
 
-                // Allow physical wired-NIC RFC 3927 169.254.0.0/16 on /oflo/info and /pair/claim
-                // exclusively when host is in LAN Cluster mode with Ethernet Direct enabled.
-                bool isClusterDirectPairRoute =
-                    (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/info")
-                    || (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/pair/claim");
-                var (allowDirectPair, onPhysicalWiredNicForPair) = isClusterDirectPairRoute
+                // Allow physical wired-NIC RFC 3927 169.254.0.0/16 on Cluster Server routes
+                // (/oflo/info, /pair/claim, /oflo/*, /stats, /train/*, /ingest/*) exclusively when
+                // Server PC is in LAN Cluster mode with wired Ethernet Direct enabled.
+                bool isClusterDirectRoute =
+                    (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && (cleanPath == "/oflo/info" || cleanPath == "/stats" || cleanPath == "/"))
+                    || (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/pair/claim")
+                    || cleanPath.StartsWith("/oflo/", StringComparison.OrdinalIgnoreCase)
+                    || cleanPath.StartsWith("/train/", StringComparison.OrdinalIgnoreCase)
+                    || cleanPath.StartsWith("/ingest/", StringComparison.OrdinalIgnoreCase);
+                var (allowDirectCluster, onPhysicalWiredNicForCluster) = isClusterDirectRoute
                     ? ResolveClusterDirectEthernetContext(remoteIp)
                     : (false, false);
 
-                bool boundaryAllowed = isClusterDirectPairRoute
-                    ? LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowDirectPair, onPhysicalWiredNicForPair)
+                bool boundaryAllowed = isClusterDirectRoute
+                    ? LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowDirectCluster, onPhysicalWiredNicForCluster)
                     : IsTrustedLanOrLoopback(remoteIp);
 
                 // Enforce strict LAN-only boundary on all other routes (rejects Tailscale 100.64.0.0/10 & public IPs)
@@ -3922,8 +4434,8 @@ public sealed class LanStatsServer : IDisposable
                     var (claimStatus, claimJson, extraHeaders) = HandlePairClaimBody(
                         remoteIp,
                         bodyPart,
-                        allowEthernetDirectLinkLocal: allowDirectPair,
-                        peerOnPhysicalWiredNic: onPhysicalWiredNicForPair);
+                        allowEthernetDirectLinkLocal: allowDirectCluster,
+                        peerOnPhysicalWiredNic: onPhysicalWiredNicForCluster);
                     await WriteResponseAsync(stream, claimStatus, claimJson, extraHeaders);
                     return;
                 }
@@ -3954,7 +4466,12 @@ public sealed class LanStatsServer : IDisposable
                 // Strict Bearer-authenticated (or loopback) /oflo/* control-plane routes
                 if (cleanPath.StartsWith("/oflo/", StringComparison.OrdinalIgnoreCase))
                 {
-                    var (ofloAllowed, errStatus, errJson) = AuthorizeStrictOfloRequest(remoteIp, req.Headers, ResolveExpectedHostToken());
+                    var (ofloAllowed, errStatus, errJson) = AuthorizeStrictOfloRequest(
+                        remoteIp,
+                        req.Headers,
+                        ResolveExpectedHostToken(),
+                        allowEthernetDirectLinkLocal: allowDirectCluster,
+                        peerOnPhysicalWiredNic: onPhysicalWiredNicForCluster);
                     if (!ofloAllowed)
                     {
                         await WriteResponseAsync(stream, errStatus, errJson);
