@@ -574,7 +574,9 @@ public partial class SettingsSheet : UserControl
         };
         ThemeSegmented.SelectIndex(themeIdx, raiseEvent: false);
         ExpandIdleSlotsBox.IsChecked = _working.ExpandIdleSlots;
+        AutoUpdateEnabledBox.IsChecked = _working.AutoUpdateEnabled;
         GraphifyAutoIndexBox.IsChecked = _working.GraphifyAutoIndexByDefault;
+        RefreshAutoUpdateStatus();
         GraphifyPythonBox.Text = _working.GraphifyPythonPath ?? "";
         AntigravityBrainPathBox.Text = _working.AntigravityBrainPath ?? "";
         ServerModeToolkitPathBox.Text = _working.ServerModeToolkitPath ?? "";
@@ -916,6 +918,50 @@ public partial class SettingsSheet : UserControl
         }
     }
 
+    private void RefreshAutoUpdateStatus()
+    {
+        var updater = App.Instance?.AutoUpdateService;
+        string ver = updater?.CurrentVersion ?? AutoUpdateService.ResolveCurrentAssemblyVersion();
+        if (AppVersionBadgeText != null)
+            AppVersionBadgeText.Text = $"v{ver}";
+        if (AutoUpdateStatusText != null)
+            AutoUpdateStatusText.Text = updater?.LastStatusMessage
+                ?? $"Running Oflo v{ver} · Auto-updates taskbar-pinned app automatically.";
+    }
+
+    private async void CheckUpdateNow_Click(object sender, RoutedEventArgs e)
+    {
+        var updater = App.Instance?.AutoUpdateService;
+        if (updater == null)
+        {
+            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+            FeedbackText.Text = "Auto-update service is unavailable in this session.";
+            return;
+        }
+
+        CheckUpdateNowBtn.IsEnabled = false;
+        if (AutoUpdateStatusText != null)
+            AutoUpdateStatusText.Text = $"Checking GitHub Releases (current v{updater.CurrentVersion})...";
+        FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        FeedbackText.Text = "Checking for latest Oflo release...";
+        try
+        {
+            var res = await updater.CheckAndApplyUpdateAsync(forceManual: true, CancellationToken.None);
+            RefreshAutoUpdateStatus();
+            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, res.Ok ? "SignalLocal" : "SignalWarning");
+            FeedbackText.Text = res.Message;
+        }
+        catch (Exception ex)
+        {
+            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
+            FeedbackText.Text = $"Update check failed: {ex.Message}";
+        }
+        finally
+        {
+            CheckUpdateNowBtn.IsEnabled = true;
+        }
+    }
+
     private void RebuildCache_Click(object sender, RoutedEventArgs e)
     {
         if (_cloudCoord == null) return;
@@ -933,6 +979,7 @@ public partial class SettingsSheet : UserControl
         {
             ThemePreference = _selectedThemePref,
             ExpandIdleSlots = ExpandIdleSlotsBox.IsChecked == true,
+            AutoUpdateEnabled = AutoUpdateEnabledBox.IsChecked != false,
             GraphifyAutoIndexByDefault = GraphifyAutoIndexBox.IsChecked == true,
             GraphifyPythonPath = (GraphifyPythonBox.Text ?? "").Trim(),
             AntigravityBrainPath = (AntigravityBrainPathBox.Text ?? "").Trim(),

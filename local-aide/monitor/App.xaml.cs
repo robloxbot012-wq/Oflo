@@ -64,6 +64,7 @@ public partial class App : System.Windows.Application
     private CloudTelemetryCoordinator? _cloudCoord;
     private GitHubCollector? _githubCollector;
     private JStackWorkflowCoordinator? _workflowCoord;
+    private AutoUpdateService? _autoUpdateService;
 
     public Domain.ModelPricingService? PricingService => _pricingService;
     public LiteLlmPricingCatalogService? PricingCatalog => _pricingCatalog;
@@ -71,6 +72,7 @@ public partial class App : System.Windows.Application
     public GitHubAuthService? GitHubAuth => _githubAuth;
     public TrainingOrchestratorService? TrainingOrchestrator => _trainingOrchestrator;
     public ClusterDaemonService? ClusterDaemonService => _clusterDaemonService;
+    public AutoUpdateService? AutoUpdateService => _autoUpdateService;
     public OfloConfigStore? OfloConfigStore => _ofloStore;
     public ServerModeController ServerModeController { get; } = new();
     public OfloControlClient? ControlClient => _controlClient;
@@ -245,6 +247,19 @@ public partial class App : System.Windows.Application
         _cloudCoord.Start();
         _githubCollector.Start();
         _workflowCoord.Start();
+
+        _autoUpdateService = new AutoUpdateService(
+            stateDir: stateDir,
+            isAutoUpdateEnabled: () => _settingsStore?.LoadSettings().AutoUpdateEnabled ?? true,
+            isBusyDeferring: () =>
+            {
+                var ts = _poller?.Latest?.TrainingStatus;
+                return ts != null && (ts.ClusterTrainingActive
+                    || string.Equals(ts.State, "running", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ts.State, "training", StringComparison.OrdinalIgnoreCase));
+            },
+            requestAppShutdown: () => Dispatcher.BeginInvoke(new Action(ExitApp)));
+        _autoUpdateService.StartBackgroundLoop();
 
         if (!startMinimized)
         {
@@ -1927,6 +1942,7 @@ public partial class App : System.Windows.Application
             try { pop.Close(); } catch { }
         }
         _popOutWindows.Clear();
+        _autoUpdateService?.Dispose();
         _clusterDaemonService?.Dispose();
         _lanDiscovery?.Dispose();
         _controlClient?.Dispose();

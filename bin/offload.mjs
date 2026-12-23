@@ -1412,6 +1412,10 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir, pinnedT
       if (pinnedTarget?.isFlat && pinnedTarget.exePath && resolve(pinnedTarget.exePath) !== resolve(targetExe)) {
         copyFileWithRetry(ofloExeSrc, pinnedTarget.exePath);
       }
+      const defaultHomeExe = join(getDefaultInstallDir(), "dist", "Oflo.exe");
+      if (existsSync(defaultHomeExe) && resolve(defaultHomeExe) !== resolve(targetExe)) {
+        copyFileWithRetry(ofloExeSrc, defaultHomeExe);
+      }
     }
 
     const iconSrc =

@@ -12,6 +12,7 @@ public sealed record AppSettings
 
     public string ThemePreference { get; init; } = "dark";
     public bool ExpandIdleSlots { get; init; }
+    public bool AutoUpdateEnabled { get; init; } = true;
     public string GraphifyPythonPath { get; init; } = "";
     public bool GraphifyAutoIndexByDefault { get; set; } = true;
     public List<string> PinnedChatIds { get; init; } = new();

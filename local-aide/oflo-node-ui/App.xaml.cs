@@ -40,7 +40,7 @@ public static class NodeSelfTestRunner
         {
             Ok = dtoOk && uiOk,
             App = "OfloNode",
-            Version = "2.1.0",
+            Version = "2.3.0",
             ServerModeDefault = defaultStatus.ServerMode.Level,
             ClusterApplianceDefault = defaultStatus.ServerMode.ClusterAppliance,
             TransportDefault = defaultStatus.Network.TransportMode.ToString(),
@@ -66,6 +66,7 @@ public partial class App : Application
     private Drawing.Icon? _iconStandby;
     private NodeSupervisorClient? _client;
     private NodeMainWindow? _mainWindow;
+    private NodeAutoUpdateService? _autoUpdater;
     private bool _isExiting;
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -116,6 +117,10 @@ public partial class App : Application
         _mainWindow.StatusRefreshed += UpdateTrayForStatus;
 
         SetupTrayIcon();
+
+        _autoUpdater = new NodeAutoUpdateService(
+            requestShutdown: () => Dispatcher.BeginInvoke(new Action(ExitApplication)));
+        _autoUpdater.StartBackgroundLoop();
 
         if (!startMinimized)
         {
@@ -223,6 +228,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _autoUpdater?.Dispose();
         if (_trayIcon != null)
         {
             _trayIcon.Visible = false;

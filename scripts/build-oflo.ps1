@@ -122,7 +122,41 @@ foreach ($pattern in @('LocalAideMonitor.exe', '*.dll', '*.pdb', '*.deps.json', 
     Get-ChildItem -Path $MonitorDistDir -Filter $pattern -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-foreach ($targetExe in @($DistExe, $MonitorDistExe)) {
+$deployTargets = [System.Collections.Generic.List[string]]::new()
+$seenTargets   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($baseTarget in @($DistExe, $MonitorDistExe)) {
+    $full = [System.IO.Path]::GetFullPath($baseTarget)
+    if ($seenTargets.Add($full)) { [void]$deployTargets.Add($full) }
+}
+
+# Also overwrite every Windows Taskbar / Start Menu pinned Oflo.exe and any existing ~/Offload/dist/Oflo.exe
+try {
+    $wsh = New-Object -ComObject WScript.Shell
+    $tbDir = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+    $smDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    foreach ($lnkDir in @($tbDir, $smDir)) {
+        if (-not (Test-Path -LiteralPath $lnkDir)) { continue }
+        Get-ChildItem -LiteralPath $lnkDir -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                $t = $wsh.CreateShortcut($_.FullName).TargetPath
+                if ($t -and ([System.IO.Path]::GetFileName($t) -ieq 'Oflo.exe')) {
+                    $fullT = [System.IO.Path]::GetFullPath($t)
+                    if ($seenTargets.Add($fullT)) { [void]$deployTargets.Add($fullT) }
+                }
+            } catch { }
+        }
+    }
+} catch { }
+
+$homeOffloadExe = Join-Path $env:USERPROFILE 'Offload\dist\Oflo.exe'
+if (Test-Path -LiteralPath $homeOffloadExe) {
+    $fullHome = [System.IO.Path]::GetFullPath($homeOffloadExe)
+    if ($seenTargets.Add($fullHome)) { [void]$deployTargets.Add($fullHome) }
+}
+
+foreach ($targetExe in $deployTargets) {
+    $targetDir = Split-Path -Parent $targetExe
+    New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
     for ($attempt = 1; $attempt -le 8; $attempt++) {
         try {
             Copy-Item -Force -LiteralPath $StageExe -Destination $targetExe
@@ -132,11 +166,23 @@ foreach ($targetExe in @($DistExe, $MonitorDistExe)) {
             Start-Sleep -Milliseconds 500
         }
     }
-}
-
-if (Test-Path -LiteralPath $AssetIcon) {
-    foreach ($targetDir in @($DistDir, $MonitorDistDir)) {
-        Copy-Item -Force -LiteralPath $AssetIcon -Destination (Join-Path $targetDir 'app.ico')
+    if (Test-Path -LiteralPath $AssetIcon) {
+        Copy-Item -Force -LiteralPath $AssetIcon -Destination (Join-Path $targetDir 'app.ico') -ErrorAction SilentlyContinue
+    }
+    # Sync Rust binaries into any secondary install root (e.g. ~/Offload/rust/bin)
+    $parentLeaf = Split-Path -Leaf $targetDir
+    if ($parentLeaf -ieq 'dist') {
+        $candRoot = Split-Path -Parent $targetDir
+        if ((Split-Path -Leaf $candRoot) -ine 'monitor' -and ($candRoot -ine $RepoRoot)) {
+            $candRustBin = Join-Path $candRoot 'rust\bin'
+            New-Item -ItemType Directory -Force -Path $candRustBin | Out-Null
+            foreach ($rb in $RequiredRustBins) {
+                $srcRb = Join-Path $RustBinDir $rb
+                if (Test-Path -LiteralPath $srcRb) {
+                    Copy-Item -Force -LiteralPath $srcRb -Destination (Join-Path $candRustBin $rb) -ErrorAction SilentlyContinue
+                }
+            }
+        }
     }
 }
 

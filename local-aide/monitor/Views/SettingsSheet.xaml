@@ -127,6 +127,53 @@
 
                         <!-- Tab 6: GENERAL -->
                         <StackPanel x:Name="GeneralTabPanel" Visibility="Collapsed">
+                            <!-- Automatic Taskbar App Updates -->
+                            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,6">
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Border Background="{DynamicResource TintLocalBg}"
+                                                    BorderBrush="{DynamicResource SignalLocal}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="0"
+                                                    Padding="6,2"
+                                                    Margin="0,0,6,0"
+                                                    VerticalAlignment="Center">
+                                                <TextBlock x:Name="AppVersionBadgeText"
+                                                           Text="v2.3.0"
+                                                           Style="{DynamicResource TypeCaption}"
+                                                           FontWeight="Bold"
+                                                           Foreground="{DynamicResource SignalLocal}"/>
+                                            </Border>
+                                            <Button x:Name="CheckUpdateNowBtn"
+                                                    Content="[ CHECK &amp; UPDATE NOW ]"
+                                                    Style="{DynamicResource ApplePrimaryButton}"
+                                                    Padding="9,3"
+                                                    MinHeight="24"
+                                                    FontSize="10"
+                                                    motion:FluidBehaviors.PressScaleEnabled="True"
+                                                    Click="CheckUpdateNow_Click"/>
+                                        </StackPanel>
+                                        <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                                            <TextBlock Text="[ AUTOMATIC UPDATES — TASKBAR APP ]" Style="{DynamicResource TypeCaption}"/>
+                                            <TextBlock x:Name="AutoUpdateStatusText"
+                                                       Text="Auto-updates your taskbar-pinned Oflo.exe automatically whenever a new release is pushed."
+                                                       Style="{DynamicResource TypeCallout}"
+                                                       FontSize="11"
+                                                       Margin="0,2,0,0"
+                                                       TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                    <CheckBox x:Name="AutoUpdateEnabledBox"
+                                              Content="Automatically download, verify (--self-test), and overwrite taskbar-pinned Oflo on new releases"
+                                              IsChecked="True"
+                                              Foreground="{DynamicResource TextPrimary}"
+                                              FontFamily="{StaticResource MonoFontFamily}"
+                                              FontSize="11"
+                                              ToolTip="Checks GitHub Releases on launch and every 15 minutes (defers automatically during active LoRA training)"/>
+                                </StackPanel>
+                            </Border>
+
                             <!-- Appearance & Workflow Layout -->
                             <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
                                 <StackPanel>

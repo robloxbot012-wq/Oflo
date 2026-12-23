@@ -1546,6 +1546,98 @@ public sealed class ClusterUiAndProxyTests
         }
     }
 
+    [Fact]
+    public async Task AutoUpdateService_ParsesSemVer_CollectsAllPinnedTargets_AndDefersDuringTraining()
+    {
+        Assert.True(AutoUpdateService.IsNewerVersion("v2.3.1", "2.3.0"));
+        Assert.True(AutoUpdateService.IsNewerVersion("2.4.0", "v2.3.9"));
+        Assert.False(AutoUpdateService.IsNewerVersion("v2.3.0", "2.3.0"));
+        Assert.False(AutoUpdateService.IsNewerVersion("v2.2.9", "2.3.0"));
+        Assert.False(AutoUpdateService.IsNewerVersion("invalid", "2.3.0"));
+
+        Assert.Equal(
+            Path.GetFullPath(@"C:\Users\alice\Offload"),
+            AutoUpdateService.DeriveInstallRootFromExe(@"C:\Users\alice\Offload\dist\Oflo.exe"));
+        Assert.Equal(
+            Path.GetFullPath(@"C:\Users\alice\Offload"),
+            AutoUpdateService.DeriveInstallRootFromExe(@"C:\Users\alice\Offload\local-aide\monitor\dist\Oflo.exe"));
+
+        var existingSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            Path.GetFullPath(@"C:\Users\alice\Work\Offload\local-aide\monitor\dist\Oflo.exe"),
+            Path.GetFullPath(@"C:\Users\alice\Offload\dist\Oflo.exe")
+        };
+
+        var targets = AutoUpdateService.CollectTargetExePaths(
+            runningExePath: @"C:\Users\alice\Work\Offload\dist\Oflo.exe",
+            shortcutTargets: new[]
+            {
+                @"C:\Users\alice\Work\Offload\dist\Oflo.exe",
+                @"C:\Users\alice\Pinned\dist\Oflo.exe",
+                @"C:\Windows\notepad.exe"
+            },
+            defaultHomeExePath: @"C:\Users\alice\Offload\dist\Oflo.exe",
+            fileExists: p => existingSet.Contains(Path.GetFullPath(p)));
+
+        Assert.Equal(4, targets.Count);
+        Assert.Equal(Path.GetFullPath(@"C:\Users\alice\Work\Offload\dist\Oflo.exe"), targets[0]);
+        Assert.Contains(Path.GetFullPath(@"C:\Users\alice\Pinned\dist\Oflo.exe"), targets);
+        Assert.Contains(Path.GetFullPath(@"C:\Users\alice\Work\Offload\local-aide\monitor\dist\Oflo.exe"), targets);
+        Assert.Contains(Path.GetFullPath(@"C:\Users\alice\Offload\dist\Oflo.exe"), targets);
+
+        // Mock GitHub /releases/latest returning v2.4.0 while LoRA training is active -> defers cleanly without shutdown!
+        var tempDir = Path.Combine(Path.GetTempPath(), $"oflo-autoupdate-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var mockHttp = new HttpClient(new StaticJsonHandler(
+                "{\"tag_name\":\"v2.4.0\",\"html_url\":\"https://example.invalid/v2.4.0\",\"assets\":[{\"name\":\"offload-win-x64.zip\",\"size\":75000000,\"browser_download_url\":\"https://example.invalid/offload-win-x64.zip\"}]}"));
+            bool shutdownCalled = false;
+            using var svc = new AutoUpdateService(
+                stateDir: tempDir,
+                isAutoUpdateEnabled: () => true,
+                isBusyDeferring: () => true,
+                requestAppShutdown: () => shutdownCalled = true,
+                httpClient: mockHttp,
+                releaseApiUrl: "https://example.invalid/releases/latest",
+                currentVersionOverride: "2.3.0");
+
+            var check = await svc.CheckLatestReleaseAsync();
+            Assert.True(check.Ok);
+            Assert.True(check.UpdateAvailable);
+            Assert.Equal("2.4.0", check.LatestVersion);
+
+            var apply = await svc.CheckAndApplyUpdateAsync(forceManual: false);
+            Assert.True(apply.Ok);
+            Assert.False(apply.RestartInitiated);
+            Assert.False(shutdownCalled);
+            Assert.Contains("deferred", apply.Message, StringComparison.OrdinalIgnoreCase);
+
+            // Verify applier script refreshes TaskBar shortcuts & sets DisplayVersion
+            string ps = AutoUpdateService.BuildApplyUpdatePowerShellScript(
+                1234, @"C:\Temp\ext", targets[0], @"C:\Users\alice\Work\Offload", @"C:\Users\alice\local-aide\bin",
+                JsonSerializer.Serialize(targets), "2.4.0", true, @"C:\Temp\work");
+            Assert.Contains("User Pinned\\TaskBar", ps);
+            Assert.Contains("DisplayVersion", ps);
+            Assert.Contains("--minimized", ps);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private sealed class StaticJsonHandler : HttpMessageHandler
+    {
+        private readonly string _json;
+        public StaticJsonHandler(string json) => _json = json;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(_json, Encoding.UTF8, "application/json")
+            });
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;
