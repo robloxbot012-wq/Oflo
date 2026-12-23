@@ -686,10 +686,29 @@ public sealed class StatsPoller : IDisposable
 
         var remote = res.Data;
         var local = _ofloStore.Load();
+        bool localIsNewer = local.ConfigVersion > remote.ConfigVersion
+            || (local.ConfigVersion == remote.ConfigVersion && local.UpdatedUtc > remote.UpdatedUtc);
         var merged = OfloConfigStore.MergeRemoteHostConfig(local, remote);
 
         var (saved, _) = _ofloStore.SaveConfig(merged, projectCompatFiles: true);
         _lastSyncedRemoteConfigVersion = Math.Max(remote.ConfigVersion, expectedMinVersion);
+
+        if (localIsNewer && local.Role == OfloRole.Client)
+        {
+            // Push locally saved settings that were changed while Host was unreachable so Host catches up
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (local.Routing != null)
+                        await _controlClient.SetRoutingModeAsync(local.Routing, hostIp, monitorPort, _remoteGatewayToken, ct).ConfigureAwait(false);
+                    if (local.Training != null)
+                        await _controlClient.ApplyTrainingConfigAsync(local.Training, hostIp, monitorPort, _remoteGatewayToken, ct).ConfigureAwait(false);
+                }
+                catch { }
+            }, ct);
+        }
+
         RemoteConfigSynced?.Invoke(saved);
         return true;
     }

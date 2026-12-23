@@ -520,6 +520,47 @@ public partial class EngineSettingsPanel : UserControl
         }
     }
 
+    public void TryCommitPendingLocalChanges()
+    {
+        if (!IsInitialized) return;
+        var store = ResolveConfigStore();
+        if (store == null) return;
+
+        var current = store.Load();
+        var selected = GetSelectedModel();
+        var nextModel = current.ActiveModel ?? ActiveModelSelection.Empty;
+        if (selected != null && !string.IsNullOrWhiteSpace(selected.Tag))
+        {
+            nextModel = nextModel with
+            {
+                Tag = selected.Tag,
+                Digest = selected.Digest ?? "",
+                Family = selected.Family ?? "",
+                ParamSize = selected.ParamSize ?? "",
+                Quant = selected.Quant ?? "",
+                SizeBytes = selected.SizeBytes,
+                NativeContextLength = selected.NativeContextLength,
+                GgufPaths = selected.ShardPaths?.ToArray() ?? Array.Empty<string>(),
+                Capabilities = selected.Capabilities ?? nextModel.Capabilities,
+                Gguf = selected.Gguf ?? nextModel.Gguf
+            };
+        }
+
+        var nextSlots = (current.Slots ?? SlotConfig.DefaultAuto) with
+        {
+            Mode = _selectedMode,
+            ManualCount = Math.Clamp(_selectedManualSlots, 1, 8),
+            KvCacheType = string.IsNullOrWhiteSpace(_selectedKvType) ? "q8_0" : _selectedKvType
+        };
+
+        var candidate = current with { ActiveModel = nextModel, Slots = nextSlots };
+        if (OfloConfigCanonicalizer.HasSemanticChanges(current, candidate))
+        {
+            var (saved, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
+            if (changed) ConfigUpdated?.Invoke(saved);
+        }
+    }
+
     private void ModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressUiEvents) return;

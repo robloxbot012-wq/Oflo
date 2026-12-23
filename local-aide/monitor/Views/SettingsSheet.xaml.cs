@@ -84,6 +84,12 @@ public partial class SettingsSheet : UserControl
                 _ => "dark"
             };
             ThemeManager.Instance.SetUserPreference(_selectedThemePref);
+            if (_settingsStore != null)
+            {
+                _working = _working with { ThemePreference = _selectedThemePref };
+                _settingsStore.SaveSettings(_working);
+                SettingsSaved?.Invoke(_working);
+            }
         };
 
         ConnectTabPanel.ConfigUpdated += cfg =>
@@ -128,6 +134,7 @@ public partial class SettingsSheet : UserControl
 
         TrainingTabPanel.OpenFullDashboardRequested += () =>
         {
+            TrainingTabPanel.TryCommitPendingLocalChanges();
             Dismiss();
             OpenTrainingDashboardRequested?.Invoke();
         };
@@ -851,6 +858,7 @@ public partial class SettingsSheet : UserControl
     private void SaveAndClose_Click(object sender, RoutedEventArgs e)
     {
         TrainingTabPanel.TryCommitPendingLocalChanges();
+        EngineTabPanel.TryCommitPendingLocalChanges();
 
         if (_settingsStore != null)
         {
@@ -896,9 +904,14 @@ public partial class SettingsSheet : UserControl
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
         ThemeManager.Instance.SetUserPreference(_originalThemePref);
+        if (_settingsStore != null && !string.Equals(_working.ThemePreference, _originalThemePref, StringComparison.OrdinalIgnoreCase))
+        {
+            _working = _working with { ThemePreference = _originalThemePref };
+            _settingsStore.SaveSettings(_working);
+        }
         Dismiss();
     }
 
-    private void Scrim_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) => Cancel_Click(sender, e);
+    private void Scrim_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) => SaveAndClose_Click(sender, e);
     private void SheetCard_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) => e.Handled = true;
 }

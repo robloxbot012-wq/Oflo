@@ -194,10 +194,7 @@ public sealed class OfloConfigStore
                 saved = prev with { ConfigVersion = preservedVersion };
                 if (preservedVersion != prev.ConfigVersion)
                 {
-                    Directory.CreateDirectory(_stateDir);
-                    string tmp = _configPath + ".tmp";
-                    File.WriteAllText(tmp, JsonSerializer.Serialize(saved, JsonOpts));
-                    File.Move(tmp, _configPath, overwrite: true);
+                    WriteAtomicFile(_configPath, JsonSerializer.Serialize(saved, JsonOpts));
                 }
                 return (saved, false);
             }
@@ -210,10 +207,7 @@ public sealed class OfloConfigStore
                 UpdatedUtc = DateTimeOffset.UtcNow
             };
 
-            Directory.CreateDirectory(_stateDir);
-            string tmpPath = _configPath + ".tmp";
-            File.WriteAllText(tmpPath, JsonSerializer.Serialize(saved, JsonOpts));
-            File.Move(tmpPath, _configPath, overwrite: true);
+            WriteAtomicFile(_configPath, JsonSerializer.Serialize(saved, JsonOpts));
 
             if (projectCompatFiles)
             {
@@ -238,25 +232,75 @@ public sealed class OfloConfigStore
     }
 
     /// <summary>
-    /// Merges Host-authoritative model, slot, training, routing, and version fields into a local Client config
-    /// without clobbering Client-local Role, LanHost, LastKnownLanHost, ConnectedHarnesses, or OptedOutHarnesses.
+    /// Merges remote Host fields into a local Client config without clobbering newer local settings
+    /// or Client-local Role, LanHost, LastKnownLanHost, ConnectedHarnesses, or OptedOutHarnesses.
     /// </summary>
     public static OfloConfig MergeRemoteHostConfig(OfloConfig local, OfloConfig remote)
     {
         if (local == null) throw new ArgumentNullException(nameof(local));
         if (remote == null) return local;
 
+        bool remoteIsNewer = remote.ConfigVersion > local.ConfigVersion
+            || (remote.ConfigVersion == local.ConfigVersion && remote.UpdatedUtc > local.UpdatedUtc);
+
+        ActiveModelSelection mergedModel;
+        if (remoteIsNewer)
+        {
+            mergedModel = !string.IsNullOrWhiteSpace(remote.ActiveModel?.Tag)
+                ? remote.ActiveModel!
+                : (local.ActiveModel ?? remote.ActiveModel ?? ActiveModelSelection.Empty);
+        }
+        else
+        {
+            mergedModel = !string.IsNullOrWhiteSpace(local.ActiveModel?.Tag)
+                ? local.ActiveModel!
+                : (!string.IsNullOrWhiteSpace(remote.ActiveModel?.Tag)
+                    ? remote.ActiveModel!
+                    : (local.ActiveModel ?? ActiveModelSelection.Empty));
+        }
+
         return Sanitize(local with
         {
             SchemaVersion = Math.Max(2, Math.Max(local.SchemaVersion, remote.SchemaVersion)),
             ConfigVersion = Math.Max(local.ConfigVersion, remote.ConfigVersion),
-            ActiveModel = remote.ActiveModel ?? local.ActiveModel,
-            Slots = remote.Slots ?? local.Slots,
-            Training = remote.Training ?? local.Training,
-            Routing = remote.Routing ?? local.Routing ?? new RoutingPolicyConfig(),
+            ActiveModel = mergedModel,
+            Slots = remoteIsNewer ? (remote.Slots ?? local.Slots) : (local.Slots ?? remote.Slots),
+            Training = remoteIsNewer ? (remote.Training ?? local.Training) : (local.Training ?? remote.Training),
+            Routing = remoteIsNewer
+                ? (remote.Routing ?? local.Routing ?? new RoutingPolicyConfig())
+                : (local.Routing ?? remote.Routing ?? new RoutingPolicyConfig()),
+            ServerMode = remoteIsNewer
+                ? (remote.ServerMode ?? local.ServerMode ?? ServerModeConfig.Default)
+                : (local.ServerMode ?? remote.ServerMode ?? ServerModeConfig.Default),
             ConnectedHarnesses = local.ConnectedHarnesses ?? new List<string>(),
             OptedOutHarnesses = local.OptedOutHarnesses ?? new List<string>()
         });
+    }
+
+    private void WriteAtomicFile(string targetPath, string content)
+    {
+        Directory.CreateDirectory(_stateDir);
+        string tmp = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tmp, content, new UTF8Encoding(false));
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    File.Move(tmp, targetPath, overwrite: true);
+                    return;
+                }
+                catch (IOException) when (attempt < 3)
+                {
+                    System.Threading.Thread.Sleep(25 * (attempt + 1));
+                }
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
     }
 
     public OfloConfig UnpairClient(bool projectCompatFiles = true)

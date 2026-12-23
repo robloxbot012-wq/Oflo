@@ -96,9 +96,27 @@ public sealed class SettingsStore
         lock (_gate)
         {
             Directory.CreateDirectory(_stateDir);
-            string tmp = _settingsPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(settings, JsonOpts));
-            File.Move(tmp, _settingsPath, overwrite: true);
+            string tmp = $"{_settingsPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(tmp, JsonSerializer.Serialize(settings, JsonOpts), new UTF8Encoding(false));
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tmp, _settingsPath, overwrite: true);
+                        return;
+                    }
+                    catch (IOException) when (attempt < 3)
+                    {
+                        System.Threading.Thread.Sleep(25 * (attempt + 1));
+                    }
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
     }
 

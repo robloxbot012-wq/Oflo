@@ -581,4 +581,94 @@ public sealed class OfloV21CoreTests : IDisposable
             _cts.Dispose();
         }
     }
+
+    [Fact]
+    public void MergeRemoteHostConfig_PreservesNewerLocalSettingsAcrossRestart()
+    {
+        var local = OfloConfig.Default with
+        {
+            ConfigVersion = 12,
+            Role = OfloRole.Client,
+            ActiveModel = ActiveModelSelection.Empty with { Tag = "qwen3-coder:30b" },
+            Slots = SlotConfig.DefaultAuto with { Mode = SlotAllocationMode.Manual, ManualCount = 3 },
+            Routing = new RoutingPolicyConfig { Mode = "aggressive", AutoEscalateOnFailure = false },
+            ServerMode = new ServerModeConfig { Level = "aggressive", AutoRestoreOnReboot = true },
+            Training = TrainingSelectionConfig.Default with
+            {
+                BaseModelTag = "qwen3-coder:30b",
+                Schedule = TrainingScheduleConfig.Default with { Enabled = true, StartTimeLocal = "22:00", EndTimeLocal = "06:00" }
+            },
+            OptedOutHarnesses = new List<string> { "claude", "codex" }
+        };
+
+        var staleRemote = OfloConfig.Default with
+        {
+            ConfigVersion = 5,
+            Role = OfloRole.Host,
+            ActiveModel = ActiveModelSelection.Empty,
+            Slots = SlotConfig.DefaultAuto,
+            Routing = new RoutingPolicyConfig { Mode = "medium", AutoEscalateOnFailure = true },
+            ServerMode = new ServerModeConfig { Level = "low", AutoRestoreOnReboot = true },
+            Training = TrainingSelectionConfig.Default with
+            {
+                Schedule = TrainingScheduleConfig.Default with { Enabled = false }
+            }
+        };
+
+        var merged = OfloConfigStore.MergeRemoteHostConfig(local, staleRemote);
+        Assert.Equal("qwen3-coder:30b", merged.ActiveModel.Tag);
+        Assert.Equal(SlotAllocationMode.Manual, merged.Slots.Mode);
+        Assert.Equal(3, merged.Slots.ManualCount);
+        Assert.Equal("aggressive", merged.Routing.Mode);
+        Assert.False(merged.Routing.AutoEscalateOnFailure);
+        Assert.Equal("aggressive", merged.ServerMode.Level);
+        Assert.True(merged.Training.Schedule.Enabled);
+        Assert.Equal("22:00", merged.Training.Schedule.StartTimeLocal);
+        Assert.Contains("claude", merged.OptedOutHarnesses);
+        Assert.Contains("codex", merged.OptedOutHarnesses);
+
+        // When remote is strictly newer, accept remote updates without wiping non-empty local model with an empty remote model
+        var newerRemote = staleRemote with
+        {
+            ConfigVersion = 20,
+            Routing = new RoutingPolicyConfig { Mode = "low", AutoEscalateOnFailure = true },
+            ServerMode = new ServerModeConfig { Level = "medium", AutoRestoreOnReboot = true }
+        };
+        var mergedNewer = OfloConfigStore.MergeRemoteHostConfig(local, newerRemote);
+        Assert.Equal("low", mergedNewer.Routing.Mode);
+        Assert.Equal("medium", mergedNewer.ServerMode.Level);
+        Assert.Equal("qwen3-coder:30b", mergedNewer.ActiveModel.Tag);
+        Assert.Contains("claude", mergedNewer.OptedOutHarnesses);
+    }
+
+    [Fact]
+    public void SettingsStore_SaveAndReloadAcrossInstances_PersistsAllFields()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"oflo-settings-rt-{Guid.NewGuid():N}");
+        try
+        {
+            var store1 = new SettingsStore(tmpDir);
+            var saved = AppSettings.Default with
+            {
+                ThemePreference = "light",
+                ExpandIdleSlots = true,
+                GraphifyAutoIndexByDefault = false,
+                CloudRefreshIntervalSeconds = 120,
+                GitHubRefreshIntervalSeconds = 900
+            };
+            store1.SaveSettings(saved);
+
+            var store2 = new SettingsStore(tmpDir);
+            var reloaded = store2.LoadSettings();
+            Assert.Equal("light", reloaded.ThemePreference);
+            Assert.True(reloaded.ExpandIdleSlots);
+            Assert.False(reloaded.GraphifyAutoIndexByDefault);
+            Assert.Equal(120, reloaded.CloudRefreshIntervalSeconds);
+            Assert.Equal(900, reloaded.GitHubRefreshIntervalSeconds);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
 }

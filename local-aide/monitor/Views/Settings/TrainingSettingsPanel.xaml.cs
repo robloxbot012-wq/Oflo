@@ -134,11 +134,8 @@ public partial class TrainingSettingsPanel : UserControl
         if (store == null) return;
 
         var currentCfg = store.Load();
-        if (currentCfg.Role == OfloRole.Client
-            && OfloConfigStore.ResolveEngineTargetMode(currentCfg) == EngineTargetMode.ClientPaired)
-        {
-            return;
-        }
+        bool isPairedClient = currentCfg.Role == OfloRole.Client
+            && OfloConfigStore.ResolveEngineTargetMode(currentCfg) == EngineTargetMode.ClientPaired;
 
         var sched = BuildCurrentScheduleConfig();
         if (!ValidateSchedule(sched, out _))
@@ -168,6 +165,20 @@ public partial class TrainingSettingsPanel : UserControl
             _hasUnsavedEdits = false;
             if (changed)
                 ConfigUpdated?.Invoke(savedCfg);
+            if (isPairedClient)
+            {
+                _ = Task.Run(async () =>
+                {
+                    OfloControlClient? owned = null;
+                    try
+                    {
+                        var client = ResolveControlClient() ?? (owned = new OfloControlClient(store));
+                        await client.ApplyTrainingConfigAsync(finalSelection, ct: CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch { }
+                    finally { owned?.Dispose(); }
+                });
+            }
         }
         else
         {
