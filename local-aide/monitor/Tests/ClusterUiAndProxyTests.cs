@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalAideMonitor.Controls;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Services;
@@ -2323,6 +2324,60 @@ public sealed class ClusterUiAndProxyTests
             {
                 Content = new StringContent(_json, Encoding.UTF8, "application/json")
             });
+    }
+
+    [Fact]
+    public void ServerSettingsPanel_FormatNodeVramSummary_FormatsOneDecimalWithoutLiteralOneBug()
+    {
+        // Regression test for :0.1 typo that turned 23.9 GB into "241 GB" and 15.9 GB into "161 GB".
+        string serverVram = ServerSettingsPanel.FormatNodeVramSummary(23627, 24467);
+        Assert.Equal("23.1 / 23.9 GB", serverVram);
+        Assert.DoesNotContain("241", serverVram);
+
+        string hostVram = ServerSettingsPanel.FormatNodeVramSummary(4444, 16303);
+        Assert.Equal("4.3 / 15.9 GB", hostVram);
+        Assert.DoesNotContain("161", hostVram);
+
+        Assert.Equal("0.0 / 0.0 GB", ServerSettingsPanel.FormatNodeVramSummary(-100, 0));
+    }
+
+    [Fact]
+    public void ServerModeController_ToolkitSupportsLevels_DistinguishesV21FromLegacyScript()
+    {
+        string temp = CreateTempDir("sm-levels");
+        try
+        {
+            string modernDir = Path.Combine(temp, "modern");
+            string legacyDir = Path.Combine(temp, "legacy");
+            Directory.CreateDirectory(modernDir);
+            Directory.CreateDirectory(legacyDir);
+
+            File.WriteAllText(
+                Path.Combine(modernDir, "server-mode.ps1"),
+                "param([ValidateSet('Apply','Revert')][string]$Action='Status',[ValidateSet('Low','Medium','Aggressive')][string]$Level='Medium')");
+            File.WriteAllText(
+                Path.Combine(legacyDir, "server-mode.ps1"),
+                "param([ValidateSet('Apply','Revert')][string]$Action='Status',[switch]$DryRun)");
+
+            Assert.True(ServerModeController.ToolkitSupportsLevels(modernDir));
+            Assert.False(ServerModeController.ToolkitSupportsLevels(legacyDir));
+            Assert.False(ServerModeController.ToolkitSupportsLevels(Path.Combine(temp, "missing")));
+        }
+        finally
+        {
+            if (Directory.Exists(temp)) Directory.Delete(temp, true);
+        }
+    }
+
+    [Fact]
+    public void ClusterGpuChartsControl_ComputeLayoutMode_ScalesCleanlyPastFourComputers()
+    {
+        Assert.Equal(ClusterGpuLayoutMode.Single, ClusterGpuChartsControl.ComputeLayoutMode(0));
+        Assert.Equal(ClusterGpuLayoutMode.Single, ClusterGpuChartsControl.ComputeLayoutMode(1));
+        Assert.Equal(ClusterGpuLayoutMode.Grid2To4, ClusterGpuChartsControl.ComputeLayoutMode(2));
+        Assert.Equal(ClusterGpuLayoutMode.Grid2To4, ClusterGpuChartsControl.ComputeLayoutMode(4));
+        Assert.Equal(ClusterGpuLayoutMode.ExpandedSideScroll, ClusterGpuChartsControl.ComputeLayoutMode(5));
+        Assert.Equal(ClusterGpuLayoutMode.ExpandedSideScroll, ClusterGpuChartsControl.ComputeLayoutMode(8));
     }
 
     private sealed class LoopbackRerouteHandler : HttpMessageHandler

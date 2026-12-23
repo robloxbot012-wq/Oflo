@@ -5,6 +5,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using LocalAideMonitor.Controls;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Theming;
@@ -80,13 +81,39 @@ public partial class LocalInferenceView : UserControl
         }
 
         TpsChartLabel.Text = $"Now {s.CurrentTps:0.0} • Peak {s.PeakTps:0.0} tok/s";
-        GpuChartLabel.Text = $"GPU {(s.Gpu.Available ? s.Gpu.UtilizationPct : 0)}% • VRAM {vramPct:0.0}%";
+        var (_, gpuLayoutMode) = ClusterGpuCharts.UpdateSnapshot(s);
+        ApplyChartsLayoutMode(gpuLayoutMode);
 
         RenderClusterTelemetryStrip(s);
         DrawCharts(s);
         RenderActiveTasks(s);
         RenderModeBreakdown(s.ModeBreakdown);
         RenderRecentJobs(s.RecentJobs);
+    }
+
+    private void ApplyChartsLayoutMode(ClusterGpuLayoutMode mode)
+    {
+        switch (mode)
+        {
+            case ClusterGpuLayoutMode.ExpandedSideScroll:
+                TpsChartCol.Width = new GridLength(0.36, GridUnitType.Star);
+                GpuChartCol.Width = new GridLength(0.64, GridUnitType.Star);
+                ChartsRow.Height = new GridLength(0.56, GridUnitType.Star);
+                ChartsRow.MinHeight = 230;
+                break;
+            case ClusterGpuLayoutMode.Grid2To4:
+                TpsChartCol.Width = new GridLength(0.42, GridUnitType.Star);
+                GpuChartCol.Width = new GridLength(0.58, GridUnitType.Star);
+                ChartsRow.Height = new GridLength(0.48, GridUnitType.Star);
+                ChartsRow.MinHeight = 190;
+                break;
+            default:
+                TpsChartCol.Width = new GridLength(1, GridUnitType.Star);
+                GpuChartCol.Width = new GridLength(1, GridUnitType.Star);
+                ChartsRow.Height = new GridLength(0.44, GridUnitType.Star);
+                ChartsRow.MinHeight = 170;
+                break;
+        }
     }
 
     public static string FormatClusterTelemetrySummary(NetcodeTelemetryDto t)
@@ -223,10 +250,9 @@ public partial class LocalInferenceView : UserControl
         double tpsMax = Math.Max(20, (s.TpsHistory.Count > 0 ? s.TpsHistory.Max() : 0) * 1.18);
         var green = LocalChartRenderer.GetBrushColor(this, "SignalLocal", Color.FromRgb(52, 208, 88));
         var blue = LocalChartRenderer.GetBrushColor(this, "AccentPrimary", Color.FromRgb(71, 163, 255));
-        var purple = LocalChartRenderer.GetBrushColor(this, "SignalGitHub", Color.FromRgb(192, 132, 252));
 
         LocalChartRenderer.DrawHighFidelityChart(this, TpsCanvas, s.TpsHistory, null, tpsMax, green, blue, "t/s");
-        LocalChartRenderer.DrawHighFidelityChart(this, GpuCanvas, s.GpuHistory, s.VramHistory, 100.0, blue, purple, "%");
+        ClusterGpuCharts.RedrawCharts();
     }
 
     private void Charts_SizeChanged(object sender, SizeChangedEventArgs e) => DrawCharts(_lastSnap);

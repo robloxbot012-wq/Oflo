@@ -257,11 +257,31 @@ public sealed class ServerModeController
         return $"-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{ctl}\" {actionFlags} -StateDir \"{stateDir}\" -ResultFile \"{resultFile}\"";
     }
 
+    internal static bool ToolkitSupportsLevels(string? toolkitDir)
+    {
+        if (string.IsNullOrWhiteSpace(toolkitDir)) return false;
+        string ctl = Path.Combine(toolkitDir, "server-mode.ps1");
+        if (!File.Exists(ctl)) return false;
+        try
+        {
+            // Read only header (first 2 KB) to verify v2.1+ 3-level Low/Medium/Aggressive parameter exists
+            using var fs = new FileStream(ctl, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var buf = new byte[2048];
+            int n = fs.Read(buf, 0, buf.Length);
+            string head = Encoding.UTF8.GetString(buf, 0, n);
+            return head.Contains("$Level", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public (string? ToolkitRoot, string StateDir, bool HelperBinPresent) DiscoverPaths()
     {
         string progBin = Path.Combine(ProgramDataRoot, "bin");
         string progState = Path.Combine(ProgramDataRoot, "state");
-        bool helperBinPresent = File.Exists(Path.Combine(progBin, "server-mode.ps1"));
+        bool helperBinPresent = File.Exists(Path.Combine(progBin, "server-mode.ps1")) && ToolkitSupportsLevels(progBin);
 
         if (!string.IsNullOrWhiteSpace(_stateDirOverride))
         {
@@ -275,13 +295,42 @@ public sealed class ServerModeController
             return (progBin, progState, true);
 
         var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(_toolkitOverride)) candidates.Add(_toolkitOverride);
-        string? envRoot = Environment.GetEnvironmentVariable("SERVER_MODE_DIR");
-        if (!string.IsNullOrWhiteSpace(envRoot)) candidates.Add(envRoot);
-        string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        candidates.Add(Path.Combine(userHome, "local-aide-server"));
-        candidates.Add(Path.Combine(userHome, ".gemini", "antigravity", "scratch", "JStack", "server-mode"));
+        void AddCand(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            try
+            {
+                string full = Path.GetFullPath(p.Trim());
+                if (!candidates.Exists(c => string.Equals(c, full, StringComparison.OrdinalIgnoreCase)))
+                    candidates.Add(full);
+            }
+            catch { }
+        }
 
+        AddCand(_toolkitOverride);
+        AddCand(Environment.GetEnvironmentVariable("SERVER_MODE_DIR"));
+
+        // Prefer the current Oflo installation's bundled server-mode/ toolkit first (supports Low/Medium/Aggressive)
+        string? exeRoot = AutoUpdateService.DeriveInstallRootFromExe(Environment.ProcessPath);
+        if (!string.IsNullOrWhiteSpace(exeRoot))
+            AddCand(Path.Combine(exeRoot, "server-mode"));
+        AddCand(Path.Combine(AppContext.BaseDirectory, "server-mode"));
+
+        string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        AddCand(Path.Combine(userHome, "Offload", "server-mode"));
+        AddCand(Path.Combine(userHome, ".gemini", "antigravity", "scratch", "Offload", "server-mode"));
+        AddCand(progBin);
+        AddCand(Path.Combine(userHome, "local-aide-server"));
+        AddCand(Path.Combine(userHome, ".gemini", "antigravity", "scratch", "JStack", "server-mode"));
+
+        // Pass 1: strictly prefer a v2.1+ toolkit supporting -Level Low|Medium|Aggressive
+        foreach (var c in candidates)
+        {
+            if (ToolkitSupportsLevels(c))
+                return (c, Path.Combine(c, "state"), false);
+        }
+
+        // Pass 2: fallback to any discovered legacy server-mode.ps1
         foreach (var c in candidates)
         {
             if (File.Exists(Path.Combine(c, "server-mode.ps1")))

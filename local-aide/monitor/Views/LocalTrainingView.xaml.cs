@@ -10,6 +10,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Media;
+using LocalAideMonitor.Controls;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Motion;
@@ -303,6 +304,21 @@ public partial class LocalTrainingView : UserControl
     private void ResetLossGraphButton_Click(object sender, RoutedEventArgs e) => ResetLossGraphRequested?.Invoke();
     private void Charts_SizeChanged(object sender, SizeChangedEventArgs e) => DrawCharts(_lastSnap);
     private void TrainProgressTrack_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateTrainingProgressBar(_lastProgressPct, _lastProgressState, animate: false);
+
+    private void TrainingConfigToggleButton_Click(object sender, RoutedEventArgs e)
+    {
+        bool expand = TrainingConfigDrawer.Visibility != Visibility.Visible;
+        SetConfigDrawerExpanded(expand);
+    }
+
+    public void SetConfigDrawerExpanded(bool expanded)
+    {
+        if (TrainingConfigDrawer == null || TrainingConfigToggleButton == null) return;
+        TrainingConfigDrawer.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        TrainingConfigToggleButton.Content = expanded ? "[ HIDE CONFIG ▴ ]" : "[ CONFIGURE ▾ ]";
+    }
+
+    private void QuickApplyAdvisorButton_Click(object sender, RoutedEventArgs e) => ApplyRecommendedButton_Click(sender, e);
 
     private void MethodSftButton_Click(object sender, RoutedEventArgs e) => SelectTrainingMethod(TrainingMethod.Sft);
     private void MethodGrpoButton_Click(object sender, RoutedEventArgs e) => SelectTrainingMethod(TrainingMethod.Grpo);
@@ -617,6 +633,8 @@ public partial class LocalTrainingView : UserControl
             if (ScheduleRowBorder != null)
                 ScheduleRowBorder.BorderBrush = TryFindBrush(warn ? "SignalWarning" : "BorderActive", Brushes.White);
         }
+
+        UpdateCompactSummaryStrip();
     }
 
     private void UpdateSchedulePresetHighlights(string normStart, string normEnd)
@@ -864,7 +882,9 @@ public partial class LocalTrainingView : UserControl
     {
         if (ActiveTrainingModelText == null) return;
         string clean = (tag ?? "").Trim();
-        ActiveTrainingModelText.Text = string.IsNullOrWhiteSpace(clean) ? "auto" : clean;
+        string display = string.IsNullOrWhiteSpace(clean) ? "auto" : clean;
+        ActiveTrainingModelText.Text = display;
+        if (SummaryModelText != null) SummaryModelText.Text = display;
     }
 
     private TrainingSelectionConfig BuildCurrentSelection()
@@ -960,8 +980,10 @@ public partial class LocalTrainingView : UserControl
     private void UpdatePackMixSummary()
     {
         var datasets = BuildCurrentDatasetSelections();
-        PackMixSummaryText.Text = string.Join(" · ",
+        string mixText = string.Join(" · ",
             datasets.Select(d => $"{Math.Round(d.Weight * 100.0):0}% {d.PackId}"));
+        PackMixSummaryText.Text = mixText;
+        UpdateCompactSummaryStrip();
     }
 
     private void UpdateMethodSegmentStyles()
@@ -974,6 +996,49 @@ public partial class LocalTrainingView : UserControl
         ApplySegmentVisual(MethodSftButton, MethodSftLabel, _selectedMethod == TrainingMethod.Sft, activeBg, activeBorder, activeFg, idleFg);
         ApplySegmentVisual(MethodGrpoButton, MethodGrpoLabel, _selectedMethod == TrainingMethod.Grpo, activeBg, activeBorder, activeFg, idleFg);
         ApplySegmentVisual(MethodDpoButton, MethodDpoLabel, _selectedMethod == TrainingMethod.Dpo, activeBg, activeBorder, activeFg, idleFg);
+        UpdateCompactSummaryStrip();
+    }
+
+    private void UpdateCompactSummaryStrip()
+    {
+        if (SummaryMethodText != null)
+        {
+            SummaryMethodText.Text = _selectedMethod switch
+            {
+                TrainingMethod.Grpo => "RL (GRPO)",
+                TrainingMethod.Dpo => "PREFERENCE (DPO)",
+                _ => "SFT (rsLoRA)"
+            };
+        }
+
+        if (SummaryPacksText != null && PackMixSummaryText != null)
+        {
+            string prefix = _autoDatasetPacks ? "AUTO · " : "";
+            SummaryPacksText.Text = prefix + PackMixSummaryText.Text;
+        }
+
+        if (SummaryScheduleText != null && ScheduleStatusText != null)
+        {
+            string schedText = ScheduleStatusText.Text ?? "";
+            SummaryScheduleText.Text = string.Equals(schedText, "Schedule off", StringComparison.OrdinalIgnoreCase)
+                ? "Manual"
+                : schedText;
+            SummaryScheduleText.Foreground = ScheduleStatusText.Foreground;
+        }
+
+        if (QuickApplyAdvisorButton != null)
+        {
+            if (_lastRecommendation != null && _selectedMethod != _lastRecommendation.RecommendedMethod)
+            {
+                string recKey = TrainingMethodAdvisor.ToMethodKey(_lastRecommendation.RecommendedMethod).ToUpperInvariant();
+                QuickApplyAdvisorButton.Content = $"[ APPLY {recKey} ]";
+                QuickApplyAdvisorButton.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                QuickApplyAdvisorButton.Visibility = Visibility.Collapsed;
+            }
+        }
     }
 
     private static void ApplySegmentVisual(
@@ -1076,6 +1141,7 @@ public partial class LocalTrainingView : UserControl
         ApplyRecommendedButton.Content = alreadyMatched
             ? $"[ APPLY {recKey} ]"
             : $"[ APPLY RECOMMENDED ({recKey}) ]";
+        UpdateCompactSummaryStrip();
     }
 
     private void UpdateMethodPill(Border pillBorder, TextBlock pillText, MethodFeasibility? feas, Button hostButton)
@@ -1377,7 +1443,8 @@ public partial class LocalTrainingView : UserControl
         string nowLossStr = curLoss.HasValue ? $"{curLoss.Value:0.000}" : "—";
         string nowTestStr = curTestLoss.HasValue ? $"{curTestLoss.Value:0.000}" : "—";
         TrainLossChartLabel.Text = $"Train {nowLossStr} • Test {nowTestStr} (Best {bestTestStr})";
-        TrainGpuChartLabel.Text = $"GPU {(s.Gpu.Available ? s.Gpu.UtilizationPct : 0)}% • VRAM {vramPct:0.0}%";
+        var (_, gpuLayoutMode) = TrainClusterGpuCharts.UpdateSnapshot(s);
+        ApplyChartsLayoutMode(gpuLayoutMode);
 
         int stageTotal = ts.StageTotal > 0 ? ts.StageTotal : 5;
         int stageIdx = ResolveStageIndex(ts);
@@ -1451,7 +1518,6 @@ public partial class LocalTrainingView : UserControl
 
         var purple = LocalChartRenderer.GetBrushColor(this, "SignalGitHub", Color.FromRgb(192, 132, 252));
         var cyan = LocalChartRenderer.GetBrushColor(this, "SignalCursor", Color.FromRgb(56, 189, 248));
-        var blue = LocalChartRenderer.GetBrushColor(this, "AccentPrimary", Color.FromRgb(71, 163, 255));
 
         LocalChartRenderer.DrawHighFidelityChart(
             this, TrainLossCanvas, plotLoss, null, lossMax, purple, cyan, "loss",
@@ -1459,7 +1525,32 @@ public partial class LocalTrainingView : UserControl
             emptyMessage: testHist.Count > 0 ? "" : "Waiting for training & testing loss steps...");
 
         LocalChartRenderer.DrawTestingLossOverlay(TrainLossCanvas, testHist, ts.TestingLossStepIndices, lossHist.Count, lossMax, cyan);
-        LocalChartRenderer.DrawHighFidelityChart(this, TrainGpuCanvas, s.GpuHistory, s.VramHistory, 100.0, blue, purple, "%");
+        TrainClusterGpuCharts.RedrawCharts();
+    }
+
+    private void ApplyChartsLayoutMode(ClusterGpuLayoutMode mode)
+    {
+        switch (mode)
+        {
+            case ClusterGpuLayoutMode.ExpandedSideScroll:
+                TrainLossCol.Width = new GridLength(0.36, GridUnitType.Star);
+                TrainGpuCol.Width = new GridLength(0.64, GridUnitType.Star);
+                TrainChartsRow.Height = new GridLength(0.64, GridUnitType.Star);
+                TrainChartsRow.MinHeight = 250;
+                break;
+            case ClusterGpuLayoutMode.Grid2To4:
+                TrainLossCol.Width = new GridLength(0.44, GridUnitType.Star);
+                TrainGpuCol.Width = new GridLength(0.56, GridUnitType.Star);
+                TrainChartsRow.Height = new GridLength(0.52, GridUnitType.Star);
+                TrainChartsRow.MinHeight = 185;
+                break;
+            default:
+                TrainLossCol.Width = new GridLength(1, GridUnitType.Star);
+                TrainGpuCol.Width = new GridLength(1, GridUnitType.Star);
+                TrainChartsRow.Height = new GridLength(0.48, GridUnitType.Star);
+                TrainChartsRow.MinHeight = 150;
+                break;
+        }
     }
 
     private void UpdateStageBadges(int stageIdx, string tState)

@@ -1038,7 +1038,7 @@ public partial class ServerSettingsPanel : UserControl
             };
             var vramTxt = new TextBlock
             {
-                Text = $"{n.VramUsedMb / 1024.0:0.1} / {n.VramTotalMb / 1024.0:0.1} GB",
+                Text = FormatNodeVramSummary(n.VramUsedMb, n.VramTotalMb),
                 FontSize = 10.5,
                 FontWeight = FontWeights.SemiBold,
                 Margin = new Thickness(0, 0, 10, 0),
@@ -1084,6 +1084,13 @@ public partial class ServerSettingsPanel : UserControl
             rowBorder.Child = dock;
             ClusterNodesBreakdownPanel.Children.Add(rowBorder);
         }
+    }
+
+    public static string FormatNodeVramSummary(long usedMb, long totalMb)
+    {
+        double usedGb = Math.Max(0, usedMb) / 1024.0;
+        double totalGb = Math.Max(0, totalMb) / 1024.0;
+        return string.Create(CultureInfo.InvariantCulture, $"{usedGb:0.0} / {totalGb:0.0} GB");
     }
 
     private static string ResolveRecommendedModelFit(double totalVramGb)

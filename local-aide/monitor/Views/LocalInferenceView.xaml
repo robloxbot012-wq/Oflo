@@ -1,12 +1,13 @@
 <UserControl x:Class="LocalAideMonitor.Views.LocalInferenceView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
              SnapsToDevicePixels="True">
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="0.44*" MinHeight="170"/>
+            <RowDefinition x:Name="ChartsRow" Height="0.44*" MinHeight="170"/>
             <RowDefinition Height="0.22*" MinHeight="108" MaxHeight="180"/>
             <RowDefinition Height="0.34*" MinHeight="150"/>
         </Grid.RowDefinitions>
@@ -103,12 +104,12 @@
             </DockPanel>
         </Border>
 
-        <!-- Real-Time High-Fidelity Charts Row (Tok/s + GPU/VRAM) -->
+        <!-- Real-Time High-Fidelity Charts Row (Tok/s + Per-PC GPU/VRAM) -->
         <Grid Grid.Row="2" Margin="0,0,0,12">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
+                <ColumnDefinition x:Name="TpsChartCol" Width="*"/>
                 <ColumnDefinition Width="12"/>
-                <ColumnDefinition Width="*"/>
+                <ColumnDefinition x:Name="GpuChartCol" Width="*"/>
             </Grid.ColumnDefinitions>
 
             <Border Grid.Column="0" Style="{DynamicResource AppleCardStyle}">
@@ -126,17 +127,7 @@
             </Border>
 
             <Border Grid.Column="2" Style="{DynamicResource AppleCardStyle}">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <Grid Grid.Row="0" Margin="0,0,0,8">
-                        <TextBlock Text="GPU &amp; VRAM USAGE (REAL-TIME • 2M)" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
-                        <TextBlock x:Name="GpuChartLabel" Text="GPU 0% • VRAM 0%" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource AccentPrimary}" HorizontalAlignment="Right"/>
-                    </Grid>
-                    <Canvas x:Name="GpuCanvas" Grid.Row="1" ClipToBounds="True" SizeChanged="Charts_SizeChanged"/>
-                </Grid>
+                <controls:ClusterGpuChartsControl x:Name="ClusterGpuCharts"/>
             </Border>
         </Grid>
 

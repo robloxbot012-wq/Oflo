@@ -63,7 +63,7 @@ public sealed class GitHubCollector : IDisposable
             string toIso = nowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
 
             string graphqlQuery =
-                "query($from: DateTime!, $to: DateTime!) { " +
+                "query($from: DateTime!, $to: DateTime!, $since: GitTimestamp!) { " +
                 "  viewer { " +
                 "    login " +
                 "    contributionsCollection(from: $from, to: $to) { " +
@@ -73,6 +73,20 @@ public sealed class GitHubCollector : IDisposable
                 "      commitContributionsByRepository(maxRepositories: 40) { " +
                 "        repository { nameWithOwner pushedAt } " +
                 "        contributions(first: 100) { nodes { commitCount occurredAt } } " +
+                "      } " +
+                "    } " +
+                "    repositories(first: 40, ownerAffiliations: [OWNER, COLLABORATOR], orderBy: {field: PUSHED_AT, direction: DESC}) { " +
+                "      nodes { " +
+                "        nameWithOwner isPrivate pushedAt " +
+                "        defaultBranchRef { " +
+                "          target { " +
+                "            ... on Commit { " +
+                "              history(first: 100, since: $since) { " +
+                "                nodes { oid committedDate author { name email user { login } } messageHeadline } " +
+                "              } " +
+                "            } " +
+                "          } " +
+                "        } " +
                 "      } " +
                 "    } " +
                 "    pullRequests(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { " +
@@ -90,7 +104,7 @@ public sealed class GitHubCollector : IDisposable
                 gqlJson = await _authService.PostGraphQlAsync(
                     token,
                     graphqlQuery,
-                    new Dictionary<string, object> { ["from"] = fromIso, ["to"] = toIso },
+                    new Dictionary<string, object> { ["from"] = fromIso, ["to"] = toIso, ["since"] = fromIso },
                     ct);
                 string login = ExtractLogin(gqlJson) ?? "";
                 if (string.IsNullOrWhiteSpace(login))
@@ -100,7 +114,7 @@ public sealed class GitHubCollector : IDisposable
             else
             {
                 gqlJson = await RunGhAsync(
-                    new[] { "api", "graphql", "-f", $"query={graphqlQuery}", "-f", $"from={fromIso}", "-f", $"to={toIso}" },
+                    new[] { "api", "graphql", "-f", $"query={graphqlQuery}", "-f", $"from={fromIso}", "-f", $"to={toIso}", "-f", $"since={fromIso}" },
                     ct);
 
                 string login = ExtractLogin(gqlJson) ?? "";
@@ -254,6 +268,125 @@ public sealed class GitHubCollector : IDisposable
         }
 
         var todayLocal = DateOnly.FromDateTime(nowUtc.ToLocalTime().Date);
+        var minDay = todayLocal.AddDays(-364);
+
+        // Merge authenticated private & public repo commit history into dailyCommitMap & repoCommitsList.
+        // GitHub's contributionCalendar omits private repo commits when profile private-contributions is OFF
+        // or when commits use secondary/local git emails. Deduplicate by commit SHA (oid) and filter strictly
+        // to commits authored by the viewer so upstream fork commits by third parties are never counted.
+        if (viewer.TryGetProperty("repositories", out var reposObj)
+            && reposObj.TryGetProperty("nodes", out var repoNodes)
+            && repoNodes.ValueKind == JsonValueKind.Array)
+        {
+            var seenOids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var repoHistoryDayCounts = new Dictionary<DateOnly, int>();
+            var existingRepoDayCounts = new Dictionary<(string Repo, DateOnly Day), int>();
+            foreach (var rc in repoCommitsList)
+            {
+                var d = DateOnly.FromDateTime(rc.OccurredUtc.ToLocalTime().Date);
+                var key = (rc.Repo.ToLowerInvariant(), d);
+                existingRepoDayCounts[key] = existingRepoDayCounts.TryGetValue(key, out int prev) ? prev + rc.Count : rc.Count;
+            }
+            var extraRepoDayBuckets = new Dictionary<(string Repo, DateOnly Day), (string CanonicalRepo, DateTimeOffset LatestUtc, DateTimeOffset? LastPushed, int Count)>();
+
+            foreach (var repoNode in repoNodes.EnumerateArray())
+            {
+                if (repoNode.ValueKind != JsonValueKind.Object) continue;
+                string repoName = repoNode.TryGetProperty("nameWithOwner", out var rnEl) ? (rnEl.GetString() ?? "") : "";
+                if (string.IsNullOrWhiteSpace(repoName)) continue;
+
+                bool viewerOwnsRepo = !string.IsNullOrWhiteSpace(login)
+                    && repoName.StartsWith(login + "/", StringComparison.OrdinalIgnoreCase);
+                DateTimeOffset? lastPushed = repoNode.TryGetProperty("pushedAt", out var pEl) && pEl.ValueKind == JsonValueKind.String
+                    && DateTimeOffset.TryParse(pEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var lp)
+                    ? lp : null;
+
+                if (!repoNode.TryGetProperty("defaultBranchRef", out var dbr) || dbr.ValueKind != JsonValueKind.Object) continue;
+                if (!dbr.TryGetProperty("target", out var tgt) || tgt.ValueKind != JsonValueKind.Object) continue;
+                if (!tgt.TryGetProperty("history", out var hist) || hist.ValueKind != JsonValueKind.Object) continue;
+                if (!hist.TryGetProperty("nodes", out var cNodes) || cNodes.ValueKind != JsonValueKind.Array) continue;
+
+                foreach (var cNode in cNodes.EnumerateArray())
+                {
+                    if (cNode.ValueKind != JsonValueKind.Object) continue;
+                    string oid = cNode.TryGetProperty("oid", out var oidEl) ? (oidEl.GetString() ?? "") : "";
+                    if (!string.IsNullOrEmpty(oid) && !seenOids.Add(oid)) continue;
+
+                    string? authorLogin = null;
+                    string authorEmail = "";
+                    if (cNode.TryGetProperty("author", out var authEl) && authEl.ValueKind == JsonValueKind.Object)
+                    {
+                        if (authEl.TryGetProperty("email", out var emEl) && emEl.ValueKind == JsonValueKind.String)
+                            authorEmail = (emEl.GetString() ?? "").Trim();
+                        if (authEl.TryGetProperty("user", out var uEl) && uEl.ValueKind == JsonValueKind.Object
+                            && uEl.TryGetProperty("login", out var ulEl) && ulEl.ValueKind == JsonValueKind.String)
+                        {
+                            authorLogin = (ulEl.GetString() ?? "").Trim();
+                        }
+                    }
+
+                    bool isViewerCommit = false;
+                    if (!string.IsNullOrWhiteSpace(authorLogin))
+                    {
+                        isViewerCommit = string.Equals(authorLogin, login, StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(login) && !string.IsNullOrWhiteSpace(authorEmail))
+                    {
+                        isViewerCommit = authorEmail.Contains(login, StringComparison.OrdinalIgnoreCase)
+                            || (viewerOwnsRepo && (authorEmail.EndsWith("@localhost", StringComparison.OrdinalIgnoreCase)
+                                || authorEmail.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)
+                                || authorEmail.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
+                                || authorEmail.EndsWith(".localdomain", StringComparison.OrdinalIgnoreCase)));
+                    }
+                    if (!isViewerCommit) continue;
+
+                    if (!cNode.TryGetProperty("committedDate", out var cdEl) || cdEl.ValueKind != JsonValueKind.String) continue;
+                    if (!DateTimeOffset.TryParse(cdEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var committedUtc)) continue;
+
+                    var localDay = DateOnly.FromDateTime(committedUtc.ToLocalTime().Date);
+                    if (localDay < minDay || localDay > todayLocal) continue;
+
+                    repoHistoryDayCounts[localDay] = repoHistoryDayCounts.TryGetValue(localDay, out int dc) ? dc + 1 : 1;
+
+                    var rk = (repoName.ToLowerInvariant(), localDay);
+                    if (extraRepoDayBuckets.TryGetValue(rk, out var b))
+                    {
+                        extraRepoDayBuckets[rk] = (
+                            b.CanonicalRepo,
+                            committedUtc > b.LatestUtc ? committedUtc : b.LatestUtc,
+                            b.LastPushed ?? lastPushed,
+                            b.Count + 1);
+                    }
+                    else
+                    {
+                        extraRepoDayBuckets[rk] = (repoName, committedUtc, lastPushed, 1);
+                    }
+                }
+            }
+
+            foreach (var kv in repoHistoryDayCounts)
+            {
+                int prev = dailyCommitMap.TryGetValue(kv.Key, out int existing) ? existing : 0;
+                if (kv.Value > prev)
+                    dailyCommitMap[kv.Key] = kv.Value;
+            }
+
+            foreach (var kv in extraRepoDayBuckets)
+            {
+                int already = existingRepoDayCounts.TryGetValue(kv.Key, out int ex) ? ex : 0;
+                int delta = kv.Value.Count - already;
+                if (delta > 0)
+                {
+                    repoCommitsList.Add((kv.Value.CanonicalRepo, kv.Value.LatestUtc, delta, kv.Value.LastPushed));
+                }
+            }
+        }
+
+        // Ensure annualCommits reflects merged private + public contributions
+        int mergedYearTotal = dailyCommitMap.Values.Sum();
+        if (mergedYearTotal > annualCommits)
+            annualCommits = mergedYearTotal;
+
         var byWindow = new Dictionary<TimeWindow, GitHubWindowStats>();
         foreach (TimeWindow w in Enum.GetValues(typeof(TimeWindow)))
         {
@@ -294,9 +427,22 @@ public sealed class GitHubCollector : IDisposable
         var winPrsOpened = prs.Where(p => InWin(p.CreatedUtc)).ToList();
         var winPrsMerged = prs.Where(p => p.MergedUtc.HasValue && InWin(p.MergedUtc.Value)).ToList();
 
+        int days = window == TimeWindow.Today ? 1 : window == TimeWindow.Days7 ? 7 : 30;
+        var cadence = new List<DailyGitHubPoint>(days);
+        for (int i = days - 1; i >= 0; i--)
+        {
+            var d = todayLocal.AddDays(-i);
+            int dCommits = calendarCounts.TryGetValue(d, out int calC) ? calC : 0;
+            int dPushes = winPushes.Count(p => DateOnly.FromDateTime(p.TimestampUtc.ToLocalTime().Date) == d);
+            int dOpen = prs.Count(p => DateOnly.FromDateTime(p.CreatedUtc.ToLocalTime().Date) == d);
+            int dMerged = prs.Count(p => p.MergedUtc.HasValue && DateOnly.FromDateTime(p.MergedUtc.Value.ToLocalTime().Date) == d);
+            cadence.Add(new DailyGitHubPoint(d, dCommits, dPushes, dOpen, dMerged));
+        }
+
+        int calendarWinCommits = cadence.Sum(d => d.Commits);
         int commitsCount = window == TimeWindow.AllTime
-            ? Math.Max(annualCommits, winRepoCommits.Sum(c => c.Count))
-            : Math.Max(winRepoCommits.Sum(c => c.Count), winPushes.Sum(p => p.CommitCount));
+            ? Math.Max(annualCommits, Math.Max(winRepoCommits.Sum(c => c.Count), calendarWinCommits))
+            : Math.Max(calendarWinCommits, Math.Max(winRepoCommits.Sum(c => c.Count), winPushes.Sum(p => p.CommitCount)));
 
         int pushesCount = winPushes.Count;
 
@@ -348,18 +494,6 @@ public sealed class GitHubCollector : IDisposable
             .ThenByDescending(r => r.Pushes)
             .Take(12)
             .ToList();
-
-        int days = window == TimeWindow.Today ? 1 : window == TimeWindow.Days7 ? 7 : 30;
-        var cadence = new List<DailyGitHubPoint>(days);
-        for (int i = days - 1; i >= 0; i--)
-        {
-            var d = todayLocal.AddDays(-i);
-            int dCommits = calendarCounts.TryGetValue(d, out int calC) ? calC : 0;
-            int dPushes = winPushes.Count(p => DateOnly.FromDateTime(p.TimestampUtc.ToLocalTime().Date) == d);
-            int dOpen = prs.Count(p => DateOnly.FromDateTime(p.CreatedUtc.ToLocalTime().Date) == d);
-            int dMerged = prs.Count(p => p.MergedUtc.HasValue && DateOnly.FromDateTime(p.MergedUtc.Value.ToLocalTime().Date) == d);
-            cadence.Add(new DailyGitHubPoint(d, dCommits, dPushes, dOpen, dMerged));
-        }
 
         return new GitHubWindowStats(
             Window: window,

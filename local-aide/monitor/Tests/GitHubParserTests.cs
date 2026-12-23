@@ -77,4 +77,34 @@ public sealed class GitHubParserTests
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
     }
+
+    [Fact]
+    public void ParsePayloads_MergesPrivateRepositoryCommitHistoryIntoCalendarAndExcludesForkAuthors()
+    {
+        var now = new DateTimeOffset(2026, 12, 23, 14, 0, 0, TimeSpan.Zero);
+        // Public contributionCalendar has 0 on 2026-12-18 (private contributions hidden on profile),
+        // while viewer.repositories holds 2 private commits by viewer (one via login, one via @localhost)
+        // plus 1 duplicate oid and 1 upstream third-party commit that must be excluded.
+        const string gql =
+            "{\"data\":{\"viewer\":{\"login\":\"robloxbot012-wq\",\"contributionsCollection\":{\"totalCommitContributions\":3,\"totalPullRequestContributions\":0," +
+            "\"contributionCalendar\":{\"weeks\":[{\"contributionDays\":[{\"date\":\"2026-12-18\",\"contributionCount\":0},{\"date\":\"2026-12-23\",\"contributionCount\":3}]}]}," +
+            "\"commitContributionsByRepository\":[]}," +
+            "\"repositories\":{\"nodes\":[" +
+            "{\"nameWithOwner\":\"robloxbot012-wq/private-app\",\"isPrivate\":true,\"pushedAt\":\"2026-12-18T18:00:00Z\",\"defaultBranchRef\":{\"target\":{\"history\":{\"nodes\":[" +
+            "{\"oid\":\"aaa111\",\"committedDate\":\"2026-12-18T09:00:00Z\",\"messageHeadline\":\"feat: private fix\",\"author\":{\"name\":\"Jaydon\",\"email\":\"robloxbot012-wq@users.noreply.github.com\",\"user\":{\"login\":\"robloxbot012-wq\"}}}," +
+            "{\"oid\":\"aaa111\",\"committedDate\":\"2026-12-18T09:00:00Z\",\"messageHeadline\":\"feat: duplicate oid\",\"author\":{\"name\":\"Jaydon\",\"email\":\"robloxbot012-wq@users.noreply.github.com\",\"user\":{\"login\":\"robloxbot012-wq\"}}}," +
+            "{\"oid\":\"bbb222\",\"committedDate\":\"2026-12-18T11:30:00Z\",\"messageHeadline\":\"chore: local author\",\"author\":{\"name\":\"Jaydon\",\"email\":\"Jaydon@DESKTOP.localhost\",\"user\":null}}," +
+            "{\"oid\":\"ccc333\",\"committedDate\":\"2026-12-18T10:00:00Z\",\"messageHeadline\":\"upstream commit\",\"author\":{\"name\":\"OtherDev\",\"email\":\"other@example.com\",\"user\":{\"login\":\"otherdev\"}}}" +
+            "]}}}}]}," +
+            "\"pullRequests\":{\"nodes\":[]}}}}";
+
+        var snap = GitHubCollector.ParsePayloads(gql, "[]", now);
+        var d7 = snap.ByWindow[TimeWindow.Days7];
+
+        // 3 on Dec 23 + 2 viewer commits on Dec 18 = 5 total commits (excluding duplicate oid and otherdev)
+        Assert.Equal(5, d7.Commits);
+        Assert.Contains(d7.DailyCadence, d => d.LocalDate == new DateOnly(2026, 12, 18) && d.Commits == 2);
+        Assert.Contains(d7.DailyCadence, d => d.LocalDate == new DateOnly(2026, 12, 23) && d.Commits == 3);
+        Assert.Contains(d7.TopRepos, r => r.NameWithOwner == "robloxbot012-wq/private-app" && r.Commits == 2);
+    }
 }
