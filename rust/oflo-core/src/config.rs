@@ -1,3 +1,8 @@
+use crate::cluster::models::{
+    ClusterTransportMode, FastestDrivePolicy, DEFAULT_CLUSTER_DAEMON_PORT,
+    DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_BACKEND_PORT,
+    DEFAULT_RPC_GUARD_PORT, DEFAULT_VERIFYD_PORT,
+};
 use crate::dpapi;
 use crate::lan_policy;
 use crate::models::{
@@ -621,13 +626,23 @@ impl OfloConfigStore {
         cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
         cfg.routing.max_local_retries = cfg.routing.max_local_retries.clamp(1, 5);
 
+        let allow_cluster_ll = (cfg.role == OfloRole::Cluster || cfg.cluster.enabled)
+            && cfg.cluster.transport_mode.allows_wired_link_local();
+        let is_valid_host_ip = |ip: &str| {
+            if allow_cluster_ll {
+                lan_policy::validate_cluster_peer_ip(ip, true).is_ok()
+            } else {
+                lan_policy::validate_manual_lan_ip(ip).is_ok()
+            }
+        };
+
         if let Some(ref lh) = cfg.lan_host {
-            if lan_policy::validate_manual_lan_ip(&lh.ip).is_err() {
+            if !is_valid_host_ip(&lh.ip) {
                 cfg.lan_host = None;
             }
         }
         if let Some(ref lkh) = cfg.last_known_lan_host {
-            if lan_policy::validate_manual_lan_ip(&lkh.ip).is_err() {
+            if !is_valid_host_ip(&lkh.ip) {
                 cfg.last_known_lan_host = None;
             }
         }
@@ -640,7 +655,8 @@ impl OfloConfigStore {
                 cfg.last_known_lan_host = p
                     .lan_host
                     .clone()
-                    .or_else(|| p.last_known_lan_host.clone());
+                    .or_else(|| p.last_known_lan_host.clone())
+                    .filter(|h| is_valid_host_ip(&h.ip));
             }
         }
 
@@ -665,6 +681,79 @@ impl OfloConfigStore {
         cfg.opted_out_harnesses = opted_out;
         cfg.connected_harnesses = deduped;
         cfg.server_mode.level = crate::models::ServerModeConfig::normalize_level(&cfg.server_mode.level);
+
+        // Sanitize ClusterConfig ports, TTL, k override, drive policy, and peer IPs
+        if cfg.cluster.coordinator_port == 0 {
+            cfg.cluster.coordinator_port = DEFAULT_CLUSTER_DAEMON_PORT;
+        }
+        if cfg.cluster.rpc_guard_port == 0 {
+            cfg.cluster.rpc_guard_port = DEFAULT_RPC_GUARD_PORT;
+        }
+        if cfg.cluster.rpc_backend_port == 0 {
+            cfg.cluster.rpc_backend_port = DEFAULT_RPC_BACKEND_PORT;
+        }
+        if cfg.cluster.helper_draft_port == 0 {
+            cfg.cluster.helper_draft_port = DEFAULT_HELPER_DRAFT_PORT;
+        }
+        if cfg.cluster.verifyd_port == 0 {
+            cfg.cluster.verifyd_port = DEFAULT_VERIFYD_PORT;
+        }
+        if cfg.cluster.lease_ttl_ms == 0 {
+            cfg.cluster.lease_ttl_ms = DEFAULT_CLUSTER_LEASE_TTL_MS;
+        } else {
+            cfg.cluster.lease_ttl_ms = cfg.cluster.lease_ttl_ms.clamp(3_000, 120_000);
+        }
+        if let Some(k) = cfg.cluster.manual_k_override {
+            cfg.cluster.manual_k_override = Some(k.clamp(1, 32));
+        }
+        if let FastestDrivePolicy::Manual { ref drive_root } = cfg.cluster.fastest_drive_policy {
+            if drive_root.trim().is_empty() {
+                cfg.cluster.fastest_drive_policy = FastestDrivePolicy::Auto;
+            }
+        }
+        if let Some(ref nic) = cfg.cluster.preferred_nic_name {
+            if nic.trim().is_empty() {
+                cfg.cluster.preferred_nic_name = None;
+            }
+        }
+
+        let allow_wired_link_local = cfg.cluster.transport_mode.allows_wired_link_local()
+            || matches!(cfg.cluster.transport_mode, ClusterTransportMode::EthernetDirect);
+
+        let mut clean_peer_ips = Vec::new();
+        for raw_ip in &cfg.cluster.manual_peer_ips {
+            if let Ok(valid) = lan_policy::validate_cluster_peer_ip(raw_ip, allow_wired_link_local)
+            {
+                if !clean_peer_ips.contains(&valid) {
+                    clean_peer_ips.push(valid);
+                }
+            }
+        }
+        clean_peer_ips.sort();
+        cfg.cluster.manual_peer_ips = clean_peer_ips;
+
+        let mut clean_overrides = Vec::new();
+        for mut ov in std::mem::take(&mut cfg.cluster.peer_overrides) {
+            ov.node_id = ov.node_id.trim().to_string();
+            if !ov.lan_ip.trim().is_empty() {
+                match lan_policy::validate_cluster_peer_ip(&ov.lan_ip, allow_wired_link_local) {
+                    Ok(valid) => ov.lan_ip = valid,
+                    Err(_) => continue,
+                }
+            }
+            if let Some(ref role) = ov.preferred_role {
+                let norm = role.trim().to_ascii_lowercase();
+                ov.preferred_role = match norm.as_str() {
+                    "auto" | "backbone" | "helper" | "disabled" => Some(norm),
+                    _ => None,
+                };
+            }
+            if !ov.node_id.is_empty() || !ov.lan_ip.is_empty() {
+                clean_overrides.push(ov);
+            }
+        }
+        cfg.cluster.peer_overrides = clean_overrides;
+
         cfg
     }
 }
@@ -674,6 +763,20 @@ impl OfloConfigStore {
 pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
     match cfg.role {
         OfloRole::Standalone | OfloRole::Host => EngineTargetMode::Local,
+        OfloRole::Cluster => {
+            if cfg.cluster.is_coordinator {
+                EngineTargetMode::Local
+            } else if let Some(lh) = &cfg.lan_host {
+                let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+                if lan_policy::validate_cluster_peer_ip(&lh.ip, allow_ll).is_ok() {
+                    EngineTargetMode::RemotePaired
+                } else {
+                    EngineTargetMode::ClientUnpaired
+                }
+            } else {
+                EngineTargetMode::Local
+            }
+        }
         OfloRole::Client => match &cfg.lan_host {
             Some(lh) if lan_policy::validate_manual_lan_ip(&lh.ip).is_ok() => {
                 EngineTargetMode::RemotePaired
@@ -840,4 +943,139 @@ pub fn build_lan_host_binding(
         },
         paired_at_utc: Utc::now(),
     })
+}
+
+#[cfg(test)]
+mod cluster_config_tests {
+    use super::*;
+    use crate::cluster::models::{ClusterPeerOverride, ClusterTransportMode, FastestDrivePolicy};
+    use tempfile::TempDir;
+
+    #[test]
+    fn config_sanitizes_cluster_peer_ips_ttl_and_legacy_deserialization() {
+        // Backward-compatible legacy JSON without "cluster" field loads cleanly with Auto defaults
+        let legacy_json = r#"{ "schemaVersion": 2, "role": "Standalone", "machineName": "OLD-PC" }"#;
+        let legacy: OfloConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.cluster.enabled);
+        assert_eq!(legacy.cluster.transport_mode, ClusterTransportMode::Auto);
+        assert_eq!(legacy.cluster.fastest_drive_policy, FastestDrivePolicy::Auto);
+
+        let tmp = TempDir::new().unwrap();
+        let store = OfloConfigStore::new(tmp.path().join("state"), None);
+        let mut cfg = OfloConfig::default();
+        cfg.role = OfloRole::Cluster;
+        cfg.cluster.enabled = true;
+        cfg.cluster.transport_mode = ClusterTransportMode::EthernetDirect;
+        cfg.cluster.lease_ttl_ms = 500; // below min 3000 -> clamped
+        cfg.cluster.manual_k_override = Some(99); // above 32 -> clamped
+        cfg.cluster.manual_peer_ips = vec![
+            "192.168.1.20".into(),
+            "169.254.10.2".into(),
+            "100.64.0.5".into(), // Tailscale -> stripped
+            "8.8.8.8".into(),    // Public -> stripped
+            "not-an-ip".into(),  // Invalid -> stripped
+        ];
+        cfg.cluster.peer_overrides = vec![
+            ClusterPeerOverride {
+                node_id: "peer-1".into(),
+                lan_ip: "192.168.1.20".into(),
+                preferred_role: Some("BACKBONE".into()),
+                manual_wifi_override: false,
+            },
+            ClusterPeerOverride {
+                node_id: "bad-ts".into(),
+                lan_ip: "100.64.1.2".into(),
+                preferred_role: Some("backbone".into()),
+                manual_wifi_override: true,
+            },
+        ];
+
+        let saved = store.save(cfg, false).unwrap();
+        assert_eq!(saved.config.role, OfloRole::Cluster);
+        assert_eq!(saved.config.cluster.lease_ttl_ms, 3_000);
+        assert_eq!(saved.config.cluster.manual_k_override, Some(32));
+        assert_eq!(
+            saved.config.cluster.manual_peer_ips,
+            vec!["169.254.10.2".to_string(), "192.168.1.20".to_string()]
+        );
+        assert_eq!(saved.config.cluster.peer_overrides.len(), 1);
+        assert_eq!(
+            saved.config.cluster.peer_overrides[0].preferred_role.as_deref(),
+            Some("backbone")
+        );
+        assert_eq!(
+            resolve_engine_target_mode(&saved.config),
+            EngineTargetMode::Local
+        );
+
+        // Switching to EthernetSwitch strips 169.254.x.x link-local peer IPs
+        let mut sw = saved.config.clone();
+        sw.cluster.transport_mode = ClusterTransportMode::EthernetSwitch;
+        let saved2 = store.save(sw, false).unwrap();
+        assert_eq!(
+            saved2.config.cluster.manual_peer_ips,
+            vec!["192.168.1.20".to_string()]
+        );
+    }
+
+    #[test]
+    fn config_preserves_direct_ethernet_169254_lan_host_for_cluster_and_blocks_tailscale() {
+        let tmp = TempDir::new().unwrap();
+        let store = OfloConfigStore::new(tmp.path().join("state"), None);
+
+        // Cluster mode + EthernetDirect preserves 169.254.x.x lan_host & last_known_lan_host
+        let mut cfg = OfloConfig::default();
+        cfg.role = OfloRole::Cluster;
+        cfg.cluster.enabled = true;
+        cfg.cluster.is_coordinator = false;
+        cfg.cluster.transport_mode = ClusterTransportMode::EthernetDirect;
+        cfg.lan_host = Some(LanHostBinding {
+            ip: "169.254.42.10".into(),
+            host_name: "DIRECT-COORD".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        });
+        let saved = store.save(cfg, false).unwrap();
+        assert_eq!(
+            saved.config.lan_host.as_ref().map(|h| h.ip.as_str()),
+            Some("169.254.42.10")
+        );
+        assert_eq!(
+            saved.config.last_known_lan_host.as_ref().map(|h| h.ip.as_str()),
+            Some("169.254.42.10")
+        );
+
+        // Tailscale 100.64.x.x and public 8.8.8.8 are STILL stripped even in Cluster EthernetDirect!
+        let mut bad_ts = saved.config.clone();
+        bad_ts.lan_host = Some(LanHostBinding {
+            ip: "100.64.1.5".into(),
+            host_name: "TS".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        });
+        bad_ts.last_known_lan_host = Some(LanHostBinding {
+            ip: "8.8.8.8".into(),
+            host_name: "PUB".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        });
+        let saved_bad = store.save(bad_ts, false).unwrap();
+        assert!(saved_bad.config.lan_host.is_none());
+
+        // Non-cluster Client role still rejects 169.254.x.x strictly
+        let mut client_ll = OfloConfig::default();
+        client_ll.role = OfloRole::Client;
+        client_ll.lan_host = Some(LanHostBinding {
+            ip: "169.254.42.10".into(),
+            host_name: "LL".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        });
+        let saved_client = store.save(client_ll, false).unwrap();
+        assert!(saved_client.config.lan_host.is_none());
+    }
 }

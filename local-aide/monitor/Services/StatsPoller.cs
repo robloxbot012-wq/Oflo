@@ -432,7 +432,9 @@ public sealed class StatsPoller : IDisposable
         _lastConfigLoadUtc = DateTime.MinValue;
         RefreshRemoteConfigIfNeeded();
         var cfg = _ofloStore.Load();
-        if (cfg.Role == OfloRole.Host && _hostServer == null)
+        bool isServerCoordinator = cfg.Role == OfloRole.Host
+            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true));
+        if (isServerCoordinator && _hostServer == null)
         {
             PromoteToHostMode();
         }
@@ -447,7 +449,9 @@ public sealed class StatsPoller : IDisposable
     public void Start()
     {
         var cfg = _ofloStore.Load();
-        if (cfg.Role == OfloRole.Host)
+        bool isServerCoordinator = cfg.Role == OfloRole.Host
+            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true));
+        if (isServerCoordinator)
         {
             PromoteToHostMode();
         }

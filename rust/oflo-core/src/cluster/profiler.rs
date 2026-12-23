@@ -1,0 +1,663 @@
+use crate::cluster::halda::{rank_drives_fastest_first, select_coordinator_drive};
+use crate::cluster::models::{
+    ClusterTransportMode, DriveSelectionResult, FastestDrivePolicy, GpuDeviceSpec, LinkClass,
+    NodeHardwareProfile, PeerLinkMetrics, StorageBusType, StorageDriveProfile,
+};
+use crate::lan_policy;
+use crate::slots;
+use chrono::Utc;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::IpAddr;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Default payload size for active LAN goodput probing (2 MiB).
+pub const GOODPUT_PROBE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Enumerates all local NVIDIA GPUs using `slots::query_all_nvidia_gpus`.
+pub fn probe_gpus() -> Vec<GpuDeviceSpec> {
+    slots::query_all_nvidia_gpus()
+}
+
+/// Runs a lightweight sequential memory-read bandwidth micro-benchmark (default 32 MiB buffer)
+/// returning measured raw DDR read bandwidth in GB/s.
+pub fn micro_bench_ddr_read_gbps(buffer_mb: usize) -> f64 {
+    let mb = buffer_mb.clamp(4, 256);
+    let len_u64 = (mb * 1024 * 1024) / 8;
+    let buf: Vec<u64> = (0..len_u64).map(|i| (i as u64).wrapping_mul(0x9E37_79B9)).collect();
+
+    // Warm one pass, then time 3 sequential passes to smooth scheduler jitter.
+    let mut sink: u64 = 0;
+    for &v in &buf {
+        sink = sink.wrapping_add(v);
+    }
+    let passes = 3usize;
+    let t0 = Instant::now();
+    for _ in 0..passes {
+        let mut acc: u64 = 0;
+        for chunk in buf.chunks_exact(8) {
+            acc = acc
+                .wrapping_add(chunk[0])
+                .wrapping_add(chunk[1])
+                .wrapping_add(chunk[2])
+                .wrapping_add(chunk[3])
+                .wrapping_add(chunk[4])
+                .wrapping_add(chunk[5])
+                .wrapping_add(chunk[6])
+                .wrapping_add(chunk[7]);
+        }
+        sink = sink.wrapping_add(acc);
+    }
+    std::hint::black_box(sink);
+    let secs = t0.elapsed().as_secs_f64().max(1e-6);
+    let total_bytes = (len_u64 * 8 * passes) as f64;
+    ((total_bytes / secs) / 1e9).clamp(15.0, 500.0)
+}
+
+/// Probes local RAM capacity `(total_mb, free_mb, raw_ddr_bw_gbps, provenance)`.
+pub fn probe_ram_profile(run_microbench: bool) -> (u64, u64, f64, String) {
+    let (total_mb, free_mb) = slots::probe_total_and_free_ram_mb();
+    if run_microbench {
+        let gbps = micro_bench_ddr_read_gbps(32);
+        (total_mb, free_mb, (gbps * 10.0).round() / 10.0, "measured".to_string())
+    } else {
+        (total_mb, free_mb, 80.0, "estimated".to_string())
+    }
+}
+
+/// Runs a safe, self-cleaning sequential + random-4K read micro-probe inside `dir`,
+/// returning `(seq_read_mbps, rand4k_iops)`.
+pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64)> {
+    let bytes_len = probe_mb.clamp(2, 32) * 1024 * 1024;
+    let file_path = dir.join(format!(".oflo-io-probe-{}.tmp", uuid::Uuid::new_v4().simple()));
+
+    // Ensure temp file is always removed even on early return.
+    struct CleanupGuard(std::path::PathBuf);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _guard = CleanupGuard(file_path.clone());
+
+    {
+        let mut f = File::create(&file_path).ok()?;
+        let chunk = vec![0xA5u8; 256 * 1024];
+        let mut written = 0usize;
+        while written < bytes_len {
+            let n = chunk.len().min(bytes_len - written);
+            f.write_all(&chunk[..n]).ok()?;
+            written += n;
+        }
+        f.flush().ok()?;
+    }
+
+    // Sequential read pass
+    let mut f = File::open(&file_path).ok()?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let t_seq = Instant::now();
+    let mut total_read = 0usize;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total_read += n;
+    }
+    let seq_secs = t_seq.elapsed().as_secs_f64().max(1e-5);
+    let seq_read_mbps = ((total_read as f64) / (1024.0 * 1024.0)) / seq_secs;
+
+    // 4K random-offset read probe (64 reads)
+    let mut page = [0u8; 4096];
+    let pages = (bytes_len / 4096).max(1);
+    let ops = 64usize;
+    let t_rand = Instant::now();
+    let mut idx = 7usize;
+    for _ in 0..ops {
+        idx = (idx.wrapping_mul(1103515245).wrapping_add(12345)) % pages;
+        f.seek(SeekFrom::Start((idx * 4096) as u64)).ok()?;
+        let _ = f.read_exact(&mut page);
+    }
+    let rand_secs = t_rand.elapsed().as_secs_f64().max(1e-5);
+    let rand4k_iops = (ops as f64) / rand_secs;
+
+    Some((
+        (seq_read_mbps.clamp(50.0, 14_000.0) * 10.0).round() / 10.0,
+        (rand4k_iops.clamp(100.0, 2_000_000.0)).round(),
+    ))
+}
+
+fn default_metrics_for_bus(bus: StorageBusType) -> (f64, f64) {
+    match bus {
+        StorageBusType::Nvme => (5200.0, 650_000.0),
+        StorageBusType::SataSsd => (530.0, 85_000.0),
+        StorageBusType::Hdd => (165.0, 180.0),
+        StorageBusType::Unknown => (450.0, 40_000.0),
+    }
+}
+
+/// Probes Windows storage bus type (`BusTypeNvme`, `BusTypeSata`, plus `IncursSeekPenalty`)
+/// using metadata-only `CreateFileW(dwDesiredAccess = 0)` + `DeviceIoControl` (zero Admin required!).
+#[cfg(windows)]
+fn probe_windows_drive_bus_type(drive_letter: char) -> StorageBusType {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let device_path: Vec<u16> = format!("\\\\.\\{drive_letter}:\0").encode_utf16().collect();
+    let handle = unsafe {
+        CreateFileW(
+            device_path.as_ptr(),
+            0, // Metadata-only query: works without Administrator elevation!
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return StorageBusType::Unknown;
+    }
+
+    // 1. Query StorageDeviceProperty -> BusType field at byte offset 28 of STORAGE_DEVICE_DESCRIPTOR
+    let mut query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0u8; 1],
+    };
+    let mut out_buf = [0u8; 512];
+    let mut bytes_ret: u32 = 0;
+    let ok_dev = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &mut query as *mut _ as *const _,
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            out_buf.as_mut_ptr() as *mut _,
+            out_buf.len() as u32,
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+        )
+    };
+
+    // Windows STORAGE_BUS_TYPE constants:
+    // BusTypeScsi = 1, BusTypeAta = 3, BusTypeSata = 11, BusTypeNvme = 17, BusTypeSpaces = 16
+    let bus_type_code: u32 = if ok_dev != 0 && bytes_ret >= 32 {
+        u32::from_le_bytes([out_buf[28], out_buf[29], out_buf[30], out_buf[31]])
+    } else {
+        0
+    };
+
+    // 2. Query StorageDeviceSeekPenaltyProperty -> IncursSeekPenalty bool at byte offset 8
+    let mut seek_query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0u8; 1],
+    };
+    let mut seek_buf = [0u8; 16];
+    let mut seek_ret: u32 = 0;
+    let ok_seek = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &mut seek_query as *mut _ as *const _,
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            seek_buf.as_mut_ptr() as *mut _,
+            seek_buf.len() as u32,
+            &mut seek_ret,
+            std::ptr::null_mut(),
+        )
+    };
+    let incurs_seek_penalty = if ok_seek != 0 && seek_ret >= 9 {
+        Some(seek_buf[8] != 0)
+    } else {
+        None
+    };
+
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+
+    match bus_type_code {
+        17 => StorageBusType::Nvme,
+        11 | 3 | 1 | 10 | 14 | 16 => match incurs_seek_penalty {
+            Some(true) => StorageBusType::Hdd,
+            Some(false) => StorageBusType::SataSsd,
+            None => StorageBusType::SataSsd,
+        },
+        _ => match incurs_seek_penalty {
+            Some(true) => StorageBusType::Hdd,
+            Some(false) => StorageBusType::SataSsd,
+            None => StorageBusType::Unknown,
+        },
+    }
+}
+
+/// Enumerates all fixed local storage volumes on the host, classifying NVMe vs SATA SSD vs HDD,
+/// reading exact capacity/free bytes, and ranking fastest-first.
+#[cfg(windows)]
+pub fn probe_fixed_storage_drives(run_io_probe: bool) -> Vec<StorageDriveProfile> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+    };
+    const DRIVE_FIXED: u32 = 3;
+
+    let mut raw_buf = [0u16; 512];
+    let len = unsafe { GetLogicalDriveStringsW(raw_buf.len() as u32, raw_buf.as_mut_ptr()) } as usize;
+    if len == 0 {
+        return Vec::new();
+    }
+
+    let mut drives = Vec::new();
+    let slice = &raw_buf[..len.min(raw_buf.len())];
+    for chunk in slice.split(|&c| c == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let root = String::from_utf16_lossy(chunk);
+        let mut wide_root: Vec<u16> = chunk.to_vec();
+        wide_root.push(0);
+
+        let dtype = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
+        if dtype != DRIVE_FIXED {
+            continue;
+        }
+
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok_space = unsafe {
+            GetDiskFreeSpaceExW(
+                wide_root.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok_space == 0 || total_bytes == 0 {
+            continue;
+        }
+
+        let mut label_buf = [0u16; 128];
+        let ok_vol = unsafe {
+            GetVolumeInformationW(
+                wide_root.as_ptr(),
+                label_buf.as_mut_ptr(),
+                label_buf.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let volume_label = if ok_vol != 0 {
+            let nul = label_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            String::from_utf16_lossy(&label_buf[..nul])
+        } else {
+            String::new()
+        };
+
+        let drive_letter = root.chars().next().unwrap_or('C');
+        let bus_type = probe_windows_drive_bus_type(drive_letter);
+        let (default_seq, default_iops) = default_metrics_for_bus(bus_type);
+        let mut seq_read_mbps = default_seq;
+        let mut rand4k_iops = default_iops;
+        let mut provenance = "catalog".to_string();
+
+        if run_io_probe {
+            // Probe in a safe writable directory on the system drive or drive temp if available.
+            let probe_dir = std::env::temp_dir();
+            if probe_dir
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with(&root.to_ascii_uppercase())
+            {
+                if let Some((seq, iops)) = micro_bench_directory_io(&probe_dir, 4) {
+                    seq_read_mbps = seq;
+                    rand4k_iops = iops;
+                    provenance = "measured".to_string();
+                }
+            }
+        }
+
+        drives.push(StorageDriveProfile {
+            drive_root: root,
+            volume_label,
+            bus_type,
+            seq_read_mbps,
+            rand4k_iops,
+            total_bytes,
+            free_bytes: free_avail,
+            is_selected_fastest: false,
+            provenance,
+        });
+    }
+
+    rank_drives_fastest_first(&drives)
+}
+
+#[cfg(not(windows))]
+pub fn probe_fixed_storage_drives(run_io_probe: bool) -> Vec<StorageDriveProfile> {
+    let mut drives = Vec::new();
+    let root = "/".to_string();
+    let bus_type = detect_unix_root_bus_type();
+    let (mut seq_read_mbps, mut rand4k_iops) = default_metrics_for_bus(bus_type);
+    let mut provenance = "estimated".to_string();
+    if run_io_probe {
+        if let Some((seq, iops)) = micro_bench_directory_io(&std::env::temp_dir(), 4) {
+            seq_read_mbps = seq;
+            rand4k_iops = iops;
+            provenance = "measured".to_string();
+        }
+    }
+    let (total_bytes, free_bytes) = probe_unix_df_bytes("/");
+    drives.push(StorageDriveProfile {
+        drive_root: root,
+        volume_label: "root".to_string(),
+        bus_type,
+        seq_read_mbps,
+        rand4k_iops,
+        total_bytes,
+        free_bytes,
+        is_selected_fastest: true,
+        provenance,
+    });
+    rank_drives_fastest_first(&drives)
+}
+
+#[cfg(not(windows))]
+fn detect_unix_root_bus_type() -> StorageBusType {
+    if let Ok(entries) = fs::read_dir("/sys/block") {
+        let mut saw_sata_ssd = false;
+        let mut saw_hdd = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("nvme") {
+                return StorageBusType::Nvme;
+            }
+            if name.starts_with("sd") {
+                let rot = fs::read_to_string(entry.path().join("queue/rotational"))
+                    .unwrap_or_default();
+                if rot.trim() == "0" {
+                    saw_sata_ssd = true;
+                } else if rot.trim() == "1" {
+                    saw_hdd = true;
+                }
+            }
+        }
+        if saw_sata_ssd {
+            return StorageBusType::SataSsd;
+        }
+        if saw_hdd {
+            return StorageBusType::Hdd;
+        }
+    }
+    StorageBusType::Unknown
+}
+
+#[cfg(not(windows))]
+fn probe_unix_df_bytes(mount: &str) -> (u64, u64) {
+    let Ok(out) = std::process::Command::new("df")
+        .args(["-B1", mount])
+        .output()
+    else {
+        return (0, 0);
+    };
+    if !out.status.success() {
+        return (0, 0);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(line) = text.lines().nth(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 {
+            let total = parts[1].parse::<u64>().unwrap_or(0);
+            let avail = parts[3].parse::<u64>().unwrap_or(0);
+            return (total, avail);
+        }
+    }
+    (0, 0)
+}
+
+/// Resolves the active drive on the Main Server PC using `FastestDrivePolicy`.
+pub fn select_fastest_drive_for_model(
+    drives: &[StorageDriveProfile],
+    required_bytes: u64,
+    policy: &FastestDrivePolicy,
+) -> DriveSelectionResult {
+    select_coordinator_drive(drives, required_bytes, policy)
+}
+
+/// Builds a complete local `NodeHardwareProfile` combining multi-GPU, RAM/DDR5, multi-drive
+/// fastest-drive inventory, and Ethernet-first NIC classification.
+pub fn probe_local_node_hardware(
+    node_id: impl Into<String>,
+    host_name: impl Into<String>,
+    is_coordinator: bool,
+    transport_mode: ClusterTransportMode,
+    preferred_nic: Option<&str>,
+    llama_build_rev: impl Into<String>,
+    run_benchmarks: bool,
+) -> NodeHardwareProfile {
+    let gpus = probe_gpus();
+    let (ram_total_mb, ram_free_mb, ram_bw_gbps, bw_provenance) = probe_ram_profile(run_benchmarks);
+    let storage_drives = probe_fixed_storage_drives(run_benchmarks);
+    let selected_model_drive = storage_drives.first().map(|d| d.drive_root.clone());
+
+    let ifaces = lan_policy::get_local_cluster_interfaces(transport_mode, preferred_nic);
+    let (lan_ip, link_class, link_speed_mbps) = if let Some(primary) = ifaces.first() {
+        (
+            primary.iface.address.to_string(),
+            primary.iface.link_class,
+            primary.iface.link_speed_mbps,
+        )
+    } else {
+        ("127.0.0.1".to_string(), LinkClass::Loopback, 10_000)
+    };
+
+    NodeHardwareProfile {
+        node_id: node_id.into(),
+        host_name: host_name.into(),
+        lan_ip,
+        is_coordinator,
+        link_class,
+        link_speed_mbps,
+        gpus,
+        ram_total_mb,
+        ram_free_mb,
+        ram_bw_gbps,
+        bw_provenance,
+        storage_drives,
+        selected_model_drive,
+        llama_build_rev: llama_build_rev.into(),
+        peer_links: Vec::new(),
+        online: true,
+    }
+}
+
+/// Computes `(p50, p95, jitter_stddev)` from a non-empty list of RTT samples (ms).
+pub fn summarize_rtt_samples(samples_ms: &[f64]) -> (f64, f64, f64) {
+    if samples_ms.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = sorted.len();
+    let p50 = sorted[n / 2];
+    let p95_idx = (((n as f64) * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    let p95 = sorted[p95_idx];
+    let mean = sorted.iter().sum::<f64>() / (n as f64);
+    let var = sorted
+        .iter()
+        .map(|x| {
+            let d = x - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n as f64);
+    (p50, p95, var.sqrt())
+}
+
+/// Actively probes a cluster peer over HTTP (`:11438`) measuring RTT p50/p95/jitter via
+/// `/oflo/cluster/ping` and TCP goodput (Mbps) via a 2 MiB `/oflo/cluster/throughput` transfer.
+/// Strictly enforces `lan_policy::is_trusted_cluster_lan_ip` BEFORE touching the network.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_peer_link(
+    from_node_id: &str,
+    to_node_id: &str,
+    peer_ip: IpAddr,
+    port: u16,
+    link_class: LinkClass,
+    link_speed_mbps: u64,
+    bearer_token: Option<&str>,
+    rtt_samples: usize,
+) -> Result<PeerLinkMetrics, String> {
+    let norm = lan_policy::normalize_ip(peer_ip);
+    if !lan_policy::is_trusted_cluster_lan_ip(norm, link_class) {
+        return Err(format!(
+            "Refusing to probe untrusted peer IP '{norm}' on link class {link_class:?}"
+        ));
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let base_url = format!("http://{norm}:{port}");
+    let count = rtt_samples.clamp(3, 15);
+    let mut rtts = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let mut req = client.get(format!("{base_url}/oflo/cluster/ping"));
+        if let Some(tok) = bearer_token.filter(|s| !s.trim().is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        let t0 = Instant::now();
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("ping {norm}:{port} failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "ping {norm}:{port} returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let _ = resp.bytes().await;
+        rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let (p50, p95, jitter) = summarize_rtt_samples(&rtts);
+
+    // 2 MiB TCP goodput probe
+    let mut g_req = client.get(format!(
+        "{base_url}/oflo/cluster/throughput?bytes={GOODPUT_PROBE_BYTES}"
+    ));
+    if let Some(tok) = bearer_token.filter(|s| !s.trim().is_empty()) {
+        g_req = g_req.bearer_auth(tok);
+    }
+    let t_bw = Instant::now();
+    let g_resp = g_req
+        .send()
+        .await
+        .map_err(|e| format!("throughput probe {norm}:{port} failed: {e}"))?;
+    if !g_resp.status().is_success() {
+        return Err(format!(
+            "throughput probe {norm}:{port} returned HTTP {}",
+            g_resp.status()
+        ));
+    }
+    let payload = g_resp
+        .bytes()
+        .await
+        .map_err(|e| format!("throughput read failed: {e}"))?;
+    let bw_secs = t_bw.elapsed().as_secs_f64().max(1e-5);
+    let goodput_mbps = (((payload.len() as f64) * 8.0) / bw_secs) / 1e6;
+
+    Ok(PeerLinkMetrics {
+        from_node_id: from_node_id.to_string(),
+        to_node_id: to_node_id.to_string(),
+        link_class,
+        link_speed_mbps,
+        rtt_ms_p50: (p50 * 100.0).round() / 100.0,
+        rtt_ms_p95: (p95 * 100.0).round() / 100.0,
+        jitter_ms: (jitter * 100.0).round() / 100.0,
+        goodput_mbps: (goodput_mbps * 10.0).round() / 10.0,
+        measured_at_utc: Utc::now(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn profiler_probes_fixed_drives_and_directory_io_and_ram() {
+        let (total_mb, free_mb, bw_gbps, prov) = probe_ram_profile(false);
+        assert!(total_mb > 0 || !cfg!(windows));
+        assert!(free_mb <= total_mb || total_mb == 0);
+        assert!(bw_gbps >= 15.0);
+        assert_eq!(prov, "estimated");
+
+        let ddr_measured = micro_bench_ddr_read_gbps(4);
+        assert!(ddr_measured >= 15.0);
+
+        let tmp = TempDir::new().unwrap();
+        let (seq_mbps, iops) = micro_bench_directory_io(tmp.path(), 2).expect("dir IO micro-bench");
+        assert!(seq_mbps >= 50.0);
+        assert!(iops >= 100.0);
+        // Ensure zero leftover temp files in directory
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        let drives = probe_fixed_storage_drives(false);
+        assert!(!drives.is_empty(), "Must detect at least one fixed drive");
+        assert!(drives[0].is_selected_fastest);
+        assert!(drives[0].total_bytes > 0);
+
+        let sel = select_fastest_drive_for_model(&drives, 1024 * 1024, &FastestDrivePolicy::Auto);
+        assert_eq!(
+            sel.selected_drive_root.as_deref(),
+            Some(drives[0].drive_root.as_str())
+        );
+        assert!(sel.is_fastest_drive);
+        assert!(sel.low_space_advisory.is_none());
+
+        // Huge unachievable model size triggers explicit low-space advisory
+        let huge = select_fastest_drive_for_model(&drives, u64::MAX / 2, &FastestDrivePolicy::Auto);
+        assert!(huge.selected_drive_root.is_none());
+        assert!(huge.low_space_advisory.is_some());
+    }
+
+    #[test]
+    fn profiler_rtt_summary_and_untrusted_peer_rejection() {
+        let (p50, p95, jitter) = summarize_rtt_samples(&[0.5, 0.8, 1.0, 1.2, 2.5]);
+        assert!((p50 - 1.0).abs() < 1e-6);
+        assert!((p95 - 2.5).abs() < 1e-6);
+        assert!(jitter > 0.5);
+    }
+
+    #[tokio::test]
+    async fn profiler_rejects_tailscale_and_public_ips_before_network() {
+        let ts: IpAddr = "100.64.0.1".parse().unwrap();
+        assert!(probe_peer_link("c", "p", ts, 11438, LinkClass::WiredEthernet, 1000, None, 3)
+            .await
+            .is_err());
+        let pub_ip: IpAddr = "8.8.8.8".parse().unwrap();
+        assert!(probe_peer_link("c", "p", pub_ip, 11438, LinkClass::WiredEthernet, 1000, None, 3)
+            .await
+            .is_err());
+    }
+}

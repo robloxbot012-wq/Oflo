@@ -67,18 +67,22 @@
                                VerticalAlignment="Center"/>
                 </DockPanel>
 
-                <!-- 3 Monochrome Clickable Role Cards -->
+                <!-- 4 Monochrome Clickable Role Cards (2x2 Grid) -->
                 <Grid Margin="0,0,0,8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="8"/>
                         <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="8"/>
-                        <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="8"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
 
                     <!-- Card 1: [01] THIS PC ONLY -> OfloRole.Standalone -->
                     <Button x:Name="RoleStandaloneCardBtn"
+                            Grid.Row="0"
                             Grid.Column="0"
                             Tag="Standalone"
                             Style="{StaticResource RoleCardButtonStyle}"
@@ -119,6 +123,7 @@
 
                     <!-- Card 2: [02] GPU SERVER -> OfloRole.Host -->
                     <Button x:Name="RoleHostCardBtn"
+                            Grid.Row="0"
                             Grid.Column="2"
                             Tag="Host"
                             Style="{StaticResource RoleCardButtonStyle}"
@@ -159,7 +164,8 @@
 
                     <!-- Card 3: [03] CLIENT PC -> OfloRole.Client -->
                     <Button x:Name="RoleClientCardBtn"
-                            Grid.Column="4"
+                            Grid.Row="2"
+                            Grid.Column="0"
                             Tag="Client"
                             Style="{StaticResource RoleCardButtonStyle}"
                             AutomationProperties.Name="Client PC"
@@ -196,9 +202,50 @@
                                        TextWrapping="Wrap"/>
                         </StackPanel>
                     </Button>
+
+                    <!-- Card 4: [04] LAN CLUSTER -> OfloRole.Cluster -->
+                    <Button x:Name="RoleClusterCardBtn"
+                            Grid.Row="2"
+                            Grid.Column="2"
+                            Tag="Cluster"
+                            Style="{StaticResource RoleCardButtonStyle}"
+                            AutomationProperties.Name="LAN Cluster"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="RoleCard_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,5">
+                                <Border x:Name="RoleClusterBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="5,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="RoleClusterBadgeText"
+                                               Text="[ SELECT ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock Text="[04]"
+                                           Style="{DynamicResource TypeCaption}"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="RoleClusterTitle"
+                                       Text="LAN CLUSTER"
+                                       Style="{DynamicResource TypeHeadline}"
+                                       Margin="0,0,0,4"/>
+                            <TextBlock x:Name="RoleClusterSubtitle"
+                                       Text="Pool unused GPUs and RAM across multiple computers on your LAN to run one big local model."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="11"
+                                       LineHeight="14.5"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
                 </Grid>
 
-                <TextBlock Text="Private RFC1918 LAN only (10/8, 172.16/12, 192.168/16). Tailscale CGNAT (100.64.0.0/10) is disabled."
+                <TextBlock Text="Private RFC1918 LAN (10/8, 172.16/12, 192.168/16) + physical wired Ethernet direct cable (169.254.0.0/16 in LAN Cluster mode). Tailscale CGNAT (100.64.0.0/10) is disabled."
                            Style="{DynamicResource TypeCaption}"
                            TextWrapping="Wrap"/>
             </StackPanel>
@@ -493,6 +540,119 @@
                            TextWrapping="Wrap"
                            Visibility="Collapsed"
                            Margin="0,4,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <!-- LAN CLUSTER QUICK-CONNECT CARD (OfloRole.Cluster) -->
+        <Border x:Name="ClusterCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10" Visibility="Collapsed">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                    <Button x:Name="OpenClusterSettingsBtn"
+                            DockPanel.Dock="Right"
+                            Content="[ OPEN CLUSTER SETTINGS -> ]"
+                            Style="{DynamicResource ApplePrimaryButton}"
+                            Padding="10,4"
+                            MinHeight="26"
+                            FontSize="10.5"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="OpenClusterSettings_Click"/>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock Text="[ LAN CLUSTER — QUICK CONNECT &amp; AUTO-FIRST POOLING ]"
+                                   Style="{DynamicResource TypeCaption}"/>
+                        <TextBlock x:Name="ClusterQuickSummaryText"
+                                   Text="Auto (Prefer Ethernet) · Direct Cable (169.254.x.x), Wired Switch &amp; Mixed LAN supported"
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="11"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <!-- Main Server PC vs Worker PC Quick Toggle -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="ClusterMainServerBtn"
+                            Grid.Column="0"
+                            Content="[ AUTO / MAIN SERVER PC (COORDINATOR) ]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Padding="8,5"
+                            FontSize="10.5"
+                            Click="ClusterNodeKind_Click"
+                            Tag="Coordinator"/>
+                    <Button x:Name="ClusterWorkerNodeBtn"
+                            Grid.Column="2"
+                            Content="[ WORKER PC (JOIN EXISTING SERVER) ]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Padding="8,5"
+                            FontSize="10.5"
+                            Click="ClusterNodeKind_Click"
+                            Tag="Worker"/>
+                </Grid>
+
+                <Border Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="10,6"
+                        Margin="0,0,0,8">
+                    <StackPanel>
+                        <TextBlock x:Name="ClusterQuickNicText"
+                                   Text="Transport: Auto (Prefer Physical Wired Ethernet)"
+                                   Style="{DynamicResource TypeBody}"
+                                   FontSize="11"/>
+                        <TextBlock x:Name="ClusterQuickGuidanceText"
+                                   Text="Dedicated cluster PCs can run standalone OfloNode (`npx github:robloxbot012-wq/Oflo --node`) with Aggressive Server Mode ON by default."
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontSize="10"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Quick Pair / Join Row -->
+                <Grid x:Name="ClusterWorkerJoinGrid" Visibility="Collapsed" Margin="0,0,0,4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.2*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="0.9*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Main Server IP (192.168.x.x or 169.254.x.x)" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
+                        <TextBox x:Name="ClusterCoordIpBox" Style="{StaticResource TerminalInputStyle}"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="6-Digit Pairing PIN" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
+                        <TextBox x:Name="ClusterCoordPinBox" Style="{StaticResource TerminalInputStyle}" MaxLength="7"/>
+                    </StackPanel>
+                    <Button x:Name="ClusterJoinNowBtn"
+                            Grid.Column="4"
+                            Content="[ JOIN CLUSTER ]"
+                            Style="{DynamicResource ApplePrimaryButton}"
+                            VerticalAlignment="Bottom"
+                            Click="ClusterJoinNow_Click"/>
+                </Grid>
+
+                <DockPanel x:Name="ClusterCoordPinBar">
+                    <Button DockPanel.Dock="Right"
+                            Content="[ GENERATE 6-DIGIT PIN ]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Padding="9,3"
+                            MinHeight="24"
+                            FontSize="10.5"
+                            Click="GeneratePin_Click"/>
+                    <TextBlock x:Name="ClusterCoordPinSummaryText"
+                               Text="Use [ OPEN CLUSTER SETTINGS -> ] for Fastest-Drive Auto routing, Peer Pool roles, and Roofline tok/s."
+                               Style="{DynamicResource TypeCaption}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,10,0"
+                               TextWrapping="Wrap"/>
+                </DockPanel>
             </StackPanel>
         </Border>
 

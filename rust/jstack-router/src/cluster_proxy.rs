@@ -1,0 +1,1643 @@
+//! In-process `oflo-netcode` cluster routing bridge for `jstack-router` (`:11434`).
+//!
+//! - Zero-overhead atomic fast-path bypass when cluster mode is inactive.
+//! - When active, routes `/v1/chat/completions`, `/v1/completions`, `/api/chat`, and
+//!   `/api/generate` through `oflo_core::cluster::netcode::NetcodeCoordinator` with true
+//!   progressive OpenAI SSE and Ollama NDJSON streaming.
+//! - Pre-first-token Backbone drop fails open transparently to a healthy fallback upstream
+//!   (`X-Oflo-Cluster-Failover: fallback-local`, HTTP 200) or returns structured HTTP 503
+//!   `cluster_backbone_degraded` (`X-Oflo-Cluster-Failover: backbone-lost`).
+//! - Mid-stream Elastic Helper disconnects survive transparently inside `NetcodeCoordinator`
+//!   with zero HTTP errors and exact lossless token output.
+
+use axum::{
+    body::Body,
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::Response,
+};
+use bytes::Bytes;
+use chrono::Utc;
+use futures_util::StreamExt;
+use oflo_core::cluster::models::{LinkClass, NetcodeTelemetry, SessionPhase};
+use oflo_core::cluster::netcode::{
+    engram_prefetch::{EngramPrefetchHook, NoopEngramPrefetcher, OsEngramPrefetcher},
+    state::SamplerConfig,
+    transport::{
+        BoxFuture, DraftBackend, HttpDraftHelperBackend, HttpVerifydBackend,
+        LocalNgramDraftBackend, NetcodeError, PrefillOutput, SpecVerifyRequest,
+        StockLlamaFallbackBackend, TokenizerFingerprint, VerifyBackend,
+    },
+    NetcodeCoordinator, NetcodeCoordinatorConfig,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::net::IpAddr;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, RwLock,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+
+pub const HEADER_CLUSTER_FAILOVER: &str = "x-oflo-cluster-failover";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterHelperEndpoint {
+    pub helper_id: String,
+    pub ip: String,
+    #[serde(default = "default_helper_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub link_class: LinkClass,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+fn default_helper_port() -> u16 {
+    11440
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterRuntimeConfig {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub cluster_epoch: u64,
+    #[serde(default)]
+    pub verifyd_url: Option<String>,
+    #[serde(default)]
+    pub stock_llama_port: Option<u16>,
+    #[serde(default)]
+    pub fallback_upstream_url: Option<String>,
+    #[serde(default)]
+    pub cluster_daemon_url: Option<String>,
+    #[serde(default)]
+    pub helpers: Vec<ClusterHelperEndpoint>,
+    #[serde(default)]
+    pub initial_k: Option<usize>,
+    #[serde(default)]
+    pub max_k: Option<usize>,
+    #[serde(default)]
+    pub manual_k_override: Option<usize>,
+    #[serde(default)]
+    pub predicted_tps: f64,
+    #[serde(default)]
+    pub active_backbone_nodes: usize,
+    #[serde(default)]
+    pub engram_bytes: usize,
+    #[serde(default)]
+    pub vocab_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterEndpointKind {
+    OpenAiChat,
+    OpenAiCompletions,
+    OllamaChat,
+    OllamaGenerate,
+}
+
+impl ClusterEndpointKind {
+    pub fn upstream_path(self) -> &'static str {
+        match self {
+            ClusterEndpointKind::OpenAiChat => "/v1/chat/completions",
+            ClusterEndpointKind::OpenAiCompletions => "/v1/completions",
+            ClusterEndpointKind::OllamaChat => "/v1/chat/completions",
+            ClusterEndpointKind::OllamaGenerate => "/v1/chat/completions",
+        }
+    }
+
+    pub fn is_openai(self) -> bool {
+        matches!(
+            self,
+            ClusterEndpointKind::OpenAiChat | ClusterEndpointKind::OpenAiCompletions
+        )
+    }
+}
+
+pub type TokenDecoderFn = Arc<dyn Fn(u32) -> String + Send + Sync>;
+
+struct ActiveClusterRuntime {
+    verify_backend: Arc<dyn VerifyBackend>,
+    helpers: Vec<Arc<dyn DraftBackend>>,
+    fallback_ngram: Arc<dyn DraftBackend>,
+    engram_hook: Arc<dyn EngramPrefetchHook>,
+    token_decoder: TokenDecoderFn,
+    fallback_upstream_url: Option<String>,
+    detokenize_base_url: Option<String>,
+    coordinator_cfg: NetcodeCoordinatorConfig,
+    active_backbone_nodes: usize,
+}
+
+/// Live in-process cluster routing bridge attached to `jstack-router`'s `AppState`.
+pub struct ClusterRouterBridge {
+    active: AtomicBool,
+    runtime: RwLock<Option<Arc<ActiveClusterRuntime>>>,
+    telemetry: Mutex<NetcodeTelemetry>,
+    session_seq: AtomicU64,
+}
+
+impl ClusterRouterBridge {
+    pub fn inactive() -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicBool::new(false),
+            runtime: RwLock::new(None),
+            telemetry: Mutex::new(NetcodeTelemetry::default()),
+            session_seq: AtomicU64::new(1),
+        })
+    }
+
+    pub fn from_runtime_config(cfg: &ClusterRuntimeConfig) -> Result<Arc<Self>, String> {
+        let bridge = Self::inactive();
+        if cfg.active {
+            bridge.apply_runtime_config(cfg.clone())?;
+        }
+        Ok(bridge)
+    }
+
+    /// Directly installs custom backends (used for tests and programmatic wiring).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_backends(
+        verify_backend: Arc<dyn VerifyBackend>,
+        helpers: Vec<Arc<dyn DraftBackend>>,
+        fallback_ngram: Arc<dyn DraftBackend>,
+        engram_hook: Arc<dyn EngramPrefetchHook>,
+        token_decoder: TokenDecoderFn,
+        fallback_upstream_url: Option<String>,
+        coordinator_cfg: NetcodeCoordinatorConfig,
+        active_backbone_nodes: usize,
+    ) -> Arc<Self> {
+        let verify_name = verify_backend.backend_name().to_string();
+        let helper_count = helpers.len();
+        let init_k = if coordinator_cfg.enable_speculation {
+            coordinator_cfg
+                .manual_k_override
+                .unwrap_or(coordinator_cfg.initial_k)
+        } else {
+            0
+        };
+        let init_tel = NetcodeTelemetry {
+            active: true,
+            cluster_epoch: coordinator_cfg.cluster_epoch,
+            phase: SessionPhase::Idle,
+            verify_backend: verify_name,
+            active_backbone_nodes: active_backbone_nodes.max(1),
+            active_helper_nodes: helper_count,
+            current_k: init_k,
+            predicted_tps: coordinator_cfg.predicted_tps,
+            ..NetcodeTelemetry::default()
+        };
+
+        let detokenize_base_url = fallback_upstream_url.clone();
+        let rt = Arc::new(ActiveClusterRuntime {
+            verify_backend,
+            helpers,
+            fallback_ngram,
+            engram_hook,
+            token_decoder,
+            fallback_upstream_url,
+            detokenize_base_url,
+            coordinator_cfg,
+            active_backbone_nodes: active_backbone_nodes.max(1),
+        });
+
+        Arc::new(Self {
+            active: AtomicBool::new(true),
+            runtime: RwLock::new(Some(rt)),
+            telemetry: Mutex::new(init_tel),
+            session_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Lock-free fast-path check so inactive single-host mode pays zero overhead.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn apply_runtime_config(&self, cfg: ClusterRuntimeConfig) -> Result<(), String> {
+        if !cfg.active {
+            self.active.store(false, Ordering::Release);
+            *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            *tel = NetcodeTelemetry::default();
+            return Ok(());
+        }
+
+        let verify_backend: Arc<dyn VerifyBackend> = if let Some(ref url) = cfg.verifyd_url {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                Arc::new(
+                    HttpVerifydBackend::from_loopback_url(trimmed).map_err(|e| e.to_string())?,
+                )
+            } else {
+                Arc::new(
+                    StockLlamaFallbackBackend::new(cfg.stock_llama_port.unwrap_or(11436))
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+        } else {
+            Arc::new(
+                StockLlamaFallbackBackend::new(cfg.stock_llama_port.unwrap_or(11436))
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+
+        let mut helpers: Vec<Arc<dyn DraftBackend>> = Vec::new();
+        for h in &cfg.helpers {
+            let ip: IpAddr = h
+                .ip
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid helper IP '{}': {e}", h.ip))?;
+            let link_class = if matches!(h.link_class, LinkClass::Unknown) {
+                if ip.is_loopback() {
+                    LinkClass::Loopback
+                } else {
+                    LinkClass::Wifi
+                }
+            } else {
+                h.link_class
+            };
+            let backend =
+                HttpDraftHelperBackend::new(h.helper_id.clone(), ip, h.port, link_class, h.api_key.clone())
+                    .map_err(|e| e.to_string())?;
+            helpers.push(Arc::new(backend));
+        }
+
+        let vocab_size = cfg.vocab_size.unwrap_or(32_000).max(64);
+        let fallback_ngram: Arc<dyn DraftBackend> =
+            Arc::new(LocalNgramDraftBackend::new(vocab_size, "cluster-runtime"));
+        let engram_hook: Arc<dyn EngramPrefetchHook> = if cfg.engram_bytes >= 4096 {
+            Arc::new(OsEngramPrefetcher::metadata_only(cfg.engram_bytes, 4096))
+        } else {
+            Arc::new(NoopEngramPrefetcher)
+        };
+
+        let coordinator_cfg = NetcodeCoordinatorConfig {
+            cluster_epoch: cfg.cluster_epoch.max(1),
+            initial_k: cfg.initial_k.unwrap_or(5),
+            max_k: cfg.max_k.unwrap_or(10),
+            manual_k_override: cfg.manual_k_override,
+            predicted_tps: cfg.predicted_tps,
+            ..NetcodeCoordinatorConfig::default()
+        };
+
+        let verify_name = verify_backend.backend_name().to_string();
+        let helper_count = helpers.len();
+        let backbone_nodes = cfg.active_backbone_nodes.max(1);
+        let init_k = coordinator_cfg
+            .manual_k_override
+            .unwrap_or(coordinator_cfg.initial_k);
+
+        let resolved_fallback = match cfg.fallback_upstream_url {
+            Some(s) => {
+                let trimmed = s.trim().trim_end_matches('/').to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            None => cfg.stock_llama_port.map(|p| format!("http://127.0.0.1:{p}")),
+        };
+
+        let detokenize_base_url = resolved_fallback
+            .clone()
+            .or_else(|| cfg.stock_llama_port.map(|p| format!("http://127.0.0.1:{p}")));
+
+        let rt = Arc::new(ActiveClusterRuntime {
+            verify_backend,
+            helpers,
+            fallback_ngram,
+            engram_hook,
+            token_decoder: default_token_decoder(),
+            fallback_upstream_url: resolved_fallback,
+            detokenize_base_url,
+            coordinator_cfg,
+            active_backbone_nodes: backbone_nodes,
+        });
+
+        *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Some(rt);
+        {
+            let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            *tel = NetcodeTelemetry {
+                active: true,
+                cluster_epoch: cfg.cluster_epoch.max(1),
+                phase: SessionPhase::Idle,
+                verify_backend: verify_name,
+                active_backbone_nodes: backbone_nodes,
+                active_helper_nodes: helper_count,
+                current_k: init_k,
+                predicted_tps: cfg.predicted_tps,
+                ..NetcodeTelemetry::default()
+            };
+        }
+        self.active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Best-effort sync of live cluster topology snapshot from `oflo-mcp cluster-daemon` (`:11438`).
+    pub async fn sync_from_daemon_url(
+        &self,
+        client: &reqwest::Client,
+        daemon_url: &str,
+    ) -> Result<bool, String> {
+        let base = daemon_url.trim().trim_end_matches('/');
+        if !base.starts_with("http://127.0.0.1:") && !base.starts_with("http://localhost:") {
+            return Err(format!("cluster-daemon URL must be loopback: '{base}'"));
+        }
+        let resp = client
+            .get(format!("{base}/oflo/cluster/status"))
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("cluster-daemon returned HTTP {}", resp.status()));
+        }
+        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let active = val.get("active").and_then(Value::as_bool).unwrap_or(false);
+        if !active {
+            if self.is_active() {
+                self.apply_runtime_config(ClusterRuntimeConfig::default())?;
+            }
+            return Ok(false);
+        }
+        if let Some(tel_val) = val.get("telemetry") {
+            if let Ok(parsed) = serde_json::from_value::<NetcodeTelemetry>(tel_val.clone()) {
+                let mut guard = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = parsed;
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn telemetry_snapshot(&self) -> NetcodeTelemetry {
+        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        tel.active = self.is_active();
+        tel
+    }
+
+    /// Emits unified telemetry JSON exposing BOTH the canonical `NetcodeTelemetry` fields AND
+    /// the router/WPF status surface keys (`clusterActive`, `verifyMode`, `liveTokPerSec`,
+    /// `predictedTokPerSec`, `acceptanceRate`, `prespecHitRate`, `dynamicK`, `rollbacksTotal`,
+    /// `helperFailoversTotal`, `engramPrefetchHits`, `degradedReason`).
+    pub fn telemetry_json(&self) -> Value {
+        let t = self.telemetry_snapshot();
+        let verify_mode = if !t.active {
+            "inactive".to_string()
+        } else if t.verify_backend.is_empty() {
+            "oflo-verifyd".to_string()
+        } else {
+            t.verify_backend.clone()
+        };
+        json!({
+            // Required router status/health surface keys
+            "clusterActive": t.active,
+            "verifyMode": verify_mode,
+            "liveTokPerSec": t.live_tps,
+            "predictedTokPerSec": t.predicted_tps,
+            "acceptanceRate": t.ema_acceptance_alpha,
+            "prespecHitRate": t.prespec_hit_rate,
+            "dynamicK": t.current_k,
+            "rollbacksTotal": t.rollbacks,
+            "helperFailoversTotal": t.helper_failovers,
+            "engramPrefetchHits": t.engram_prefetches,
+            "degradedReason": t.degraded_reason,
+            // Canonical oflo-core NetcodeTelemetry fields (zero key collisions)
+            "active": t.active,
+            "clusterEpoch": t.cluster_epoch,
+            "phase": t.phase,
+            "verifyBackend": t.verify_backend,
+            "activeBackboneNodes": t.active_backbone_nodes,
+            "activeHelperNodes": t.active_helper_nodes,
+            "currentK": t.current_k,
+            "emaAcceptanceAlpha": t.ema_acceptance_alpha,
+            "emaVerifyMs": t.ema_verify_ms,
+            "helperTimeoutMs": t.helper_timeout_ms,
+            "prespecHits": t.prespec_hits,
+            "prespecMisses": t.prespec_misses,
+            "committedTokens": t.committed_tokens,
+            "acceptedDraftTokens": t.accepted_draft_tokens,
+            "rejectedDraftTokens": t.rejected_draft_tokens,
+            "rollbacks": t.rollbacks,
+            "helperTimeouts": t.helper_timeouts,
+            "helperFailovers": t.helper_failovers,
+            "engramPrefetches": t.engram_prefetches,
+            "liveTps": t.live_tps,
+            "predictedTps": t.predicted_tps,
+        })
+    }
+
+    fn record_telemetry_update(&self, next: NetcodeTelemetry, active_backbone_nodes: usize) {
+        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let cum_rollbacks = tel.rollbacks.saturating_add(next.rollbacks);
+        let cum_failovers = tel.helper_failovers.saturating_add(next.helper_failovers);
+        let cum_engram = tel.engram_prefetches.max(next.engram_prefetches);
+        let cum_committed = tel.committed_tokens.saturating_add(next.committed_tokens);
+        let cum_hits = tel.prespec_hits.saturating_add(next.prespec_hits);
+        let cum_misses = tel.prespec_misses.saturating_add(next.prespec_misses);
+        let hit_rate = if cum_hits + cum_misses > 0 {
+            cum_hits as f64 / (cum_hits + cum_misses) as f64
+        } else {
+            next.prespec_hit_rate
+        };
+        *tel = NetcodeTelemetry {
+            active: self.is_active(),
+            active_backbone_nodes,
+            rollbacks: cum_rollbacks,
+            helper_failovers: cum_failovers,
+            engram_prefetches: cum_engram,
+            committed_tokens: cum_committed,
+            prespec_hits: cum_hits,
+            prespec_misses: cum_misses,
+            prespec_hit_rate: hit_rate,
+            ..next
+        };
+    }
+
+    fn record_backbone_degraded(&self, reason: String) {
+        let mut tel = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        tel.phase = SessionPhase::DegradedFallback;
+        tel.degraded_reason = Some(reason);
+    }
+
+    /// Executes an OpenAI or Ollama inference request through `NetcodeCoordinator` with:
+    /// - True progressive token streaming (SSE / NDJSON)
+    /// - Pre-first-token Backbone failure detection -> transparent 1-fail `fallback-local`
+    ///   proxy OR structured 503 `cluster_backbone_degraded` (`backbone-lost`)
+    /// - SlotGuard held for exact stream lifetime
+    /// - Optional cache callback invoked on clean EOF
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_cluster_inference<G, FC>(
+        self: &Arc<Self>,
+        kind: ClusterEndpointKind,
+        body: &Value,
+        raw_request_body: Bytes,
+        req_headers: &HeaderMap,
+        model_name: String,
+        want_stream: bool,
+        max_tokens_cap: usize,
+        slot_id: usize,
+        slot_guard: G,
+        http_client: &reqwest::Client,
+        on_cache_complete: Option<FC>,
+    ) -> Response
+    where
+        G: Send + 'static,
+        FC: FnOnce(String, Bytes) + Send + 'static,
+    {
+        let rt_opt = self
+            .runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(rt) = rt_opt else {
+            return backbone_degraded_response(kind, "cluster runtime not initialized");
+        };
+
+        let prompt_text = extract_prompt_text(body);
+        let mut sampler_cfg = parse_sampler_config(body);
+        let requested_max = extract_max_tokens(body)
+            .unwrap_or(rt.coordinator_cfg.max_new_tokens)
+            .clamp(1, max_tokens_cap.max(1));
+
+        // 1. Tokenize prompt on Backbone; failure here happens BEFORE first token -> 1-fail fail-open!
+        let mut prompt_tokens = match rt.verify_backend.tokenize(&prompt_text).await {
+            Ok(toks) => toks,
+            Err(err) => {
+                let msg = format!("backbone tokenize failed: {err}");
+                self.record_backbone_degraded(msg.clone());
+                drop(slot_guard);
+                return self
+                    .fail_open_before_first_token(
+                        kind,
+                        rt.fallback_upstream_url.as_deref(),
+                        body,
+                        raw_request_body,
+                        req_headers,
+                        &model_name,
+                        want_stream,
+                        slot_id,
+                        http_client,
+                        &msg,
+                    )
+                    .await;
+            }
+        };
+        if prompt_tokens.is_empty() {
+            prompt_tokens.push(1);
+        }
+        let prompt_token_count = prompt_tokens.len() as u64;
+
+        // Resolve OpenAI `stop` and Ollama `options.stop` strings into exact token stop sequences.
+        for stop_str in extract_stop_strings(body) {
+            if let Ok(stop_toks) = rt.verify_backend.tokenize(&stop_str).await {
+                if !stop_toks.is_empty() && !sampler_cfg.stop_sequences.contains(&stop_toks) {
+                    sampler_cfg.stop_sequences.push(stop_toks);
+                }
+            }
+        }
+
+        let seq = self.session_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("cluster-slot{slot_id}-req{seq}");
+        let mut coord_cfg = rt.coordinator_cfg.clone();
+        coord_cfg.max_new_tokens = requested_max;
+
+        let (first_tx, first_rx) = oneshot::channel::<Result<u32, NetcodeError>>();
+        let (delta_tx, mut delta_rx) = mpsc::channel::<Vec<u32>>(64);
+        let (done_tx, done_rx) =
+            oneshot::channel::<Result<oflo_core::cluster::netcode::NetcodeGenerationResult, NetcodeError>>();
+
+        let tapped_verify: Arc<dyn VerifyBackend> = Arc::new(StreamingVerifyTap::new(
+            Arc::clone(&rt.verify_backend),
+            first_tx,
+            delta_tx,
+        ));
+        let helpers = rt.helpers.clone();
+        let fallback_ngram = Arc::clone(&rt.fallback_ngram);
+        let engram_hook = Arc::clone(&rt.engram_hook);
+        let prompt_clone = prompt_tokens.clone();
+        let sampler_clone = sampler_cfg.clone();
+        let session_clone = session_id.clone();
+
+        let gen_handle = tokio::spawn(async move {
+            let coord = NetcodeCoordinator::new(coord_cfg);
+            let res = coord
+                .generate(
+                    &session_clone,
+                    &prompt_clone,
+                    &sampler_clone,
+                    tapped_verify,
+                    helpers,
+                    fallback_ngram,
+                    engram_hook,
+                )
+                .await;
+            let _ = done_tx.send(res);
+        });
+
+        let t0 = Instant::now();
+
+        // 2. Await first token (prefill result) BEFORE committing HTTP 200 status headers!
+        // If Backbone drops before first token, seamlessly escalate to fallback upstream or 503.
+        let first_token = match first_rx.await {
+            Ok(Ok(tok)) => tok,
+            Ok(Err(err)) => {
+                gen_handle.abort();
+                let msg = format!("backbone prefill failed before first token: {err}");
+                self.record_backbone_degraded(msg.clone());
+                drop(slot_guard);
+                return self
+                    .fail_open_before_first_token(
+                        kind,
+                        rt.fallback_upstream_url.as_deref(),
+                        body,
+                        raw_request_body,
+                        req_headers,
+                        &model_name,
+                        want_stream,
+                        slot_id,
+                        http_client,
+                        &msg,
+                    )
+                    .await;
+            }
+            Err(_) => {
+                let err_detail = match done_rx.await {
+                    Ok(Err(e)) => format!("backbone failed before first token: {e}"),
+                    _ => "backbone task terminated before first token".to_string(),
+                };
+                self.record_backbone_degraded(err_detail.clone());
+                drop(slot_guard);
+                return self
+                    .fail_open_before_first_token(
+                        kind,
+                        rt.fallback_upstream_url.as_deref(),
+                        body,
+                        raw_request_body,
+                        req_headers,
+                        &model_name,
+                        want_stream,
+                        slot_id,
+                        http_client,
+                        &err_detail,
+                    )
+                    .await;
+            }
+        };
+
+        let decoder = Arc::clone(&rt.token_decoder);
+        let detok_base = rt.detokenize_base_url.clone();
+        let detok_client = http_client.clone();
+        let bridge = Arc::clone(self);
+        let backbone_nodes = rt.active_backbone_nodes;
+        let completion_id = format!("chatcmpl-cluster-{seq}");
+        let created_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        // 3. Non-streaming path: wait for full lossless result and return JSON response.
+        if !want_stream {
+            drop(delta_rx);
+            let res = match done_rx.await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    self.record_backbone_degraded(e.to_string());
+                    drop(slot_guard);
+                    return backbone_degraded_response(kind, &e.to_string());
+                }
+                Err(_) => {
+                    self.record_backbone_degraded("cluster coordinator dropped".into());
+                    drop(slot_guard);
+                    return backbone_degraded_response(kind, "cluster coordinator dropped");
+                }
+            };
+            drop(slot_guard);
+
+            let full_text = detokenize_tokens(
+                &detok_client,
+                detok_base.as_deref(),
+                &decoder,
+                &res.generated_tokens,
+            )
+            .await;
+            let eval_count = res.generated_tokens.len() as u64;
+            let finish_reason = if res.eog_hit { "stop" } else { "length" };
+            let total_ns = t0.elapsed().as_nanos() as u64;
+            bridge.record_telemetry_update(res.telemetry, backbone_nodes);
+
+            let out_val = format_non_stream_json(
+                kind,
+                &completion_id,
+                created_unix,
+                &model_name,
+                &full_text,
+                finish_reason,
+                prompt_token_count,
+                eval_count,
+                total_ns,
+            );
+            let body_bytes = Bytes::from(serde_json::to_vec(&out_val).unwrap_or_default());
+            if let Some(cache_cb) = on_cache_complete {
+                cache_cb(
+                    "application/json; charset=utf-8".to_string(),
+                    body_bytes.clone(),
+                );
+            }
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("X-Aide-Cache", "MISS")
+                .header("X-Oflo-Cluster-Active", "1")
+                .body(Body::from(body_bytes))
+                .unwrap();
+        }
+
+        // 4. Streaming path: emit first_token immediately and stream each verified batch live!
+        let content_type = if kind.is_openai() {
+            "text/event-stream; charset=utf-8"
+        } else {
+            "application/x-ndjson; charset=utf-8"
+        };
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+        let ct_for_cache = content_type.to_string();
+
+        tokio::spawn(async move {
+            let _guard = slot_guard;
+            let mut cache_buf: Vec<u8> = Vec::new();
+            let mut emitted_count: usize = 0;
+
+            // Emit first token immediately
+            if emitted_count < requested_max {
+                emitted_count += 1;
+                let piece = detokenize_tokens(
+                    &detok_client,
+                    detok_base.as_deref(),
+                    &decoder,
+                    &[first_token],
+                )
+                .await;
+                let frame = format_stream_chunk(
+                    kind,
+                    &completion_id,
+                    created_unix,
+                    &model_name,
+                    &piece,
+                    true,
+                );
+                if cache_buf.len() + frame.len() <= 4 * 1024 * 1024 {
+                    cache_buf.extend_from_slice(frame.as_bytes());
+                }
+                if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                    gen_handle.abort();
+                    return;
+                }
+            }
+
+            // Stream each verified speculative delta batch live (1 /detokenize call per batch)
+            while let Some(batch) = delta_rx.recv().await {
+                let remaining = requested_max.saturating_sub(emitted_count);
+                if remaining == 0 || batch.is_empty() {
+                    continue;
+                }
+                let take_n = batch.len().min(remaining);
+                let slice = &batch[..take_n];
+                emitted_count += take_n;
+                let piece = detokenize_tokens(
+                    &detok_client,
+                    detok_base.as_deref(),
+                    &decoder,
+                    slice,
+                )
+                .await;
+                let frame = format_stream_chunk(
+                    kind,
+                    &completion_id,
+                    created_unix,
+                    &model_name,
+                    &piece,
+                    false,
+                );
+                if cache_buf.len() + frame.len() <= 4 * 1024 * 1024 {
+                    cache_buf.extend_from_slice(frame.as_bytes());
+                }
+                if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                    gen_handle.abort();
+                    return;
+                }
+            }
+
+            let (finish_reason, clean_eof) = match done_rx.await {
+                Ok(Ok(res)) => {
+                    let fr = if res.eog_hit { "stop" } else { "length" };
+                    bridge.record_telemetry_update(res.telemetry, backbone_nodes);
+                    (fr, true)
+                }
+                Ok(Err(err)) => {
+                    bridge.record_backbone_degraded(err.to_string());
+                    ("error", false)
+                }
+                Err(_) => {
+                    bridge.record_backbone_degraded("cluster coordinator stopped".into());
+                    ("error", false)
+                }
+            };
+
+            let total_ns = t0.elapsed().as_nanos() as u64;
+            let final_frame = format_stream_done(
+                kind,
+                &completion_id,
+                created_unix,
+                &model_name,
+                finish_reason,
+                prompt_token_count,
+                emitted_count as u64,
+                total_ns,
+            );
+            if clean_eof && cache_buf.len() + final_frame.len() <= 4 * 1024 * 1024 {
+                cache_buf.extend_from_slice(final_frame.as_bytes());
+                if let Some(cache_cb) = on_cache_complete {
+                    cache_cb(ct_for_cache, Bytes::from(cache_buf));
+                }
+            }
+            let _ = tx.send(Ok(Bytes::from(final_frame))).await;
+        });
+
+        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header("X-Aide-Cache", "MISS")
+            .header("X-Oflo-Cluster-Active", "1")
+            .body(Body::from_stream(stream))
+            .unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_open_before_first_token(
+        &self,
+        kind: ClusterEndpointKind,
+        fallback_base: Option<&str>,
+        body: &Value,
+        raw_request_body: Bytes,
+        req_headers: &HeaderMap,
+        model_name: &str,
+        want_stream: bool,
+        slot_id: usize,
+        http_client: &reqwest::Client,
+        reason: &str,
+    ) -> Response {
+        let Some(base_url) = fallback_base.map(str::trim).filter(|s| !s.is_empty()) else {
+            return backbone_degraded_response(kind, reason);
+        };
+
+        // Check fallback upstream health quickly so we fail fast if fallback is also down.
+        let health_ok = http_client
+            .get(format!("{base_url}/health"))
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if !health_ok {
+            return backbone_degraded_response(kind, reason);
+        }
+
+        let t0 = Instant::now();
+        let target_url = format!("{base_url}{}", kind.upstream_path());
+        let mut req_builder = http_client.post(&target_url);
+        for (k, v) in req_headers {
+            let kl = k.as_str().to_ascii_lowercase();
+            if kl == "host" || kl == "connection" || kl == "content-length" {
+                continue;
+            }
+            if let Ok(val) = v.to_str() {
+                req_builder = req_builder.header(k.as_str(), val);
+            }
+        }
+
+        let forward_body = if kind.is_openai() {
+            if raw_request_body.is_empty() {
+                serde_json::to_vec(body).unwrap_or_default()
+            } else {
+                raw_request_body.to_vec()
+            }
+        } else {
+            // Convert Ollama request into OpenAI chat payload for local llama-server fallback.
+            let mut m = Map::new();
+            m.insert("model".to_string(), json!(model_name));
+            let msgs = if let Some(arr) = body.get("messages").and_then(Value::as_array) {
+                Value::Array(arr.clone())
+            } else {
+                let mut v = Vec::new();
+                if let Some(sys) = body
+                    .get("system")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    v.push(json!({ "role": "system", "content": sys }));
+                }
+                let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+                v.push(json!({ "role": "user", "content": prompt }));
+                Value::Array(v)
+            };
+            m.insert("messages".to_string(), msgs);
+            m.insert("stream".to_string(), json!(want_stream));
+            m.insert("id_slot".to_string(), json!(slot_id));
+            if let Some(opts) = body.get("options").and_then(Value::as_object) {
+                if let Some(v) = opts.get("temperature").and_then(Value::as_f64) {
+                    m.insert("temperature".to_string(), json!(v));
+                }
+                if let Some(v) = opts.get("top_p").and_then(Value::as_f64) {
+                    m.insert("top_p".to_string(), json!(v));
+                }
+                if let Some(v) = opts.get("top_k").and_then(Value::as_i64) {
+                    m.insert("top_k".to_string(), json!(v));
+                }
+                if let Some(v) = opts.get("repeat_penalty").and_then(Value::as_f64) {
+                    m.insert("repeat_penalty".to_string(), json!(v));
+                }
+                if let Some(v) = opts.get("min_p").and_then(Value::as_f64) {
+                    m.insert("min_p".to_string(), json!(v));
+                }
+                if let Some(v) = opts.get("seed").and_then(Value::as_i64) {
+                    m.insert("seed".to_string(), json!(v));
+                }
+                if let Some(np) = opts.get("num_predict").and_then(Value::as_i64) {
+                    if np > 0 {
+                        m.insert("max_tokens".to_string(), json!(np));
+                    }
+                }
+            }
+            let stops = extract_stop_strings(body);
+            if !stops.is_empty() {
+                m.insert("stop".to_string(), json!(stops));
+            }
+            if want_stream {
+                m.insert("stream_options".to_string(), json!({ "include_usage": true }));
+            }
+            serde_json::to_vec(&Value::Object(m)).unwrap_or_default()
+        };
+
+        let up_res = match req_builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(forward_body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => return backbone_degraded_response(kind, reason),
+        };
+
+        // OpenAI endpoints stream directly from fallback llama-server with failover header.
+        if kind.is_openai() {
+            let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    HeaderName::from_static(HEADER_CLUSTER_FAILOVER),
+                    HeaderValue::from_static("fallback-local"),
+                );
+            for (k, v) in up_res.headers() {
+                let kl = k.as_str().to_ascii_lowercase();
+                if kl == "transfer-encoding"
+                    || kl == "connection"
+                    || kl == "access-control-allow-origin"
+                {
+                    continue;
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_str().as_bytes()),
+                    HeaderValue::from_bytes(v.as_bytes()),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            let stream = up_res
+                .bytes_stream()
+                .map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
+            return builder.body(Body::from_stream(stream)).unwrap();
+        }
+
+        // Ollama endpoints (/api/chat, /api/generate) translate OpenAI fallback responses back
+        // into native Ollama JSON or NDJSON so Ollama SDK / oflo-mcp callers parse cleanly.
+        let model_owned = model_name.to_string();
+        if !want_stream {
+            let up_val: Value = match up_res.json().await {
+                Ok(v) => v,
+                Err(_) => return backbone_degraded_response(kind, reason),
+            };
+            // Pass through if upstream already emitted native Ollama JSON
+            let out_val = if up_val.get("done").is_some()
+                && (up_val.get("message").is_some() || up_val.get("response").is_some())
+            {
+                up_val
+            } else {
+                let choice = up_val
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let content = choice
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .or_else(|| choice.get("text").and_then(Value::as_str))
+                    .unwrap_or("");
+                let finish_reason = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stop");
+                let prompt_tokens = up_val
+                    .get("usage")
+                    .and_then(|u| u.get("prompt_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let completion_tokens = up_val
+                    .get("usage")
+                    .and_then(|u| u.get("completion_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let total_ns = t0.elapsed().as_nanos() as u64;
+                format_non_stream_json(
+                    kind,
+                    "ollama-fallback",
+                    0,
+                    &model_owned,
+                    content,
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_ns,
+                )
+            };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    HeaderName::from_static(HEADER_CLUSTER_FAILOVER),
+                    HeaderValue::from_static("fallback-local"),
+                )
+                .body(Body::from(serde_json::to_vec(&out_val).unwrap_or_default()))
+                .unwrap();
+        }
+
+        // Streaming OpenAI SSE -> Ollama NDJSON translation for fail-open fallback
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        tokio::spawn(async move {
+            let mut byte_stream = up_res.bytes_stream();
+            let mut buf = String::new();
+            let mut finish_reason = "stop".to_string();
+            let mut prompt_tokens: u64 = 0;
+            let mut completion_tokens: u64 = 0;
+
+            while let Some(chunk_res) = byte_stream.next().await {
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(_) => break,
+                };
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(nl) = buf.find('\n') {
+                    let raw_line = buf[..nl].trim().to_string();
+                    buf.drain(..=nl);
+                    let Some(data) = raw_line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    let Ok(evt) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
+                    if let Some(u) = evt.get("usage") {
+                        if let Some(p) = u.get("prompt_tokens").and_then(Value::as_u64) {
+                            prompt_tokens = p;
+                        }
+                        if let Some(c) = u.get("completion_tokens").and_then(Value::as_u64) {
+                            completion_tokens = c;
+                        }
+                    }
+                    let Some(ch) = evt.get("choices").and_then(|c| c.get(0)) else {
+                        continue;
+                    };
+                    if let Some(fr) = ch.get("finish_reason").and_then(Value::as_str) {
+                        if !fr.is_empty() {
+                            finish_reason = fr.to_string();
+                        }
+                    }
+                    let piece = ch
+                        .get("delta")
+                        .and_then(|d| d.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !piece.is_empty() {
+                        completion_tokens = completion_tokens.saturating_add(1);
+                        let line = format_stream_chunk(
+                            kind,
+                            "ollama-fallback",
+                            0,
+                            &model_owned,
+                            piece,
+                            false,
+                        );
+                        if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let total_ns = t0.elapsed().as_nanos() as u64;
+            let done_line = format_stream_done(
+                kind,
+                "ollama-fallback",
+                0,
+                &model_owned,
+                &finish_reason,
+                prompt_tokens,
+                completion_tokens,
+                total_ns,
+            );
+            let _ = tx.send(Ok(Bytes::from(done_line))).await;
+        });
+
+        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(
+                HeaderName::from_static(HEADER_CLUSTER_FAILOVER),
+                HeaderValue::from_static("fallback-local"),
+            )
+            .body(Body::from_stream(stream))
+            .unwrap()
+    }
+}
+
+/// Asynchronously detokenizes a committed batch of token IDs via a live `llama-server`
+/// `POST <base>/detokenize` (`{"tokens": [...]}` -> `{"content": "..."}`), falling back
+/// cleanly to `fallback_decoder` when no live HTTP detokenizer is configured or reachable.
+async fn detokenize_tokens(
+    client: &reqwest::Client,
+    detokenize_base: Option<&str>,
+    fallback_decoder: &TokenDecoderFn,
+    tokens: &[u32],
+) -> String {
+    if tokens.is_empty() {
+        return String::new();
+    }
+    if let Some(base) = detokenize_base {
+        let url = format!("{base}/detokenize");
+        if let Ok(resp) = client
+            .post(&url)
+            .timeout(Duration::from_millis(800))
+            .json(&json!({ "tokens": tokens }))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(content) = val.get("content").and_then(Value::as_str) {
+                        return content.to_string();
+                    }
+                }
+            }
+        }
+    }
+    tokens.iter().map(|&t| (fallback_decoder)(t)).collect()
+}
+
+/// Transparent pass-through wrapper over any `VerifyBackend` that notifies the HTTP streaming
+/// layer immediately on prefill (token 0) and on every verified speculative batch delta.
+struct StreamingVerifyTap {
+    inner: Arc<dyn VerifyBackend>,
+    first_tx: Mutex<Option<oneshot::Sender<Result<u32, NetcodeError>>>>,
+    delta_tx: mpsc::Sender<Vec<u32>>,
+}
+
+impl StreamingVerifyTap {
+    fn new(
+        inner: Arc<dyn VerifyBackend>,
+        first_tx: oneshot::Sender<Result<u32, NetcodeError>>,
+        delta_tx: mpsc::Sender<Vec<u32>>,
+    ) -> Self {
+        Self {
+            inner,
+            first_tx: Mutex::new(Some(first_tx)),
+            delta_tx,
+        }
+    }
+}
+
+impl VerifyBackend for StreamingVerifyTap {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    fn prefill<'a>(
+        &'a self,
+        session_id: &'a str,
+        prompt_tokens: &'a [u32],
+        sampler_cfg: &'a SamplerConfig,
+    ) -> BoxFuture<'a, Result<PrefillOutput, NetcodeError>> {
+        Box::pin(async move {
+            let res = self.inner.prefill(session_id, prompt_tokens, sampler_cfg).await;
+            if let Some(tx) = self
+                .first_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                match &res {
+                    Ok(out) => {
+                        let _ = tx.send(Ok(out.first_token));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.clone()));
+                    }
+                }
+            }
+            res
+        })
+    }
+
+    fn spec_verify<'a>(
+        &'a self,
+        req: SpecVerifyRequest,
+    ) -> BoxFuture<'a, Result<oflo_core::cluster::netcode::state::VerifyVerdict, NetcodeError>> {
+        Box::pin(async move {
+            let res = self.inner.spec_verify(req).await;
+            if let Ok(ref verdict) = res {
+                if !verdict.committed_delta.is_empty() {
+                    let _ = self.delta_tx.send(verdict.committed_delta.clone()).await;
+                }
+            }
+            res
+        })
+    }
+
+    fn kv_rollback<'a>(
+        &'a self,
+        session_id: &'a str,
+        new_kv_len: usize,
+    ) -> BoxFuture<'a, Result<(), NetcodeError>> {
+        self.inner.kv_rollback(session_id, new_kv_len)
+    }
+
+    fn tokenize<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Vec<u32>, NetcodeError>> {
+        self.inner.tokenize(text)
+    }
+
+    fn tokenizer_fingerprint<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<TokenizerFingerprint, NetcodeError>> {
+        self.inner.tokenizer_fingerprint()
+    }
+}
+
+pub fn default_token_decoder() -> TokenDecoderFn {
+    Arc::new(|tok: u32| format!(" t{tok}"))
+}
+
+pub fn backbone_degraded_response(kind: ClusterEndpointKind, detail: &str) -> Response {
+    let payload = if kind.is_openai() {
+        json!({
+            "error": {
+                "code": "cluster_backbone_degraded",
+                "type": "service_unavailable",
+                "retryable": true,
+                "message": format!("LAN Cluster Backbone unavailable: {detail}")
+            },
+            "retryable": true
+        })
+    } else {
+        json!({
+            "error": {
+                "code": "cluster_backbone_degraded",
+                "retryable": true,
+                "message": format!("LAN Cluster Backbone unavailable: {detail}")
+            },
+            "code": "cluster_backbone_degraded",
+            "retryable": true
+        })
+    };
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(
+            HeaderName::from_static(HEADER_CLUSTER_FAILOVER),
+            HeaderValue::from_static("backbone-lost"),
+        )
+        .body(Body::from(serde_json::to_vec(&payload).unwrap_or_default()))
+        .unwrap()
+}
+
+fn extract_prompt_text(body: &Value) -> String {
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        let mut out = String::new();
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(role);
+            out.push_str(": ");
+            out.push_str(content);
+        }
+        return out;
+    }
+    let sys = body.get("system").and_then(Value::as_str).unwrap_or("");
+    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
+    if sys.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{sys}\n{prompt}")
+    }
+}
+
+fn extract_max_tokens(body: &Value) -> Option<usize> {
+    body.get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .or_else(|| body.get("options").and_then(|o| o.get("num_predict")))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+}
+
+pub fn extract_stop_strings(body: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_val = |v: &Value| {
+        if let Some(s) = v.as_str() {
+            if !s.is_empty() && !out.iter().any(|existing: &String| existing == s) {
+                out.push(s.to_string());
+            }
+        } else if let Some(arr) = v.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() && !out.iter().any(|existing: &String| existing == s) {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+    };
+    if let Some(s) = body.get("stop") {
+        push_val(s);
+    }
+    if let Some(s) = body.get("options").and_then(|o| o.get("stop")) {
+        push_val(s);
+    }
+    out
+}
+
+fn parse_sampler_config(body: &Value) -> SamplerConfig {
+    let opts = body.get("options");
+    let get_f32 = |key: &str, default: f32| -> f32 {
+        body.get(key)
+            .or_else(|| opts.and_then(|o| o.get(key)))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(default)
+    };
+    let get_usize = |key: &str, default: usize| -> usize {
+        body.get(key)
+            .or_else(|| opts.and_then(|o| o.get(key)))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(default)
+    };
+    let seed = body
+        .get("seed")
+        .or_else(|| opts.and_then(|o| o.get("seed")))
+        .and_then(Value::as_u64)
+        .unwrap_or(SamplerConfig::default().seed);
+
+    let eog_tokens: Vec<u32> = body
+        .get("eog_tokens")
+        .or_else(|| opts.and_then(|o| o.get("eog_tokens")))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().map(|n| n as u32))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let stop_sequences: Vec<Vec<u32>> = body
+        .get("stop_sequences")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|seq| {
+                    seq.as_array().map(|toks| {
+                        toks.iter()
+                            .filter_map(|v| v.as_u64().map(|n| n as u32))
+                            .collect::<Vec<u32>>()
+                    })
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    SamplerConfig {
+        temperature: get_f32("temperature", 0.0),
+        // Never silently clamp top_k == 0 (strictly lossless full vocabulary).
+        top_k: get_usize("top_k", 0),
+        top_p: get_f32("top_p", 1.0),
+        min_p: get_f32("min_p", 0.0),
+        repeat_penalty: get_f32("repeat_penalty", 1.0),
+        repeat_last_n: get_usize("repeat_last_n", 64),
+        frequency_penalty: get_f32("frequency_penalty", 0.0),
+        presence_penalty: get_f32("presence_penalty", 0.0),
+        eog_tokens,
+        stop_sequences,
+        seed,
+    }
+}
+
+fn iso_now_utc() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn format_stream_chunk(
+    kind: ClusterEndpointKind,
+    completion_id: &str,
+    created: u64,
+    model: &str,
+    piece: &str,
+    is_first: bool,
+) -> String {
+    match kind {
+        ClusterEndpointKind::OpenAiChat => {
+            let mut delta = Map::new();
+            if is_first {
+                delta.insert("role".to_string(), json!("assistant"));
+            }
+            delta.insert("content".to_string(), json!(piece));
+            let evt = json!({
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "delta": Value::Object(delta),
+                    "finish_reason": Value::Null
+                }]
+            });
+            format!("data: {}\n\n", serde_json::to_string(&evt).unwrap_or_default())
+        }
+        ClusterEndpointKind::OpenAiCompletions => {
+            let evt = json!({
+                "id": completion_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "text": piece,
+                    "finish_reason": Value::Null
+                }]
+            });
+            format!("data: {}\n\n", serde_json::to_string(&evt).unwrap_or_default())
+        }
+        ClusterEndpointKind::OllamaChat => {
+            let evt = json!({
+                "model": model,
+                "created_at": iso_now_utc(),
+                "message": {
+                    "role": "assistant",
+                    "content": piece
+                },
+                "done": false
+            });
+            format!("{}\n", serde_json::to_string(&evt).unwrap_or_default())
+        }
+        ClusterEndpointKind::OllamaGenerate => {
+            let evt = json!({
+                "model": model,
+                "created_at": iso_now_utc(),
+                "response": piece,
+                "done": false
+            });
+            format!("{}\n", serde_json::to_string(&evt).unwrap_or_default())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_stream_done(
+    kind: ClusterEndpointKind,
+    completion_id: &str,
+    created: u64,
+    model: &str,
+    finish_reason: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_ns: u64,
+) -> String {
+    match kind {
+        ClusterEndpointKind::OpenAiChat => {
+            let final_evt = json!({
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": finish_reason
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens
+                }
+            });
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&final_evt).unwrap_or_default()
+            )
+        }
+        ClusterEndpointKind::OpenAiCompletions => {
+            let final_evt = json!({
+                "id": completion_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "text": "",
+                    "finish_reason": finish_reason
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens
+                }
+            });
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::to_string(&final_evt).unwrap_or_default()
+            )
+        }
+        ClusterEndpointKind::OllamaChat => {
+            let evt = json!({
+                "model": model,
+                "created_at": iso_now_utc(),
+                "message": { "role": "assistant", "content": "" },
+                "done": true,
+                "done_reason": finish_reason,
+                "total_duration": total_ns,
+                "load_duration": 0,
+                "prompt_eval_count": prompt_tokens,
+                "eval_count": completion_tokens,
+                "eval_duration": total_ns
+            });
+            format!("{}\n", serde_json::to_string(&evt).unwrap_or_default())
+        }
+        ClusterEndpointKind::OllamaGenerate => {
+            let evt = json!({
+                "model": model,
+                "created_at": iso_now_utc(),
+                "response": "",
+                "done": true,
+                "done_reason": finish_reason,
+                "total_duration": total_ns,
+                "load_duration": 0,
+                "prompt_eval_count": prompt_tokens,
+                "eval_count": completion_tokens,
+                "eval_duration": total_ns
+            });
+            format!("{}\n", serde_json::to_string(&evt).unwrap_or_default())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_non_stream_json(
+    kind: ClusterEndpointKind,
+    completion_id: &str,
+    created: u64,
+    model: &str,
+    full_text: &str,
+    finish_reason: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_ns: u64,
+) -> Value {
+    match kind {
+        ClusterEndpointKind::OpenAiChat => json!({
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": full_text },
+                "finish_reason": finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens
+            }
+        }),
+        ClusterEndpointKind::OpenAiCompletions => json!({
+            "id": completion_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "text": full_text,
+                "finish_reason": finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens
+            }
+        }),
+        ClusterEndpointKind::OllamaChat => json!({
+            "model": model,
+            "created_at": iso_now_utc(),
+            "message": { "role": "assistant", "content": full_text },
+            "done": true,
+            "done_reason": finish_reason,
+            "total_duration": total_ns,
+            "load_duration": 0,
+            "prompt_eval_count": prompt_tokens,
+            "eval_count": completion_tokens,
+            "eval_duration": total_ns
+        }),
+        ClusterEndpointKind::OllamaGenerate => json!({
+            "model": model,
+            "created_at": iso_now_utc(),
+            "response": full_text,
+            "done": true,
+            "done_reason": finish_reason,
+            "total_duration": total_ns,
+            "load_duration": 0,
+            "prompt_eval_count": prompt_tokens,
+            "eval_count": completion_tokens,
+            "eval_duration": total_ns
+        }),
+    }
+}

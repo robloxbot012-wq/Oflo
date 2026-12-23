@@ -1,0 +1,299 @@
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using OfloNode;
+using OfloNode.Models;
+using OfloNode.Services;
+using Xunit;
+
+namespace OfloNode.Tests;
+
+public sealed class NodeApplianceTests
+{
+    private sealed class StubHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+        public List<(HttpMethod Method, string Path, string Body)> Recorded { get; } = new();
+
+        public StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = request.Content != null
+                ? await request.Content.ReadAsStringAsync(cancellationToken)
+                : string.Empty;
+            Recorded.Add((request.Method, request.RequestUri?.AbsolutePath ?? string.Empty, body));
+            return _responder(request);
+        }
+    }
+
+    [Fact]
+    public void DefaultApplianceStatus_EnablesAggressiveServerModeAndClusterApplianceByDefault()
+    {
+        var status = NodeApplianceStatus.CreateDefaultStandby();
+
+        Assert.Equal("Aggressive", status.ServerMode.Level);
+        Assert.Equal("DedicatedAI", status.ServerMode.Profile);
+        Assert.True(status.ServerMode.Enabled);
+        Assert.True(status.ServerMode.ClusterAppliance);
+        Assert.True(status.ServerMode.BaselineCaptured);
+        Assert.True(status.ServerMode.RollbackAvailable);
+        Assert.Equal(ClusterTransportMode.Auto, status.Network.TransportMode);
+        Assert.True(status.Coordinator.AutoRejoin);
+        Assert.Equal(
+            "PROPRIETARY SERVER MODE: AGGRESSIVE (ON) + CLUSTER APPLIANCE",
+            NodeApplianceFormatting.FormatServerModeHeader(status.ServerMode));
+    }
+
+    [Fact]
+    public void JsonDtoParity_DeserializesRustCamelCasePayloadCleanly()
+    {
+        const string rustWireJson = @"{
+          ""schemaVersion"": 1,
+          ""nodeId"": ""node-rtx-4000"",
+          ""machineName"": ""CLUSTER-PC-02"",
+          ""daemonOnline"": true,
+          ""daemonVersion"": ""2.1.0"",
+          ""operatingState"": ""ActiveBackbone"",
+          ""ramTotalMb"": 65536,
+          ""ramUsedMb"": 14336,
+          ""ramFreeMb"": 51200,
+          ""coordinator"": {
+            ""paired"": true,
+            ""hostName"": ""MAIN-SERVER"",
+            ""ip"": ""169.254.42.10"",
+            ""port"": 11438,
+            ""pairingPin"": ""482915"",
+            ""autoRejoin"": true,
+            ""lastSeenUtc"": ""2026-12-23T14:00:00Z""
+          },
+          ""network"": {
+            ""transportMode"": ""EthernetDirect"",
+            ""linkClass"": ""WiredEthernet"",
+            ""adapterName"": ""Ethernet 2.5GbE"",
+            ""localIp"": ""169.254.42.11"",
+            ""linkSpeedMbps"": 2500,
+            ""rttMs"": 0.42
+          },
+          ""gpu"": {
+            ""available"": true,
+            ""name"": ""NVIDIA RTX PRO 4000 Blackwell"",
+            ""vramTotalMb"": 24576,
+            ""vramUsedMb"": 18432,
+            ""vramFreeMb"": 6144,
+            ""tempC"": 51.0,
+            ""utilPct"": 86.5
+          },
+          ""activeLease"": {
+            ""leaseId"": ""lease-001"",
+            ""clusterEpoch"": 7,
+            ""role"": ""Backbone"",
+            ""modelTag"": ""glm-4.5-air:iq4xs"",
+            ""layerStart"": 16,
+            ""layerEnd"": 31,
+            ""rpcPort"": 50052,
+            ""draftPort"": 11440
+          },
+          ""serverMode"": {
+            ""enabled"": true,
+            ""level"": ""Aggressive"",
+            ""profile"": ""DedicatedAI"",
+            ""clusterAppliance"": true,
+            ""phase"": ""ServerModeAggressive"",
+            ""baselineCaptured"": true,
+            ""rollbackAvailable"": true,
+            ""sweptProcessCount"": 14,
+            ""reclaimedRamMb"": 4120.5,
+            ""reclaimedVramMb"": 640.0,
+            ""recentSweptProcesses"": [
+              { ""pid"": 9001, ""name"": ""chrome"", ""ramMb"": 1200.0, ""vramMb"": 320.0 }
+            ]
+          }
+        }";
+
+        var parsed = JsonSerializer.Deserialize<NodeApplianceStatus>(rustWireJson, NodeJson.Options);
+        Assert.NotNull(parsed);
+        Assert.Equal("CLUSTER-PC-02", parsed!.MachineName);
+        Assert.Equal(NodeOperatingState.ActiveBackbone, parsed.OperatingState);
+        Assert.Equal(ClusterTransportMode.EthernetDirect, parsed.Network.TransportMode);
+        Assert.Equal(NodeLinkClass.WiredEthernet, parsed.Network.LinkClass);
+        Assert.True(parsed.Network.IsEthernetDirectLinkLocal);
+        Assert.Equal("482 915", NodeApplianceFormatting.FormatPinDisplay(parsed.Coordinator.PairingPin));
+        Assert.Equal("ACTIVE BACKBONE", NodeApplianceFormatting.FormatHeaderBanner(parsed));
+        Assert.Equal("ETHERNET DIRECT · 169.254/16 · 2.5GbE",
+            NodeApplianceFormatting.FormatTransportBadge(parsed.Network.TransportMode, parsed.Network));
+        Assert.Equal(14, parsed.ServerMode.SweptProcessCount);
+        Assert.Single(parsed.ServerMode.RecentSweptProcesses);
+        Assert.Equal("chrome", parsed.ServerMode.RecentSweptProcesses[0].Name);
+        Assert.Contains("LAYERS 16..31", NodeApplianceFormatting.FormatLeaseSummary(parsed.ActiveLease));
+    }
+
+    [Theory]
+    [InlineData("169.254.10.2", NodeLinkClass.WiredEthernet, true)]
+    [InlineData("169.254.10.2", NodeLinkClass.Wifi, false)]
+    [InlineData("192.168.1.50", NodeLinkClass.WiredEthernet, true)]
+    [InlineData("192.168.1.50", NodeLinkClass.Wifi, true)]
+    [InlineData("10.0.0.5", NodeLinkClass.WiredEthernet, true)]
+    [InlineData("172.16.4.9", NodeLinkClass.WiredEthernet, true)]
+    [InlineData("100.64.0.1", NodeLinkClass.WiredEthernet, false)]
+    [InlineData("100.100.100.100", NodeLinkClass.WiredEthernet, false)]
+    [InlineData("8.8.8.8", NodeLinkClass.WiredEthernet, false)]
+    [InlineData("not-an-ip", NodeLinkClass.WiredEthernet, false)]
+    public void TrustedClusterLanIp_EnforcesEthernetDirectLinkLocalAndRejectsCgnatAndPublic(
+        string ip,
+        NodeLinkClass linkClass,
+        bool expected)
+    {
+        Assert.Equal(expected, NodeApplianceFormatting.IsTrustedClusterLanIp(ip, linkClass));
+    }
+
+    [Fact]
+    public void TransportBadges_FormatAutoEthernetDirectSwitchAndMixedLanCleanly()
+    {
+        var wiredDirect = new NodeNetworkInfo
+        {
+            TransportMode = ClusterTransportMode.Auto,
+            LinkClass = NodeLinkClass.WiredEthernet,
+            LocalIp = "169.254.1.2",
+            LinkSpeedMbps = 2500
+        };
+        Assert.Equal("AUTO · ETHERNET DIRECT (169.254/16) · 2.5GbE",
+            NodeApplianceFormatting.FormatTransportBadge(ClusterTransportMode.Auto, wiredDirect));
+
+        var wiredSwitch = new NodeNetworkInfo
+        {
+            TransportMode = ClusterTransportMode.EthernetSwitch,
+            LinkClass = NodeLinkClass.WiredEthernet,
+            LocalIp = "192.168.1.12",
+            LinkSpeedMbps = 1000
+        };
+        Assert.Equal("ETHERNET SWITCH · 1GbE",
+            NodeApplianceFormatting.FormatTransportBadge(ClusterTransportMode.EthernetSwitch, wiredSwitch));
+
+        var wifiMixed = new NodeNetworkInfo
+        {
+            TransportMode = ClusterTransportMode.MixedLan,
+            LinkClass = NodeLinkClass.Wifi,
+            LocalIp = "192.168.1.88",
+            LinkSpeedMbps = 866
+        };
+        Assert.Equal("MIXED LAN · WI-FI · 866Mbps",
+            NodeApplianceFormatting.FormatTransportBadge(ClusterTransportMode.MixedLan, wifiMixed));
+    }
+
+    [Fact]
+    public async Task SupervisorClient_PollsStatusAndEnforcesJoinValidation()
+    {
+        var expected = new NodeApplianceStatus
+        {
+            MachineName = "NODE-A",
+            DaemonOnline = true,
+            OperatingState = NodeOperatingState.Ready,
+            Network = new NodeNetworkInfo
+            {
+                TransportMode = ClusterTransportMode.EthernetSwitch,
+                LinkClass = NodeLinkClass.WiredEthernet,
+                LocalIp = "192.168.50.21",
+                LinkSpeedMbps = 2500
+            }
+        };
+
+        var handler = new StubHttpHandler(req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/oflo/node/status")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(expected, NodeJson.Options), Encoding.UTF8, "application/json")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"ok\":true,\"message\":\"accepted\"}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var client = new NodeSupervisorClient("http://127.0.0.1:11438", handler);
+
+        var status = await client.GetStatusAsync();
+        Assert.True(status.DaemonOnline);
+        Assert.Equal("NODE-A", status.MachineName);
+        Assert.Equal("CLUSTER NODE READY", NodeApplianceFormatting.FormatHeaderBanner(status));
+
+        // Reject public / CGNAT IP before ever sending HTTP
+        var badIp = await client.JoinCoordinatorAsync("100.64.10.1", "123456", ClusterTransportMode.Auto);
+        Assert.False(badIp.Ok);
+        Assert.Equal(403, badIp.ExitCode);
+
+        // Reject invalid PIN length
+        var badPin = await client.JoinCoordinatorAsync("192.168.50.10", "123", ClusterTransportMode.Auto);
+        Assert.False(badPin.Ok);
+        Assert.Equal(400, badPin.ExitCode);
+
+        // Valid EthernetDirect 169.254.x.x + 6-digit PIN succeeds
+        var okJoin = await client.JoinCoordinatorAsync("169.254.50.10", "654321", ClusterTransportMode.EthernetDirect);
+        Assert.True(okJoin.Ok);
+        Assert.Contains(handler.Recorded, r => r.Path == "/oflo/node/join" && r.Body.Contains("169.254.50.10"));
+    }
+
+    [Fact]
+    public async Task SupervisorClient_ReturnsCleanStandbySnapshotWhenDaemonIsOffline()
+    {
+        var handler = new StubHttpHandler(_ => throw new HttpRequestException("connection refused"));
+        using var client = new NodeSupervisorClient("http://127.0.0.1:11438", handler);
+
+        var status = await client.GetStatusAsync();
+        Assert.False(status.DaemonOnline);
+        Assert.Equal(NodeOperatingState.Standby, status.OperatingState);
+        Assert.Equal("Aggressive", status.ServerMode.Level);
+        Assert.True(status.ServerMode.ClusterAppliance);
+    }
+
+    [Fact]
+    public void ParseServerModeScriptOutput_ParsesDryRunSweepJsonCleanly()
+    {
+        const string sampleJson = @"{
+          ""ok"": true,
+          ""action"": ""SweepProcesses"",
+          ""dryRun"": true,
+          ""wouldKillCount"": 2,
+          ""estimatedReclaimedMb"": 1450.5,
+          ""wouldKill"": [
+            { ""pid"": 1111, ""name"": ""chrome"", ""ramMb"": 900.5, ""vramMb"": 150.0 },
+            { ""pid"": 2222, ""name"": ""discord"", ""ramMb"": 300.0, ""vramMb"": 100.0 }
+          ],
+          ""summary"": ""[DryRun] ClusterAppliance sweep preview: 2 would-kill, est. 1450.5 MB reclaim""
+        }";
+
+        var parsed = NodeSupervisorClient.ParseServerModeScriptOutput(sampleJson, string.Empty, 0, dryRun: true);
+        Assert.True(parsed.Ok);
+        Assert.True(parsed.DryRun);
+        Assert.Equal(2, parsed.WouldKillCount);
+        Assert.Equal(1450.5, parsed.EstimatedReclaimedMb);
+        Assert.Equal(2, parsed.SweptProcesses.Count);
+        Assert.Equal("chrome", parsed.SweptProcesses[0].Name);
+        Assert.Equal(150.0, parsed.SweptProcesses[0].VramMb);
+    }
+
+    [Fact]
+    public void SelfTestRunner_ReportsOkWithAggressiveClusterApplianceDefaults()
+    {
+        var report = NodeSelfTestRunner.Run(includeWindowSmoke: false);
+
+        Assert.True(report.Ok);
+        Assert.Equal("OfloNode", report.App);
+        Assert.Equal("Aggressive", report.ServerModeDefault);
+        Assert.True(report.ClusterApplianceDefault);
+        Assert.Equal("Auto", report.TransportDefault);
+        Assert.True(report.DtoParityVerified);
+        Assert.Contains("EthernetDirect", report.SupportedTransports);
+        Assert.Contains("EthernetSwitch", report.SupportedTransports);
+        Assert.Contains("MixedLan", report.SupportedTransports);
+        Assert.Equal("http://127.0.0.1:11438/oflo/node/status", report.StatusEndpoint);
+    }
+}

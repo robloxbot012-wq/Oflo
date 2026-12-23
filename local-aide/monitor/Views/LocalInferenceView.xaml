@@ -5,6 +5,7 @@
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="0.44*" MinHeight="170"/>
             <RowDefinition Height="0.22*" MinHeight="108" MaxHeight="180"/>
             <RowDefinition Height="0.34*" MinHeight="150"/>
@@ -53,8 +54,57 @@
             </Border>
         </UniformGrid>
 
+        <!-- Live Cluster Mesh Telemetry Strip (visible only when LAN Cluster is active) -->
+        <Border x:Name="ClusterTelemetryStrip"
+                Grid.Row="1"
+                Style="{DynamicResource AppleCardStyle}"
+                BorderBrush="{DynamicResource SignalLocal}"
+                Padding="12,7"
+                Margin="0,0,0,12"
+                Visibility="Collapsed">
+            <DockPanel>
+                <Border x:Name="ClusterVerifyBadge"
+                        DockPanel.Dock="Right"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="7,2"
+                        VerticalAlignment="Center"
+                        Margin="10,0,0,0">
+                    <TextBlock x:Name="ClusterVerifyBadgeText"
+                               Text="oflo-verifyd"
+                               Style="{DynamicResource TypeCaption}"
+                               FontSize="10"
+                               Foreground="{DynamicResource SignalLocal}"/>
+                </Border>
+                <StackPanel VerticalAlignment="Center">
+                    <DockPanel>
+                        <TextBlock x:Name="ClusterMeshHeadlineText"
+                                   Text="[ LAN CLUSTER MESH · ACTIVE ]"
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontWeight="Bold"
+                                   Foreground="{DynamicResource SignalLocal}"/>
+                        <TextBlock x:Name="ClusterMeshDegradedText"
+                                   Text=""
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource SignalDanger}"
+                                   Margin="10,0,0,0"
+                                   Visibility="Collapsed"/>
+                    </DockPanel>
+                    <TextBox x:Name="ClusterMeshMetricsText"
+                             Style="{DynamicResource SelectableReadOnlyText}"
+                             Text="Live 0.0 / Pred 0.0 tok/s • α 0% • Saguaro 0% • k*=0 • 0 rollbacks • 0 Backbone / 0 Helpers"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="11"
+                             Foreground="{DynamicResource TextPrimary}"
+                             Margin="0,2,0,0"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
         <!-- Real-Time High-Fidelity Charts Row (Tok/s + GPU/VRAM) -->
-        <Grid Grid.Row="1" Margin="0,0,0,12">
+        <Grid Grid.Row="2" Margin="0,0,0,12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="12"/>
@@ -91,7 +141,7 @@
         </Grid>
 
         <!-- Current Tasks -->
-        <Border Grid.Row="2" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
+        <Border Grid.Row="3" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -122,7 +172,7 @@
         </Border>
 
         <!-- Bottom Row: Tool Breakdown + Recent Completed Tasks -->
-        <Grid Grid.Row="3">
+        <Grid Grid.Row="4">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="0.72*"/>
                 <ColumnDefinition Width="12"/>

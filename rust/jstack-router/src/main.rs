@@ -7,9 +7,14 @@
 //! - Honest 503 during OS-verified active LoRA training (no static quiet-hours blackout)
 //! - In-memory LRU response cache (512 entries, 128 MiB cap) keyed by activeModelDigest + prompt / X-Aide-Cache-Key
 
+mod cluster_proxy;
+
+use crate::cluster_proxy::{
+    ClusterEndpointKind, ClusterRouterBridge, ClusterRuntimeConfig,
+};
 use axum::{
     body::Body,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{any, get, post},
@@ -26,6 +31,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     env,
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -69,6 +75,8 @@ struct EngineConfig {
     load_mode: String,
     #[serde(default)]
     cache_ram_mib: i64,
+    #[serde(default)]
+    cluster: Option<ClusterRuntimeConfig>,
 }
 
 fn default_model_tag() -> String { "qwen4-35b-a3b:iq4xs".to_string() }
@@ -110,6 +118,7 @@ impl Default for EngineConfig {
             ollama_blobs_dir: default_ollama_blobs_dir(),
             load_mode: default_load_mode(),
             cache_ram_mib: 0,
+            cluster: None,
         }
     }
 }
@@ -451,6 +460,7 @@ struct AppState {
     vram_cache: Mutex<Option<VramCache>>,
     routing_cache: Mutex<RoutingModeCache>,
     response_cache: Arc<ResponseCache>,
+    cluster_bridge: Arc<ClusterRouterBridge>,
 }
 
 #[derive(Debug, Clone)]
@@ -530,6 +540,7 @@ impl AppState {
                 OfloRole::Host => "host".to_string(),
                 OfloRole::Standalone => "standalone".to_string(),
                 OfloRole::Client => "client".to_string(),
+                OfloRole::Cluster => "cluster".to_string(),
             };
         }
         "host".to_string()
@@ -1464,6 +1475,44 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
     let (total_slots, _queue_depth, slots) = state.scheduler.snapshot();
     let free_slots = slots.iter().filter(|s| !s.busy).count();
     let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
+    let cluster_active = state.cluster_bridge.is_active();
+    let cluster_json = state.cluster_bridge.telemetry_json();
+    if cluster_active {
+        let info = read_active_model_info(&state);
+        let meta = state.effective_model_meta();
+        let degraded = cluster_json
+            .get("degradedReason")
+            .and_then(Value::as_str)
+            .is_some();
+        return json_response(
+            if lock.locked { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK },
+            json!({
+                "ok": !lock.locked,
+                "engine": "oflo-netcode-cluster",
+                "router": "rust",
+                "role": role,
+                "routingMode": routing_mode.as_str(),
+                "model": meta.tag,
+                "upstream": format!("{}:{}", state.engine_host, state.engine_port),
+                "digest": meta.digest,
+                "version": info.version,
+                "freeSlots": free_slots,
+                "totalSlots": total_slots,
+                "slotCtxCap": state.slot_ctx_cap,
+                "locked": lock.locked,
+                "lockReason": lock.reason,
+                "trainingPid": lock.training_pid,
+                "trainingPidAlive": lock.training_pid_alive,
+                "cacheHits": cache_hits,
+                "cacheMisses": cache_misses,
+                "cacheEntries": cache_entries,
+                "cacheBytes": cache_bytes,
+                "clusterActive": true,
+                "clusterDegraded": degraded,
+                "cluster": cluster_json
+            }),
+        );
+    }
     match fetch_engine_json(&state, "/health", 2500).await {
         Ok(h) => {
             let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok");
@@ -1491,7 +1540,9 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                     "cacheHits": cache_hits,
                     "cacheMisses": cache_misses,
                     "cacheEntries": cache_entries,
-                    "cacheBytes": cache_bytes
+                    "cacheBytes": cache_bytes,
+                    "clusterActive": false,
+                    "cluster": cluster_json
                 }),
             )
         }
@@ -1512,6 +1563,8 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                 "trainingPidAlive": lock.training_pid_alive,
                 "cacheHits": cache_hits,
                 "cacheMisses": cache_misses,
+                "clusterActive": false,
+                "cluster": cluster_json,
                 "error": e
             }),
         ),
@@ -1526,10 +1579,12 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
     let (max_slots, queue_depth, slots) = state.scheduler.snapshot();
     let free_slots = slots.iter().filter(|s| !s.busy).count();
     let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
+    let cluster_active = state.cluster_bridge.is_active();
+    let cluster_json = state.cluster_bridge.telemetry_json();
     json_response(
         StatusCode::OK,
         json!({
-            "engine": "llama-server",
+            "engine": if cluster_active { "oflo-netcode-cluster" } else { "llama-server" },
             "router": "rust",
             "role": role,
             "routingMode": routing_mode.as_str(),
@@ -1550,7 +1605,62 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
             "cacheHits": cache_hits,
             "cacheMisses": cache_misses,
             "cacheEntries": cache_entries,
-            "cacheBytes": cache_bytes
+            "cacheBytes": cache_bytes,
+            "clusterActive": cluster_active,
+            "cluster": cluster_json
+        }),
+    )
+}
+
+async fn handle_router_cluster_config(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let peer_loopback = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(false);
+    if !peer_loopback {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "ok": false, "error": "loopback_only" }),
+        );
+    }
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 256 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": e.to_string() }),
+            )
+        }
+    };
+    let cfg: ClusterRuntimeConfig = match serde_json::from_slice(&body_bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": format!("invalid cluster runtime config: {e}") }),
+            )
+        }
+    };
+    let daemon_url = cfg.cluster_daemon_url.clone();
+    if let Err(e) = state.cluster_bridge.apply_runtime_config(cfg) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": e }),
+        );
+    }
+    if let Some(url) = daemon_url {
+        let _ = state.cluster_bridge.sync_from_daemon_url(&state.client, &url).await;
+    }
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "clusterActive": state.cluster_bridge.is_active(),
+            "cluster": state.cluster_bridge.telemetry_json()
         }),
     )
 }
@@ -1657,6 +1767,37 @@ async fn handle_ollama_common_inner(
     let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
 
     let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
+    if state.cluster_bridge.is_active() {
+        let slot_id = slot_guard.slot_id();
+        let cache_arc = Arc::clone(&state.response_cache);
+        let cache_cb = cache_key.map(|ck| {
+            move |ct: String, bytes: Bytes| {
+                cache_arc.put(ck, CachedResponse { content_type: ct, body: bytes });
+            }
+        });
+        let kind = if is_generate {
+            ClusterEndpointKind::OllamaGenerate
+        } else {
+            ClusterEndpointKind::OllamaChat
+        };
+        return state
+            .cluster_bridge
+            .handle_cluster_inference(
+                kind,
+                &body,
+                raw_body,
+                &headers,
+                req_model,
+                want_stream,
+                state.slot_ctx_cap as usize,
+                slot_id,
+                slot_guard,
+                &state.client,
+                cache_cb,
+            )
+            .await;
+    }
+
     let t0 = Instant::now();
     let payload = build_llama_payload_from_ollama(&body, slot_guard.slot_id(), &state);
     let want_stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -1954,6 +2095,38 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
     let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
     let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
 
+    if state.cluster_bridge.is_active() {
+        let slot_id = slot_guard.slot_id();
+        let req_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&state.cfg.model_tag)
+            .to_string();
+        let cache_arc = Arc::clone(&state.response_cache);
+        let cache_cb = cache_key.map(|ck| {
+            move |ct: String, bytes: Bytes| {
+                cache_arc.put(ck, CachedResponse { content_type: ct, body: bytes });
+            }
+        });
+        return state
+            .cluster_bridge
+            .handle_cluster_inference(
+                ClusterEndpointKind::OpenAiChat,
+                &body,
+                raw_body,
+                &headers,
+                req_model,
+                want_stream,
+                state.slot_ctx_cap as usize,
+                slot_id,
+                slot_guard,
+                &state.client,
+                cache_cb,
+            )
+            .await;
+    }
+
     if let Some(obj) = body.as_object_mut() {
         obj.insert("cache_prompt".to_string(), json!(true));
         if !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
@@ -1965,6 +2138,168 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
     }
 
     let url = format!("http://{}:{}/v1/chat/completions", state.engine_host, state.engine_port);
+    let up_res = match send_upstream_with_retry(|| state.client.post(&url).json(&body)).await {
+        Ok(r) => r,
+        Err(e) => return engine_unavailable_openai_response(&e.to_string()),
+    };
+
+    let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
+    let resp_ct = up_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json; charset=utf-8")
+        .to_string();
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("X-Aide-Cache", "MISS");
+    for (k, v) in up_res.headers() {
+        let kl = k.as_str().to_ascii_lowercase();
+        if kl == "transfer-encoding" || kl == "connection" || kl == "access-control-allow-origin" {
+            continue;
+        }
+        builder = builder.header(k.as_str(), v.as_bytes());
+    }
+
+    let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let cache_arc = Arc::clone(&state.response_cache);
+    let cacheable_status = status == StatusCode::OK;
+    tokio::spawn(async move {
+        let _guard = slot_guard;
+        let mut s = up_res.bytes_stream();
+        let mut cache_buf: Vec<u8> = Vec::new();
+        let mut cache_overflow = !cacheable_status || cache_key.is_none();
+        let mut clean_eof = true;
+        while let Some(chunk) = s.next().await {
+            match chunk {
+                Ok(b) => {
+                    if !cache_overflow {
+                        if cache_buf.len() + b.len() <= CACHE_MAX_ENTRY_BYTES {
+                            cache_buf.extend_from_slice(&b);
+                        } else {
+                            cache_overflow = true;
+                            cache_buf.clear();
+                        }
+                    }
+                    if tx.send(Ok(b)).await.is_err() {
+                        clean_eof = false;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    clean_eof = false;
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+            }
+        }
+        if clean_eof && !cache_overflow && !cache_buf.is_empty() {
+            if let Some(ck) = cache_key {
+                cache_arc.put(
+                    ck,
+                    CachedResponse {
+                        content_type: resp_ct,
+                        body: Bytes::from(cache_buf),
+                    },
+                );
+            }
+        }
+    });
+    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    builder.body(Body::from_stream(stream)).unwrap()
+}
+
+async fn handle_openai_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let tier = extract_task_tier_header(&headers);
+    let routing_mode = state.effective_routing_mode();
+    let mut resp = handle_openai_completions_inner(state, headers, raw_body).await;
+    stamp_routing_headers(&mut resp, routing_mode, &tier);
+    resp
+}
+
+async fn handle_openai_completions_inner(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let lock = get_quiet_or_training_lock(&state.oflo_store);
+    if lock.locked {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": {
+                    "message": format!("training_active: {}", lock.reason.unwrap_or_default()),
+                    "type": "service_unavailable",
+                    "code": "training_active"
+                },
+                "retryable": true
+            }),
+        );
+    }
+
+    let mut body: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
+    };
+    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let active_digest = read_active_model_info(&state).digest;
+    let cache_key = build_cache_key("openai_completions", &headers, &body, &active_digest, want_stream);
+    if let Some(ref ck) = cache_key {
+        if let Some(hit) = state.response_cache.get(ck) {
+            return cached_http_response(hit);
+        }
+    }
+
+    let max_tokens = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let lane = resolve_lane(&headers, max_tokens);
+    let prefix_hash = compute_prefix_hash(&headers, None);
+    let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
+
+    if state.cluster_bridge.is_active() {
+        let slot_id = slot_guard.slot_id();
+        let req_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&state.cfg.model_tag)
+            .to_string();
+        let cache_arc = Arc::clone(&state.response_cache);
+        let cache_cb = cache_key.map(|ck| {
+            move |ct: String, bytes: Bytes| {
+                cache_arc.put(ck, CachedResponse { content_type: ct, body: bytes });
+            }
+        });
+        return state
+            .cluster_bridge
+            .handle_cluster_inference(
+                ClusterEndpointKind::OpenAiCompletions,
+                &body,
+                raw_body,
+                &headers,
+                req_model,
+                want_stream,
+                state.slot_ctx_cap as usize,
+                slot_id,
+                slot_guard,
+                &state.client,
+                cache_cb,
+            )
+            .await;
+    }
+
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("cache_prompt".to_string(), json!(true));
+        if !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
+            obj.insert("id_slot".to_string(), json!(slot_guard.slot_id()));
+        }
+    }
+
+    let url = format!("http://{}:{}/v1/completions", state.engine_host, state.engine_port);
     let up_res = match send_upstream_with_retry(|| state.client.post(&url).json(&body)).await {
         Ok(r) => r,
         Err(e) => return engine_unavailable_openai_response(&e.to_string()),
@@ -2176,6 +2511,11 @@ async fn main() {
 
     let oflo_store = OfloConfigStore::new(OfloConfigStore::default_state_dir(), None);
     let client = build_upstream_client();
+    let cluster_bridge = match cfg.cluster.as_ref() {
+        Some(c_cfg) => ClusterRouterBridge::from_runtime_config(c_cfg)
+            .unwrap_or_else(|_| ClusterRouterBridge::inactive()),
+        None => ClusterRouterBridge::inactive(),
+    };
 
     let state = Arc::new(AppState {
         cfg,
@@ -2190,21 +2530,10 @@ async fn main() {
         vram_cache: Mutex::new(None),
         routing_cache: Mutex::new(RoutingModeCache::default()),
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
+        cluster_bridge,
     });
 
-    let app = Router::new()
-        .route("/api/version", get(handle_api_version))
-        .route("/api/tags", get(handle_api_tags))
-        .route("/api/ps", get(handle_api_ps))
-        .route("/api/show", post(handle_api_show))
-        .route("/api/chat", post(handle_ollama_chat))
-        .route("/api/generate", post(handle_ollama_generate))
-        .route("/v1/models", get(handle_openai_models))
-        .route("/v1/chat/completions", post(handle_openai_chat))
-        .route("/router/health", get(handle_router_health))
-        .route("/router/status", get(handle_router_status))
-        .fallback(any(handle_fallback))
-        .with_state(state);
+    let app = build_router_app(state);
 
     let bind_addr = format!("{router_host}:{router_port}");
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -2214,7 +2543,30 @@ async fn main() {
     println!(
         "[jstack-router] listening on http://{actual_addr} -> http://{engine_host}:{engine_port} (slots={max_slots})"
     );
-    axum::serve(listener, app).await.expect("axum serve failed");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("axum serve failed");
+}
+
+fn build_router_app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/version", get(handle_api_version))
+        .route("/api/tags", get(handle_api_tags))
+        .route("/api/ps", get(handle_api_ps))
+        .route("/api/show", post(handle_api_show))
+        .route("/api/chat", post(handle_ollama_chat))
+        .route("/api/generate", post(handle_ollama_generate))
+        .route("/v1/models", get(handle_openai_models))
+        .route("/v1/chat/completions", post(handle_openai_chat))
+        .route("/v1/completions", post(handle_openai_completions))
+        .route("/router/health", get(handle_router_health))
+        .route("/router/status", get(handle_router_status))
+        .route("/router/cluster/config", post(handle_router_cluster_config))
+        .fallback(any(handle_fallback))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -2253,6 +2605,7 @@ mod tests {
             vram_cache: Mutex::new(None),
             routing_cache: Mutex::new(RoutingModeCache::default()),
             response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
+            cluster_bridge: ClusterRouterBridge::inactive(),
         })
     }
 
@@ -2598,6 +2951,1289 @@ mod tests {
         );
 
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn test_state_with_cluster(
+        engine_port: u16,
+        state_dir: PathBuf,
+        cluster_bridge: Arc<ClusterRouterBridge>,
+    ) -> Arc<AppState> {
+        Arc::new(AppState {
+            cfg: EngineConfig::default(),
+            config_dir: state_dir.clone(),
+            oflo_store: OfloConfigStore::new(state_dir, None),
+            engine_host: "127.0.0.1".into(),
+            engine_port,
+            max_slots: 4,
+            slot_ctx_cap: 32768,
+            scheduler: SlotScheduler::new(4),
+            client: build_upstream_client(),
+            vram_cache: Mutex::new(None),
+            routing_cache: Mutex::new(RoutingModeCache::default()),
+            response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
+            cluster_bridge,
+        })
+    }
+
+    struct FailingBackboneVerifyBackend {
+        fail_on_tokenize: bool,
+    }
+
+    impl oflo_core::cluster::netcode::transport::VerifyBackend for FailingBackboneVerifyBackend {
+        fn backend_name(&self) -> &'static str {
+            "failing-backbone-verifyd"
+        }
+
+        fn prefill<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _prompt_tokens: &'a [u32],
+            _sampler_cfg: &'a oflo_core::cluster::netcode::state::SamplerConfig,
+        ) -> oflo_core::cluster::netcode::transport::BoxFuture<
+            'a,
+            Result<
+                oflo_core::cluster::netcode::transport::PrefillOutput,
+                oflo_core::cluster::netcode::transport::NetcodeError,
+            >,
+        > {
+            Box::pin(async move {
+                Err(oflo_core::cluster::netcode::transport::NetcodeError::BackendUnavailable(
+                    "backbone node rpc link dropped before token 0".to_string(),
+                ))
+            })
+        }
+
+        fn spec_verify<'a>(
+            &'a self,
+            _req: oflo_core::cluster::netcode::transport::SpecVerifyRequest,
+        ) -> oflo_core::cluster::netcode::transport::BoxFuture<
+            'a,
+            Result<
+                oflo_core::cluster::netcode::state::VerifyVerdict,
+                oflo_core::cluster::netcode::transport::NetcodeError,
+            >,
+        > {
+            Box::pin(async move {
+                Err(oflo_core::cluster::netcode::transport::NetcodeError::BackendUnavailable(
+                    "backbone lost".to_string(),
+                ))
+            })
+        }
+
+        fn kv_rollback<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _new_kv_len: usize,
+        ) -> oflo_core::cluster::netcode::transport::BoxFuture<
+            'a,
+            Result<(), oflo_core::cluster::netcode::transport::NetcodeError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn tokenize<'a>(
+            &'a self,
+            _text: &'a str,
+        ) -> oflo_core::cluster::netcode::transport::BoxFuture<
+            'a,
+            Result<Vec<u32>, oflo_core::cluster::netcode::transport::NetcodeError>,
+        > {
+            let fail = self.fail_on_tokenize;
+            Box::pin(async move {
+                if fail {
+                    Err(oflo_core::cluster::netcode::transport::NetcodeError::BackendUnavailable(
+                        "backbone tokenize unreachable".to_string(),
+                    ))
+                } else {
+                    Ok(vec![11, 22, 33, 44])
+                }
+            })
+        }
+
+        fn tokenizer_fingerprint<'a>(
+            &'a self,
+        ) -> oflo_core::cluster::netcode::transport::BoxFuture<
+            'a,
+            Result<
+                oflo_core::cluster::netcode::transport::TokenizerFingerprint,
+                oflo_core::cluster::netcode::transport::NetcodeError,
+            >,
+        > {
+            Box::pin(async {
+                Ok(oflo_core::cluster::netcode::transport::TokenizerFingerprint {
+                    tokenizer_sha256: "sim-tok-v1".to_string(),
+                    vocab_size: 128,
+                })
+            })
+        }
+    }
+
+    fn decode_tokens(tokens: &[u32]) -> String {
+        let dec = crate::cluster_proxy::default_token_decoder();
+        tokens.iter().map(|&t| (dec)(t)).collect()
+    }
+
+    fn parse_openai_chat_sse(raw: &str) -> (String, bool, bool) {
+        let mut out = String::new();
+        let mut saw_role = false;
+        let mut saw_done = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(delta) = v
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                {
+                    if delta.get("role").and_then(Value::as_str) == Some("assistant") {
+                        saw_role = true;
+                    }
+                    if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                        out.push_str(c);
+                    }
+                }
+            }
+        }
+        (out, saw_role, saw_done)
+    }
+
+    fn parse_openai_completions_sse(raw: &str) -> (String, bool) {
+        let mut out = String::new();
+        let mut saw_done = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(txt) = v
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    out.push_str(txt);
+                }
+            }
+        }
+        (out, saw_done)
+    }
+
+    fn parse_ollama_ndjson(raw: &str, is_generate: bool) -> (String, bool) {
+        let mut out = String::new();
+        let mut saw_done = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(trimmed).expect("valid Ollama NDJSON line");
+            if is_generate {
+                if let Some(r) = v.get("response").and_then(Value::as_str) {
+                    out.push_str(r);
+                }
+            } else if let Some(c) = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+            {
+                out.push_str(c);
+            }
+            if v.get("done").and_then(Value::as_bool) == Some(true) {
+                saw_done = true;
+            }
+        }
+        (out, saw_done)
+    }
+
+    #[tokio::test]
+    async fn cluster_openai_sse_and_ollama_ndjson_exact_lossless_streaming() {
+        use oflo_core::cluster::netcode::{
+            engram_prefetch::OsEngramPrefetcher,
+            state::SamplerConfig,
+            transport::{
+                DraftBackend, LocalNgramDraftBackend, SimRttDraftBackend, SimRttProfile,
+                SimRttVerifyBackend, SimTargetModel, VerifyBackend,
+            },
+            NetcodeCoordinatorConfig,
+        };
+
+        let model = SimTargetModel::new(128, 0xC105_7E41);
+        let verify: Arc<dyn VerifyBackend> = Arc::new(SimRttVerifyBackend::new(
+            model.clone(),
+            SimRttProfile::zero_latency(),
+        ));
+        let helper: Arc<dyn DraftBackend> = Arc::new(SimRttDraftBackend::new(
+            "helper-1",
+            model.clone(),
+            SimRttProfile::zero_latency(),
+            0.85,
+        ));
+        let ngram: Arc<dyn DraftBackend> = Arc::new(LocalNgramDraftBackend::new(128, "sim-tok-v1"));
+        let engram = Arc::new(OsEngramPrefetcher::metadata_only(16 * 1024, 4096));
+
+        let coord_cfg = NetcodeCoordinatorConfig {
+            cluster_epoch: 7,
+            initial_k: 4,
+            max_k: 8,
+            predicted_tps: 38.0,
+            ..NetcodeCoordinatorConfig::default()
+        };
+        let bridge = ClusterRouterBridge::with_backends(
+            Arc::clone(&verify),
+            vec![helper],
+            ngram,
+            engram,
+            crate::cluster_proxy::default_token_decoder(),
+            None,
+            coord_cfg,
+            2,
+        );
+
+        let tmp = env::temp_dir().join(format!("jstack-cluster-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state_with_cluster(11436, tmp.clone(), bridge);
+        let app = build_router_app(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = build_upstream_client();
+        let greedy = SamplerConfig::greedy();
+
+        // 1. OpenAI /v1/chat/completions SSE stream + exact lossless check + ResponseCache HIT
+        let chat_prompt = "user: explain speculative rollback";
+        let chat_prompt_toks = verify.tokenize(chat_prompt).await.unwrap();
+        let (ref_chat_toks, _) = model.generate_reference_greedy(&chat_prompt_toks, 24, &greedy);
+        let ref_chat_text = decode_tokens(&ref_chat_toks);
+
+        let chat_payload = json!({
+            "model": "qwen4-35b-a3b:iq4xs",
+            "messages": [{ "role": "user", "content": "explain speculative rollback" }],
+            "temperature": 0.0,
+            "max_tokens": 24,
+            "stream": true
+        });
+        let resp1 = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header("x-oflo-task-tier", "complex")
+            .json(&chat_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp1.headers().get("x-aide-cache").and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        assert_eq!(
+            resp1.headers().get("x-oflo-task-tier").and_then(|v| v.to_str().ok()),
+            Some("complex")
+        );
+        let ct1 = resp1
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct1.contains("text/event-stream"), "unexpected content-type: {ct1}");
+        let raw_sse = resp1.text().await.unwrap();
+        let (chat_out, saw_role, saw_done) = parse_openai_chat_sse(&raw_sse);
+        assert!(saw_role, "first SSE chunk must carry assistant role");
+        assert!(saw_done, "OpenAI SSE stream must terminate with data: [DONE]");
+        assert_eq!(
+            chat_out, ref_chat_text,
+            "OpenAI chat SSE tokens must be 100% lossless bit-identical to target reference"
+        );
+
+        // Repeat exact deterministic request -> ResponseCache HIT preserves lossless bytes
+        let resp1_cached = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&chat_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1_cached.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp1_cached
+                .headers()
+                .get("x-aide-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+        assert_eq!(resp1_cached.text().await.unwrap(), raw_sse);
+
+        // 2. OpenAI /v1/completions SSE stream + exact lossless check
+        let comp_prompt = "fn verify_lossless() {";
+        let comp_prompt_toks = verify.tokenize(comp_prompt).await.unwrap();
+        let (ref_comp_toks, _) = model.generate_reference_greedy(&comp_prompt_toks, 18, &greedy);
+        let ref_comp_text = decode_tokens(&ref_comp_toks);
+
+        let resp2 = client
+            .post(format!("http://{addr}/v1/completions"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "prompt": comp_prompt,
+                "temperature": 0.0,
+                "max_tokens": 18,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+        let (comp_out, comp_done) = parse_openai_completions_sse(&resp2.text().await.unwrap());
+        assert!(comp_done);
+        assert_eq!(comp_out, ref_comp_text);
+
+        // 3. Ollama /api/chat NDJSON stream + exact lossless check
+        let ochat_prompt = "user: stream ollama chat cleanly";
+        let ochat_toks = verify.tokenize(ochat_prompt).await.unwrap();
+        let (ref_ochat_toks, _) = model.generate_reference_greedy(&ochat_toks, 20, &greedy);
+        let ref_ochat_text = decode_tokens(&ref_ochat_toks);
+
+        let resp3 = client
+            .post(format!("http://{addr}/api/chat"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "stream ollama chat cleanly" }],
+                "stream": true,
+                "options": { "temperature": 0.0, "num_predict": 20 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), reqwest::StatusCode::OK);
+        let ct3 = resp3
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct3.contains("application/x-ndjson"), "unexpected content-type: {ct3}");
+        let (ochat_out, ochat_done) = parse_ollama_ndjson(&resp3.text().await.unwrap(), false);
+        assert!(ochat_done);
+        assert_eq!(ochat_out, ref_ochat_text);
+
+        // 4. Ollama /api/generate NDJSON stream + exact lossless check
+        let ogen_prompt = "user: stream ollama generate cleanly";
+        let ogen_toks = verify.tokenize(ogen_prompt).await.unwrap();
+        let (ref_ogen_toks, _) = model.generate_reference_greedy(&ogen_toks, 16, &greedy);
+        let ref_ogen_text = decode_tokens(&ref_ogen_toks);
+
+        let resp4 = client
+            .post(format!("http://{addr}/api/generate"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "prompt": "stream ollama generate cleanly",
+                "stream": true,
+                "options": { "temperature": 0.0, "num_predict": 16 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp4.status(), reqwest::StatusCode::OK);
+        let (ogen_out, ogen_done) = parse_ollama_ndjson(&resp4.text().await.unwrap(), true);
+        assert!(ogen_done);
+        assert_eq!(ogen_out, ref_ogen_text);
+
+        // 5. All SlotScheduler slots released cleanly after streams finish
+        let (_, _, slots) = state.scheduler.snapshot();
+        assert!(
+            slots.iter().all(|s| !s.busy),
+            "every SlotGuard must be released upon stream completion"
+        );
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cluster_mid_stream_helper_kill_during_active_openai_sse_returns_200_lossless() {
+        use oflo_core::cluster::netcode::{
+            engram_prefetch::NoopEngramPrefetcher,
+            state::SamplerConfig,
+            transport::{
+                DraftBackend, LocalNgramDraftBackend, SimRttDraftBackend, SimRttProfile,
+                SimRttVerifyBackend, SimTargetModel, VerifyBackend,
+            },
+            NetcodeCoordinatorConfig,
+        };
+
+        let model = SimTargetModel::new(128, 0x57AE_4001);
+        let verify_profile = SimRttProfile {
+            rtt_ms: 0.0,
+            jitter_ms: 0.0,
+            compute_base_ms: 8.0,
+            compute_per_tok_ms: 0.5,
+        };
+        let helper_profile = SimRttProfile {
+            rtt_ms: 14.0,
+            jitter_ms: 0.0,
+            compute_base_ms: 4.0,
+            compute_per_tok_ms: 0.2,
+        };
+        let verify: Arc<dyn VerifyBackend> =
+            Arc::new(SimRttVerifyBackend::new(model.clone(), verify_profile));
+        let h1 = Arc::new(SimRttDraftBackend::new(
+            "wifi-helper-1",
+            model.clone(),
+            helper_profile,
+            0.85,
+        ));
+        let h2 = Arc::new(SimRttDraftBackend::new(
+            "wifi-helper-2",
+            model.clone(),
+            helper_profile,
+            0.80,
+        ));
+        let kill1 = h1.kill_switch();
+        let kill2 = h2.kill_switch();
+        let helpers: Vec<Arc<dyn DraftBackend>> = vec![h1, h2];
+        let ngram: Arc<dyn DraftBackend> = Arc::new(LocalNgramDraftBackend::new(128, "sim-tok-v1"));
+
+        let coord_cfg = NetcodeCoordinatorConfig {
+            cluster_epoch: 3,
+            initial_k: 4,
+            max_k: 8,
+            ..NetcodeCoordinatorConfig::default()
+        };
+        let bridge = ClusterRouterBridge::with_backends(
+            Arc::clone(&verify),
+            helpers,
+            ngram,
+            Arc::new(NoopEngramPrefetcher),
+            crate::cluster_proxy::default_token_decoder(),
+            None,
+            coord_cfg,
+            2,
+        );
+
+        let tmp = env::temp_dir().join(format!("jstack-cluster-kill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state_with_cluster(11436, tmp.clone(), bridge);
+        let app = build_router_app(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let greedy = SamplerConfig::greedy();
+        let prompt_toks = verify
+            .tokenize("user: survive mid-stream wifi helper death")
+            .await
+            .unwrap();
+        let (ref_toks, _) = model.generate_reference_greedy(&prompt_toks, 32, &greedy);
+        let ref_text = decode_tokens(&ref_toks);
+
+        let client = build_upstream_client();
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "survive mid-stream wifi helper death" }],
+                "temperature": 0.0,
+                "max_tokens": 32,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let mut byte_stream = resp.bytes_stream();
+        let mut raw_sse = String::new();
+        let mut killed_mid_stream = false;
+
+        while let Some(chunk_res) = byte_stream.next().await {
+            let chunk = chunk_res.expect("SSE stream must never error when helpers die mid-stream");
+            raw_sse.push_str(&String::from_utf8_lossy(&chunk));
+            if !killed_mid_stream && raw_sse.contains("data:") {
+                // Kill BOTH remote Elastic Helpers while the OpenAI SSE stream is live!
+                kill1.store(true, Ordering::SeqCst);
+                kill2.store(true, Ordering::SeqCst);
+                killed_mid_stream = true;
+            }
+        }
+        assert!(killed_mid_stream, "must have received live SSE data and killed helpers mid-stream");
+
+        let (streamed_text, saw_role, saw_done) = parse_openai_chat_sse(&raw_sse);
+        assert!(saw_role);
+        assert!(saw_done);
+        assert_eq!(
+            streamed_text, ref_text,
+            "mid-stream Elastic Helper kill must preserve 100% exact lossless tokens"
+        );
+
+        let status_json: Value = client
+            .get(format!("http://{addr}/router/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_json["clusterActive"], true);
+        assert_eq!(status_json["cluster"]["activeHelperNodes"], 0);
+        let degraded = status_json["cluster"]["degradedReason"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            degraded.contains("N-gram"),
+            "expected local N-gram degradedReason after all helpers killed, got: {degraded}"
+        );
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cluster_backbone_drop_fail_open_fallback_local_and_structured_503() {
+        use oflo_core::cluster::netcode::{
+            engram_prefetch::NoopEngramPrefetcher,
+            transport::{DraftBackend, LocalNgramDraftBackend, VerifyBackend},
+            NetcodeCoordinatorConfig,
+        };
+
+        // 1. Healthy local fallback upstream (simulating single-host llama-server :11436,
+        // supporting both non-stream JSON and OpenAI SSE streaming on /v1/chat/completions)
+        let fallback_app = Router::new()
+            .route("/health", get(|| async { axum::Json(json!({ "status": "ok" })) }))
+            .route(
+                "/v1/chat/completions",
+                post(|axum::Json(req_body): axum::Json<Value>| async move {
+                    if req_body.get("stream").and_then(Value::as_bool) == Some(true) {
+                        let sse = concat!(
+                            "data: {\"id\":\"chatcmpl-fb\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fallback \"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-fb\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream ok\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-fb\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    } else {
+                        axum::Json(json!({
+                            "id": "chatcmpl-fallback-local",
+                            "object": "chat.completion",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "fallback-local-ok" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 4, "completion_tokens": 3 }
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/completions",
+                post(|| async {
+                    axum::Json(json!({
+                        "id": "cmpl-fallback-local",
+                        "object": "text_completion",
+                        "choices": [{
+                            "index": 0,
+                            "text": "fallback-completions-ok",
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }),
+            );
+        let fb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_listener.local_addr().unwrap();
+        let fb_srv = tokio::spawn(async move {
+            let _ = axum::serve(fb_listener, fallback_app).await;
+        });
+
+        let tmp = env::temp_dir().join(format!("jstack-cluster-failopen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Case A: Backbone drops before token 0 WITH healthy fallback -> transparent HTTP 200 + X-Oflo-Cluster-Failover: fallback-local
+        let failing_verify: Arc<dyn VerifyBackend> =
+            Arc::new(FailingBackboneVerifyBackend { fail_on_tokenize: false });
+        let ngram: Arc<dyn DraftBackend> = Arc::new(LocalNgramDraftBackend::new(128, "sim-tok-v1"));
+        let bridge_with_fb = ClusterRouterBridge::with_backends(
+            failing_verify,
+            vec![],
+            ngram,
+            Arc::new(NoopEngramPrefetcher),
+            crate::cluster_proxy::default_token_decoder(),
+            Some(format!("http://{fb_addr}")),
+            NetcodeCoordinatorConfig::default(),
+            2,
+        );
+        let state_a = test_state_with_cluster(fb_addr.port(), tmp.clone(), bridge_with_fb);
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener_a,
+                build_router_app(state_a).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = build_upstream_client();
+        let resp_chat = client
+            .post(format!("http://{addr_a}/v1/chat/completions"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "hello fallback" }],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_chat.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp_chat
+                .headers()
+                .get("x-oflo-cluster-failover")
+                .and_then(|v| v.to_str().ok()),
+            Some("fallback-local")
+        );
+        let fb_json: Value = resp_chat.json().await.unwrap();
+        assert_eq!(fb_json["choices"][0]["message"]["content"], "fallback-local-ok");
+
+        let resp_comp = client
+            .post(format!("http://{addr_a}/v1/completions"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "prompt": "hello fallback completions",
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_comp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp_comp
+                .headers()
+                .get("x-oflo-cluster-failover")
+                .and_then(|v| v.to_str().ok()),
+            Some("fallback-local")
+        );
+        let fb_comp_json: Value = resp_comp.json().await.unwrap();
+        assert_eq!(fb_comp_json["choices"][0]["text"], "fallback-completions-ok");
+
+        // Ollama /api/chat (non-stream) fail-open MUST translate OpenAI response -> native Ollama JSON!
+        let resp_ochat_sync = client
+            .post(format!("http://{addr_a}/api/chat"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "ollama chat fallback sync" }],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_ochat_sync.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp_ochat_sync
+                .headers()
+                .get("x-oflo-cluster-failover")
+                .and_then(|v| v.to_str().ok()),
+            Some("fallback-local")
+        );
+        let ochat_sync_json: Value = resp_ochat_sync.json().await.unwrap();
+        assert!(ochat_sync_json.get("choices").is_none(), "must NOT leak raw OpenAI choices to Ollama client");
+        assert_eq!(ochat_sync_json["message"]["role"], "assistant");
+        assert_eq!(ochat_sync_json["message"]["content"], "fallback-local-ok");
+        assert_eq!(ochat_sync_json["done"], true);
+
+        // Ollama /api/chat (streaming) fail-open MUST translate OpenAI SSE -> native Ollama NDJSON!
+        let resp_ochat_stream = client
+            .post(format!("http://{addr_a}/api/chat"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "ollama chat fallback stream" }],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_ochat_stream.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp_ochat_stream
+                .headers()
+                .get("x-oflo-cluster-failover")
+                .and_then(|v| v.to_str().ok()),
+            Some("fallback-local")
+        );
+        let ochat_ct = resp_ochat_stream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ochat_ct.contains("application/x-ndjson"),
+            "streaming Ollama fail-open must emit NDJSON, got: {ochat_ct}"
+        );
+        let (ochat_stream_txt, ochat_stream_done) =
+            parse_ollama_ndjson(&resp_ochat_stream.text().await.unwrap(), false);
+        assert!(ochat_stream_done);
+        assert_eq!(ochat_stream_txt, "fallback stream ok");
+
+        // Ollama /api/generate (non-stream) fail-open MUST return Ollama `response` + `done: true`!
+        let resp_ogen_sync = client
+            .post(format!("http://{addr_a}/api/generate"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "prompt": "ollama generate fallback sync",
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_ogen_sync.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp_ogen_sync
+                .headers()
+                .get("x-oflo-cluster-failover")
+                .and_then(|v| v.to_str().ok()),
+            Some("fallback-local")
+        );
+        let ogen_sync_json: Value = resp_ogen_sync.json().await.unwrap();
+        assert!(ogen_sync_json.get("choices").is_none());
+        assert_eq!(ogen_sync_json["response"], "fallback-local-ok");
+        assert_eq!(ogen_sync_json["done"], true);
+
+        // Case B: Backbone drops before token 0 with NO fallback -> structured 503 + X-Oflo-Cluster-Failover: backbone-lost
+        let failing_verify_b: Arc<dyn VerifyBackend> =
+            Arc::new(FailingBackboneVerifyBackend { fail_on_tokenize: false });
+        let ngram_b: Arc<dyn DraftBackend> = Arc::new(LocalNgramDraftBackend::new(128, "sim-tok-v1"));
+        let bridge_no_fb = ClusterRouterBridge::with_backends(
+            failing_verify_b,
+            vec![],
+            ngram_b,
+            Arc::new(NoopEngramPrefetcher),
+            crate::cluster_proxy::default_token_decoder(),
+            None,
+            NetcodeCoordinatorConfig::default(),
+            2,
+        );
+        let state_b = test_state_with_cluster(fb_addr.port(), tmp.clone(), bridge_no_fb);
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener_b,
+                build_router_app(state_b).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let resp_503 = client
+            .post(format!("http://{addr_b}/v1/chat/completions"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "backbone gone" }],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp_503
+                .headers()
+                .get("x-oflo-cluster-failover")
+                .and_then(|v| v.to_str().ok()),
+            Some("backbone-lost")
+        );
+        let err_json: Value = resp_503.json().await.unwrap();
+        assert_eq!(err_json["error"]["code"], "cluster_backbone_degraded");
+        assert_eq!(err_json["error"]["retryable"], true);
+        assert!(!err_json["error"]["message"].as_str().unwrap_or("").is_empty());
+
+        // Also check Backbone tokenize failure with unreachable fallback port -> structured 503 backbone-lost
+        let dead_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_probe.local_addr().unwrap().port();
+        drop(dead_probe);
+        let failing_verify_c: Arc<dyn VerifyBackend> =
+            Arc::new(FailingBackboneVerifyBackend { fail_on_tokenize: true });
+        let ngram_c: Arc<dyn DraftBackend> = Arc::new(LocalNgramDraftBackend::new(128, "sim-tok-v1"));
+        let bridge_dead_fb = ClusterRouterBridge::with_backends(
+            failing_verify_c,
+            vec![],
+            ngram_c,
+            Arc::new(NoopEngramPrefetcher),
+            crate::cluster_proxy::default_token_decoder(),
+            Some(format!("http://127.0.0.1:{dead_port}")),
+            NetcodeCoordinatorConfig::default(),
+            2,
+        );
+        let state_c = test_state_with_cluster(dead_port, tmp.clone(), bridge_dead_fb);
+        let resp_dead = handle_openai_chat(
+            State(state_c),
+            HeaderMap::new(),
+            Bytes::from(
+                json!({
+                    "model": "qwen4-35b-a3b:iq4xs",
+                    "messages": [{ "role": "user", "content": "dead fallback" }],
+                    "stream": false
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp_dead.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp_dead
+                .headers()
+                .get("x-oflo-cluster-failover")
+                .and_then(|v| v.to_str().ok()),
+            Some("backbone-lost")
+        );
+
+        srv_a.abort();
+        srv_b.abort();
+        fb_srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cluster_telemetry_status_health_loopback_admin_and_training_lock_503() {
+        use oflo_core::cluster::netcode::{
+            engram_prefetch::OsEngramPrefetcher,
+            transport::{
+                DraftBackend, LocalNgramDraftBackend, SimRttDraftBackend, SimRttProfile,
+                SimRttVerifyBackend, SimTargetModel, VerifyBackend,
+            },
+            NetcodeCoordinatorConfig,
+        };
+
+        let model = SimTargetModel::new(128, 0x7E1E_9901);
+        let verify: Arc<dyn VerifyBackend> = Arc::new(SimRttVerifyBackend::new(
+            model.clone(),
+            SimRttProfile::zero_latency(),
+        ));
+        let helper: Arc<dyn DraftBackend> = Arc::new(SimRttDraftBackend::new(
+            "helper-telemetry",
+            model,
+            SimRttProfile::zero_latency(),
+            0.85,
+        ));
+        let ngram: Arc<dyn DraftBackend> = Arc::new(LocalNgramDraftBackend::new(128, "sim-tok-v1"));
+        let engram = Arc::new(OsEngramPrefetcher::metadata_only(16 * 1024, 4096));
+
+        let coord_cfg = NetcodeCoordinatorConfig {
+            cluster_epoch: 11,
+            initial_k: 4,
+            max_k: 8,
+            predicted_tps: 42.5,
+            ..NetcodeCoordinatorConfig::default()
+        };
+        let bridge = ClusterRouterBridge::with_backends(
+            verify,
+            vec![helper],
+            ngram,
+            engram,
+            crate::cluster_proxy::default_token_decoder(),
+            None,
+            coord_cfg,
+            2,
+        );
+
+        let tmp = env::temp_dir().join(format!("jstack-cluster-tel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let training_dir = tmp.join("training");
+        fs::create_dir_all(training_dir.join("state")).unwrap();
+
+        let store = OfloConfigStore::new(&tmp, None);
+        let mut oflo_cfg = OfloConfig::default();
+        oflo_cfg.role = OfloRole::Cluster;
+        oflo_cfg.training_dir = training_dir.to_string_lossy().to_string();
+        store.save(oflo_cfg, false).unwrap();
+
+        let state = test_state_with_cluster(11436, tmp.clone(), bridge);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_for_srv = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router_app(state_for_srv)
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = build_upstream_client();
+
+        // 1. Run one live non-stream cluster request to populate NetcodeTelemetry
+        let gen_resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "populate telemetry metrics" }],
+                "temperature": 0.0,
+                "max_tokens": 16,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gen_resp.status(), reqwest::StatusCode::OK);
+
+        // 2. Verify ALL 11 required NetcodeTelemetry keys on BOTH /router/status and /router/health
+        for path in ["/router/status", "/router/health"] {
+            let resp = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path} should be 200 OK");
+            let v: Value = resp.json().await.unwrap();
+            assert_eq!(v["clusterActive"], true);
+            assert_eq!(v["role"], "cluster");
+            let c = &v["cluster"];
+            assert_eq!(c["clusterActive"], true);
+            assert_eq!(c["verifyMode"], "sim-verifyd");
+            assert!(c["liveTokPerSec"].as_f64().unwrap_or(0.0) > 0.0);
+            assert!((c["predictedTokPerSec"].as_f64().unwrap_or(0.0) - 42.5).abs() < 1e-6);
+            assert!(c["acceptanceRate"].is_number());
+            assert!(c["prespecHitRate"].is_number());
+            assert!(c["dynamicK"].is_number());
+            assert!(c["rollbacksTotal"].is_number());
+            assert!(c["helperFailoversTotal"].is_number());
+            assert!(c["engramPrefetchHits"].as_u64().unwrap_or(0) > 0);
+            assert!(c.as_object().unwrap().contains_key("degradedReason"));
+        }
+
+        // 3. Active LoRA training lock takes mutual-exclusion precedence -> HTTP 503 training_active
+        let run_lock_path = training_dir.join("state").join("run-lock.json");
+        fs::write(&run_lock_path, json!({ "pid": std::process::id() }).to_string()).unwrap();
+
+        let locked_chat = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "blocked by training" }],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked_chat.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let locked_json: Value = locked_chat.json().await.unwrap();
+        assert_eq!(locked_json["error"]["code"], "training_active");
+
+        let locked_health = client
+            .get(format!("http://{addr}/router/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked_health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let _ = fs::remove_file(&run_lock_path);
+
+        // 4. POST /router/cluster/config rejects non-loopback peers (403) and accepts loopback (200)
+        let mut non_loopback_req = Request::builder()
+            .method(Method::POST)
+            .uri("/router/cluster/config")
+            .body(Body::from(json!({ "active": false }).to_string()))
+            .unwrap();
+        non_loopback_req
+            .extensions_mut()
+            .insert(ConnectInfo("192.168.1.77:51234".parse::<SocketAddr>().unwrap()));
+        let forbidden = handle_router_cluster_config(State(Arc::clone(&state)), non_loopback_req).await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Loopback deactivate -> clusterActive flips false cleanly
+        let disable_resp = client
+            .post(format!("http://{addr}/router/cluster/config"))
+            .json(&json!({ "active": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disable_resp.status(), reqwest::StatusCode::OK);
+        let disable_json: Value = disable_resp.json().await.unwrap();
+        assert_eq!(disable_json["clusterActive"], false);
+        assert_eq!(disable_json["cluster"]["verifyMode"], "inactive");
+
+        // Loopback re-enable via config (with stockLlamaPort fallback)
+        let enable_resp = client
+            .post(format!("http://{addr}/router/cluster/config"))
+            .json(&json!({
+                "active": true,
+                "clusterEpoch": 12,
+                "stockLlamaPort": 11436,
+                "predictedTps": 29.0,
+                "activeBackboneNodes": 2
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enable_resp.status(), reqwest::StatusCode::OK);
+        let enable_json: Value = enable_resp.json().await.unwrap();
+        assert_eq!(enable_json["clusterActive"], true);
+        assert_eq!(enable_json["cluster"]["verifyMode"], "stock-llama-fallback");
+
+        // Verify EngineConfig parses optional `cluster` section cleanly
+        let parsed_cfg: EngineConfig = serde_json::from_value(json!({
+            "modelTag": "qwen4-35b-a3b:iq4xs",
+            "cluster": {
+                "active": true,
+                "clusterEpoch": 5,
+                "verifydUrl": "http://127.0.0.1:11441",
+                "fallbackUpstreamUrl": "http://127.0.0.1:11436",
+                "predictedTps": 31.5
+            }
+        }))
+        .expect("EngineConfig must deserialize optional cluster section");
+        assert!(parsed_cfg.cluster.as_ref().is_some_and(|c| c.active));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cluster_live_http_detokenize_and_stop_sequences_parsed_and_enforced() {
+        use oflo_core::cluster::netcode::{
+            engram_prefetch::NoopEngramPrefetcher,
+            state::SamplerConfig,
+            transport::{
+                BoxFuture, DraftBackend, LocalNgramDraftBackend, NetcodeError, PrefillOutput,
+                SimRttProfile, SimRttVerifyBackend, SimTargetModel, SpecVerifyRequest,
+                TokenizerFingerprint, VerifyBackend,
+            },
+            NetcodeCoordinatorConfig,
+        };
+
+        // 1. Unit check: OpenAI `stop` (string / array) + Ollama `options.stop` parsing & dedup
+        assert_eq!(
+            crate::cluster_proxy::extract_stop_strings(&json!({ "stop": "\n\n" })),
+            vec!["\n\n".to_string()]
+        );
+        assert_eq!(
+            crate::cluster_proxy::extract_stop_strings(&json!({
+                "stop": ["</s>", "\nUser:"],
+                "options": { "stop": ["\nUser:", "###"] }
+            })),
+            vec!["</s>".to_string(), "\nUser:".to_string(), "###".to_string()]
+        );
+
+        // 2. Mock local llama-server exposing POST /detokenize (`{"tokens":[...]}` -> `{"content":"..."}`)
+        let detok_calls = Arc::new(AtomicU64::new(0));
+        let detok_calls_srv = Arc::clone(&detok_calls);
+        let detok_app = Router::new().route(
+            "/detokenize",
+            post(move |axum::Json(payload): axum::Json<Value>| {
+                let calls = Arc::clone(&detok_calls_srv);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let toks: Vec<u64> = payload
+                        .get("tokens")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                        .unwrap_or_default();
+                    let decoded: String = toks.iter().map(|t| format!("[tok:{t}]")).collect();
+                    axum::Json(json!({ "content": decoded }))
+                }
+            }),
+        );
+        let detok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let detok_addr = detok_listener.local_addr().unwrap();
+        let detok_srv = tokio::spawn(async move {
+            let _ = axum::serve(detok_listener, detok_app).await;
+        });
+
+        // 3. Wrap SimRttVerifyBackend so `tokenize("<EARLY_STOP>")` resolves to the exact 4th
+        // generated token of our deterministic reference sequence!
+        let model = SimTargetModel::new(128, 0xDE70_0001);
+        let inner_verify = Arc::new(SimRttVerifyBackend::new(
+            model.clone(),
+            SimRttProfile::zero_latency(),
+        ));
+        let prompt_toks = inner_verify
+            .tokenize("user: test live detokenize and stop")
+            .await
+            .unwrap();
+        let (full_ref_toks, _) =
+            model.generate_reference_greedy(&prompt_toks, 20, &SamplerConfig::greedy());
+        let early_stop_tok = full_ref_toks[3]; // 4th generated token -> sequence should stop at len 4!
+
+        struct StopAwareVerify {
+            inner: Arc<SimRttVerifyBackend>,
+            stop_tok: u32,
+        }
+
+        impl VerifyBackend for StopAwareVerify {
+            fn backend_name(&self) -> &'static str {
+                "sim-verifyd-stop"
+            }
+            fn prefill<'a>(
+                &'a self,
+                session_id: &'a str,
+                prompt_tokens: &'a [u32],
+                sampler_cfg: &'a SamplerConfig,
+            ) -> BoxFuture<'a, Result<PrefillOutput, NetcodeError>> {
+                self.inner.prefill(session_id, prompt_tokens, sampler_cfg)
+            }
+            fn spec_verify<'a>(
+                &'a self,
+                req: SpecVerifyRequest,
+            ) -> BoxFuture<'a, Result<oflo_core::cluster::netcode::state::VerifyVerdict, NetcodeError>>
+            {
+                self.inner.spec_verify(req)
+            }
+            fn kv_rollback<'a>(
+                &'a self,
+                session_id: &'a str,
+                new_kv_len: usize,
+            ) -> BoxFuture<'a, Result<(), NetcodeError>> {
+                self.inner.kv_rollback(session_id, new_kv_len)
+            }
+            fn tokenize<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Vec<u32>, NetcodeError>> {
+                let stop_tok = self.stop_tok;
+                Box::pin(async move {
+                    if text == "<EARLY_STOP>" {
+                        Ok(vec![stop_tok])
+                    } else {
+                        self.inner.tokenize(text).await
+                    }
+                })
+            }
+            fn tokenizer_fingerprint<'a>(
+                &'a self,
+            ) -> BoxFuture<'a, Result<TokenizerFingerprint, NetcodeError>> {
+                self.inner.tokenizer_fingerprint()
+            }
+        }
+
+        let verify: Arc<dyn VerifyBackend> = Arc::new(StopAwareVerify {
+            inner: inner_verify,
+            stop_tok: early_stop_tok,
+        });
+        let ngram: Arc<dyn DraftBackend> = Arc::new(LocalNgramDraftBackend::new(128, "sim-tok-v1"));
+        let bridge = ClusterRouterBridge::with_backends(
+            verify,
+            vec![],
+            ngram,
+            Arc::new(NoopEngramPrefetcher),
+            crate::cluster_proxy::default_token_decoder(),
+            Some(format!("http://{detok_addr}")),
+            NetcodeCoordinatorConfig::default(),
+            1,
+        );
+
+        let tmp = env::temp_dir().join(format!("jstack-cluster-detok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state_with_cluster(detok_addr.port(), tmp.clone(), bridge);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router_app(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = build_upstream_client();
+        let expected_stopped_text: String = full_ref_toks[..4]
+            .iter()
+            .map(|t| format!("[tok:{t}]"))
+            .collect();
+
+        // A. OpenAI /v1/chat/completions streaming with `"stop": "<EARLY_STOP>"`
+        let resp_sse = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "test live detokenize and stop" }],
+                "temperature": 0.0,
+                "max_tokens": 20,
+                "stop": "<EARLY_STOP>",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_sse.status(), reqwest::StatusCode::OK);
+        let raw_sse = resp_sse.text().await.unwrap();
+        let (sse_text, _, sse_done) = parse_openai_chat_sse(&raw_sse);
+        assert!(sse_done);
+        assert_eq!(
+            sse_text, expected_stopped_text,
+            "streaming OpenAI must use live HTTP /detokenize and stop cleanly at `<EARLY_STOP>`"
+        );
+        assert!(
+            raw_sse.contains("\"finish_reason\":\"stop\""),
+            "stop sequence hit must emit finish_reason=stop"
+        );
+        assert!(
+            !sse_text.contains(" t"),
+            "must NOT emit literal fallback ` t{{tok}}` when /detokenize is live"
+        );
+
+        // B. Ollama /api/chat non-streaming with `options.stop: ["<EARLY_STOP>"]`
+        let resp_ollama = client
+            .post(format!("http://{addr}/api/chat"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4-35b-a3b:iq4xs",
+                "messages": [{ "role": "user", "content": "test live detokenize and stop" }],
+                "stream": false,
+                "options": {
+                    "temperature": 0.0,
+                    "num_predict": 20,
+                    "stop": ["<EARLY_STOP>"]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_ollama.status(), reqwest::StatusCode::OK);
+        let ollama_json: Value = resp_ollama.json().await.unwrap();
+        assert_eq!(ollama_json["message"]["content"], expected_stopped_text);
+        assert_eq!(ollama_json["done"], true);
+        assert_eq!(ollama_json["done_reason"], "stop");
+        assert!(
+            detok_calls.load(Ordering::SeqCst) >= 2,
+            "live HTTP /detokenize endpoint must have been called for both streaming and sync requests"
+        );
+
+        srv.abort();
+        detok_srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

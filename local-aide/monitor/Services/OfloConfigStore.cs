@@ -272,6 +272,9 @@ public sealed class OfloConfigStore
             ServerMode = remoteIsNewer
                 ? (remote.ServerMode ?? local.ServerMode ?? ServerModeConfig.Default)
                 : (local.ServerMode ?? remote.ServerMode ?? ServerModeConfig.Default),
+            Cluster = remoteIsNewer
+                ? (remote.Cluster ?? local.Cluster ?? ClusterConfigDto.Default)
+                : (local.Cluster ?? remote.Cluster ?? ClusterConfigDto.Default),
             ConnectedHarnesses = local.ConnectedHarnesses ?? new List<string>(),
             OptedOutHarnesses = local.OptedOutHarnesses ?? new List<string>()
         });
@@ -438,15 +441,25 @@ public sealed class OfloConfigStore
     {
         int clampedManual = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
         int clampedResolved = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
+        var rawClusterEarly = cfg.Cluster ?? ClusterConfigDto.Default;
+        bool allowDirectLinkLocalForLanHost =
+            (cfg.Role == OfloRole.Cluster || rawClusterEarly.Enabled)
+            && rawClusterEarly.TransportMode.AllowsWiredLinkLocal();
         var cleanHost = cfg.LanHost;
-        if (cleanHost != null && !LanAddressPolicy.TryValidateManualLanIp(cleanHost.Ip, out _, out _))
+        if (cleanHost != null)
         {
-            cleanHost = null;
+            bool validHost = allowDirectLinkLocalForLanHost
+                ? LanAddressPolicy.TryValidateClusterLanIp(cleanHost.Ip, allowEthernetDirectLinkLocal: true, out _, out _)
+                : LanAddressPolicy.TryValidateManualLanIp(cleanHost.Ip, out _, out _);
+            if (!validHost) cleanHost = null;
         }
         var cleanLastKnown = cfg.LastKnownLanHost ?? cleanHost;
-        if (cleanLastKnown != null && !LanAddressPolicy.TryValidateManualLanIp(cleanLastKnown.Ip, out _, out _))
+        if (cleanLastKnown != null)
         {
-            cleanLastKnown = null;
+            bool validLast = allowDirectLinkLocalForLanHost
+                ? LanAddressPolicy.TryValidateClusterLanIp(cleanLastKnown.Ip, allowEthernetDirectLinkLocal: true, out _, out _)
+                : LanAddressPolicy.TryValidateManualLanIp(cleanLastKnown.Ip, out _, out _);
+            if (!validLast) cleanLastKnown = null;
         }
         var training = cfg.Training ?? TrainingSelectionConfig.Default;
         var rawSched = training.Schedule ?? TrainingScheduleConfig.Default;
@@ -486,6 +499,29 @@ public sealed class OfloConfigStore
             MaxLocalRetries = Math.Clamp(rawRouting.MaxLocalRetries, 0, 5),
             ZeroLlmAlwaysOn = rawRouting.ZeroLlmAlwaysOn
         };
+        var rawCluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        bool allowDirectLinkLocal = rawCluster.TransportMode.AllowsWiredLinkLocal();
+        var cleanManualPeers = (rawCluster.ManualPeerIps ?? new List<string>())
+            .Where(ip => !string.IsNullOrWhiteSpace(ip))
+            .Select(ip => LanAddressPolicy.TryValidateClusterLanIp(ip, allowDirectLinkLocal, out var norm, out _) ? norm : "")
+            .Where(ip => !string.IsNullOrEmpty(ip))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var cleanDrivePolicy = rawCluster.FastestDrivePolicy ?? FastestDrivePolicyDto.AutoPolicy;
+        if (!cleanDrivePolicy.IsAuto && string.IsNullOrWhiteSpace(cleanDrivePolicy.DriveRoot))
+            cleanDrivePolicy = FastestDrivePolicyDto.AutoPolicy;
+        var cleanCluster = rawCluster with
+        {
+            FastestDrivePolicy = cleanDrivePolicy,
+            CoordinatorPort = rawCluster.CoordinatorPort is >= 1024 and <= 65535 ? rawCluster.CoordinatorPort : ClusterConfigDto.DefaultCoordinatorPort,
+            RpcGuardPort = rawCluster.RpcGuardPort is >= 1024 and <= 65535 ? rawCluster.RpcGuardPort : ClusterConfigDto.DefaultRpcGuardPort,
+            RpcBackendPort = rawCluster.RpcBackendPort is >= 1024 and <= 65535 ? rawCluster.RpcBackendPort : ClusterConfigDto.DefaultRpcBackendPort,
+            HelperDraftPort = rawCluster.HelperDraftPort is >= 1024 and <= 65535 ? rawCluster.HelperDraftPort : ClusterConfigDto.DefaultHelperDraftPort,
+            VerifydPort = rawCluster.VerifydPort is >= 1024 and <= 65535 ? rawCluster.VerifydPort : ClusterConfigDto.DefaultVerifydPort,
+            LeaseTtlMs = Math.Clamp(rawCluster.LeaseTtlMs > 0 ? rawCluster.LeaseTtlMs : ClusterConfigDto.DefaultLeaseTtlMs, 3_000, 120_000),
+            PeerOverrides = rawCluster.PeerOverrides ?? new List<ClusterPeerOverrideDto>(),
+            ManualPeerIps = cleanManualPeers
+        };
 
         return cfg with
         {
@@ -495,6 +531,7 @@ public sealed class OfloConfigStore
             ConnectedHarnesses = cleanHarnesses,
             OptedOutHarnesses = cleanOptedOut,
             ServerMode = cleanServerMode,
+            Cluster = cleanCluster,
             Slots = cfg.Slots with
             {
                 ManualCount = clampedManual,

@@ -1,4 +1,5 @@
 pub mod auto_packs;
+pub mod cluster;
 pub mod config;
 pub mod connectors;
 pub mod control_client;
@@ -25,6 +26,13 @@ pub mod telemetry;
 pub mod training_advisor;
 pub mod usage;
 
+pub use cluster::{
+    build_cluster_router, start_cluster_daemon, ClusterActionResponse, ClusterConfig,
+    ClusterNodeRole, ClusterStatusSnapshot, ClusterSupervisorState, ClusterTransportMode,
+    ElasticCapability, FastestDrivePolicy, GpuDeviceSpec, LinkClass, MoEModelProfile,
+    NetcodeCoordinator, NetcodeTelemetry, NodeHardwareProfile, PeerLinkMetrics, PlacementPlan,
+    RooflineEstimate, StorageDriveProfile, TensorOverrideRule, WorkerLease,
+};
 pub use config::{
     compute_semantic_hash, merge_remote_host_config, resolve_engine_target_mode, OfloConfigStore,
 };
@@ -37,11 +45,11 @@ pub use control_client::{OfloApiResult, OfloControlClient};
 pub use discovery::discover_environment;
 pub use engine::{
     build_engine_plan, build_engine_plan_with_options, build_llama_server_args,
-    probe_http_health, restore_engine_config_backup, run_doctor, run_doctor_with_options,
-    stage_model_shards_atomic, start_engine_stack, stop_engine_stack, switch_engine_atomic,
-    switch_engine_atomic_with_starter, write_engine_config_with_backup, DoctorCheck, DoctorReport,
-    DoctorStatus, EnginePlanOptions, EngineRuntimePlan, EngineStackStartResult, EngineStopResult,
-    SwitchEngineOutcome,
+    probe_http_health, resolve_rpc_server_exe, resolve_verifyd_exe, restore_engine_config_backup,
+    run_doctor, run_doctor_with_options, stage_model_shards_atomic, start_engine_stack,
+    stop_engine_stack, switch_engine_atomic, switch_engine_atomic_with_starter,
+    write_engine_config_with_backup, DoctorCheck, DoctorReport, DoctorStatus, EnginePlanOptions,
+    EngineRuntimePlan, EngineStackStartResult, EngineStopResult, SwitchEngineOutcome,
 };
 pub use github::{DeviceFlowPollOutcome, DeviceFlowStartResponse, GitHubAuthService, GitHubCollector};
 pub use harnesses::{embedded_registry, EnvPathOverrides, HarnessRegistryService};

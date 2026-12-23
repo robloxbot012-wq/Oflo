@@ -1,0 +1,1036 @@
+use chrono::Utc;
+use oflo_core::cluster::models::{
+    ClusterTransportMode, LinkClass, DEFAULT_CLUSTER_DAEMON_PORT,
+};
+use oflo_core::cluster::rpc_guard;
+use oflo_core::cluster::supervisor::{
+    start_cluster_daemon, ClusterSupervisorState, NodeApplianceStatusDto, SweptProcessEntryDto,
+};
+use oflo_core::lan_discovery::{LanDiscoveryService, BEACON_PROTOCOL, DISCOVERY_PORT};
+use oflo_core::models::{LanBeaconPacket, OfloRole, ServerModeActionKind};
+use oflo_core::{
+    lan_policy, LanPairingManager, OfloConfigStore, OfloControlClient, ServerModeController,
+};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+pub const OFLO_NODE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 120;
+pub const DEFAULT_MONITOR_PORT: u16 = 11435;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeDaemonConfig {
+    pub port: u16,
+    pub bind_ip: IpAddr,
+    pub transport_mode: ClusterTransportMode,
+    pub join_ip: Option<String>,
+    pub join_pin: Option<String>,
+    pub join_monitor_port: u16,
+    pub headless: bool,
+    pub dry_run: bool,
+    pub no_server_mode: bool,
+    pub server_mode_aggressive: bool,
+    pub cluster_appliance_sweep: bool,
+    pub sweep_interval_secs: u64,
+    pub restore_server_mode: bool,
+    pub restore_full: bool,
+    pub self_test: bool,
+    pub show_help: bool,
+    pub show_version: bool,
+    pub state_dir: Option<PathBuf>,
+    pub server_mode_dir: Option<PathBuf>,
+}
+
+impl Default for NodeDaemonConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_CLUSTER_DAEMON_PORT,
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            transport_mode: ClusterTransportMode::Auto,
+            join_ip: None,
+            join_pin: None,
+            join_monitor_port: DEFAULT_MONITOR_PORT,
+            headless: false,
+            dry_run: false,
+            no_server_mode: false,
+            // Proprietary Server Mode Aggressive + ClusterAppliance sweeper ON by default!
+            server_mode_aggressive: true,
+            cluster_appliance_sweep: true,
+            sweep_interval_secs: DEFAULT_SWEEP_INTERVAL_SECS,
+            restore_server_mode: false,
+            restore_full: false,
+            self_test: false,
+            show_help: false,
+            show_version: false,
+            state_dir: None,
+            server_mode_dir: None,
+        }
+    }
+}
+
+impl NodeDaemonConfig {
+    /// Returns `true` only when live periodic background process sweeping should run.
+    /// Automatically disabled under `--dry-run` or `--no-server-mode` so CI/tests never kill processes.
+    pub fn should_run_periodic_sweeper(&self) -> bool {
+        !self.dry_run
+            && !self.no_server_mode
+            && self.server_mode_aggressive
+            && self.cluster_appliance_sweep
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeSelfTestReport {
+    pub ok: bool,
+    pub app: String,
+    pub version: String,
+    pub server_mode_default: String,
+    pub cluster_appliance_default: bool,
+    pub transport_default: String,
+    pub default_port: u16,
+    pub sweep_interval_secs: u64,
+    pub ethernet_direct_allowed: bool,
+    pub rfc1918_allowed: bool,
+    pub tailscale_blocked: bool,
+    pub public_ip_blocked: bool,
+    pub rpc_guard_verified: bool,
+    pub loopback_status_verified: bool,
+    pub status_endpoint: String,
+    pub checked_at_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeDryRunReport {
+    pub ok: bool,
+    pub app: String,
+    pub version: String,
+    pub dry_run: bool,
+    pub server_mode_default: String,
+    pub cluster_appliance: bool,
+    pub transport_mode: ClusterTransportMode,
+    pub port: u16,
+    pub would_kill_count: i32,
+    pub estimated_reclaimed_mb: f64,
+    pub swept_processes: Vec<SweptProcessEntryDto>,
+    pub summary: String,
+    pub mutations: String,
+}
+
+pub fn parse_transport_mode(raw: &str) -> Result<ClusterTransportMode, String> {
+    match raw.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        "auto" => Ok(ClusterTransportMode::Auto),
+        "ethernetdirect" | "direct" => Ok(ClusterTransportMode::EthernetDirect),
+        "ethernetswitch" | "switch" => Ok(ClusterTransportMode::EthernetSwitch),
+        "mixedlan" | "mixed" => Ok(ClusterTransportMode::MixedLan),
+        other => Err(format!(
+            "Invalid --transport '{other}'. Expected one of: auto, ethernet-direct, ethernet-switch, mixed-lan."
+        )),
+    }
+}
+
+pub fn parse_cli_args(args: &[String]) -> Result<NodeDaemonConfig, String> {
+    let mut cfg = NodeDaemonConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next_val = |idx: &mut usize, flag_name: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("Missing value for {flag_name}."))
+        };
+
+        if arg == "--help" || arg == "-h" {
+            cfg.show_help = true;
+        } else if arg == "--version" || arg == "-v" || arg == "-V" {
+            cfg.show_version = true;
+        } else if arg == "--headless" {
+            cfg.headless = true;
+        } else if arg == "--dry-run" {
+            cfg.dry_run = true;
+        } else if arg == "--no-server-mode" {
+            cfg.no_server_mode = true;
+        } else if arg == "--restore-server-mode" {
+            cfg.restore_server_mode = true;
+        } else if arg == "--full" || arg == "--revert-boot-tier" {
+            cfg.restore_full = true;
+        } else if arg == "--self-test" {
+            cfg.self_test = true;
+        } else if arg == "--port" {
+            let v = next_val(&mut i, "--port")?;
+            cfg.port = v
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("Invalid --port '{v}'. Expected 1..65535."))?;
+        } else if let Some(v) = arg.strip_prefix("--port=") {
+            cfg.port = v
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("Invalid --port '{v}'. Expected 1..65535."))?;
+        } else if arg == "--bind" {
+            let v = next_val(&mut i, "--bind")?;
+            cfg.bind_ip = v
+                .parse::<IpAddr>()
+                .map_err(|_| format!("Invalid --bind IP '{v}'."))?;
+        } else if let Some(v) = arg.strip_prefix("--bind=") {
+            cfg.bind_ip = v
+                .parse::<IpAddr>()
+                .map_err(|_| format!("Invalid --bind IP '{v}'."))?;
+        } else if arg == "--transport" {
+            let v = next_val(&mut i, "--transport")?;
+            cfg.transport_mode = parse_transport_mode(&v)?;
+        } else if let Some(v) = arg.strip_prefix("--transport=") {
+            cfg.transport_mode = parse_transport_mode(v)?;
+        } else if arg == "--join" {
+            cfg.join_ip = Some(next_val(&mut i, "--join")?);
+        } else if let Some(v) = arg.strip_prefix("--join=") {
+            cfg.join_ip = Some(v.to_string());
+        } else if arg == "--pin" {
+            cfg.join_pin = Some(next_val(&mut i, "--pin")?);
+        } else if let Some(v) = arg.strip_prefix("--pin=") {
+            cfg.join_pin = Some(v.to_string());
+        } else if arg == "--monitor-port" {
+            let v = next_val(&mut i, "--monitor-port")?;
+            cfg.join_monitor_port = v
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("Invalid --monitor-port '{v}'."))?;
+        } else if let Some(v) = arg.strip_prefix("--monitor-port=") {
+            cfg.join_monitor_port = v
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| format!("Invalid --monitor-port '{v}'."))?;
+        } else if arg == "--sweep-interval" {
+            let v = next_val(&mut i, "--sweep-interval")?;
+            let secs = v
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid --sweep-interval '{v}'."))?;
+            cfg.sweep_interval_secs = secs.max(15);
+        } else if let Some(v) = arg.strip_prefix("--sweep-interval=") {
+            let secs = v
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid --sweep-interval '{v}'."))?;
+            cfg.sweep_interval_secs = secs.max(15);
+        } else if arg == "--state-dir" {
+            cfg.state_dir = Some(PathBuf::from(next_val(&mut i, "--state-dir")?));
+        } else if let Some(v) = arg.strip_prefix("--state-dir=") {
+            cfg.state_dir = Some(PathBuf::from(v));
+        } else if arg == "--server-mode-dir" {
+            cfg.server_mode_dir = Some(PathBuf::from(next_val(&mut i, "--server-mode-dir")?));
+        } else if let Some(v) = arg.strip_prefix("--server-mode-dir=") {
+            cfg.server_mode_dir = Some(PathBuf::from(v));
+        } else {
+            return Err(format!("Unknown argument '{arg}'. Run 'oflo-node --help' for usage."));
+        }
+        i += 1;
+    }
+
+    if let Some(ref pin) = cfg.join_pin {
+        let digits: String = pin.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() != 6 {
+            return Err("Invalid --pin: must be exactly 6 numeric digits.".to_string());
+        }
+        cfg.join_pin = Some(digits);
+    }
+    if cfg.join_pin.is_some() && cfg.join_ip.is_none() {
+        return Err("--pin requires --join <coordinator-ip>.".to_string());
+    }
+
+    Ok(cfg)
+}
+
+pub fn resolve_server_mode_toolkit_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.join("server-mode.ps1").is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("server-mode");
+            if beside.join("server-mode.ps1").is_file() {
+                return Some(beside);
+            }
+            // Walk up to find repo server-mode/ when invoked from rust/target/ or rust/bin/
+            let mut cursor = Some(dir);
+            for _ in 0..5 {
+                if let Some(cur) = cursor {
+                    let cand = cur.join("server-mode");
+                    if cand.join("server-mode.ps1").is_file() {
+                        return Some(cand);
+                    }
+                    cursor = cur.parent();
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join("server-mode");
+        if cand.join("server-mode.ps1").is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn print_help() {
+    println!(
+        "oflo-node v{OFLO_NODE_VERSION} — Dedicated Oflo LAN Cluster PC Appliance Daemon
+
+Usage:
+  oflo-node [options]
+
+Defaults:
+  Proprietary Server Mode Aggressive (DedicatedAI) + ClusterAppliance VRAM/RAM Sweeper: ON
+  Periodic Background Sweeper Interval: {DEFAULT_SWEEP_INTERVAL_SECS}s (skipped in --dry-run / --no-server-mode)
+  Control Plane & Appliance API Port: :{DEFAULT_CLUSTER_DAEMON_PORT}
+  Transport Mode: auto (prefers physical wired Ethernet; supports direct Ethernet 169.254.0.0/16)
+
+Options:
+  --port <u16>                   Cluster worker & local appliance port (default: {DEFAULT_CLUSTER_DAEMON_PORT})
+  --bind <ip>                    Bind IP address (default: 0.0.0.0)
+  --transport <mode>             auto | ethernet-direct | ethernet-switch | mixed-lan
+  --join <ip>                    Pair with Main Server PC Coordinator IP (RFC1918 or wired 169.254.x.x)
+  --pin <6digits>                6-digit Coordinator pairing PIN (requires --join)
+  --monitor-port <u16>           Coordinator pairing port (default: {DEFAULT_MONITOR_PORT})
+  --sweep-interval <secs>        Periodic VRAM/RAM background sweep interval in seconds (default: {DEFAULT_SWEEP_INTERVAL_SECS})
+  --headless                     Run headless daemon without launching GUI companion
+  --dry-run                      Preview Aggressive + ClusterAppliance Server Mode (zero kills/mutations)
+  --no-server-mode               Skip Server Mode apply and periodic sweeper
+  --restore-server-mode          Restore normal desktop baseline from immutable baseline-snapshot.json
+  --full                         With --restore-server-mode: revert boot-tier settings too
+  --self-test                    Run isolated appliance smoke verification and output JSON
+  --state-dir <path>             Override Oflo state directory
+  --server-mode-dir <path>       Override server-mode toolkit directory
+  --version, -v                  Print version
+  --help, -h                     Show this help"
+    );
+}
+
+async fn http_get_loopback_json(port: u16, path: &str) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("write GET {path}: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| format!("read GET {path}: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status_code, body.to_string()))
+}
+
+/// Runs an isolated, zero-mutation smoke verification covering:
+/// - Aggressive + ClusterAppliance defaults
+/// - Private LAN + physical wired Ethernet Direct (`169.254.0.0/16`) vs Tailscale/public IP rejection
+/// - `rpc_guard` Coordinator-IP allowlist & deadman expiry policy
+/// - Live ephemeral loopback `/oflo/node/status` JSON parity with `NodeApplianceModels.cs`
+pub async fn run_self_test() -> Result<NodeSelfTestReport, String> {
+    let defaults = NodeDaemonConfig::default();
+    let defaults_ok = defaults.server_mode_aggressive
+        && defaults.cluster_appliance_sweep
+        && defaults.transport_mode == ClusterTransportMode::Auto
+        && defaults.port == DEFAULT_CLUSTER_DAEMON_PORT
+        && defaults.should_run_periodic_sweeper();
+
+    let ethernet_direct_allowed =
+        lan_policy::validate_cluster_peer_ip("169.254.42.10", true).is_ok();
+    let rfc1918_allowed = lan_policy::validate_cluster_peer_ip("192.168.10.20", true).is_ok();
+    let tailscale_blocked = lan_policy::validate_cluster_peer_ip("100.64.0.1", true).is_err()
+        && lan_policy::validate_cluster_peer_ip("100.100.100.100", true).is_err();
+    let public_ip_blocked = lan_policy::validate_cluster_peer_ip("8.8.8.8", true).is_err();
+
+    let now = Instant::now();
+    let future = now + Duration::from_secs(15);
+    let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+    let coord_ll: IpAddr = "169.254.42.10".parse().unwrap();
+    let other_lan: IpAddr = "192.168.1.99".parse().unwrap();
+    let ts_ip: IpAddr = "100.64.0.1".parse().unwrap();
+    let rpc_guard_verified = rpc_guard::is_peer_allowed(
+        coord_ll,
+        coord_ll,
+        LinkClass::WiredEthernet,
+        future,
+        now,
+    )
+    .is_ok()
+        && rpc_guard::is_peer_allowed(coord_ll, coord_ll, LinkClass::Wifi, future, now).is_err()
+        && rpc_guard::is_peer_allowed(other_lan, coord_ll, LinkClass::WiredEthernet, future, now)
+            .is_err()
+        && rpc_guard::is_peer_allowed(ts_ip, coord_ll, LinkClass::WiredEthernet, future, now)
+            .is_err()
+        && rpc_guard::is_peer_allowed(coord_ll, coord_ll, LinkClass::WiredEthernet, past, now)
+            .is_err();
+
+    // Isolated ephemeral temp directory — NEVER mutates user workstation state!
+    let unique = format!(
+        "oflo-node-selftest-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let temp_state = std::env::temp_dir().join(unique);
+    let _ = std::fs::create_dir_all(&temp_state);
+
+    let loopback_status_verified = {
+        let store = Arc::new(OfloConfigStore::new(&temp_state, None));
+        let _ = store.ensure_host_auth_token();
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let toolkit = resolve_server_mode_toolkit_dir(None);
+        let sm = Arc::new(ServerModeController::new(toolkit, Some(temp_state.clone())));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, sm));
+
+        let res = match start_cluster_daemon(sup, IpAddr::V4(Ipv4Addr::LOCALHOST), 0).await {
+            Ok((addr, tx, handle)) => {
+                let verified = match http_get_loopback_json(addr.port(), "/oflo/node/status").await {
+                    Ok((200, body)) => {
+                        match serde_json::from_str::<NodeApplianceStatusDto>(&body) {
+                            Ok(dto) => {
+                                dto.daemon_online
+                                    && dto.server_mode.cluster_appliance
+                                    && dto.network.transport_mode == ClusterTransportMode::Auto
+                                    && !dto.operating_state.is_empty()
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    _ => false,
+                };
+                let _ = tx.send(());
+                let _ = handle.await;
+                verified
+            }
+            Err(_) => false,
+        };
+        res
+    };
+
+    let _ = std::fs::remove_dir_all(&temp_state);
+
+    let ok = defaults_ok
+        && ethernet_direct_allowed
+        && rfc1918_allowed
+        && tailscale_blocked
+        && public_ip_blocked
+        && rpc_guard_verified
+        && loopback_status_verified;
+
+    Ok(NodeSelfTestReport {
+        ok,
+        app: "oflo-node".to_string(),
+        version: OFLO_NODE_VERSION.to_string(),
+        server_mode_default: "Aggressive".to_string(),
+        cluster_appliance_default: defaults.cluster_appliance_sweep,
+        transport_default: format!("{:?}", defaults.transport_mode),
+        default_port: defaults.port,
+        sweep_interval_secs: defaults.sweep_interval_secs,
+        ethernet_direct_allowed,
+        rfc1918_allowed,
+        tailscale_blocked,
+        public_ip_blocked,
+        rpc_guard_verified,
+        loopback_status_verified,
+        status_endpoint: format!("http://127.0.0.1:{}/oflo/node/status", defaults.port),
+        checked_at_utc: Utc::now().to_rfc3339(),
+    })
+}
+
+pub async fn join_coordinator_with_pin(
+    store: Arc<OfloConfigStore>,
+    coordinator_ip: &str,
+    pin: &str,
+    transport_mode: ClusterTransportMode,
+    monitor_port: u16,
+) -> Result<String, String> {
+    let allow_ll = transport_mode.allows_wired_link_local();
+    let clean_ip = lan_policy::validate_cluster_peer_ip(coordinator_ip, allow_ll)?;
+    let digits: String = pin.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 6 {
+        return Err("Pairing PIN must be exactly 6 numeric digits.".to_string());
+    }
+
+    let mut cfg = store.load();
+    cfg.cluster.transport_mode = transport_mode;
+    let machine_name = cfg.machine_name.clone();
+    let _ = store.save(cfg, false);
+
+    let client = OfloControlClient::new(Some(store));
+    let res = client
+        .claim_cluster_pair(
+            &clean_ip,
+            &digits,
+            Some(&machine_name),
+            monitor_port,
+            allow_ll,
+            true,
+        )
+        .await;
+    if !res.ok {
+        return Err(format!(
+            "Failed to pair with Coordinator {clean_ip}:{monitor_port} (HTTP {}): {}",
+            res.status_code, res.error
+        ));
+    }
+    let host_name = res
+        .data
+        .map(|d| d.host_name)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| clean_ip.clone());
+    Ok(format!("Paired with Coordinator {host_name} ({clean_ip})."))
+}
+
+async fn run_restore_command(cli: &NodeDaemonConfig) -> i32 {
+    let state_dir = cli
+        .state_dir
+        .clone()
+        .unwrap_or_else(OfloConfigStore::default_state_dir);
+    let toolkit = resolve_server_mode_toolkit_dir(cli.server_mode_dir.as_deref());
+    let store = OfloConfigStore::new(&state_dir, None);
+    let sm = ServerModeController::new(toolkit, None).with_repo_root(store.resolve_repo_root());
+    let res = sm
+        .execute_restore_action(cli.restore_full, cli.dry_run)
+        .await;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+    );
+    if res.ok {
+        0
+    } else {
+        1
+    }
+}
+
+async fn run_dry_run_preview(cli: &NodeDaemonConfig) -> i32 {
+    let state_dir = cli
+        .state_dir
+        .clone()
+        .unwrap_or_else(OfloConfigStore::default_state_dir);
+    let toolkit = resolve_server_mode_toolkit_dir(cli.server_mode_dir.as_deref());
+    let store = OfloConfigStore::new(&state_dir, None);
+    let sm = ServerModeController::new(toolkit, None).with_repo_root(store.resolve_repo_root());
+
+    let (ok, would_kill_count, estimated_reclaimed_mb, swept_processes, summary) =
+        if !cli.no_server_mode && cli.server_mode_aggressive {
+            let res = sm
+                .execute_cluster_appliance_action(ServerModeActionKind::ApplyClusterAppliance, true)
+                .await;
+            let now_ts = Utc::now().to_rfc3339();
+            let procs: Vec<SweptProcessEntryDto> = res
+                .effective_swept_processes(true)
+                .into_iter()
+                .map(|p| SweptProcessEntryDto {
+                    pid: p.pid,
+                    name: p.name,
+                    ram_mb: p.ram_mb,
+                    vram_mb: p.vram_mb,
+                    swept_at_utc: Some(now_ts.clone()),
+                })
+                .collect();
+            (
+                res.ok,
+                res.effective_would_kill_count(),
+                res.effective_estimated_reclaimed_mb(),
+                procs,
+                res.summary,
+            )
+        } else {
+            (
+                true,
+                0,
+                0.0,
+                Vec::new(),
+                "Dry-run preview complete (--no-server-mode set; zero Server Mode changes)."
+                    .to_string(),
+            )
+        };
+
+    let report = NodeDryRunReport {
+        ok,
+        app: "oflo-node".to_string(),
+        version: OFLO_NODE_VERSION.to_string(),
+        dry_run: true,
+        server_mode_default: "Aggressive".to_string(),
+        cluster_appliance: cli.cluster_appliance_sweep && !cli.no_server_mode,
+        transport_mode: cli.transport_mode,
+        port: cli.port,
+        would_kill_count,
+        estimated_reclaimed_mb,
+        swept_processes,
+        summary,
+        mutations: "none".to_string(),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+    );
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
+    let state_dir = cli
+        .state_dir
+        .clone()
+        .unwrap_or_else(OfloConfigStore::default_state_dir);
+    let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+    let _ = store.ensure_host_auth_token();
+
+    {
+        let mut cfg = store.load();
+        cfg.role = OfloRole::Cluster;
+        cfg.cluster.enabled = true;
+        cfg.cluster.is_coordinator = false;
+        cfg.cluster.transport_mode = cli.transport_mode;
+        if let Some(ref join_ip) = cli.join_ip {
+            let allow_ll = cli.transport_mode.allows_wired_link_local();
+            match lan_policy::validate_cluster_peer_ip(join_ip, allow_ll) {
+                Ok(norm) => {
+                    if !cfg.cluster.manual_peer_ips.contains(&norm) {
+                        cfg.cluster.manual_peer_ips.push(norm);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Invalid --join Coordinator IP '{join_ip}': {err}");
+                    return 2;
+                }
+            }
+        }
+        let _ = store.save(cfg, false);
+    }
+
+    if let (Some(ref join_ip), Some(ref pin)) = (&cli.join_ip, &cli.join_pin) {
+        match join_coordinator_with_pin(
+            Arc::clone(&store),
+            join_ip,
+            pin,
+            cli.transport_mode,
+            cli.join_monitor_port,
+        )
+        .await
+        {
+            Ok(msg) => eprintln!("[oflo-node] {msg}"),
+            Err(err) => {
+                eprintln!("[oflo-node] {err}");
+                return 1;
+            }
+        }
+    }
+
+    let toolkit = resolve_server_mode_toolkit_dir(cli.server_mode_dir.as_deref());
+    let sm = Arc::new(
+        ServerModeController::new(toolkit, None).with_repo_root(store.resolve_repo_root()),
+    );
+
+    // Activate Proprietary Server Mode Aggressive + ClusterAppliance ON by default
+    if !cli.no_server_mode && cli.server_mode_aggressive {
+        eprintln!(
+            "[oflo-node] Applying Proprietary Server Mode (Aggressive + ClusterAppliance)..."
+        );
+        let apply_res = sm
+            .execute_cluster_appliance_action(ServerModeActionKind::ApplyClusterAppliance, false)
+            .await;
+        if apply_res.ok {
+            eprintln!("[oflo-node] Server Mode active: {}", apply_res.summary);
+        } else {
+            eprintln!(
+                "[oflo-node] Warning: Server Mode apply exited {} ({}); daemon continuing.",
+                apply_res.exit_code, apply_res.summary
+            );
+        }
+    }
+
+    let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+    let sup = Arc::new(ClusterSupervisorState::new(
+        Arc::clone(&store),
+        pairing,
+        Arc::clone(&sm),
+    ));
+
+    // Advertise dedicated cluster node over multi-NIC UDP :11437 (wired/direct-Ethernet + RFC1918)
+    let discovery = LanDiscoveryService::new(DISCOVERY_PORT);
+    let beacon_profile = sup
+        .local_profile
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let cfg_now = store.load();
+    let beacon_host_name = cfg_now.machine_name.clone();
+    let beacon_gpu_name = beacon_profile
+        .gpus
+        .first()
+        .map(|g| g.name.clone())
+        .unwrap_or_default();
+    let beacon_vram_mb = beacon_profile.total_vram_mb().min(i32::MAX as u64) as i32;
+    let node_port = cli.port;
+
+    discovery.start_cluster_beacon(
+        cli.transport_mode,
+        cfg_now.cluster.preferred_nic_name.clone(),
+        node_port,
+        move |ip_str| LanBeaconPacket {
+            proto: BEACON_PROTOCOL.to_string(),
+            host_name: beacon_host_name.clone(),
+            lan_ip: ip_str.to_string(),
+            router_port: 11434,
+            monitor_port: DEFAULT_MONITOR_PORT,
+            gpu_name: beacon_gpu_name.clone(),
+            vram_total_mb: beacon_vram_mb,
+            active_model: "oflo-node".to_string(),
+            slots: 1,
+            pairing_open: false,
+        },
+    );
+
+    let (addr, shutdown_tx, server_handle) =
+        match start_cluster_daemon(Arc::clone(&sup), cli.bind_ip, cli.port).await {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!(
+                    "[oflo-node] Failed to bind cluster appliance daemon on {}:{}: {e}",
+                    cli.bind_ip, cli.port
+                );
+                discovery.stop_host_beacon();
+                return 1;
+            }
+        };
+
+    // Periodic background VRAM/RAM sweeper (strictly skipped under --dry-run or --no-server-mode)
+    let sweeper_handle = if cli.should_run_periodic_sweeper() {
+        let sm_bg = Arc::clone(&sm);
+        let interval_secs = cli.sweep_interval_secs;
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.tick().await; // Skip immediate duplicate right after startup Apply
+            loop {
+                ticker.tick().await;
+                let sweep = sm_bg
+                    .execute_cluster_appliance_action(ServerModeActionKind::SweepProcesses, false)
+                    .await;
+                if sweep.ok && sweep.effective_would_kill_count() > 0 {
+                    eprintln!("[oflo-node] Periodic sweep: {}", sweep.summary);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    eprintln!(
+        "[oflo-node] v{OFLO_NODE_VERSION} listening on http://{addr} (transport={:?}, headless={}, serverModeAggressive={}, periodicSweep={})",
+        cli.transport_mode,
+        cli.headless,
+        cli.server_mode_aggressive && !cli.no_server_mode,
+        cli.should_run_periodic_sweeper()
+    );
+
+    let _ = tokio::signal::ctrl_c().await;
+    eprintln!("[oflo-node] Shutting down cluster appliance daemon cleanly...");
+    discovery.stop_host_beacon();
+    if let Some(h) = sweeper_handle {
+        h.abort();
+    }
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    0
+}
+
+#[tokio::main]
+async fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match parse_cli_args(&raw_args) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    if cli.show_help {
+        print_help();
+        return;
+    }
+    if cli.show_version {
+        println!("oflo-node {OFLO_NODE_VERSION}");
+        return;
+    }
+    if cli.self_test {
+        match run_self_test().await {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+                std::process::exit(if report.ok { 0 } else { 1 });
+            }
+            Err(err) => {
+                eprintln!("{{\"ok\":false,\"app\":\"oflo-node\",\"error\":\"{err}\"}}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if cli.restore_server_mode {
+        std::process::exit(run_restore_command(&cli).await);
+    }
+    if cli.dry_run {
+        std::process::exit(run_dry_run_preview(&cli).await);
+    }
+
+    std::process::exit(run_daemon(cli).await);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use oflo_core::models::{OfloConfig, PairClaimRequest, PairClaimResponse};
+    use tempfile::TempDir;
+
+    #[test]
+    fn default_config_enables_aggressive_server_mode_and_cluster_appliance() {
+        let cfg = NodeDaemonConfig::default();
+        assert_eq!(cfg.port, 11438);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
+        assert!(cfg.server_mode_aggressive);
+        assert!(cfg.cluster_appliance_sweep);
+        assert_eq!(cfg.sweep_interval_secs, 120);
+        assert!(cfg.should_run_periodic_sweeper());
+
+        let mut dry = cfg.clone();
+        dry.dry_run = true;
+        assert!(!dry.should_run_periodic_sweeper());
+
+        let mut no_sm = cfg;
+        no_sm.no_server_mode = true;
+        assert!(!no_sm.should_run_periodic_sweeper());
+    }
+
+    #[test]
+    fn cli_parser_handles_all_flags_and_rejects_invalid_inputs() {
+        let parsed = parse_cli_args(&[
+            "--port".into(),
+            "11450".into(),
+            "--transport".into(),
+            "ethernet-direct".into(),
+            "--join".into(),
+            "169.254.42.10".into(),
+            "--pin".into(),
+            "482915".into(),
+            "--headless".into(),
+            "--dry-run".into(),
+            "--sweep-interval=60".into(),
+        ])
+        .expect("valid flags");
+        assert_eq!(parsed.port, 11450);
+        assert_eq!(parsed.transport_mode, ClusterTransportMode::EthernetDirect);
+        assert_eq!(parsed.join_ip.as_deref(), Some("169.254.42.10"));
+        assert_eq!(parsed.join_pin.as_deref(), Some("482915"));
+        assert!(parsed.headless);
+        assert!(parsed.dry_run);
+        assert_eq!(parsed.sweep_interval_secs, 60);
+
+        let restore = parse_cli_args(&[
+            "--restore-server-mode".into(),
+            "--full".into(),
+            "--dry-run".into(),
+        ])
+        .expect("restore flags");
+        assert!(restore.restore_server_mode);
+        assert!(restore.restore_full);
+        assert!(restore.dry_run);
+
+        assert!(parse_cli_args(&["--transport".into(), "public-wan".into()]).is_err());
+        assert!(parse_cli_args(&["--pin".into(), "123".into(), "--join".into(), "192.168.1.2".into()]).is_err());
+        assert!(parse_cli_args(&["--pin".into(), "123456".into()]).is_err());
+        assert!(parse_cli_args(&["--unknown-flag".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn self_test_verifies_defaults_lan_boundaries_rpc_guard_and_loopback_node_status() {
+        let report = run_self_test().await.expect("self test report");
+        assert!(report.ok);
+        assert_eq!(report.app, "oflo-node");
+        assert_eq!(report.server_mode_default, "Aggressive");
+        assert!(report.cluster_appliance_default);
+        assert_eq!(report.transport_default, "Auto");
+        assert!(report.ethernet_direct_allowed);
+        assert!(report.rfc1918_allowed);
+        assert!(report.tailscale_blocked);
+        assert!(report.public_ip_blocked);
+        assert!(report.rpc_guard_verified);
+        assert!(report.loopback_status_verified);
+    }
+
+    #[tokio::test]
+    async fn live_loopback_node_status_matches_node_appliance_models_camel_case_wire_contract() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let _ = store.ensure_host_auth_token();
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let sm = Arc::new(ServerModeController::new(None, Some(state_dir)));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, sm));
+
+        let (addr, tx, handle) = start_cluster_daemon(sup, IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .await
+            .expect("bind loopback daemon");
+
+        let resp = reqwest::get(format!("http://{addr}/oflo/node/status"))
+            .await
+            .expect("GET /oflo/node/status");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let raw_val: serde_json::Value = resp.json().await.expect("valid JSON");
+
+        // Verify exact camelCase keys consumed by local-aide/oflo-node-ui/Models/NodeApplianceModels.cs
+        assert_eq!(raw_val.get("daemonOnline").and_then(|v| v.as_bool()), Some(true));
+        assert!(raw_val.get("operatingState").and_then(|v| v.as_str()).is_some());
+        assert!(raw_val.get("coordinator").is_some());
+        assert!(raw_val.get("network").and_then(|n| n.get("transportMode")).is_some());
+        assert_eq!(
+            raw_val
+                .get("serverMode")
+                .and_then(|s| s.get("clusterAppliance"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            raw_val
+                .get("serverMode")
+                .and_then(|s| s.get("rollbackAvailable"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let dto: NodeApplianceStatusDto =
+            serde_json::from_value(raw_val).expect("deserialize NodeApplianceStatusDto");
+        assert!(dto.daemon_online);
+        assert!(dto.server_mode.cluster_appliance);
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn join_coordinator_claims_real_pin_over_loopback_and_rejects_tailscale_and_bad_pin() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+
+        // Tailscale CGNAT and public IPs rejected before touching the network
+        let ts_err = join_coordinator_with_pin(
+            Arc::clone(&store),
+            "100.64.0.10",
+            "482915",
+            ClusterTransportMode::EthernetDirect,
+            11435,
+        )
+        .await
+        .unwrap_err();
+        assert!(!ts_err.is_empty());
+
+        let pub_err = join_coordinator_with_pin(
+            Arc::clone(&store),
+            "8.8.8.8",
+            "482915",
+            ClusterTransportMode::Auto,
+            11435,
+        )
+        .await
+        .unwrap_err();
+        assert!(!pub_err.is_empty());
+
+        // Mock Coordinator /pair/claim accepting PIN 482915
+        let app = Router::new().route(
+            "/pair/claim",
+            post(|Json(req): Json<PairClaimRequest>| async move {
+                if req.pin == "482915" {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::to_value(PairClaimResponse {
+                            lan_ip: "127.0.0.1".to_string(),
+                            token: "a".repeat(64),
+                            host_name: "MAIN-SERVER".to_string(),
+                            router_port: 11434,
+                            monitor_port: 11435,
+                            paired_at_utc: Utc::now(),
+                            config: OfloConfig::default(),
+                        })
+                        .unwrap()),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "ok": false, "error": "invalid_pin" })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Wrong PIN fails cleanly
+        assert!(join_coordinator_with_pin(
+            Arc::clone(&store),
+            "127.0.0.1",
+            "000000",
+            ClusterTransportMode::Auto,
+            port,
+        )
+        .await
+        .is_err());
+
+        // Valid PIN claims token & persists OfloRole::Cluster (worker)
+        let ok_msg = join_coordinator_with_pin(
+            Arc::clone(&store),
+            "127.0.0.1",
+            "482915",
+            ClusterTransportMode::Auto,
+            port,
+        )
+        .await
+        .expect("valid PIN join must succeed");
+        assert!(ok_msg.contains("MAIN-SERVER"));
+        let saved = store.load();
+        assert_eq!(saved.role, OfloRole::Cluster);
+        assert!(saved.cluster.enabled);
+        assert!(!saved.cluster.is_coordinator);
+        assert_eq!(store.load_secrets().paired_host_token, "a".repeat(64));
+
+        srv.abort();
+    }
+}

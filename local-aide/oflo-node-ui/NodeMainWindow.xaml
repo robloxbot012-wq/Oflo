@@ -1,0 +1,183 @@
+<Window x:Class="OfloNode.NodeMainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="OfloNode — Dedicated Cluster PC Appliance"
+        Width="800"
+        Height="740"
+        MinWidth="700"
+        MinHeight="620"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource SurfaceWindow}"
+        Foreground="{StaticResource TextPrimary}"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 1. Big Appliance Status Header -->
+        <Border Grid.Row="0" Style="{StaticResource TerminalCard}" Background="{StaticResource SurfaceHeader}" Margin="0,0,0,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="StatusDot" Width="10" Height="10" Background="{StaticResource SignalWarning}" Margin="0,0,8,0"/>
+                        <TextBlock Text="OFLONODE // DEDICATED CLUSTER APPLIANCE" Style="{StaticResource TypeSectionLabel}" Foreground="{StaticResource TextSecondary}"/>
+                    </StackPanel>
+                    <TextBlock x:Name="HeaderBannerText" Text="CLUSTER NODE STANDBY" Style="{StaticResource TypeHero}" Margin="0,4,0,2"/>
+                    <TextBlock x:Name="HeaderSubText" Text="Checking local oflo-node daemon (127.0.0.1:11438)..." Style="{StaticResource TypeCaption}"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="RefreshBtn" Content="REFRESH" Style="{StaticResource TerminalButton}" Margin="0,0,8,0" Click="RefreshBtn_Click"/>
+                    <Button x:Name="MinimizeTrayBtn" Content="HIDE TO TRAY" Style="{StaticResource TerminalButton}" Click="MinimizeTrayBtn_Click"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- 2. Transport Mode Switcher & NIC Telemetry -->
+        <Border Grid.Row="1" Style="{StaticResource TerminalCard}" Margin="0,0,0,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <DockPanel Grid.Row="0" LastChildFill="False" Margin="0,0,0,8">
+                    <TextBlock DockPanel.Dock="Left" Text="[01] LAN TRANSPORT &amp; ETHERNET SYNC MODE" Style="{StaticResource TypeSectionLabel}" VerticalAlignment="Center"/>
+                    <Border DockPanel.Dock="Right" x:Name="TransportBadgeBorder" Background="{StaticResource TintBlueBg}" BorderBrush="{StaticResource SignalBlue}" BorderThickness="1" Padding="8,2">
+                        <TextBlock x:Name="TransportBadgeText" Text="AUTO (PREFER ETHERNET)" Style="{StaticResource TypeCaption}" Foreground="{StaticResource SignalBlue}" FontWeight="Bold"/>
+                    </Border>
+                </DockPanel>
+
+                <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,0,8">
+                    <Button x:Name="TransportAutoBtn" Content="AUTO" Tag="Auto" Style="{StaticResource TerminalPrimaryButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
+                    <Button x:Name="TransportEthDirectBtn" Content="ETHERNET DIRECT" Tag="EthernetDirect" Style="{StaticResource TerminalButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
+                    <Button x:Name="TransportEthSwitchBtn" Content="ETHERNET SWITCH" Tag="EthernetSwitch" Style="{StaticResource TerminalButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
+                    <Button x:Name="TransportMixedBtn" Content="MIXED LAN" Tag="MixedLan" Style="{StaticResource TerminalButton}" Click="TransportModeBtn_Click"/>
+                </UniformGrid>
+
+                <TextBlock Grid.Row="2" x:Name="NetworkDetailsText"
+                           Text="NIC: probing... | IP: -- | Direct PC-to-PC Ethernet cable supports RFC 3927 169.254.0.0/16 (public/CGNAT blocked)"
+                           Style="{StaticResource TypeCaption}" TextWrapping="Wrap"/>
+            </Grid>
+        </Border>
+
+        <!-- 3. Pairing & Hardware Contribution (2 Columns) -->
+        <Grid Grid.Row="2" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Left: Pairing & Auto-Rejoin -->
+            <Border Grid.Column="0" Style="{StaticResource TerminalCard}">
+                <StackPanel>
+                    <TextBlock Text="[02] COORDINATOR PAIRING &amp; AUTO-REJOIN" Style="{StaticResource TypeSectionLabel}" Margin="0,0,0,8"/>
+                    <TextBlock x:Name="PairedHostText" Text="UNPAIRED — READY FOR MAIN SERVER PC" Style="{StaticResource TypeBody}" FontWeight="Bold" Margin="0,0,0,4"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                        <TextBlock Text="PAIRING PIN: " Style="{StaticResource TypeCaption}" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="PairingPinText" Text="--- ---" Style="{StaticResource TypeMetricValue}" Foreground="{StaticResource SignalLocal}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="100"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox Grid.Column="0" x:Name="CoordinatorIpInput" Style="{StaticResource TerminalInput}" ToolTip="Main Server PC LAN IP (RFC1918 or wired 169.254.x.x)"/>
+                        <TextBox Grid.Column="2" x:Name="PairingPinInput" Style="{StaticResource TerminalInput}" MaxLength="6" ToolTip="6-digit pairing PIN"/>
+                    </Grid>
+                    <DockPanel LastChildFill="False">
+                        <CheckBox DockPanel.Dock="Left" x:Name="AutoRejoinCheck" Content="AUTO-REJOIN" IsChecked="True" Style="{StaticResource TerminalCheckBox}"/>
+                        <Button DockPanel.Dock="Right" x:Name="JoinCoordinatorBtn" Content="JOIN SERVER PC" Style="{StaticResource TerminalPrimaryButton}" Click="JoinCoordinatorBtn_Click"/>
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Right: Hardware Contribution & Active Lease -->
+            <Border Grid.Column="2" Style="{StaticResource TerminalCard}">
+                <StackPanel>
+                    <TextBlock Text="[03] VRAM / RAM CONTRIBUTION &amp; LEASE" Style="{StaticResource TypeSectionLabel}" Margin="0,0,0,8"/>
+                    <DockPanel Margin="0,0,0,3">
+                        <TextBlock DockPanel.Dock="Left" x:Name="GpuNameText" Text="GPU: detecting..." Style="{StaticResource TypeCaption}"/>
+                        <TextBlock DockPanel.Dock="Right" x:Name="VramValueText" Text="-- / -- MB" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextPrimary}"/>
+                    </DockPanel>
+                    <ProgressBar x:Name="VramProgressBar" Height="8" Minimum="0" Maximum="100" Value="0"
+                                 Background="{StaticResource PixelBlockEmpty}" Foreground="{StaticResource SignalLocal}"
+                                 BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" Margin="0,0,0,10"/>
+
+                    <DockPanel Margin="0,0,0,3">
+                        <TextBlock DockPanel.Dock="Left" Text="HOST RAM" Style="{StaticResource TypeCaption}"/>
+                        <TextBlock DockPanel.Dock="Right" x:Name="RamValueText" Text="-- / -- GB" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextPrimary}"/>
+                    </DockPanel>
+                    <ProgressBar x:Name="RamProgressBar" Height="8" Minimum="0" Maximum="100" Value="0"
+                                 Background="{StaticResource PixelBlockEmpty}" Foreground="{StaticResource SignalBlue}"
+                                 BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" Margin="0,0,0,10"/>
+
+                    <Border Background="{StaticResource SurfaceCardElevated}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" Padding="8,6">
+                        <TextBlock x:Name="ActiveLeaseText" Text="IDLE — AWAITING COORDINATOR LEASE" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
+                    </Border>
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <!-- 4. Proprietary Server Mode (AGGRESSIVE ON by default) & Background Process Sweeper -->
+        <Border Grid.Row="3" Style="{StaticResource TerminalCard}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <DockPanel Grid.Row="0" LastChildFill="False" Margin="0,0,0,8">
+                    <Border DockPanel.Dock="Left" x:Name="ServerModeBadge" Background="{StaticResource TintLocalBg}" BorderBrush="{StaticResource SignalLocal}" BorderThickness="1" Padding="8,3">
+                        <TextBlock x:Name="ServerModeHeaderText" Text="PROPRIETARY SERVER MODE: AGGRESSIVE (ON) + CLUSTER APPLIANCE" Style="{StaticResource TypeCaption}" Foreground="{StaticResource SignalLocal}" FontWeight="Bold"/>
+                    </Border>
+                    <TextBlock DockPanel.Dock="Right" x:Name="ReclaimedSummaryText" Text="0 MB RAM · 0 MB VRAM · 0 SWEPT" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+                </DockPanel>
+
+                <WrapPanel Grid.Row="1" Margin="0,0,0,10">
+                    <Button x:Name="ApplyAggressiveBtn" Content="APPLY AGGRESSIVE" Style="{StaticResource TerminalPrimaryButton}" Margin="0,0,8,4" Click="ApplyAggressiveBtn_Click"/>
+                    <Button x:Name="SweepDryRunBtn" Content="SWEEP PREVIEW (DRY-RUN)" Style="{StaticResource TerminalButton}" Margin="0,0,8,4" Click="SweepDryRunBtn_Click"/>
+                    <Button x:Name="SweepNowBtn" Content="SWEEP BLOAT NOW" Style="{StaticResource TerminalButton}" Margin="0,0,8,4" Click="SweepNowBtn_Click"/>
+                    <Button x:Name="RestoreBaselineBtn" Content="RESTORE DESKTOP BASELINE" Style="{StaticResource TerminalDangerButton}" Margin="0,0,8,4" Click="RestoreBaselineBtn_Click"/>
+                </WrapPanel>
+
+                <TextBlock Grid.Row="2" Text="SWEPT BACKGROUND PROCESS LOG (PROTECTED ALLOWLIST: OS · DRIVERS · OFLO-NODE · RPC-SERVER · VERIFYD)"
+                           Style="{StaticResource TypeSectionLabel}" Margin="0,0,0,6"/>
+
+                <Border Grid.Row="3" Background="{StaticResource SurfaceWindow}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" Padding="8">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                        <TextBox x:Name="SweepLogBox"
+                                 IsReadOnly="True"
+                                 Background="Transparent"
+                                 Foreground="{StaticResource TextSecondary}"
+                                 BorderThickness="0"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11"
+                                 TextWrapping="Wrap"
+                                 AcceptsReturn="True"
+                                 Text="[ready] OfloNode defaults: Proprietary Server Mode = Aggressive (DedicatedAI), ClusterAppliance sweeper = ON, write-once baseline rollback preserved."/>
+                    </ScrollViewer>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- 5. Compact Footer -->
+        <DockPanel Grid.Row="4" Margin="0,10,0,0" LastChildFill="False">
+            <TextBlock DockPanel.Dock="Left" x:Name="FooterStatusText" Text="Ports: :11438 Worker | :50052 rpc_guard | :11440 Draft (Private LAN only)" Style="{StaticResource TypeCaption}"/>
+            <TextBlock DockPanel.Dock="Right" Text="OfloNode v2.1.0 · Zero Harness Bloat" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextTertiary}"/>
+        </DockPanel>
+    </Grid>
+</Window>

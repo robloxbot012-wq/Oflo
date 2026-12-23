@@ -1,0 +1,649 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using LocalAideMonitor.Domain;
+using LocalAideMonitor.Models;
+using LocalAideMonitor.Services;
+using LocalAideMonitor.Views;
+using LocalAideMonitor.Views.Settings;
+using Xunit;
+
+namespace Oflo.Tests;
+
+public sealed class ClusterUiAndProxyTests
+{
+    private static string CreateTempDir(string prefix)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"oflo-{prefix}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
+    [Fact]
+    public void ClusterModels_CamelCaseJsonParityWithRustDtos()
+    {
+        var drive = new StorageDriveProfileDto
+        {
+            DriveRoot = @"C:\",
+            VolumeLabel = "NVME-OS",
+            BusType = StorageBusType.Nvme,
+            SeqReadMbps = 6800.0,
+            Rand4kIops = 950_000.0,
+            TotalBytes = 2_000_000_000_000L,
+            FreeBytes = 900_000_000_000L,
+            IsSelectedFastest = true,
+            Provenance = "measured"
+        };
+        string dJson = JsonSerializer.Serialize(drive);
+        Assert.Contains("\"driveRoot\":", dJson);
+        Assert.Contains("\"busType\":\"nvme\"", dJson);
+        Assert.Contains("\"seqReadMbps\":6800", dJson);
+        Assert.Contains("\"isSelectedFastest\":true", dJson);
+        var driveBack = JsonSerializer.Deserialize<StorageDriveProfileDto>(dJson);
+        Assert.Equal(drive, driveBack);
+
+        var manualPolicy = FastestDrivePolicyDto.ManualPolicy(@"D:\");
+        string pJson = JsonSerializer.Serialize(manualPolicy);
+        Assert.Contains("\"mode\":\"manual\"", pJson);
+        Assert.Contains("\"driveRoot\":\"D:\\\\\"", pJson);
+        Assert.False(manualPolicy.IsAuto);
+
+        string autoJson = JsonSerializer.Serialize(FastestDrivePolicyDto.AutoPolicy);
+        Assert.Equal("{\"mode\":\"auto\"}", autoJson);
+        var autoBack = JsonSerializer.Deserialize<FastestDrivePolicyDto>(autoJson);
+        Assert.NotNull(autoBack);
+        Assert.True(autoBack!.IsAuto);
+
+        var telemetry = new NetcodeTelemetryDto
+        {
+            Active = true,
+            ClusterEpoch = 7,
+            Phase = ClusterSessionPhase.Verifying,
+            VerifyBackend = "oflo-verifyd",
+            ActiveBackboneNodes = 3,
+            ActiveHelperNodes = 2,
+            CurrentK = 5,
+            EmaAcceptanceAlpha = 0.84,
+            PrespecHitRate = 0.78,
+            Rollbacks = 12,
+            LiveTps = 138.4,
+            PredictedTps = 142.0
+        };
+        string tJson = JsonSerializer.Serialize(telemetry);
+        Assert.Contains("\"clusterEpoch\":7", tJson);
+        Assert.Contains("\"phase\":\"verifying\"", tJson);
+        Assert.Contains("\"verifyBackend\":\"oflo-verifyd\"", tJson);
+        Assert.Contains("\"liveTps\":138.4", tJson);
+        var tBack = JsonSerializer.Deserialize<NetcodeTelemetryDto>(tJson);
+        Assert.Equal(telemetry, tBack);
+
+        var snap = new StatsSnapshot { Cluster = telemetry };
+        string snapJson = JsonSerializer.Serialize(snap);
+        Assert.Contains("\"cluster\":{", snapJson);
+        var snapBack = JsonSerializer.Deserialize<StatsSnapshot>(snapJson);
+        Assert.NotNull(snapBack?.Cluster);
+        Assert.True(snapBack!.Cluster!.Active);
+        Assert.Equal(5, snapBack.Cluster.CurrentK);
+    }
+
+    [Fact]
+    public void ClusterConfigDto_AutoFirstDefaultsAllEnabled()
+    {
+        var cfg = ClusterConfigDto.Default;
+        Assert.Equal(ClusterTransportMode.Auto, cfg.TransportMode);
+        Assert.True(cfg.IsCoordinator);
+        Assert.True(cfg.FastestDriveAuto);
+        Assert.True(cfg.RoleAssignmentAuto);
+        Assert.True(cfg.HaldaAuto);
+        Assert.True(cfg.NetcodeAuto);
+        Assert.True(cfg.BinaryRelayAuto);
+        Assert.False(cfg.AllowWifiBackboneOverride);
+        Assert.Equal(11438, cfg.CoordinatorPort);
+        Assert.Equal(50052, cfg.RpcGuardPort);
+        Assert.Equal(50053, cfg.RpcBackendPort);
+        Assert.Equal(11440, cfg.HelperDraftPort);
+        Assert.Equal(11441, cfg.VerifydPort);
+
+        string json = JsonSerializer.Serialize(cfg);
+        Assert.Contains("\"transportMode\":\"auto\"", json);
+        Assert.Contains("\"rpcGuardPort\":50052", json);
+        Assert.Contains("\"verifydPort\":11441", json);
+    }
+
+    [Fact]
+    public void OfloRole_ClusterSerialization_ConditionalTabVisibility_AndSettingsFlushMerge()
+    {
+        // Conditional CLUSTER tab visibility logic
+        Assert.False(SettingsSheet.ShouldShowClusterTab(OfloConfig.Default));
+        Assert.False(SettingsSheet.ShouldShowClusterTab(OfloConfig.Default with { Role = OfloRole.Host }));
+        Assert.False(SettingsSheet.ShouldShowClusterTab(OfloConfig.Default with { Role = OfloRole.Client }));
+
+        var clusterCfg = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with
+            {
+                Enabled = true,
+                TransportMode = ClusterTransportMode.EthernetDirect
+            }
+        };
+        Assert.True(SettingsSheet.ShouldShowClusterTab(clusterCfg));
+        Assert.True(SettingsSheet.ShouldShowServerTab(clusterCfg));
+
+        string dir = CreateTempDir("cluster-cfg");
+        try
+        {
+            var store = new OfloConfigStore(dir);
+            var saved = store.Save(clusterCfg, projectCompatFiles: false);
+            var reloaded = store.Load();
+            Assert.Equal(OfloRole.Cluster, reloaded.Role);
+            Assert.True(reloaded.Cluster.Enabled);
+            Assert.Equal(ClusterTransportMode.EthernetDirect, reloaded.Cluster.TransportMode);
+
+            // Commit 33cf0e6 guarantee: stale remote sync MUST NOT clobber newer local Cluster settings!
+            var staleRemote = OfloConfig.Default with
+            {
+                ConfigVersion = Math.Max(0, saved.ConfigVersion - 1),
+                UpdatedUtc = saved.UpdatedUtc.AddMinutes(-5),
+                Cluster = ClusterConfigDto.Default with { TransportMode = ClusterTransportMode.MixedLan }
+            };
+            var merged = OfloConfigStore.MergeRemoteHostConfig(reloaded, staleRemote);
+            Assert.Equal(ClusterTransportMode.EthernetDirect, merged.Cluster.TransportMode);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void FastestDrivePolicy_RanksNvmeFirst_AndSurfacesLowSpaceAdvisory()
+    {
+        var drives = new List<StorageDriveProfileDto>
+        {
+            new()
+            {
+                DriveRoot = @"E:\",
+                VolumeLabel = "ARCHIVE-HDD",
+                BusType = StorageBusType.Hdd,
+                SeqReadMbps = 190,
+                TotalBytes = 4_000L * 1024 * 1024 * 1024,
+                FreeBytes = 2_000L * 1024 * 1024 * 1024
+            },
+            new()
+            {
+                DriveRoot = @"C:\",
+                VolumeLabel = "NVME-GEN4",
+                BusType = StorageBusType.Nvme,
+                SeqReadMbps = 6900,
+                TotalBytes = 1_000L * 1024 * 1024 * 1024,
+                FreeBytes = 80L * 1024 * 1024 * 1024
+            },
+            new()
+            {
+                DriveRoot = @"D:\",
+                VolumeLabel = "SATA-GAMES",
+                BusType = StorageBusType.SataSsd,
+                SeqReadMbps = 540,
+                TotalBytes = 2_000L * 1024 * 1024 * 1024,
+                FreeBytes = 500L * 1024 * 1024 * 1024
+            }
+        };
+
+        // 55 GB model fits on fastest NVMe C:\ cleanly with zero advisory.
+        var okSel = ClusterSettingsPanel.EvaluateLocalFastestDrive(
+            drives,
+            FastestDrivePolicyDto.AutoPolicy,
+            requiredBytes: 55L * 1024 * 1024 * 1024);
+        Assert.Equal(@"C:\", okSel.SelectedDriveRoot);
+        Assert.True(okSel.IsFastestDrive);
+        Assert.Null(okSel.LowSpaceAdvisory);
+
+        // 135 GB model exceeds fastest NVMe C:\ (80 GB free): MUST surface explicit advisory instead of silent HDD fallback!
+        var lowSel = ClusterSettingsPanel.EvaluateLocalFastestDrive(
+            drives,
+            FastestDrivePolicyDto.AutoPolicy,
+            requiredBytes: 135L * 1024 * 1024 * 1024);
+        Assert.Equal(@"C:\", lowSel.SelectedDriveRoot);
+        Assert.NotNull(lowSel.LowSpaceAdvisory);
+        Assert.Contains("Fastest drive", lowSel.LowSpaceAdvisory!);
+        Assert.Contains(@"D:\", lowSel.LowSpaceAdvisory!);
+
+        // Manual override to D:\ clears the advisory for 135 GB model.
+        var manualSel = ClusterSettingsPanel.EvaluateLocalFastestDrive(
+            drives,
+            FastestDrivePolicyDto.ManualPolicy(@"D:\"),
+            requiredBytes: 135L * 1024 * 1024 * 1024);
+        Assert.Equal(@"D:\", manualSel.SelectedDriveRoot);
+        Assert.False(manualSel.IsFastestDrive);
+        Assert.Null(manualSel.LowSpaceAdvisory);
+    }
+
+    [Fact]
+    public void WifiBackboneConfirmationGuard_BlocksUnconfirmedWifi_AllowsWiredAndConfirmed()
+    {
+        var wifiPeer = new ClusterPeerDto
+        {
+            NodeId = "laptop-1",
+            HostName = "RTX5070Ti-Laptop",
+            LanIp = "192.168.1.44",
+            LinkClass = ClusterLinkClass.Wifi,
+            RttMsP50 = 11.4
+        };
+        var wiredPeer = new ClusterPeerDto
+        {
+            NodeId = "rig-2",
+            HostName = "PRO4000-Box",
+            LanIp = "192.168.1.22",
+            LinkClass = ClusterLinkClass.WiredEthernet,
+            RttMsP50 = 0.5
+        };
+
+        // 1. Declining Wi-Fi Backbone confirmation blocks promotion cleanly.
+        bool prompted = false;
+        var denied = ClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "backbone", _ =>
+        {
+            prompted = true;
+            return false;
+        });
+        Assert.True(prompted);
+        Assert.False(denied.Allowed);
+        Assert.False(denied.ManualWifiOverride);
+        Assert.Contains("Elastic Helper", denied.AdvisoryMessage);
+
+        // 2. Confirming Wi-Fi Backbone enables manualWifiOverride with mandatory advisory.
+        var confirmed = ClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "backbone", _ => true);
+        Assert.True(confirmed.Allowed);
+        Assert.True(confirmed.ManualWifiOverride);
+        Assert.Contains("Wi-Fi Backbone override", confirmed.AdvisoryMessage);
+
+        // 3. Keeping Wi-Fi as Elastic Helper requires zero confirmation.
+        bool helperPrompted = false;
+        var helper = ClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "helper", _ =>
+        {
+            helperPrompted = true;
+            return false;
+        });
+        Assert.False(helperPrompted);
+        Assert.True(helper.Allowed);
+        Assert.False(helper.ManualWifiOverride);
+
+        // 4. Promoting Wired Ethernet peer to Backbone requires zero confirmation.
+        bool wiredPrompted = false;
+        var wired = ClusterSettingsPanel.EvaluateWifiBackboneOverride(wiredPeer, "backbone", _ =>
+        {
+            wiredPrompted = true;
+            return false;
+        });
+        Assert.False(wiredPrompted);
+        Assert.True(wired.Allowed);
+        Assert.False(wired.ManualWifiOverride);
+    }
+
+    [Fact]
+    public async Task LanStatsServer_ClusterProxy_EnforcesAuthEthernetDirectAndBlocksTailscale()
+    {
+        string tempDir = CreateTempDir("cluster-proxy");
+        TcpListener? mockDaemon = null;
+        using var mockCts = new CancellationTokenSource();
+
+        try
+        {
+            // Spin up a real loopback mock cluster-daemon (simulating :11438).
+            mockDaemon = new TcpListener(IPAddress.Loopback, 0);
+            mockDaemon.Start();
+            int daemonPort = ((IPEndPoint)mockDaemon.LocalEndpoint).Port;
+
+            var daemonTask = Task.Run(async () =>
+            {
+                while (!mockCts.IsCancellationRequested)
+                {
+                    TcpClient? cli = null;
+                    try
+                    {
+                        cli = await mockDaemon.AcceptTcpClientAsync(mockCts.Token);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                    _ = Task.Run(async () =>
+                    {
+                        using (cli)
+                        using (var ns = cli.GetStream())
+                        {
+                            var req = await LanStatsServer.ReadHttpRequestAsync(ns, mockCts.Token);
+                            string payload = req.Path.StartsWith("/oflo/cluster/status", StringComparison.OrdinalIgnoreCase)
+                                ? JsonSerializer.Serialize(new ClusterStatusSnapshot
+                                {
+                                    Active = true,
+                                    DaemonOnline = true,
+                                    ClusterEpoch = 3,
+                                    TransportMode = ClusterTransportMode.EthernetDirect,
+                                    ActiveNicName = "Ethernet",
+                                    ActiveNicIp = "169.254.10.1",
+                                    ActiveLinkSpeedMbps = 2500
+                                })
+                                : JsonSerializer.Serialize(new ClusterActionResponse
+                                {
+                                    Ok = true,
+                                    Message = $"handled {req.Method} {req.Path}"
+                                });
+                            byte[] bodyBytes = Encoding.UTF8.GetBytes(payload);
+                            string hdr = $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                            await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                            await ns.WriteAsync(bodyBytes);
+                        }
+                    });
+                }
+            });
+
+            var ofloStore = new OfloConfigStore(tempDir);
+            string token = ofloStore.EnsureHostAuthToken();
+            ofloStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    TransportMode = ClusterTransportMode.Auto
+                }
+            }, projectCompatFiles: false);
+
+            var store = new TelemetryStore(tempDir);
+            var pairing = new LanPairingManager(ofloStore);
+            using var server = new LanStatsServer(
+                store,
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: ofloStore,
+                pairingManager: pairing);
+            server.ClusterDaemonBaseUrlOverride = $"http://127.0.0.1:{daemonPort}";
+
+            IPAddress? simulatedPeer = IPAddress.Loopback;
+            bool simulatedWiredNic = true;
+            server.RemoteIpResolverOverride = _ => simulatedPeer;
+            server.PhysicalWiredNicCheckOverride = _ => simulatedWiredNic;
+            server.Start();
+            await Task.Delay(120);
+            int serverPort = server.BoundPort;
+            Assert.True(serverPort > 0);
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+
+            async Task<(HttpStatusCode Status, string Body)> CallProxyAsync(string path, string? bearer)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{serverPort}{path}");
+                if (!string.IsNullOrWhiteSpace(bearer))
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                using var resp = await http.SendAsync(req);
+                return (resp.StatusCode, await resp.Content.ReadAsStringAsync());
+            }
+
+            // 1. Loopback -> 200 OK proxied to mock :11438 daemon.
+            simulatedPeer = IPAddress.Loopback;
+            var (stLoop, bodyLoop) = await CallProxyAsync("/oflo/cluster/status", null);
+            Assert.Equal(HttpStatusCode.OK, stLoop);
+            Assert.Contains("\"clusterEpoch\":3", bodyLoop);
+            Assert.Contains("\"activeNicIp\":\"169.254.10.1\"", bodyLoop);
+
+            // 2. RFC1918 without Bearer -> 401 Unauthorized.
+            simulatedPeer = IPAddress.Parse("192.168.1.42");
+            var (stNoAuth, _) = await CallProxyAsync("/oflo/cluster/status", null);
+            Assert.Equal(HttpStatusCode.Unauthorized, stNoAuth);
+
+            // 3. RFC1918 with valid Bearer -> 200 OK proxied.
+            var (stRfcOk, bodyRfcOk) = await CallProxyAsync("/oflo/cluster/status", token);
+            Assert.Equal(HttpStatusCode.OK, stRfcOk);
+            Assert.Contains("\"daemonOnline\":true", bodyRfcOk);
+
+            // 4. Physical wired Ethernet Direct 169.254.12.34 with valid Bearer -> 200 OK.
+            simulatedPeer = IPAddress.Parse("169.254.12.34");
+            simulatedWiredNic = true;
+            var (stDirectOk, _) = await CallProxyAsync("/oflo/cluster/status", token);
+            Assert.Equal(HttpStatusCode.OK, stDirectOk);
+
+            // 5. Non-wired 169.254.12.34 -> 403 Forbidden.
+            simulatedWiredNic = false;
+            var (stNonWired, _) = await CallProxyAsync("/oflo/cluster/status", token);
+            Assert.Equal(HttpStatusCode.Forbidden, stNonWired);
+
+            // 6. EthernetSwitch mode rejects 169.254.12.34 even on wired NIC -> 403 Forbidden.
+            simulatedWiredNic = true;
+            ofloStore.Save(ofloStore.Load() with
+            {
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    TransportMode = ClusterTransportMode.EthernetSwitch
+                }
+            }, projectCompatFiles: false);
+            var (stSwitchReject, _) = await CallProxyAsync("/oflo/cluster/status", token);
+            Assert.Equal(HttpStatusCode.Forbidden, stSwitchReject);
+
+            // Restore Auto mode and verify Tailscale CGNAT (100.64.0.10) & Public IP (8.8.8.8) -> 403 ALWAYS!
+            ofloStore.Save(ofloStore.Load() with
+            {
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    TransportMode = ClusterTransportMode.Auto
+                }
+            }, projectCompatFiles: false);
+
+            simulatedPeer = IPAddress.Parse("100.64.0.10");
+            var (stTailscale, _) = await CallProxyAsync("/oflo/cluster/status", token);
+            Assert.Equal(HttpStatusCode.Forbidden, stTailscale);
+
+            simulatedPeer = IPAddress.Parse("8.8.8.8");
+            var (stPublic, _) = await CallProxyAsync("/oflo/cluster/status", token);
+            Assert.Equal(HttpStatusCode.Forbidden, stPublic);
+
+            // 7. Typed OfloControlClient cluster calls succeed over loopback proxy and block Tailscale locally!
+            simulatedPeer = IPAddress.Loopback;
+            using var ctrl = new OfloControlClient(ofloStore);
+            var statusRes = await ctrl.GetClusterStatusAsync("127.0.0.1", serverPort, token);
+            Assert.True(statusRes.Ok);
+            Assert.Equal(3, statusRes.Data?.ClusterEpoch);
+
+            var startRes = await ctrl.StartClusterAsync(hostIp: "127.0.0.1", monitorPort: serverPort, bearerToken: token);
+            Assert.True(startRes.Ok);
+
+            var tailscaleBlocked = await ctrl.GetClusterStatusAsync("100.64.10.5", serverPort, token);
+            Assert.False(tailscaleBlocked.Ok);
+            Assert.Equal(403, tailscaleBlocked.StatusCode);
+
+            mockCts.Cancel();
+            mockDaemon.Stop();
+            await Task.WhenAny(daemonTask, Task.Delay(500));
+        }
+        finally
+        {
+            mockCts.Cancel();
+            try { mockDaemon?.Stop(); } catch { }
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void LocalInferenceView_ClusterTelemetrySummaryFormatting()
+    {
+        var summary = LocalInferenceView.FormatClusterTelemetrySummary(new NetcodeTelemetryDto
+        {
+            Active = true,
+            LiveTps = 138.4,
+            PredictedTps = 142.0,
+            EmaAcceptanceAlpha = 0.84,
+            PrespecHitRate = 0.78,
+            CurrentK = 5,
+            Rollbacks = 14,
+            ActiveBackboneNodes = 3,
+            ActiveHelperNodes = 2
+        });
+
+        Assert.Contains("138.4", summary);
+        Assert.Contains("142.0", summary);
+        Assert.Contains("84%", summary);
+        Assert.Contains("78%", summary);
+        Assert.Contains("k*=5", summary);
+        Assert.Contains("14 rollbacks", summary);
+        Assert.Contains("3 Backbone / 2 Helpers", summary);
+    }
+
+    [Fact]
+    public async Task ClusterWorker_ClaimPairOverDirectEthernet169254_PreservesClusterRole_AndBlocksTailscale()
+    {
+        string coordDir = CreateTempDir("cluster-coord");
+        string workerDir = CreateTempDir("cluster-worker");
+        try
+        {
+            var coordStore = new OfloConfigStore(coordDir);
+            coordStore.EnsureHostAuthToken();
+            coordStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    IsCoordinator = true,
+                    TransportMode = ClusterTransportMode.Auto
+                }
+            }, projectCompatFiles: false);
+
+            var coordTelemetry = new TelemetryStore(coordDir);
+            var coordPairing = new LanPairingManager(coordStore);
+            using var coordServer = new LanStatsServer(
+                coordTelemetry,
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: coordStore,
+                pairingManager: coordPairing);
+
+            IPAddress? simulatedPeer = IPAddress.Parse("169.254.12.34");
+            bool simulatedWiredNic = true;
+            coordServer.RemoteIpResolverOverride = _ => simulatedPeer;
+            coordServer.PhysicalWiredNicCheckOverride = _ => simulatedWiredNic;
+            coordServer.Start();
+            await Task.Delay(120);
+            int serverPort = coordServer.BoundPort;
+            Assert.True(serverPort > 0);
+
+            var pinResp = coordPairing.StartPairing(routerPort: 11434, monitorPort: serverPort);
+            Assert.Equal(6, pinResp.Pin.Length);
+
+            using var rawHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+
+            // 1. Direct Ethernet wired 169.254.12.34 peer CAN reach /oflo/info.
+            var infoOk = await rawHttp.GetAsync($"http://127.0.0.1:{serverPort}/oflo/info");
+            Assert.Equal(HttpStatusCode.OK, infoOk.StatusCode);
+
+            // 2. Non-wired 169.254.12.34 and Tailscale 100.64.10.5 are strictly blocked (403) on /oflo/info & /pair/claim.
+            simulatedWiredNic = false;
+            var infoNonWired = await rawHttp.GetAsync($"http://127.0.0.1:{serverPort}/oflo/info");
+            Assert.Equal(HttpStatusCode.Forbidden, infoNonWired.StatusCode);
+
+            simulatedPeer = IPAddress.Parse("100.64.10.5");
+            simulatedWiredNic = true;
+            var infoTailscale = await rawHttp.GetAsync($"http://127.0.0.1:{serverPort}/oflo/info");
+            Assert.Equal(HttpStatusCode.Forbidden, infoTailscale.StatusCode);
+
+            // 3. Direct Ethernet wired 169.254.12.34 peer CAN claim PIN over /pair/claim!
+            simulatedPeer = IPAddress.Parse("169.254.12.34");
+            simulatedWiredNic = true;
+            var workerStore = new OfloConfigStore(workerDir);
+            workerStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    IsCoordinator = false,
+                    TransportMode = ClusterTransportMode.EthernetDirect
+                }
+            }, projectCompatFiles: false);
+
+            // Use a redirecting HttpMessageHandler so OfloControlClient validates and requests "http://169.254.10.1:<port>/pair/claim"
+            // while routing TCP locally to our live bound LanStatsServer!
+            using var rerouteHttp = new HttpClient(new LoopbackRerouteHandler(serverPort))
+            {
+                Timeout = TimeSpan.FromSeconds(5)
+            };
+            using var workerClient = new OfloControlClient(workerStore, rerouteHttp);
+
+            // Tailscale IP is rejected BEFORE any network call even with allowEthernetDirectLinkLocal: true.
+            var tsRes = await workerClient.ClaimPairAsync(
+                "100.64.10.5",
+                pinResp.Pin,
+                "ClusterWorker-1",
+                serverPort,
+                persistToStore: true,
+                allowEthernetDirectLinkLocal: true,
+                preserveClusterRole: true);
+            Assert.False(tsRes.Ok);
+            Assert.Equal(403, tsRes.StatusCode);
+
+            // Direct Ethernet 169.254.10.1 claim succeeds AND preserves OfloRole.Cluster (IsCoordinator == false) + LanHost!
+            var claimRes = await workerClient.ClaimPairAsync(
+                "169.254.10.1",
+                pinResp.Pin,
+                "ClusterWorker-1",
+                serverPort,
+                persistToStore: true,
+                allowEthernetDirectLinkLocal: true,
+                preserveClusterRole: true);
+            Assert.True(claimRes.Ok, claimRes.Error);
+            Assert.Equal(200, claimRes.StatusCode);
+
+            var persisted = workerStore.Load();
+            Assert.Equal(OfloRole.Cluster, persisted.Role);
+            Assert.True(persisted.Cluster.Enabled);
+            Assert.False(persisted.Cluster.IsCoordinator);
+            Assert.True(SettingsSheet.ShouldShowClusterTab(persisted));
+            Assert.NotNull(persisted.LanHost);
+            Assert.Equal("169.254.10.1", persisted.LanHost!.Ip);
+            Assert.False(string.IsNullOrWhiteSpace(workerStore.LoadSecrets().PairedHostToken));
+        }
+        finally
+        {
+            try { Directory.Delete(coordDir, true); } catch { }
+            try { Directory.Delete(workerDir, true); } catch { }
+        }
+    }
+
+    private sealed class LoopbackRerouteHandler : HttpMessageHandler
+    {
+        private readonly int _localPort;
+        private readonly HttpClientHandler _inner = new();
+
+        public LoopbackRerouteHandler(int localPort)
+        {
+            _localPort = localPort;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var orig = request.RequestUri!;
+            var builder = new UriBuilder(orig)
+            {
+                Host = "127.0.0.1",
+                Port = _localPort
+            };
+            request.RequestUri = builder.Uri;
+            return new HttpMessageInvoker(_inner).SendAsync(request, cancellationToken);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+}

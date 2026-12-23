@@ -119,10 +119,13 @@
                         <!-- Tab 3: TRAINING -->
                         <settings:TrainingSettingsPanel x:Name="TrainingTabPanel" Visibility="Collapsed"/>
 
-                        <!-- Tab 4: SERVER (visible for GPU Server or paired Client PC) -->
+                        <!-- Tab 4: SERVER (visible for GPU Server, Cluster Coordinator, or paired Client PC) -->
                         <settings:ServerSettingsPanel x:Name="ServerTabPanel" Visibility="Collapsed"/>
 
-                        <!-- Tab 5: GENERAL -->
+                        <!-- Tab 5: CLUSTER (visible when LAN Cluster mode is active) -->
+                        <settings:ClusterSettingsPanel x:Name="ClusterTabPanel" Visibility="Collapsed"/>
+
+                        <!-- Tab 6: GENERAL -->
                         <StackPanel x:Name="GeneralTabPanel" Visibility="Collapsed">
                             <!-- Appearance & Workflow Layout -->
                             <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">

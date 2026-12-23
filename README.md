@@ -18,9 +18,11 @@ Keep frontier cloud models (Anthropic Claude Pro/Max, OpenAI Codex/ChatGPT, Goog
 # Install prebuilt binaries & launch Offload in seconds (no Rust or .NET SDK required)
 npx github:robloxbot012-wq/Oflo
 
-# Install directly as a LAN GPU Server or Client PC with chosen routing mode
+# Install directly as a LAN GPU Server, Client PC, or Dedicated Cluster Appliance (`OfloNode`)
 npx github:robloxbot012-wq/Oflo --role server --route medium
 npx github:robloxbot012-wq/Oflo --role client --route medium
+npx github:robloxbot012-wq/Oflo --node                    # Standalone dedicated Cluster PC appliance
+npx github:robloxbot012-wq/Oflo --node --dry-run          # Preview without mutating host settings
 
 # Or install CLI globally
 npm install -g github:robloxbot012-wq/Oflo
@@ -54,10 +56,12 @@ Offload v2.0.0 replaces ad-hoc heuristic hooks with a deterministic, sub-millise
 
 - **14 Native AI Harnesses + Universal OpenAI/MCP:** One-click auto-detect, connect, verify, and disconnect for **Antigravity**, **Claude Code**, **Codex CLI**, **Cursor**, **Windsurf**, **VS Code**, **Cline**, **Roo Code**, **OpenCode**, **Continue**, **Aider**, **Zed**, **Gemini CLI**, and **Kilo Code** — plus a universal OpenAI `/v1` endpoint and stdio MCP server for any other IDE, CLI, or custom agent.
 - **Exact Monochrome Pixel-Terminal Windows App (`Oflo.exe`):** Crisp high-contrast Dark & Light desktop UI (`net6.0-windows` WPF), compact always-on-top Mini-Bar, split Tier-1 multi-chat workflow graph, live GPU/slot telemetry, routing mode switcher, and real-time session log.
-- **Pure-Rust Backend (`rust/`):** The entire hot path, control plane, routing engine, and atomic engine switcher run natively in Rust with zero cloud APIs or Node runtime overhead:
-  - `oflo-core` — shared Rust library powering 3-mode routing (`routing.rs`), atomic `llama-server`/Ollama engine orchestration & staging (`engine.rs`), LAN control plane & pairing (`lan_server.rs`, `lan_pairing.rs`), config/telemetry/pricing/schedule supervision
-  - `oflo-mcp.exe` — fast native stdio MCP server, atomic `switch-engine` CLI, harness auto-connector, `status`, and `doctor` diagnostics
-  - `jstack-router.exe` — multi-slot OpenAI + Ollama-compatible HTTP router (`:11434`) with sticky prefix-cache affinity, live mode awareness, & client-disconnect cancellation
+- **Pure-Rust Backend (`rust/`):** The entire hot path, control plane, routing engine, cluster pooling coordinator, and atomic engine switcher run natively in Rust with zero cloud APIs or Node runtime overhead:
+  - `oflo-core` — shared Rust library powering 3-mode routing (`routing.rs`), heterogeneous LAN Cluster physics/Halda exact-DP placement/lossless `oflo-netcode` rollback/RPC guard (`cluster/`), atomic `llama-server`/Ollama engine orchestration (`engine.rs`), LAN control plane & pairing (`lan_server.rs`, `lan_pairing.rs`), and config/telemetry/pricing/schedule supervision
+  - `oflo-mcp.exe` — fast native stdio MCP server, `cluster probe|sim|plan|bench|start|status|stop` CLI, atomic `switch-engine`, harness auto-connector, `status`, and `doctor` diagnostics
+  - `jstack-router.exe` — multi-slot OpenAI + Ollama-compatible HTTP router (`:11434`) with in-process `oflo-netcode` cluster streaming, sticky prefix-cache affinity, live mode awareness, & 1-fail Backbone fail-open
+  - `oflo-verifyd.exe` — zero-compile runtime-loaded loopback verification sidecar (`127.0.0.1:11441`) dynamically loading upstream `llama.dll` + `ggml-rpc` for strictly lossless 1-pass full-vocabulary rejection sampling & $O(1)$ KV rollback
+  - `oflo-node.exe` — standalone pure-Rust Dedicated Cluster PC Appliance daemon (`:11438` + `rpc_guard :50052` + UDP `:11437` discovery + Proprietary Aggressive Server Mode sweeper)
   - `jstack-fast.exe` — sub-millisecond deterministic 3-mode PreToolUse hook guard & output compression hot path
   - `jstack_graph_engine.dll` — embedded native Rust Graphify LOD layout & incremental telemetry engine
 - **Bundled Graphify AST Codebase Indexing (Default On):** Ships with deterministic tree-sitter AST graph indexing (`graphify/`) enabled by default so agents query codebase structure instead of burning cloud context re-reading full files.
@@ -65,6 +69,32 @@ Offload v2.0.0 replaces ad-hoc heuristic hooks with a deterministic, sub-millise
 - **Future-Proof Delegated-Task USD Savings:** Combines exact harness transcript telemetry with LiteLLM pricing catalogs to track real cloud API equivalent spend and exact delegated local offload savings per tool and per model.
 - **Reversible Windows GPU Server Mode (`server-mode/`):** Zero-dependency PowerShell toolkit with live `Safe` (0-reboot) and `DedicatedAI` (1-reboot) optimization profiles backed by a write-once immutable baseline snapshot and 1-command rollback.
 - **Strict RFC1918 Private LAN Pairing:** Pairs a dedicated LAN GPU Server PC with Client PCs over local private networks (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) while rejecting public internet IPs and CGNAT/overlay ranges on mutating endpoints.
+
+---
+
+## LAN Cluster Mode & Dedicated `OfloNode` Appliance
+
+Pool VRAM, host RAM, and fast NVMe storage across multiple PCs on your private LAN to run frontier Mixture-of-Experts (MoE) models while keeping all 14 AI harnesses pointed transparently at `http://127.0.0.1:11434`:
+
+- **Auto-First Desktop Setup (`Oflo.exe`):** Open **Settings → CONNECT → `[04] LAN CLUSTER`** (`OfloRole::Cluster`) to unlock the dedicated **`CLUSTER`** tab. Every advanced control defaults to **Auto**:
+  - **Ethernet-First Transport (`Auto | EthernetDirect | EthernetSwitch | MixedLan`):** Automatically discovers and prefers physical wired Ethernet — including zero-router **direct Ethernet-to-Ethernet cables (`169.254.0.0/16`)** while keeping internet Wi-Fi untouched and rejecting public/VPN/Tailscale (`100.64.0.0/10`) peers.
+  - **Main Server Auto Fastest-Drive Routing:** Benchmarks local NVMe, SATA SSD, and HDD volumes and automatically stages/routes GGUF model weights and Engram tables from the fastest eligible drive on the main Server PC (with 1-click manual drive override).
+  - **Lossless Rollback Netcode (`oflo-netcode` + `oflo-verifyd`):** Wired Backbone PCs hold stationary contiguous model layers behind Coordinator-IP-pinned **`rpc_guard` (`:50052` → `127.0.0.1:50053`)** while hot-swappable Wi-Fi laptops or spare GPUs act as **Elastic Helpers (`:11440`)** pre-speculating branches asynchronously behind Backbone verification. Loopback-only **`oflo-verifyd` (`127.0.0.1:11441`)** loads upstream `llama.dll` + `ggml-rpc` at runtime for strictly lossless full-vocabulary rejection sampling and $O(1)$ `llama_memory_seq_rm` KV rollback (verified bit-identical on RTX 5080 with zero-error mid-stream helper disconnects and automatic local fallback).
+- **Standalone Dedicated Cluster PC Appliance (`OfloNode`):** Spare cluster PCs do not need the full Oflo IDE/harness/training stack. Install or build the lean `OfloNode` appliance (`OfloNode.exe` + `oflo-node.exe` + `server-mode/`):
+  ```powershell
+  # 1-command dedicated cluster PC install (or build from source):
+  npx github:robloxbot012-wq/Oflo --node
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-oflo-node.ps1
+  ```
+  `OfloNode` enables **Oflo Proprietary Server Mode (`Aggressive` / `DedicatedAI`)** and the allowlist-guarded VRAM/RAM background process sweeper (`-ClusterAppliance`) by default, with full 1-click rollback via `Restore Desktop Baseline` or `oflo-node.exe --restore-server-mode`.
+- **`oflo-mcp` Cluster CLI:**
+  ```powershell
+  oflo-mcp cluster probe --json                                         # Inspect local GPU, RAM, NICs, NVMe drives
+  oflo-mcp cluster sim --model deepseek-v4.1 --json                     # Roofline capacity & tok/s forecast
+  oflo-mcp cluster plan --model deepseek-v4.1 --json                    # Halda exact-DP placement & fastest drive
+  oflo-mcp cluster bench --sim-rtt 0.5,1.2,12.0 --verify-lossless --kill-helper-midstream --json
+  ```
+- **Architecture, Math & Live RTX 5080 Benchmarks:** See [`docs/CLUSTER_RESEARCH_AND_ACTION_PLAN.md`](docs/CLUSTER_RESEARCH_AND_ACTION_PLAN.md) for the complete 2025–2026 literature survey, engine comparison matrix, Roofline tables, deployment playbooks, and measured `b13642` RTX 5080 loopback RPC & `oflo-verifyd` verification results.
 
 ---
 
@@ -173,12 +203,13 @@ Run all test suites locally on Windows PowerShell 5.1 (note: build the native Ru
 # 1. Build native Rust graph engine DLL
 cargo build --release --manifest-path local-aide\monitor\rust-engine\Cargo.toml
 
-# 2. .NET 6 WPF & service test suite
+# 2. .NET 6 WPF Desktop & Dedicated Appliance test suites
 dotnet test local-aide\monitor\Tests\Oflo.Tests.csproj -c Release --nologo
+dotnet test local-aide\oflo-node-ui\Tests\OfloNode.Tests.csproj -c Release --nologo
 
-# 3. Rust workspace tests (oflo-core, oflo-mcp, jstack-router, jstack-fast) with zero warnings
+# 3. Rust workspace tests (oflo-core, oflo-mcp, jstack-router, oflo-verifyd, oflo-node, jstack-fast) with zero warnings
 $env:RUSTFLAGS = "-D warnings"
-cargo test --manifest-path rust\Cargo.toml
+cargo test --manifest-path rust\Cargo.toml --workspace
 
 # 4. Native Rust graph engine tests
 cargo test --manifest-path local-aide\monitor\rust-engine\Cargo.toml
@@ -204,7 +235,9 @@ npm pack --dry-run
 | [`package.json`](package.json) | `offload-ai` npm package manifest for `npx github:robloxbot012-wq/Oflo` |
 | [`harnesses.json`](harnesses.json) | Declarative registry of all 14 supported AI harnesses & telemetry sources |
 | [`local-aide/monitor/`](local-aide/monitor/) | Windows WPF app (`Oflo.exe`), xUnit test suite, and embedded Rust `jstack_graph_engine` |
-| [`rust/`](rust/) | Pure-Rust backend workspace (`oflo-core`, `oflo-mcp`, `jstack-router`, `jstack-fast`) |
+| [`local-aide/oflo-node-ui/`](local-aide/oflo-node-ui/) | Standalone Dedicated Cluster PC Appliance WPF tray/status app (`OfloNode.exe`) & xUnit tests |
+| [`rust/`](rust/) | Pure-Rust backend workspace (`oflo-core`, `oflo-mcp`, `jstack-router`, `oflo-verifyd`, `oflo-node`, `jstack-fast`) |
+| [`docs/CLUSTER_RESEARCH_AND_ACTION_PLAN.md`](docs/CLUSTER_RESEARCH_AND_ACTION_PLAN.md) | LAN Cluster Deep Research Dossier, Roofline physics, deployment playbooks & measured RTX 5080 benchmarks |
 | [`local-aide/engine/`](local-aide/engine/) | Multi-slot `llama-server` / Ollama staging & router fallback utilities |
 | [`local-aide/scripts/`](local-aide/scripts/) | Local MCP tools, deterministic parsers, circuit breaker, and verification harnesses |
 | [`local-aide/training-staging/`](local-aide/training-staging/) | Scheduled SFT (rsLoRA) / GRPO / DPO trainer, AUTO dataset packs, fit controller & advisor |

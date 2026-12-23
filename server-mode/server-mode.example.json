@@ -8,13 +8,19 @@
   "win32PrioritySeparationHex": "0x18",
   "closeBrowsersInSafe": false,
   "closeBrowsersInDedicatedAI": false,
+  "clusterApplianceEnabled": false,
   "disableHypervisorLaunch": false,
   "includeWslShutdown": true,
   "terminalIdleThresholdMb": 500,
   "ramGuardDelaySec": 45,
   "protectedProcesses": [
     "Oflo",
+    "OfloNode",
+    "oflo-node",
     "oflo-mcp",
+    "oflo-verifyd",
+    "rpc-server",
+    "ggml-rpc-server",
     "jstack-router",
     "llama-server",
     "ollama",
@@ -26,6 +32,10 @@
     "llama-router\\.mjs",
     "local-aide-mcp\\.mjs",
     "oflo-mcp",
+    "oflo-node",
+    "oflo-verifyd",
+    "rpc-server",
+    "ggml-rpc-server",
     "cloud-gateway\\.mjs"
   ],
   "protectedServices": [
@@ -36,10 +46,12 @@
   ],
   "protectedTasks": [
     "*Oflo*",
+    "*OfloNode*",
     "*JStack*",
     "*ServerMode*",
     "*FanControl*"
   ],
+  "clusterApplianceExtraSweepProcesses": [],
   "extraDisableServices": [],
   "extraDisableTasks": [],
   "extraKillProcesses": [],
@@ -56,7 +68,10 @@
   "firewallPorts": [
     11434,
     11435,
-    11437
+    11437,
+    11438,
+    11440,
+    50052
   ],
   "inference": {
     "endpoint": "http://127.0.0.1:11434",
@@ -67,7 +82,11 @@
     "priorityProcesses": [
       "llama-server",
       "jstack-router",
-      "ollama"
+      "ollama",
+      "oflo-node",
+      "rpc-server",
+      "ggml-rpc-server",
+      "oflo-verifyd"
     ]
   }
 }

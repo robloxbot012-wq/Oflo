@@ -398,3 +398,99 @@ test("register-startup.ps1 and build-oflo.ps1 contain Offload Start Menu, App Pa
   assert.match(buildPs, /Assets\\app\.ico/);
   assert.match(buildPs, /Join-Path \$targetDir 'app\.ico'/);
 });
+
+test("--node and --role node --dry-run produce dedicated OfloNode appliance plan with Aggressive + ClusterAppliance and zero harness bloat", () => {
+  withTempDir((tmp) => {
+    const stateDir = join(tmp, "node-state");
+    const installDir = join(tmp, "node-install");
+
+    for (const argv of [
+      ["--node", "--dry-run", "--dir", installDir, "--yes"],
+      ["install", "--role", "node", "--dry-run", "--dir", installDir, "--no-launch", "--no-startup"],
+    ]) {
+      const res = runCli(argv, { LOCAL_AIDE_STATE_DIR: stateDir });
+      assert.equal(res.status, 0, res.stderr);
+
+      const plan = JSON.parse(res.stdout);
+      assert.equal(plan.ok, true);
+      assert.equal(plan.mode, "dry-run");
+      assert.equal(plan.applianceMode, true);
+      assert.equal(plan.product, "OfloNode");
+      assert.equal(plan.role, "Node");
+      assert.equal(plan.harnessesWired, false);
+      assert.equal(plan.mutations, "none");
+      assert.equal(plan.installDir, installDir);
+      assert.equal(plan.stateDir, stateDir);
+      assert.deepEqual(plan.includedComponents, ["OfloNode.exe", "oflo-node.exe", "server-mode/"]);
+      assert.ok(plan.excludedComponents.includes("harnesses.json"));
+      assert.ok(plan.excludedComponents.includes("oflo-mcp.exe"));
+      assert.ok(plan.excludedComponents.includes("Oflo.exe"));
+
+      assert.equal(plan.serverMode.enabledByDefault, true);
+      assert.equal(plan.serverMode.level, "Aggressive");
+      assert.equal(plan.serverMode.profile, "DedicatedAI");
+      assert.equal(plan.serverMode.clusterAppliance, true);
+      assert.equal(plan.serverMode.allowThisHost, true);
+      assert.deepEqual(plan.serverMode.firewallPorts, [11434, 11435, 11437, 11438, 11440, 50052]);
+      assert.match(plan.serverMode.applyCommand, /-Level Aggressive -ClusterAppliance/);
+
+      assert.ok(Array.isArray(plan.steps) && plan.steps.length === 4);
+      const step4 = plan.steps.find((s) => s.id === "startup-and-launch-node");
+      assert.equal(step4?.windowsRegistration?.displayName, "OfloNode");
+      assert.equal(step4?.windowsRegistration?.appUserModelId, "Oflo.Node");
+
+      // Zero disk mutations
+      assert.equal(existsSync(stateDir), false, "node dry-run must not create stateDir");
+      assert.equal(existsSync(installDir), false, "node dry-run must not create installDir");
+    }
+
+    // --node --from-source uses scripts/build-oflo-node.ps1 and --no-server-mode toggles enabledByDefault=false
+    const srcRes = runCli(
+      ["--node", "--from-source", "--no-server-mode", "--dry-run", "--dir", installDir],
+      { LOCAL_AIDE_STATE_DIR: stateDir }
+    );
+    assert.equal(srcRes.status, 0, srcRes.stderr);
+    const srcPlan = JSON.parse(srcRes.stdout);
+    assert.equal(srcPlan.source, "source");
+    assert.equal(srcPlan.serverMode.enabledByDefault, false);
+    assert.match(srcPlan.steps[0].command, /build-oflo-node\.ps1/);
+
+    // Invalid flag combinations fail fast with clear error
+    const badCombo1 = runCli(["--node", "--role", "client", "--dry-run"], { LOCAL_AIDE_STATE_DIR: stateDir });
+    assert.notEqual(badCombo1.status, 0);
+    assert.match(badCombo1.stderr, /Cannot combine --node with --role/);
+
+    const badCombo2 = runCli(["--node", "--connect-all", "--dry-run"], { LOCAL_AIDE_STATE_DIR: stateDir });
+    assert.notEqual(badCombo2.status, 0);
+    assert.match(badCombo2.stderr, /--connect-all is not supported/);
+  });
+});
+
+test("scripts/build-oflo-node.ps1 and --help advertise OfloNode appliance build & installer", async () => {
+  const { buildNodeWindowsRegistrationSpec, NODE_APP_DISPLAY_NAME, NODE_APP_USER_MODEL_ID } =
+    await import("../bin/offload.mjs");
+
+  const help = runCli(["--help"]);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /--node/);
+  assert.match(help.stdout, /build-oflo-node\.ps1/);
+
+  const buildNodePs = readFileSync(join(REPO_ROOT, "scripts", "build-oflo-node.ps1"), "utf8");
+  assert.match(buildNodePs, /\[switch\]\$StageOnly/);
+  assert.match(buildNodePs, /\[switch\]\$SkipRustBuild/);
+  assert.match(buildNodePs, /--self-test/);
+  assert.match(buildNodePs, /dist-node/);
+  assert.match(buildNodePs, /OfloNode\.exe/);
+  assert.match(buildNodePs, /oflo-node\.exe/);
+  assert.match(buildNodePs, /server-mode/);
+
+  withTempDir((tmp) => {
+    const exePath = join(tmp, "OfloNode.exe");
+    const spec = buildNodeWindowsRegistrationSpec(exePath);
+    assert.equal(spec.displayName, NODE_APP_DISPLAY_NAME);
+    assert.equal(spec.appUserModelId, NODE_APP_USER_MODEL_ID);
+    assert.match(spec.startMenuShortcut, /OfloNode\.lnk$/i);
+    assert.equal(spec.startupRunKey, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\OfloNode");
+    assert.equal(spec.uninstallKey, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OfloNode");
+  });
+});

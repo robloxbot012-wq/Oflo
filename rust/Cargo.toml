@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "oflo-core",
     "oflo-mcp",
+    "oflo-node",
+    "oflo-verifyd",
     "jstack-fast",
     "jstack-router",
 ]

@@ -906,6 +906,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "oflo-node"
+version = "2.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "oflo-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "oflo-verifyd"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "libc",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tower",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

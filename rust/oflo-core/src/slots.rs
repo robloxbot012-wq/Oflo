@@ -279,6 +279,76 @@ pub fn query_nvidia_smi() -> GpuInfo {
     }
 }
 
+/// Enumerates all local NVIDIA GPUs via `nvidia-smi` (index, name, total/free VRAM, PCIe gen/lanes,
+/// catalog bandwidth estimate).
+pub fn query_all_nvidia_gpus() -> Vec<crate::cluster::models::GpuDeviceSpec> {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=index,name,memory.total,memory.free,pcie.link.gen.current,pcie.link.width.current",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut gpus = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let index = parts[0].trim().parse::<u32>().unwrap_or(gpus.len() as u32);
+        let name = parts[1].trim().to_string();
+        let vram_total_mb = parts[2]
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(0.0)
+            .max(0.0)
+            .round() as u64;
+        let vram_free_mb = parts[3]
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(0.0)
+            .max(0.0)
+            .round() as u64;
+        let pcie_gen = parts
+            .get(4)
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(4);
+        let pcie_lanes = parts
+            .get(5)
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(16);
+        let mem_bw_gbps = crate::cluster::roofline::lookup_gpu_bandwidth_gbps(&name);
+        gpus.push(crate::cluster::models::GpuDeviceSpec {
+            index,
+            name,
+            vram_total_mb,
+            vram_free_mb,
+            mem_bw_gbps,
+            compute_tflops_fp16: (mem_bw_gbps * 0.14).clamp(12.0, 400.0),
+            pcie_gen,
+            pcie_lanes,
+            bw_provenance: "catalog".to_string(),
+        });
+    }
+    gpus
+}
+
 pub fn probe_local_gpu_total_vram_mb() -> i64 {
     let gpu = query_nvidia_smi();
     if gpu.available && gpu.vram_total_mb > 0 {
@@ -288,8 +358,10 @@ pub fn probe_local_gpu_total_vram_mb() -> i64 {
     }
 }
 
+/// Probes `(total_ram_mb, free_ram_mb)` from OS memory counters (Win32 `GlobalMemoryStatusEx` /
+/// Linux `/proc/meminfo`).
 #[cfg(windows)]
-pub fn probe_free_system_ram_mb() -> i64 {
+pub fn probe_total_and_free_ram_mb() -> (u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut stat = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -304,13 +376,45 @@ pub fn probe_free_system_ram_mb() -> i64 {
     };
     let ok = unsafe { GlobalMemoryStatusEx(&mut stat) };
     if ok != 0 {
-        (stat.ullAvailPhys / (1024 * 1024)) as i64
+        (
+            stat.ullTotalPhys / (1024 * 1024),
+            stat.ullAvailPhys / (1024 * 1024),
+        )
     } else {
-        0
+        (0, 0)
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn probe_total_and_free_ram_mb() -> (u64, u64) {
+    let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total_kb: u64 = 0;
+    let mut avail_kb: u64 = 0;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    (total_kb / 1024, avail_kb / 1024)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn probe_total_and_free_ram_mb() -> (u64, u64) {
+    (0, 0)
+}
+
 pub fn probe_free_system_ram_mb() -> i64 {
-    0
+    probe_total_and_free_ram_mb().1 as i64
 }

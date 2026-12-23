@@ -171,7 +171,8 @@ public partial class MainWindow : Window
         ModelPricingService? pricingService = null,
         LiteLlmPricingCatalogService? pricingCatalog = null,
         ServerModeController? serverModeController = null,
-        GitHubAuthService? githubAuth = null)
+        GitHubAuthService? githubAuth = null,
+        ClusterDaemonService? clusterDaemonService = null)
     {
         if (configStore == null) throw new ArgumentNullException(nameof(configStore));
 
@@ -194,7 +195,8 @@ public partial class MainWindow : Window
             pricingService: pricingService,
             pricingCatalog: pricingCatalog,
             serverModeController: serverModeController,
-            trainingOrchestrator: trainingOrchestrator);
+            trainingOrchestrator: trainingOrchestrator,
+            clusterDaemonService: clusterDaemonService);
 
         if (_ofloConfigStore != null)
             _ofloConfigStore.ConfigChanged -= OnOfloStoreConfigChanged;
@@ -295,7 +297,17 @@ public partial class MainWindow : Window
 
     private void UpdateSidebarRoleBadge(OfloConfig cfg)
     {
-        if (cfg.Role == OfloRole.Host)
+        if (cfg.Role == OfloRole.Cluster)
+        {
+            bool isCoord = cfg.Cluster?.IsCoordinator ?? true;
+            SidebarRoleText.Text = isCoord ? "ROLE: LAN CLUSTER" : "ROLE: CLUSTER NODE";
+            SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, "SignalLocal");
+            SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, "SignalLocal");
+            SidebarRoleBtn.ToolTip = isCoord
+                ? "This PC is the Main Server PC for LAN Cluster hardware pooling (:11438). Click to configure."
+                : "This PC is a LAN Cluster Worker node. Click to manage cluster settings.";
+        }
+        else if (cfg.Role == OfloRole.Host)
         {
             SidebarRoleText.Text = "ROLE: GPU SERVER";
             SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, "SignalLocal");

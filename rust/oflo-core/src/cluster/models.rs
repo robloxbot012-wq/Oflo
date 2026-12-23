@@ -1,0 +1,917 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+// ============================================================================
+// Storage & Fastest-Drive Routing Models
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageBusType {
+    #[default]
+    Unknown,
+    Hdd,
+    SataSsd,
+    Nvme,
+}
+
+impl StorageBusType {
+    pub fn rank(self) -> u8 {
+        match self {
+            StorageBusType::Nvme => 3,
+            StorageBusType::SataSsd => 2,
+            StorageBusType::Unknown => 1,
+            StorageBusType::Hdd => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageDriveProfile {
+    #[serde(default)]
+    pub drive_root: String,
+    #[serde(default)]
+    pub volume_label: String,
+    #[serde(default)]
+    pub bus_type: StorageBusType,
+    #[serde(default)]
+    pub seq_read_mbps: f64,
+    #[serde(default)]
+    pub rand4k_iops: f64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: u64,
+    #[serde(default)]
+    pub is_selected_fastest: bool,
+    #[serde(default = "default_estimated")]
+    pub provenance: String,
+}
+
+fn default_estimated() -> String {
+    "estimated".to_string()
+}
+
+fn default_modeled() -> String {
+    "modeled".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum FastestDrivePolicy {
+    #[default]
+    Auto,
+    #[serde(rename_all = "camelCase")]
+    Manual {
+        drive_root: String,
+    },
+}
+
+// ============================================================================
+// Network Transport & Link Classification
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClusterTransportMode {
+    #[default]
+    Auto,
+    EthernetDirect,
+    EthernetSwitch,
+    MixedLan,
+}
+
+impl ClusterTransportMode {
+    pub fn allows_wired_link_local(self) -> bool {
+        matches!(
+            self,
+            ClusterTransportMode::Auto | ClusterTransportMode::EthernetDirect
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkClass {
+    Loopback,
+    WiredEthernet,
+    Wifi,
+    #[default]
+    Unknown,
+}
+
+impl LinkClass {
+    pub fn is_wired_or_loopback(self) -> bool {
+        matches!(self, LinkClass::WiredEthernet | LinkClass::Loopback)
+    }
+
+    pub fn priority_rank(self) -> u8 {
+        match self {
+            LinkClass::WiredEthernet => 3,
+            LinkClass::Loopback => 2,
+            LinkClass::Wifi => 1,
+            LinkClass::Unknown => 0,
+        }
+    }
+}
+
+// ============================================================================
+// Hardware & Peer Link Profiles
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuDeviceSpec {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub vram_total_mb: u64,
+    #[serde(default)]
+    pub vram_free_mb: u64,
+    /// Raw memory bandwidth in GB/s (roofline applies empirical 0.80x derating).
+    #[serde(default)]
+    pub mem_bw_gbps: f64,
+    #[serde(default)]
+    pub compute_tflops_fp16: f64,
+    #[serde(default)]
+    pub pcie_gen: u8,
+    #[serde(default)]
+    pub pcie_lanes: u8,
+    #[serde(default = "default_estimated")]
+    pub bw_provenance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerLinkMetrics {
+    #[serde(default)]
+    pub from_node_id: String,
+    #[serde(default)]
+    pub to_node_id: String,
+    #[serde(default)]
+    pub link_class: LinkClass,
+    #[serde(default)]
+    pub link_speed_mbps: u64,
+    #[serde(default)]
+    pub rtt_ms_p50: f64,
+    #[serde(default)]
+    pub rtt_ms_p95: f64,
+    #[serde(default)]
+    pub jitter_ms: f64,
+    #[serde(default)]
+    pub goodput_mbps: f64,
+    #[serde(default = "Utc::now")]
+    pub measured_at_utc: DateTime<Utc>,
+}
+
+impl Default for PeerLinkMetrics {
+    fn default() -> Self {
+        Self {
+            from_node_id: String::new(),
+            to_node_id: String::new(),
+            link_class: LinkClass::Unknown,
+            link_speed_mbps: 0,
+            rtt_ms_p50: 1.0,
+            rtt_ms_p95: 1.5,
+            jitter_ms: 0.2,
+            goodput_mbps: 900.0,
+            measured_at_utc: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeHardwareProfile {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub lan_ip: String,
+    #[serde(default)]
+    pub is_coordinator: bool,
+    #[serde(default)]
+    pub link_class: LinkClass,
+    #[serde(default)]
+    pub link_speed_mbps: u64,
+    #[serde(default)]
+    pub gpus: Vec<GpuDeviceSpec>,
+    #[serde(default)]
+    pub ram_total_mb: u64,
+    #[serde(default)]
+    pub ram_free_mb: u64,
+    /// Raw host DDR bandwidth in GB/s (roofline applies empirical 0.65x GEMV derating).
+    #[serde(default = "default_ddr5_bw")]
+    pub ram_bw_gbps: f64,
+    #[serde(default = "default_estimated")]
+    pub bw_provenance: String,
+    #[serde(default)]
+    pub storage_drives: Vec<StorageDriveProfile>,
+    #[serde(default)]
+    pub selected_model_drive: Option<String>,
+    #[serde(default)]
+    pub llama_build_rev: String,
+    #[serde(default)]
+    pub peer_links: Vec<PeerLinkMetrics>,
+    #[serde(default = "default_true")]
+    pub online: bool,
+}
+
+fn default_ddr5_bw() -> f64 {
+    80.0
+}
+
+impl Default for NodeHardwareProfile {
+    fn default() -> Self {
+        Self {
+            node_id: String::new(),
+            host_name: String::new(),
+            lan_ip: String::new(),
+            is_coordinator: false,
+            link_class: LinkClass::Unknown,
+            link_speed_mbps: 0,
+            gpus: Vec::new(),
+            ram_total_mb: 0,
+            ram_free_mb: 0,
+            ram_bw_gbps: default_ddr5_bw(),
+            bw_provenance: default_estimated(),
+            storage_drives: Vec::new(),
+            selected_model_drive: None,
+            llama_build_rev: String::new(),
+            peer_links: Vec::new(),
+            online: true,
+        }
+    }
+}
+
+impl NodeHardwareProfile {
+    pub fn total_vram_mb(&self) -> u64 {
+        self.gpus.iter().map(|g| g.vram_total_mb).sum()
+    }
+
+    pub fn usable_vram_mb(&self) -> u64 {
+        let raw_free: u64 = self
+            .gpus
+            .iter()
+            .map(|g| {
+                if g.vram_free_mb > 0 {
+                    g.vram_free_mb
+                } else {
+                    g.vram_total_mb
+                }
+            })
+            .sum();
+        // Reserve ~10% (min 768 MiB, max 2048 MiB) for CUDA context, compute scratch, and KV buffers.
+        let reserve = (raw_free / 10).clamp(768, 2048);
+        raw_free.saturating_sub(reserve)
+    }
+
+    pub fn usable_ram_mb(&self) -> u64 {
+        let base = if self.ram_free_mb > 0 {
+            self.ram_free_mb
+        } else {
+            self.ram_total_mb
+        };
+        // Keep at least 4 GiB headroom for OS & runtime buffers.
+        let reserve = (base / 8).clamp(2048, 8192);
+        base.saturating_sub(reserve)
+    }
+
+    /// Weighted average raw GPU memory bandwidth (GB/s) across this node's GPUs.
+    pub fn raw_gpu_bw_gbps(&self) -> f64 {
+        if self.gpus.is_empty() {
+            return 0.0;
+        }
+        let total_vram: f64 = self.gpus.iter().map(|g| g.vram_total_mb as f64).sum();
+        if total_vram <= 0.0 {
+            let sum: f64 = self.gpus.iter().map(|g| g.mem_bw_gbps).sum();
+            return sum / self.gpus.len() as f64;
+        }
+        self.gpus
+            .iter()
+            .map(|g| g.mem_bw_gbps * (g.vram_total_mb as f64 / total_vram))
+            .sum()
+    }
+
+    /// Best local storage sequential read bandwidth in GB/s.
+    pub fn fastest_storage_gbps(&self) -> f64 {
+        let mbps = self
+            .storage_drives
+            .iter()
+            .map(|d| d.seq_read_mbps)
+            .fold(0.0_f64, f64::max);
+        if mbps > 0.0 {
+            mbps / 1000.0
+        } else {
+            // Conservative Gen3 NVMe default when unprobed.
+            2.5
+        }
+    }
+
+    /// Link RTT to coordinator (or default class-based RTT if unmeasured).
+    pub fn estimated_rtt_ms(&self) -> f64 {
+        if self.is_coordinator || self.link_class == LinkClass::Loopback {
+            return 0.0;
+        }
+        if let Some(link) = self.peer_links.first() {
+            if link.rtt_ms_p50 > 0.0 {
+                return link.rtt_ms_p50;
+            }
+        }
+        match self.link_class {
+            LinkClass::Loopback => 0.0,
+            LinkClass::WiredEthernet => {
+                if self.link_speed_mbps >= 10_000 {
+                    0.35
+                } else if self.link_speed_mbps >= 2_500 {
+                    0.65
+                } else {
+                    1.1
+                }
+            }
+            LinkClass::Wifi => 10.0,
+            LinkClass::Unknown => 6.0,
+        }
+    }
+
+    /// Link goodput in Mbps (or class-based conservative default).
+    pub fn estimated_goodput_mbps(&self) -> f64 {
+        if self.is_coordinator || self.link_class == LinkClass::Loopback {
+            return 100_000.0;
+        }
+        if let Some(link) = self.peer_links.first() {
+            if link.goodput_mbps > 0.0 {
+                return link.goodput_mbps;
+            }
+        }
+        match self.link_class {
+            LinkClass::Loopback => 100_000.0,
+            LinkClass::WiredEthernet => {
+                let speed = if self.link_speed_mbps > 0 {
+                    self.link_speed_mbps as f64
+                } else {
+                    1_000.0
+                };
+                speed * 0.88
+            }
+            LinkClass::Wifi => {
+                let speed = if self.link_speed_mbps > 0 {
+                    (self.link_speed_mbps as f64) * 0.45
+                } else {
+                    250.0
+                };
+                speed.clamp(50.0, 1200.0)
+            }
+            LinkClass::Unknown => 300.0,
+        }
+    }
+}
+
+// ============================================================================
+// Cluster Roles & Elastic Capabilities
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ElasticCapability {
+    DraftSpeculator,
+    PrefillAssist,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "camelCase")]
+pub enum ClusterNodeRole {
+    #[serde(rename_all = "camelCase")]
+    Coordinator {
+        stage_index: usize,
+        layer_start: u32,
+        layer_end: u32,
+        vram_budget_mb: u64,
+        ram_budget_mb: u64,
+        model_drive_root: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Backbone {
+        stage_index: usize,
+        layer_start: u32,
+        layer_end: u32,
+        vram_budget_mb: u64,
+        ram_budget_mb: u64,
+        rpc_port: u16,
+        manual_wifi_override: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ElasticHelper {
+        capabilities: Vec<ElasticCapability>,
+        draft_port: u16,
+        draft_model_tag: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Offline {
+        reason: String,
+    },
+}
+
+// ============================================================================
+// MoE / Engram Model Profile, Tensor Overrides, Roofline & Halda Plan
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MoEModelProfile {
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub quantization: String,
+    #[serde(default)]
+    pub total_params_b: f64,
+    #[serde(default)]
+    pub active_params_b: f64,
+    #[serde(default)]
+    pub total_layers: u32,
+    #[serde(default)]
+    pub kv_layer_count: u32,
+    #[serde(default)]
+    pub embedding_length: u32,
+    #[serde(default)]
+    pub expert_count: u32,
+    #[serde(default)]
+    pub expert_used_count: u32,
+    #[serde(default)]
+    pub expert_shared_count: u32,
+    #[serde(default)]
+    pub encoder_block_count: u32,
+    #[serde(default)]
+    pub has_mtp_tensors: bool,
+    #[serde(default)]
+    pub has_engram: bool,
+    #[serde(default)]
+    pub engram_bytes: u64,
+    #[serde(default)]
+    pub engram_tensor_names: Vec<String>,
+    #[serde(default)]
+    pub total_model_bytes: u64,
+    #[serde(default)]
+    pub routed_expert_bytes: u64,
+    #[serde(default)]
+    pub non_expert_bytes: u64,
+    #[serde(default)]
+    pub backbone_bytes: u64,
+    #[serde(default)]
+    pub bytes_per_layer_routed: u64,
+    #[serde(default)]
+    pub bytes_per_layer_non_expert: u64,
+    #[serde(default)]
+    pub activation_bytes_per_token: u64,
+    #[serde(default)]
+    pub engram_lookup_bytes_per_token: u64,
+}
+
+impl MoEModelProfile {
+    pub fn is_moe(&self) -> bool {
+        self.expert_count > 1 && self.expert_used_count > 0
+    }
+
+    /// Bytes read for a single token (m = 1) across the entire backbone.
+    pub fn active_backbone_bytes_1tok(&self) -> u64 {
+        if self.is_moe() {
+            let active_routed = (self.routed_expert_bytes as f64)
+                * (self.expert_used_count as f64 / self.expert_count as f64);
+            self.non_expert_bytes.saturating_add(active_routed.round() as u64)
+        } else {
+            self.backbone_bytes.max(self.non_expert_bytes)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TensorOverrideRule {
+    pub pattern: String,
+    pub device: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl TensorOverrideRule {
+    pub fn to_cli_value(&self) -> String {
+        format!("{}={}", self.pattern, self.device)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RooflineEstimate {
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub optimal_k: usize,
+    #[serde(default)]
+    pub acceptance_alpha: f64,
+    #[serde(default)]
+    pub expected_tokens_per_step: f64,
+    #[serde(default)]
+    pub u_eff_ratio: f64,
+    #[serde(default)]
+    pub naive_weight_stream_tps: f64,
+    #[serde(default)]
+    pub sync_1tok_rpc_tps: f64,
+    #[serde(default)]
+    pub sync_spec_tps: f64,
+    #[serde(default)]
+    pub netcode_async_tps: f64,
+    #[serde(default)]
+    pub verify_step_ms: f64,
+    #[serde(default)]
+    pub comm_ms_per_step: f64,
+    #[serde(default)]
+    pub engram_exposed_ms: f64,
+    #[serde(default)]
+    pub saguaro_fanout_budget: usize,
+    #[serde(default)]
+    pub prespec_hit_rate_est: f64,
+    #[serde(default)]
+    pub vram_coverage_ratio: f64,
+    #[serde(default)]
+    pub ram_coverage_ratio: f64,
+    #[serde(default)]
+    pub ssd_spill_ratio: f64,
+    #[serde(default)]
+    pub primary_bottleneck: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default = "default_modeled")]
+    pub provenance: String,
+}
+
+impl Default for RooflineEstimate {
+    fn default() -> Self {
+        Self {
+            model_id: String::new(),
+            optimal_k: 0,
+            acceptance_alpha: 0.78,
+            expected_tokens_per_step: 1.0,
+            u_eff_ratio: 1.0,
+            naive_weight_stream_tps: 0.0,
+            sync_1tok_rpc_tps: 0.0,
+            sync_spec_tps: 0.0,
+            netcode_async_tps: 0.0,
+            verify_step_ms: 0.0,
+            comm_ms_per_step: 0.0,
+            engram_exposed_ms: 0.0,
+            saguaro_fanout_budget: 1,
+            prespec_hit_rate_est: 0.0,
+            vram_coverage_ratio: 0.0,
+            ram_coverage_ratio: 0.0,
+            ssd_spill_ratio: 0.0,
+            primary_bottleneck: String::new(),
+            warnings: Vec::new(),
+            provenance: default_modeled(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodePlacementAssignment {
+    pub node_id: String,
+    pub host_name: String,
+    pub lan_ip: String,
+    pub link_class: LinkClass,
+    pub role: ClusterNodeRole,
+    pub vram_assigned_bytes: u64,
+    pub ram_assigned_bytes: u64,
+    #[serde(default)]
+    pub rpc_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveSelectionResult {
+    #[serde(default)]
+    pub selected_drive_root: Option<String>,
+    #[serde(default)]
+    pub policy_used: FastestDrivePolicy,
+    #[serde(default)]
+    pub required_bytes: u64,
+    #[serde(default)]
+    pub available_bytes: u64,
+    #[serde(default)]
+    pub is_fastest_drive: bool,
+    #[serde(default)]
+    pub low_space_advisory: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementPlan {
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub assignments: Vec<NodePlacementAssignment>,
+    #[serde(default)]
+    pub rpc_endpoints: Vec<String>,
+    #[serde(default)]
+    pub tensor_split: Vec<f64>,
+    #[serde(default)]
+    pub tensor_overrides: Vec<TensorOverrideRule>,
+    #[serde(default)]
+    pub cli_args: Vec<String>,
+    #[serde(default)]
+    pub drive_selection: DriveSelectionResult,
+    #[serde(default)]
+    pub roofline: RooflineEstimate,
+    #[serde(default)]
+    pub advisories: Vec<String>,
+    #[serde(default)]
+    pub has_wifi_backbone_override: bool,
+    #[serde(default)]
+    pub solve_time_us: u64,
+}
+
+// ============================================================================
+// Worker Leases, Cluster Configuration & Netcode Telemetry
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerLease {
+    pub lease_id: String,
+    pub node_id: String,
+    pub coordinator_ip: String,
+    pub cluster_epoch: u64,
+    pub ttl_ms: u64,
+    pub issued_at_utc: DateTime<Utc>,
+    pub expires_at_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterPeerOverride {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub lan_ip: String,
+    /// `"auto" | "backbone" | "helper" | "disabled"`
+    #[serde(default)]
+    pub preferred_role: Option<String>,
+    #[serde(default)]
+    pub manual_wifi_override: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub is_coordinator: bool,
+    #[serde(default)]
+    pub transport_mode: ClusterTransportMode,
+    #[serde(default)]
+    pub preferred_nic_name: Option<String>,
+    #[serde(default)]
+    pub fastest_drive_policy: FastestDrivePolicy,
+    #[serde(default = "default_true")]
+    pub auto_role_assignment: bool,
+    #[serde(default = "default_true")]
+    pub auto_halda_placement: bool,
+    #[serde(default = "default_true")]
+    pub auto_speculative_netcode: bool,
+    #[serde(default = "default_true")]
+    pub auto_binary_relay: bool,
+    #[serde(default)]
+    pub allow_wifi_backbone_override: bool,
+    #[serde(default)]
+    pub manual_k_override: Option<usize>,
+    #[serde(default = "default_coordinator_port")]
+    pub coordinator_port: u16,
+    #[serde(default = "default_rpc_guard_port")]
+    pub rpc_guard_port: u16,
+    #[serde(default = "default_rpc_backend_port")]
+    pub rpc_backend_port: u16,
+    #[serde(default = "default_helper_draft_port")]
+    pub helper_draft_port: u16,
+    #[serde(default = "default_verifyd_port")]
+    pub verifyd_port: u16,
+    #[serde(default = "default_lease_ttl_ms")]
+    pub lease_ttl_ms: u64,
+    #[serde(default)]
+    pub peer_overrides: Vec<ClusterPeerOverride>,
+    #[serde(default)]
+    pub manual_peer_ips: Vec<String>,
+}
+
+pub const DEFAULT_CLUSTER_DAEMON_PORT: u16 = 11438;
+pub const DEFAULT_RPC_GUARD_PORT: u16 = 50052;
+pub const DEFAULT_RPC_BACKEND_PORT: u16 = 50053;
+pub const DEFAULT_HELPER_DRAFT_PORT: u16 = 11440;
+pub const DEFAULT_VERIFYD_PORT: u16 = 11441;
+pub const DEFAULT_CLUSTER_LEASE_TTL_MS: u64 = 15_000;
+
+fn default_coordinator_port() -> u16 {
+    DEFAULT_CLUSTER_DAEMON_PORT
+}
+fn default_rpc_guard_port() -> u16 {
+    DEFAULT_RPC_GUARD_PORT
+}
+fn default_rpc_backend_port() -> u16 {
+    DEFAULT_RPC_BACKEND_PORT
+}
+fn default_helper_draft_port() -> u16 {
+    DEFAULT_HELPER_DRAFT_PORT
+}
+fn default_verifyd_port() -> u16 {
+    DEFAULT_VERIFYD_PORT
+}
+fn default_lease_ttl_ms() -> u64 {
+    DEFAULT_CLUSTER_LEASE_TTL_MS
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            is_coordinator: true,
+            transport_mode: ClusterTransportMode::Auto,
+            preferred_nic_name: None,
+            fastest_drive_policy: FastestDrivePolicy::Auto,
+            auto_role_assignment: true,
+            auto_halda_placement: true,
+            auto_speculative_netcode: true,
+            auto_binary_relay: true,
+            allow_wifi_backbone_override: false,
+            manual_k_override: None,
+            coordinator_port: DEFAULT_CLUSTER_DAEMON_PORT,
+            rpc_guard_port: DEFAULT_RPC_GUARD_PORT,
+            rpc_backend_port: DEFAULT_RPC_BACKEND_PORT,
+            helper_draft_port: DEFAULT_HELPER_DRAFT_PORT,
+            verifyd_port: DEFAULT_VERIFYD_PORT,
+            lease_ttl_ms: DEFAULT_CLUSTER_LEASE_TTL_MS,
+            peer_overrides: Vec::new(),
+            manual_peer_ips: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionPhase {
+    #[default]
+    Idle,
+    Prefill,
+    Speculating,
+    Verifying,
+    Rollback,
+    DegradedFallback,
+    Complete,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetcodeTelemetry {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub cluster_epoch: u64,
+    #[serde(default)]
+    pub phase: SessionPhase,
+    #[serde(default)]
+    pub verify_backend: String,
+    #[serde(default)]
+    pub active_backbone_nodes: usize,
+    #[serde(default)]
+    pub active_helper_nodes: usize,
+    #[serde(default)]
+    pub current_k: usize,
+    #[serde(default)]
+    pub ema_acceptance_alpha: f64,
+    #[serde(default)]
+    pub ema_verify_ms: f64,
+    #[serde(default)]
+    pub helper_timeout_ms: u64,
+    #[serde(default)]
+    pub prespec_hits: u64,
+    #[serde(default)]
+    pub prespec_misses: u64,
+    #[serde(default)]
+    pub prespec_hit_rate: f64,
+    #[serde(default)]
+    pub committed_tokens: u64,
+    #[serde(default)]
+    pub accepted_draft_tokens: u64,
+    #[serde(default)]
+    pub rejected_draft_tokens: u64,
+    #[serde(default)]
+    pub rollbacks: u64,
+    #[serde(default)]
+    pub helper_timeouts: u64,
+    #[serde(default)]
+    pub helper_failovers: u64,
+    #[serde(default)]
+    pub engram_prefetches: u64,
+    #[serde(default)]
+    pub live_tps: f64,
+    #[serde(default)]
+    pub predicted_tps: f64,
+    #[serde(default)]
+    pub degraded_reason: Option<String>,
+}
+
+impl Default for NetcodeTelemetry {
+    fn default() -> Self {
+        Self {
+            active: false,
+            cluster_epoch: 0,
+            phase: SessionPhase::Idle,
+            verify_backend: String::new(),
+            active_backbone_nodes: 0,
+            active_helper_nodes: 0,
+            current_k: 0,
+            ema_acceptance_alpha: 0.0,
+            ema_verify_ms: 0.0,
+            helper_timeout_ms: 50,
+            prespec_hits: 0,
+            prespec_misses: 0,
+            prespec_hit_rate: 0.0,
+            committed_tokens: 0,
+            accepted_draft_tokens: 0,
+            rejected_draft_tokens: 0,
+            rollbacks: 0,
+            helper_timeouts: 0,
+            helper_failovers: 0,
+            engram_prefetches: 0,
+            live_tps: 0.0,
+            predicted_tps: 0.0,
+            degraded_reason: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_models_serialize_strictly_camel_case_and_round_trip() {
+        let drive = StorageDriveProfile {
+            drive_root: "C:\\".into(),
+            volume_label: "NVME-OS".into(),
+            bus_type: StorageBusType::Nvme,
+            seq_read_mbps: 6800.0,
+            rand4k_iops: 950_000.0,
+            total_bytes: 2_000_000_000_000,
+            free_bytes: 900_000_000_000,
+            is_selected_fastest: true,
+            provenance: "measured".into(),
+        };
+        let d_json = serde_json::to_string(&drive).unwrap();
+        assert!(d_json.contains("\"driveRoot\""));
+        assert!(d_json.contains("\"busType\":\"nvme\""));
+        assert!(d_json.contains("\"seqReadMbps\""));
+        assert!(d_json.contains("\"isSelectedFastest\":true"));
+        assert_eq!(serde_json::from_str::<StorageDriveProfile>(&d_json).unwrap(), drive);
+
+        let role = ClusterNodeRole::Backbone {
+            stage_index: 1,
+            layer_start: 16,
+            layer_end: 40,
+            vram_budget_mb: 22_000,
+            ram_budget_mb: 40_000,
+            rpc_port: 50052,
+            manual_wifi_override: false,
+        };
+        let r_json = serde_json::to_string(&role).unwrap();
+        assert!(r_json.contains("\"role\":\"backbone\""));
+        assert!(r_json.contains("\"stageIndex\":1"));
+        assert!(r_json.contains("\"manualWifiOverride\":false"));
+        assert_eq!(serde_json::from_str::<ClusterNodeRole>(&r_json).unwrap(), role);
+
+        let policy = FastestDrivePolicy::Manual {
+            drive_root: "D:\\".into(),
+        };
+        let p_json = serde_json::to_string(&policy).unwrap();
+        assert!(p_json.contains("\"mode\":\"manual\""));
+        assert!(p_json.contains("\"driveRoot\":\"D:\\\\\""));
+        assert_eq!(serde_json::from_str::<FastestDrivePolicy>(&p_json).unwrap(), policy);
+
+        let cfg = ClusterConfig::default();
+        let c_json = serde_json::to_string(&cfg).unwrap();
+        assert!(c_json.contains("\"transportMode\":\"auto\""));
+        assert!(c_json.contains("\"rpcGuardPort\":50052"));
+        assert!(c_json.contains("\"verifydPort\":11441"));
+        assert_eq!(serde_json::from_str::<ClusterConfig>(&c_json).unwrap(), cfg);
+    }
+}

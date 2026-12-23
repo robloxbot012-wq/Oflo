@@ -48,6 +48,9 @@ public sealed class LanStatsServer : IDisposable
     internal string RouterHealthUrlOverride { get; set; } = "http://127.0.0.1:11434/router/health";
     internal string EngineHealthUrlOverride { get; set; } = "http://127.0.0.1:11436/health";
     internal string RouterStatusUrlOverride { get; set; } = "http://127.0.0.1:11434/router/status";
+    internal string ClusterDaemonBaseUrlOverride { get; set; } = "http://127.0.0.1:11438";
+    internal Func<IPAddress?, bool>? PhysicalWiredNicCheckOverride { get; set; }
+    private readonly HttpClient _clusterProxyHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
     internal bool BackgroundServicesEnabled => _enableBackgroundServices;
     internal int BoundPort => (Volatile.Read(ref _listener)?.LocalEndpoint as IPEndPoint)?.Port ?? _port;
 
@@ -186,7 +189,9 @@ public sealed class LanStatsServer : IDisposable
     {
         var cfg = OfloConfigStore?.Load();
         if (cfg == null) return true;
-        return cfg.Role == OfloRole.Host || cfg.Role == OfloRole.Standalone;
+        return cfg.Role == OfloRole.Host
+            || cfg.Role == OfloRole.Standalone
+            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true));
     }
 
     private string ResolveTrainingRootDir()
@@ -2969,6 +2974,95 @@ public sealed class LanStatsServer : IDisposable
         return (true, "200 OK", "");
     }
 
+    internal static (bool Allowed, string HttpStatus, string ErrorJson) AuthorizeClusterProxyRequest(
+        IPAddress? remoteIp,
+        IReadOnlyDictionary<string, string> headers,
+        string? expectedToken,
+        bool allowEthernetDirectLinkLocal,
+        bool peerOnPhysicalWiredNic)
+    {
+        if (!LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowEthernetDirectLinkLocal, peerOnPhysicalWiredNic))
+            return (false, "403 Forbidden", "{\"ok\":false,\"error\":\"cluster_lan_forbidden\"}");
+        if (IsLoopbackIp(remoteIp))
+            return (true, "200 OK", "");
+
+        string? providedToken = null;
+        if (headers.TryGetValue("Authorization", out var authHeader) &&
+            authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            providedToken = authHeader["Bearer ".Length..].Trim();
+        }
+        else if (headers.TryGetValue("X-Local-Aide-Token", out var customToken))
+        {
+            providedToken = customToken.Trim();
+        }
+
+        bool hasExpectedToken = !string.IsNullOrWhiteSpace(expectedToken) && expectedToken.Length >= 24;
+        if (!hasExpectedToken)
+            return (false, "401 Unauthorized", "{\"ok\":false,\"error\":\"host_token_not_configured\"}");
+        if (string.IsNullOrWhiteSpace(providedToken))
+            return (false, "401 Unauthorized", "{\"ok\":false,\"error\":\"bearer_token_required\"}");
+        if (!ConstantTimeEquals(providedToken, expectedToken!))
+            return (false, "401 Unauthorized", "{\"ok\":false,\"error\":\"invalid_bearer_token\"}");
+
+        return (true, "200 OK", "");
+    }
+
+    private async Task<(string HttpStatus, string JsonBody)> ProxyClusterRequestAsync(
+        string method,
+        string pathWithQuery,
+        string bodyPart,
+        IReadOnlyDictionary<string, string> headers,
+        CancellationToken ct)
+    {
+        string baseUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
+        if (!Uri.TryCreate(baseUrl + pathWithQuery, UriKind.Absolute, out var targetUri)
+            || !IPAddress.TryParse(targetUri.Host, out var targetIp)
+            || !IsLoopbackIp(targetIp))
+        {
+            return ("502 Bad Gateway", "{\"ok\":false,\"error\":\"invalid_cluster_daemon_upstream\"}");
+        }
+
+        try
+        {
+            using var req = new HttpRequestMessage(new HttpMethod(method), targetUri);
+            if (headers.TryGetValue("Authorization", out var authVal) && !string.IsNullOrWhiteSpace(authVal))
+                req.Headers.TryAddWithoutValidation("Authorization", authVal);
+            else if (ResolveExpectedHostToken() is { Length: >= 24 } hostTok)
+                req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + hostTok);
+
+            if (!method.Equals("GET", StringComparison.OrdinalIgnoreCase)
+                && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
+            {
+                req.Content = new StringContent(bodyPart ?? "", Encoding.UTF8, "application/json");
+            }
+
+            using var resp = await _clusterProxyHttp.SendAsync(req, ct);
+            string respBody = await resp.Content.ReadAsStringAsync(ct);
+            int code = (int)resp.StatusCode;
+            string reason = string.IsNullOrWhiteSpace(resp.ReasonPhrase) ? "OK" : resp.ReasonPhrase;
+            string jsonOut = string.IsNullOrWhiteSpace(respBody)
+                ? $"{{\"ok\":{(resp.IsSuccessStatusCode ? "true" : "false")}}}"
+                : respBody;
+            return ($"{code} {reason}", jsonOut);
+        }
+        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return ("504 Gateway Timeout", "{\"ok\":false,\"error\":\"cluster_daemon_timeout\"}");
+        }
+        catch (Exception ex)
+        {
+            string errJson = JsonSerializer.Serialize(new
+            {
+                ok = false,
+                error = "cluster_daemon_unavailable",
+                detail = ex.Message,
+                upstream = baseUrl
+            });
+            return ("503 Service Unavailable", errJson);
+        }
+    }
+
     internal static (bool Allowed, string HttpStatus, string ErrorJson) AuthorizeStrictOfloRequest(
         IPAddress? remoteIp,
         IReadOnlyDictionary<string, string> headers,
@@ -3028,9 +3122,23 @@ public sealed class LanStatsServer : IDisposable
             ConfigVersion: cfg?.ConfigVersion ?? 0);
     }
 
+    private (bool AllowDirectLinkLocal, bool PeerOnPhysicalWiredNic) ResolveClusterDirectEthernetContext(IPAddress? remoteIp)
+    {
+        var cfg = OfloConfigStore?.Load();
+        bool isClusterHost = cfg != null && (cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true);
+        bool allowDirect = isClusterHost && (cfg!.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+        bool wired = !LanAddressPolicy.IsApipaLinkLocal(remoteIp)
+            || (PhysicalWiredNicCheckOverride != null
+                ? PhysicalWiredNicCheckOverride(remoteIp)
+                : LanAddressPolicy.HasLocalPhysicalWiredLinkLocalNic());
+        return (allowDirect, wired);
+    }
+
     private (string HttpStatus, string JsonBody, Dictionary<string, string>? ExtraHeaders) HandlePairClaimBody(
         IPAddress? remoteIp,
-        string body)
+        string body,
+        bool allowEthernetDirectLinkLocal = false,
+        bool peerOnPhysicalWiredNic = true)
     {
         if (PairingManager == null)
             return ("503 Service Unavailable", "{\"ok\":false,\"error\":\"pairing_unavailable\"}", null);
@@ -3051,7 +3159,9 @@ public sealed class LanStatsServer : IDisposable
             reqObj?.Pin,
             reqObj?.ClientName,
             routerPort: 11434,
-            monitorPort: BoundPort);
+            monitorPort: BoundPort,
+            allowEthernetDirectLinkLocal: allowEthernetDirectLinkLocal,
+            peerOnPhysicalWiredNic: peerOnPhysicalWiredNic);
 
         if (claim.Outcome == PairClaimOutcome.Success && claim.Response != null)
         {
@@ -3605,15 +3715,60 @@ public sealed class LanStatsServer : IDisposable
                 var rawRemoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 var remoteIp = RemoteIpResolverOverride != null ? RemoteIpResolverOverride(rawRemoteIp) : rawRemoteIp;
 
-                // Enforce strict LAN-only (RFC1918 + loopback) boundary on all routes (rejects Tailscale 100.64.0.0/10 & public IPs)
-                if (!IsTrustedLanOrLoopback(remoteIp))
+                int queryIdx = path.IndexOf('?');
+                string cleanPath = queryIdx >= 0 ? path[..queryIdx] : path;
+
+                // Authenticated LAN Cluster reverse-proxy (/oflo/cluster/* -> 127.0.0.1:11438).
+                // Supports RFC1918 + loopback plus physical wired-NIC RFC 3927 169.254.0.0/16 when
+                // ClusterTransportMode allows Ethernet Direct; strictly rejects Tailscale 100.64.0.0/10 & public IPs.
+                if (cleanPath.StartsWith("/oflo/cluster/", StringComparison.OrdinalIgnoreCase))
+                {
+                    var clusterCfg = OfloConfigStore?.Load().Cluster ?? ClusterConfigDto.Default;
+                    bool allowEthernetDirect = clusterCfg.TransportMode.AllowsWiredLinkLocal();
+                    bool onPhysicalWiredNic = !LanAddressPolicy.IsApipaLinkLocal(remoteIp)
+                        || (PhysicalWiredNicCheckOverride != null
+                            ? PhysicalWiredNicCheckOverride(remoteIp)
+                            : LanAddressPolicy.HasLocalPhysicalWiredLinkLocalNic());
+
+                    var (clusterAllowed, clusterErrStatus, clusterErrJson) = AuthorizeClusterProxyRequest(
+                        remoteIp,
+                        req.Headers,
+                        ResolveExpectedHostToken(),
+                        allowEthernetDirect,
+                        onPhysicalWiredNic);
+                    if (!clusterAllowed)
+                    {
+                        await WriteResponseAsync(stream, clusterErrStatus, clusterErrJson);
+                        return;
+                    }
+                    if (!IsLoopbackIp(remoteIp))
+                    {
+                        PairingManager?.TouchClientLastSeen(remoteIp);
+                    }
+                    var (proxyStatus, proxyJson) = await ProxyClusterRequestAsync(method, path, bodyPart, req.Headers, _cts.Token);
+                    await WriteResponseAsync(stream, proxyStatus, proxyJson);
+                    return;
+                }
+
+                // Allow physical wired-NIC RFC 3927 169.254.0.0/16 on /oflo/info and /pair/claim
+                // exclusively when host is in LAN Cluster mode with Ethernet Direct enabled.
+                bool isClusterDirectPairRoute =
+                    (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/info")
+                    || (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/pair/claim");
+                var (allowDirectPair, onPhysicalWiredNicForPair) = isClusterDirectPairRoute
+                    ? ResolveClusterDirectEthernetContext(remoteIp)
+                    : (false, false);
+
+                bool boundaryAllowed = isClusterDirectPairRoute
+                    ? LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowDirectPair, onPhysicalWiredNicForPair)
+                    : IsTrustedLanOrLoopback(remoteIp);
+
+                // Enforce strict LAN-only boundary on all other routes (rejects Tailscale 100.64.0.0/10 & public IPs)
+                if (!boundaryAllowed)
                 {
                     await WriteResponseAsync(stream, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
                     return;
                 }
-
-                int queryIdx = path.IndexOf('?');
-                string cleanPath = queryIdx >= 0 ? path[..queryIdx] : path;
 
                 // Oflo discovery & pairing routes
                 if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/info")
@@ -3641,7 +3796,11 @@ public sealed class LanStatsServer : IDisposable
                 }
                 if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/pair/claim")
                 {
-                    var (claimStatus, claimJson, extraHeaders) = HandlePairClaimBody(remoteIp, bodyPart);
+                    var (claimStatus, claimJson, extraHeaders) = HandlePairClaimBody(
+                        remoteIp,
+                        bodyPart,
+                        allowEthernetDirectLinkLocal: allowDirectPair,
+                        peerOnPhysicalWiredNic: onPhysicalWiredNicForPair);
                     await WriteResponseAsync(stream, claimStatus, claimJson, extraHeaders);
                     return;
                 }
@@ -3965,6 +4124,7 @@ public sealed class LanStatsServer : IDisposable
         _http.Dispose();
         _prewarmHttp.Dispose();
         _livenessHttp.Dispose();
+        _clusterProxyHttp.Dispose();
         _cts.Dispose();
     }
 }

@@ -57,10 +57,49 @@ public partial class LocalInferenceView : UserControl
         TpsChartLabel.Text = $"Now {s.CurrentTps:0.0} • Peak {s.PeakTps:0.0} tok/s";
         GpuChartLabel.Text = $"GPU {(s.Gpu.Available ? s.Gpu.UtilizationPct : 0)}% • VRAM {vramPct:0.0}%";
 
+        RenderClusterTelemetryStrip(s.Cluster);
         DrawCharts(s);
         RenderActiveTasks(s);
         RenderModeBreakdown(s.ModeBreakdown);
         RenderRecentJobs(s.RecentJobs);
+    }
+
+    public static string FormatClusterTelemetrySummary(NetcodeTelemetryDto t)
+    {
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"Live {t.LiveTps:0.0} / Pred {t.PredictedTps:0.0} tok/s • α {t.EmaAcceptanceAlpha * 100:0}% • Saguaro {t.PrespecHitRate * 100:0}% • k*={t.CurrentK} • {t.Rollbacks} rollbacks • {t.ActiveBackboneNodes} Backbone / {t.ActiveHelperNodes} Helpers");
+    }
+
+    private void RenderClusterTelemetryStrip(NetcodeTelemetryDto? cluster)
+    {
+        if (ClusterTelemetryStrip == null) return;
+        if (cluster == null || !cluster.Active)
+        {
+            ClusterTelemetryStrip.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ClusterTelemetryStrip.Visibility = Visibility.Visible;
+        bool degraded = !string.IsNullOrWhiteSpace(cluster.DegradedReason);
+        ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, degraded ? "SignalDanger" : "SignalLocal");
+        ClusterMeshHeadlineText.Text = degraded
+            ? $"[ LAN CLUSTER MESH · EPOCH {cluster.ClusterEpoch} · DEGRADED ]"
+            : $"[ LAN CLUSTER MESH · EPOCH {cluster.ClusterEpoch} · {cluster.Phase.ToString().ToUpperInvariant()} ]";
+        ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, degraded ? "SignalDanger" : "SignalLocal");
+        ClusterVerifyBadgeText.Text = string.IsNullOrWhiteSpace(cluster.VerifyBackend) ? "oflo-verifyd" : cluster.VerifyBackend;
+        SetText(ClusterMeshMetricsText, FormatClusterTelemetrySummary(cluster));
+
+        if (degraded)
+        {
+            ClusterMeshDegradedText.Text = cluster.DegradedReason!;
+            ClusterMeshDegradedText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ClusterMeshDegradedText.Text = "";
+            ClusterMeshDegradedText.Visibility = Visibility.Collapsed;
+        }
     }
 
     public void DrawCharts(StatsSnapshot s)

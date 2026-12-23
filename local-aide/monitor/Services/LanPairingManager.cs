@@ -167,18 +167,22 @@ public sealed class LanPairingManager
         string? submittedPin,
         string? clientName,
         int routerPort = 11434,
-        int monitorPort = LanStatsServer.DefaultPort)
+        int monitorPort = LanStatsServer.DefaultPort,
+        bool allowEthernetDirectLinkLocal = false,
+        bool peerOnPhysicalWiredNic = true)
     {
         if (remoteIp != null && remoteIp.IsIPv4MappedToIPv6)
             remoteIp = remoteIp.MapToIPv4();
 
-        if (!LanAddressPolicy.IsTrustedLanOrLoopback(remoteIp))
+        if (!LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowEthernetDirectLinkLocal, peerOnPhysicalWiredNic))
         {
             return new PairClaimResult(
                 PairClaimOutcome.ForbiddenIp,
                 403,
                 "403 Forbidden",
-                "LAN-only pairing policy: remote address is outside private RFC1918 subnets.");
+                allowEthernetDirectLinkLocal
+                    ? "LAN-only pairing policy: remote address is outside private RFC1918 and physical wired Ethernet link-local (169.254.0.0/16) subnets."
+                    : "LAN-only pairing policy: remote address is outside private RFC1918 subnets.");
         }
 
         string ipKey = remoteIp!.ToString();

@@ -6,12 +6,13 @@
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [ValidateSet('Apply', 'Restore', 'Status', 'Reconcile', 'Health', 'InstallHelper', 'UninstallHelper')]
+    [ValidateSet('Apply', 'Restore', 'Status', 'Reconcile', 'SweepProcesses', 'Health', 'InstallHelper', 'UninstallHelper')]
     [string]$Action = 'Status',
     [ValidateSet('Low', 'Medium', 'Aggressive')]
     [string]$Level,
     [ValidateSet('Safe', 'DedicatedAI')]
     [string]$Profile,
+    [switch]$ClusterAppliance,
     [switch]$RevertBootTier,
     [ValidateSet('All', 'StartupOnly')]
     [string]$Scope = 'All',
@@ -45,9 +46,14 @@ if (-not $StateDir) {
     }
 }
 $cfg = Import-ServerModeConfig -ConfigPath $ConfigPath -ScriptRoot $scriptRoot
+$isClusterAppliance = [bool]($ClusterAppliance -or ($cfg.Contains('clusterApplianceEnabled') -and [bool]$cfg['clusterApplianceEnabled']))
+if ($Action -eq 'Apply' -and $isClusterAppliance -and [string]::IsNullOrWhiteSpace($Level) -and [string]::IsNullOrWhiteSpace($Profile)) {
+    $Level = 'Aggressive'
+    $Profile = 'DedicatedAI'
+}
 $resolvedLevel = Resolve-ServerModeLevel -Level $Level -Profile $Profile -Config $cfg
 $activeLevelName = $resolvedLevel.ToLowerInvariant()
-$levelPlan = Get-ServerModeLevelPlan -Level $resolvedLevel -Config $cfg
+$levelPlan = Get-ServerModeLevelPlan -Level $resolvedLevel -Config $cfg -ClusterAppliance:$isClusterAppliance
 if (-not $Profile) {
     $Profile = if ($resolvedLevel -eq 'Aggressive') { 'DedicatedAI' } else { 'Safe' }
 }
@@ -82,7 +88,7 @@ function Get-HelperInstalledFlag {
 
 function Emit-OpResult {
     param([System.Collections.IDictionary]$OpObj)
-    if (-not $simOnly -and $Action -in @('Apply', 'Restore', 'Reconcile', 'InstallHelper', 'UninstallHelper')) {
+    if (-not $simOnly -and $Action -in @('Apply', 'Restore', 'Reconcile', 'SweepProcesses', 'InstallHelper', 'UninstallHelper')) {
         try { Write-AtomicJson -Path $lastOpPath -Object $OpObj } catch {}
     }
     if ($ResultFile) {
@@ -194,28 +200,132 @@ try {
     $kLive = & (Join-Path $scriptRoot 'scripts\kernel-memory-tune.ps1') -VerifyLive
     $state = Resolve-ReconciledState -State $state -CurrentBootIdUtc $bootId -KernelLiveCheck $kLive
 
+    if ($Action -eq 'SweepProcesses') {
+        $hostAllowed = Test-ServerModeHostAllowed -ComputerName $env:COMPUTERNAME -Config $cfg -ForceHost:$ForceHost
+        if (-not $hostAllowed) {
+            $guardMsg = "Safety guard refused Server Mode SweepProcesses on host '$($env:COMPUTERNAME)'. Authorize via Oflo Host/Cluster/Node role, allowThisHost:true in server-mode.local.json, or -ForceHost."
+            if (-not $simOnly) {
+                Emit-OpResult ([ordered]@{
+                    ok                     = $false
+                    operationId            = $opId
+                    action                 = 'SweepProcesses'
+                    clusterAppliance       = $true
+                    dryRun                 = $false
+                    exitCode               = 1
+                    startedUtc             = $startedUtc
+                    finishedUtc            = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+                    phaseAfter             = $state['phase']
+                    wouldKillCount         = 0
+                    wouldKill              = @()
+                    killedCount            = 0
+                    killed                 = @()
+                    estimatedRamReclaimMb  = 0.0
+                    estimatedVramReclaimMb = 0.0
+                    estimatedReclaimedMb   = 0.0
+                    skippedProtected       = @()
+                    summary                = $guardMsg
+                    errors                 = @($guardMsg)
+                })
+                exit 1
+            } else {
+                Write-Warning "[DryRun] $guardMsg"
+            }
+        }
+
+        $sweepRes = Invoke-ClusterApplianceProcessSweep -Config $cfg -DryRun:$simOnly
+        if (-not $Json) {
+            if ($simOnly) {
+                Write-Host "[DryRun][ClusterAppliance] Sweep preview: $($sweepRes['wouldKillCount']) process(es) would be stopped, est. reclaim $($sweepRes['estimatedReclaimedMb']) MB (RAM $($sweepRes['estimatedRamReclaimMb']) MB + VRAM $($sweepRes['estimatedVramReclaimMb']) MB), $($sweepRes['skippedProtectedCount']) protected skipped." -ForegroundColor Cyan
+                foreach ($wk in @($sweepRes['wouldKill'])) {
+                    Write-Host "  [DryRun] Would sweep: $($wk['name']) (PID $($wk['pid']), RAM $($wk['ramMb']) MB, VRAM $($wk['vramMb']) MB)" -ForegroundColor DarkCyan
+                }
+            } else {
+                Write-Host "[ClusterAppliance] Swept $($sweepRes['killedCount']) process(es), est. reclaim $($sweepRes['estimatedReclaimedMb']) MB (actual RAM delta $($sweepRes['actualRamReclaimedMb']) MB), $($sweepRes['skippedProtectedCount']) protected skipped." -ForegroundColor Green
+            }
+        }
+        if (-not $simOnly -and (Test-Path -LiteralPath $statePath)) {
+            $state['lastSweepUtc'] = $sweepRes['sweptAtUtc']
+            $state['clusterSweep'] = $sweepRes
+            $state['lastUpdatedUtc'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            try { Write-AtomicJson -Path $statePath -Object $state } catch {}
+        }
+        $sweepExit = if ($sweepRes['status'] -eq 'Failed') { 1 } else { 0 }
+        $sweepSummary = if ($simOnly) {
+            "[DryRun] ClusterAppliance sweep preview: $($sweepRes['wouldKillCount']) would-kill, est. $($sweepRes['estimatedReclaimedMb']) MB reclaim ($($sweepRes['skippedProtectedCount']) protected skipped)."
+        } else {
+            "ClusterAppliance swept $($sweepRes['killedCount']) process(es), est. $($sweepRes['estimatedReclaimedMb']) MB reclaim (actual RAM delta $($sweepRes['actualRamReclaimedMb']) MB, $($sweepRes['skippedProtectedCount']) protected skipped)."
+        }
+        Emit-OpResult ([ordered]@{
+            ok                     = ($sweepExit -eq 0)
+            operationId            = $opId
+            action                 = 'SweepProcesses'
+            level                  = $resolvedLevel
+            activeLevel            = if ([bool]$state['enabled'] -and $state.Contains('activeLevel') -and $state['activeLevel']) { [string]$state['activeLevel'] } else { 'desktop' }
+            clusterAppliance       = $true
+            rebootSafe             = $true
+            dryRun                 = $simOnly
+            exitCode               = $sweepExit
+            startedUtc             = $startedUtc
+            finishedUtc            = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            phaseAfter             = $state['phase']
+            clusterSweep           = $sweepRes
+            wouldKillCount         = [int]$sweepRes['wouldKillCount']
+            wouldKill              = @($sweepRes['wouldKill'])
+            killedCount            = [int]$sweepRes['killedCount']
+            killed                 = @($sweepRes['killed'])
+            skippedProtectedCount  = [int]$sweepRes['skippedProtectedCount']
+            skippedProtected       = @($sweepRes['skippedProtected'])
+            estimatedRamReclaimMb  = [double]$sweepRes['estimatedRamReclaimMb']
+            estimatedVramReclaimMb = [double]$sweepRes['estimatedVramReclaimMb']
+            estimatedReclaimedMb   = [double]$sweepRes['estimatedReclaimedMb']
+            actualRamReclaimedMb   = [double]$sweepRes['actualRamReclaimedMb']
+            summary                = $sweepSummary
+            errors                 = @($sweepRes['errors'])
+        })
+        exit $sweepExit
+    }
+
     if ($Action -eq 'Reconcile') {
         $state['helperInstalled'] = Get-HelperInstalledFlag
         $state['rebootSafe'] = $true
         $liveSnap = Get-SystemMetricsSnapshot
         Restore-PowerPlanIfAutoReconciled -ReconciledState $state -LiveSnap $liveSnap
+        $stateClusterAppliance = ($state.Contains('clusterAppliance') -and [bool]$state['clusterAppliance'])
+        $shouldSweepOnReconcile = [bool]($ClusterAppliance -or ([bool]$state['enabled'] -and $stateClusterAppliance))
+        $reconcileSweep = $null
+        if ($shouldSweepOnReconcile) {
+            $reconcileSweep = Invoke-ClusterApplianceProcessSweep -Config $cfg -DryRun:$simOnly
+            $state['lastSweepUtc'] = $reconcileSweep['sweptAtUtc']
+            $state['clusterSweep'] = $reconcileSweep
+        }
         if (-not $simOnly) {
             Write-AtomicJson -Path $statePath -Object $state
         }
         $recLevel = if ([bool]$state['enabled'] -and $state.Contains('activeLevel') -and $state['activeLevel']) { [string]$state['activeLevel'] } else { 'desktop' }
+        $recSummary = "Reconciled state -> $($state['phase']) (activeLevel=$recLevel)"
+        if ($null -ne $reconcileSweep) {
+            if ($simOnly) {
+                $recSummary += " [DryRun ClusterAppliance sweep: $($reconcileSweep['wouldKillCount']) would-kill, est. $($reconcileSweep['estimatedReclaimedMb']) MB]"
+            } else {
+                $recSummary += " [ClusterAppliance swept $($reconcileSweep['killedCount']) proc(s), est. $($reconcileSweep['estimatedReclaimedMb']) MB]"
+            }
+        }
         Emit-OpResult ([ordered]@{
-            operationId = $opId
-            action      = 'Reconcile'
-            level       = $recLevel
-            activeLevel = $recLevel
-            rebootSafe  = $true
-            profile     = $state['activeProfile']
-            exitCode    = if ($state['phase'] -eq 'Degraded') { 2 } else { 0 }
-            startedUtc  = $startedUtc
-            finishedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            phaseAfter  = $state['phase']
-            summary     = "Reconciled state -> $($state['phase']) (activeLevel=$recLevel)"
-            errors      = @($state['failedModules'])
+            operationId      = $opId
+            action           = 'Reconcile'
+            level            = $recLevel
+            activeLevel      = $recLevel
+            clusterAppliance = [bool]$shouldSweepOnReconcile
+            clusterSweep     = $reconcileSweep
+            rebootSafe       = $true
+            profile          = $state['activeProfile']
+            dryRun           = $simOnly
+            exitCode         = if ($state['phase'] -eq 'Degraded') { 2 } else { 0 }
+            startedUtc       = $startedUtc
+            finishedUtc      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            phaseAfter       = $state['phase']
+            summary          = $recSummary
+            errors           = @($state['failedModules'])
         })
         exit $(if ($state['phase'] -eq 'Degraded') { 2 } else { 0 })
     }
@@ -303,13 +413,37 @@ try {
         $defAdded = [int]$r['changes']
         if ($r['status'] -eq 'Failed') { $failedModules += 'defender'; $allErrors += @($r['errors']) }
 
-        # 5. Firewall Rules (11434/TCP, 11435/TCP, 11437/UDP)
+        # 5. Firewall Rules (11434/TCP, 11435/TCP, 11437/UDP, 11438/TCP, 11440/TCP, 50052/TCP on Private profile only)
         if (-not $SkipFirewall) {
             $fArgs = @{} + $commonArgs
             if ($FirewallPorts -and $FirewallPorts.Count -gt 0) { $fArgs['Ports'] = $FirewallPorts }
             $r = & (Join-Path $scriptRoot 'scripts\configure-firewall.ps1') @fArgs
             $modResults['firewall'] = $r
             if ($r['status'] -eq 'Failed') { $failedModules += 'firewall'; $allErrors += @($r['errors']) }
+        }
+
+        # 6. Cluster Appliance Aggressive VRAM/RAM Background Process Sweeper (allowlist-protected)
+        $clusterSweep = $null
+        if ($isClusterAppliance) {
+            $clusterSweep = Invoke-ClusterApplianceProcessSweep -Config $cfg -DryRun:$simOnly
+            $modResults['clusterApplianceSweep'] = $clusterSweep
+            if ($simOnly) {
+                if (-not $Json) {
+                    Write-Host "[DryRun][ClusterAppliance] Sweep preview: $($clusterSweep['wouldKillCount']) process(es) would be stopped, est. reclaim $($clusterSweep['estimatedReclaimedMb']) MB (RAM $($clusterSweep['estimatedRamReclaimMb']) MB + VRAM $($clusterSweep['estimatedVramReclaimMb']) MB), $($clusterSweep['skippedProtectedCount']) protected skipped." -ForegroundColor Cyan
+                    foreach ($wk in @($clusterSweep['wouldKill'])) {
+                        Write-Host "  [DryRun] Would sweep: $($wk['name']) (PID $($wk['pid']), RAM $($wk['ramMb']) MB, VRAM $($wk['vramMb']) MB)" -ForegroundColor DarkCyan
+                    }
+                }
+            } else {
+                $procsTrimmed += [int]$clusterSweep['killedCount']
+                if (-not $Json) {
+                    Write-Host "[ClusterAppliance] Swept $($clusterSweep['killedCount']) process(es), est. reclaim $($clusterSweep['estimatedReclaimedMb']) MB (actual RAM delta $($clusterSweep['actualRamReclaimedMb']) MB), $($clusterSweep['skippedProtectedCount']) protected skipped." -ForegroundColor Green
+                }
+            }
+            if ($clusterSweep['status'] -eq 'Failed') {
+                $failedModules += 'clusterApplianceSweep'
+                $allErrors += @($clusterSweep['errors'])
+            }
         }
 
         # Reboot-safety invariant: never alter hypervisor launch type or mutate boot/kernel registry.
@@ -333,6 +467,8 @@ try {
             phase                  = $nextPhase
             enabled                = $true
             activeLevel            = $activeLevelName
+            clusterAppliance       = $isClusterAppliance
+            clusterSweep           = $clusterSweep
             rebootSafe             = $true
             activeProfile          = $Profile
             bootTierApplied        = $false
@@ -398,12 +534,21 @@ try {
         }
 
         $exitCode = if ($failedModules.Count -gt 0) { 1 } else { 0 }
+        $sweepNote = if ($null -ne $clusterSweep) {
+            if ($simOnly) {
+                " [ClusterAppliance DryRun: $($clusterSweep['wouldKillCount']) would-kill, est. $($clusterSweep['estimatedReclaimedMb']) MB reclaim]"
+            } else {
+                " [ClusterAppliance swept $($clusterSweep['killedCount']) proc(s), est. $($clusterSweep['estimatedReclaimedMb']) MB reclaim]"
+            }
+        } else {
+            ''
+        }
         $msg = if ($simOnly) {
-            "[DryRun] Previewed reboot-safe Apply (Level=$resolvedLevel) -> $nextPhase"
+            "[DryRun] Previewed reboot-safe Apply (Level=$resolvedLevel, ClusterAppliance=$isClusterAppliance) -> $nextPhase$sweepNote"
         } elseif ($failedModules.Count -gt 0) {
             "Applied $resolvedLevel with module errors: $($failedModules -join ', ')."
         } else {
-            "Applied $resolvedLevel cleanly (reboot-safe, reclaimed $($opMetrics['ramReclaimedMb']) MB RAM, $procsTrimmed procs, $svcsMod runtime-stopped services, $defAdded Defender exclusions)."
+            "Applied $resolvedLevel cleanly (reboot-safe, reclaimed $($opMetrics['ramReclaimedMb']) MB RAM, $procsTrimmed procs, $svcsMod runtime-stopped services, $defAdded Defender exclusions).$sweepNote"
         }
 
         Emit-OpResult ([ordered]@{
@@ -412,6 +557,8 @@ try {
             action                 = 'Apply'
             level                  = $resolvedLevel
             activeLevel            = $activeLevelName
+            clusterAppliance       = $isClusterAppliance
+            clusterSweep           = $clusterSweep
             rebootSafe             = $true
             profile                = $Profile
             dryRun                 = $simOnly
@@ -533,6 +680,7 @@ try {
             phase                  = $nextPhase
             enabled                = $false
             activeLevel            = 'desktop'
+            clusterAppliance       = $false
             rebootSafe             = $true
             activeProfile          = $null
             bootTierApplied        = $bootTierStillActive

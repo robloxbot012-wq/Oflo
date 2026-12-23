@@ -1,0 +1,378 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace OfloNode.Models;
+
+public static class NodeJson
+{
+    public static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+}
+
+public enum ClusterTransportMode
+{
+    Auto,
+    EthernetDirect,
+    EthernetSwitch,
+    MixedLan
+}
+
+public enum NodeLinkClass
+{
+    Loopback,
+    WiredEthernet,
+    Wifi,
+    Unknown
+}
+
+public enum NodeOperatingState
+{
+    Standby,
+    Ready,
+    ActiveBackbone,
+    ElasticHelper,
+    Paused,
+    Offline
+}
+
+public sealed class NodeCoordinatorInfo
+{
+    public bool Paired { get; set; }
+    public string HostName { get; set; } = string.Empty;
+    public string Ip { get; set; } = string.Empty;
+    public int Port { get; set; } = 11438;
+    public string PairingPin { get; set; } = string.Empty;
+    public bool AutoRejoin { get; set; } = true;
+    public string? LastSeenUtc { get; set; }
+}
+
+public sealed class NodeNetworkInfo
+{
+    public ClusterTransportMode TransportMode { get; set; } = ClusterTransportMode.Auto;
+    public NodeLinkClass LinkClass { get; set; } = NodeLinkClass.Unknown;
+    public string AdapterName { get; set; } = string.Empty;
+    public string LocalIp { get; set; } = string.Empty;
+    public double LinkSpeedMbps { get; set; }
+    public double? RttMs { get; set; }
+
+    [JsonIgnore]
+    public bool IsEthernetDirectLinkLocal =>
+        LinkClass == NodeLinkClass.WiredEthernet &&
+        NodeApplianceFormatting.IsEthernetDirectLinkLocalIp(LocalIp);
+}
+
+public sealed class NodeGpuMetrics
+{
+    public bool Available { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public double VramTotalMb { get; set; }
+    public double VramUsedMb { get; set; }
+    public double VramFreeMb { get; set; }
+    public double? TempC { get; set; }
+    public double? UtilPct { get; set; }
+}
+
+public sealed class NodeStorageDrive
+{
+    public string DriveRoot { get; set; } = string.Empty;
+    public string BusType { get; set; } = "Unknown";
+    public double SeqReadMbps { get; set; }
+    public long FreeBytes { get; set; }
+    public bool IsSelectedFastest { get; set; }
+}
+
+public sealed class NodeActiveLease
+{
+    public string LeaseId { get; set; } = string.Empty;
+    public long ClusterEpoch { get; set; }
+    public string Role { get; set; } = "Idle";
+    public string ModelTag { get; set; } = string.Empty;
+    public int LayerStart { get; set; }
+    public int LayerEnd { get; set; }
+    public int RpcPort { get; set; } = 50052;
+    public int DraftPort { get; set; } = 11440;
+    public string? ExpiresAtUtc { get; set; }
+}
+
+public sealed class SweptProcessEntry
+{
+    public int Pid { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public double RamMb { get; set; }
+    public double VramMb { get; set; }
+    public string? SweptAtUtc { get; set; }
+}
+
+public sealed class NodeServerModeStatus
+{
+    public bool Enabled { get; set; } = true;
+    public string Level { get; set; } = "Aggressive";
+    public string Profile { get; set; } = "DedicatedAI";
+    public bool ClusterAppliance { get; set; } = true;
+    public string Phase { get; set; } = "ServerModeAggressive";
+    public bool BaselineCaptured { get; set; } = true;
+    public bool RollbackAvailable { get; set; } = true;
+    public int SweptProcessCount { get; set; }
+    public double ReclaimedRamMb { get; set; }
+    public double ReclaimedVramMb { get; set; }
+    public string? LastSweepUtc { get; set; }
+    public List<SweptProcessEntry> RecentSweptProcesses { get; set; } = new();
+}
+
+public sealed class NodeApplianceStatus
+{
+    public int SchemaVersion { get; set; } = 1;
+    public string NodeId { get; set; } = string.Empty;
+    public string MachineName { get; set; } = Environment.MachineName;
+    public bool DaemonOnline { get; set; }
+    public string DaemonVersion { get; set; } = "2.1.0";
+    public string DaemonUrl { get; set; } = "http://127.0.0.1:11438";
+    public NodeOperatingState OperatingState { get; set; } = NodeOperatingState.Standby;
+    public double RamTotalMb { get; set; }
+    public double RamUsedMb { get; set; }
+    public double RamFreeMb { get; set; }
+    public NodeCoordinatorInfo Coordinator { get; set; } = new();
+    public NodeNetworkInfo Network { get; set; } = new();
+    public NodeGpuMetrics Gpu { get; set; } = new();
+    public List<NodeStorageDrive> Drives { get; set; } = new();
+    public NodeActiveLease? ActiveLease { get; set; }
+    public NodeServerModeStatus ServerMode { get; set; } = new();
+    public string StatusMessage { get; set; } = "Cluster appliance standby";
+    public string UpdatedUtc { get; set; } = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+
+    public static NodeApplianceStatus CreateDefaultStandby(
+        string? daemonUrl = null,
+        NodeNetworkInfo? detectedNetwork = null,
+        string? statusMessage = null)
+    {
+        return new NodeApplianceStatus
+        {
+            SchemaVersion = 1,
+            MachineName = Environment.MachineName,
+            DaemonOnline = false,
+            DaemonVersion = "2.1.0",
+            DaemonUrl = string.IsNullOrWhiteSpace(daemonUrl) ? "http://127.0.0.1:11438" : daemonUrl,
+            OperatingState = NodeOperatingState.Standby,
+            Network = detectedNetwork ?? new NodeNetworkInfo { TransportMode = ClusterTransportMode.Auto },
+            ServerMode = new NodeServerModeStatus
+            {
+                Enabled = true,
+                Level = "Aggressive",
+                Profile = "DedicatedAI",
+                ClusterAppliance = true,
+                Phase = "ServerModeAggressive",
+                BaselineCaptured = true,
+                RollbackAvailable = true
+            },
+            StatusMessage = statusMessage ?? "oflo-node daemon offline — standby ready (Aggressive + ClusterAppliance defaults active)",
+            UpdatedUtc = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        };
+    }
+}
+
+public sealed class JoinCoordinatorRequest
+{
+    public string Ip { get; set; } = string.Empty;
+    public string Pin { get; set; } = string.Empty;
+    public ClusterTransportMode TransportMode { get; set; } = ClusterTransportMode.Auto;
+    public bool AutoRejoin { get; set; } = true;
+}
+
+public sealed class TransportModeRequest
+{
+    public ClusterTransportMode TransportMode { get; set; } = ClusterTransportMode.Auto;
+}
+
+public sealed class ServerModeActionRequest
+{
+    public string Action { get; set; } = "Apply";
+    public string Level { get; set; } = "Aggressive";
+    public bool ClusterAppliance { get; set; } = true;
+    public bool DryRun { get; set; }
+    public bool RevertBootTier { get; set; }
+}
+
+public sealed class NodeCommandResult
+{
+    public bool Ok { get; set; }
+    public string Message { get; set; } = string.Empty;
+    public int ExitCode { get; set; }
+    public bool DryRun { get; set; }
+    public int WouldKillCount { get; set; }
+    public double EstimatedReclaimedMb { get; set; }
+    public List<SweptProcessEntry> SweptProcesses { get; set; } = new();
+    public NodeApplianceStatus? UpdatedStatus { get; set; }
+}
+
+public sealed class NodeSelfTestReport
+{
+    public bool Ok { get; set; }
+    public string App { get; set; } = "OfloNode";
+    public string Version { get; set; } = "2.1.0";
+    public string ServerModeDefault { get; set; } = "Aggressive";
+    public bool ClusterApplianceDefault { get; set; } = true;
+    public string TransportDefault { get; set; } = "Auto";
+    public string[] SupportedTransports { get; set; } =
+        { "Auto", "EthernetDirect", "EthernetSwitch", "MixedLan" };
+    public string StatusEndpoint { get; set; } = "http://127.0.0.1:11438/oflo/node/status";
+    public bool UiVerified { get; set; }
+    public bool DtoParityVerified { get; set; }
+    public string CheckedAtUtc { get; set; } = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+}
+
+public static class NodeApplianceFormatting
+{
+    public static bool IsEthernetDirectLinkLocalIp(string? ipText)
+    {
+        if (string.IsNullOrWhiteSpace(ipText)) return false;
+        if (!IPAddress.TryParse(ipText.Trim(), out var addr)) return false;
+        if (addr.AddressFamily != AddressFamily.InterNetwork) return false;
+        byte[] b = addr.GetAddressBytes();
+        return b[0] == 169 && b[1] == 254;
+    }
+
+    public static bool IsRfc1918Ip(string? ipText)
+    {
+        if (string.IsNullOrWhiteSpace(ipText)) return false;
+        if (!IPAddress.TryParse(ipText.Trim(), out var addr)) return false;
+        if (addr.AddressFamily != AddressFamily.InterNetwork) return false;
+        byte[] b = addr.GetAddressBytes();
+        if (b[0] == 10) return true;
+        if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+        if (b[0] == 192 && b[1] == 168) return true;
+        return false;
+    }
+
+    public static bool IsTrustedClusterLanIp(string? ipText, NodeLinkClass linkClass)
+    {
+        if (string.IsNullOrWhiteSpace(ipText)) return false;
+        if (!IPAddress.TryParse(ipText.Trim(), out var addr)) return false;
+        if (addr.AddressFamily != AddressFamily.InterNetwork) return false;
+        byte[] b = addr.GetAddressBytes();
+
+        // Explicitly reject CGNAT / Tailscale 100.64.0.0/10
+        if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false;
+
+        if (IsRfc1918Ip(ipText)) return true;
+
+        // Allow RFC 3927 169.254.0.0/16 exclusively on physical wired Ethernet adapters
+        if (linkClass == NodeLinkClass.WiredEthernet && b[0] == 169 && b[1] == 254)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    public static string FormatHeaderBanner(NodeApplianceStatus status)
+    {
+        if (status == null) return "DAEMON STANDBY";
+        if (!status.DaemonOnline && status.OperatingState == NodeOperatingState.Standby)
+        {
+            return "CLUSTER NODE STANDBY";
+        }
+        if (status.ActiveLease != null && !string.IsNullOrWhiteSpace(status.ActiveLease.Role))
+        {
+            if (status.ActiveLease.Role.Equals("Backbone", StringComparison.OrdinalIgnoreCase))
+                return "ACTIVE BACKBONE";
+            if (status.ActiveLease.Role.Equals("ElasticHelper", StringComparison.OrdinalIgnoreCase))
+                return "ELASTIC HELPER";
+        }
+        return status.OperatingState switch
+        {
+            NodeOperatingState.ActiveBackbone => "ACTIVE BACKBONE",
+            NodeOperatingState.ElasticHelper => "ELASTIC HELPER",
+            NodeOperatingState.Ready => "CLUSTER NODE READY",
+            NodeOperatingState.Paused => "PAUSED — DESKTOP BASELINE",
+            NodeOperatingState.Offline => "DAEMON OFFLINE",
+            _ => "CLUSTER NODE STANDBY"
+        };
+    }
+
+    public static string FormatTransportBadge(ClusterTransportMode mode, NodeNetworkInfo? network = null)
+    {
+        string speedTag = FormatLinkSpeed(network?.LinkSpeedMbps ?? 0);
+        return mode switch
+        {
+            ClusterTransportMode.EthernetDirect =>
+                network != null && network.IsEthernetDirectLinkLocal
+                    ? $"ETHERNET DIRECT · 169.254/16{speedTag}"
+                    : $"ETHERNET DIRECT{speedTag}",
+            ClusterTransportMode.EthernetSwitch =>
+                $"ETHERNET SWITCH{speedTag}",
+            ClusterTransportMode.MixedLan =>
+                network?.LinkClass == NodeLinkClass.Wifi
+                    ? $"MIXED LAN · WI-FI{speedTag}"
+                    : $"MIXED LAN{speedTag}",
+            _ =>
+                network?.LinkClass switch
+                {
+                    NodeLinkClass.WiredEthernet when network.IsEthernetDirectLinkLocal =>
+                        $"AUTO · ETHERNET DIRECT (169.254/16){speedTag}",
+                    NodeLinkClass.WiredEthernet => $"AUTO · ETHERNET{speedTag}",
+                    NodeLinkClass.Wifi => $"AUTO · WI-FI{speedTag}",
+                    _ => "AUTO (PREFER ETHERNET)"
+                }
+        };
+    }
+
+    public static string FormatLinkSpeed(double linkSpeedMbps)
+    {
+        if (linkSpeedMbps <= 0) return string.Empty;
+        if (linkSpeedMbps >= 1000)
+        {
+            double gbps = linkSpeedMbps / 1000.0;
+            return $" · {gbps:0.#}GbE";
+        }
+        return $" · {linkSpeedMbps:0}Mbps";
+    }
+
+    public static string FormatPinDisplay(string? pin)
+    {
+        if (string.IsNullOrWhiteSpace(pin)) return "--- ---";
+        string digits = new string(pin.Where(char.IsDigit).ToArray());
+        if (digits.Length == 6)
+        {
+            return $"{digits.Substring(0, 3)} {digits.Substring(3, 3)}";
+        }
+        return string.IsNullOrWhiteSpace(digits) ? "--- ---" : digits;
+    }
+
+    public static string FormatServerModeHeader(NodeServerModeStatus? sm)
+    {
+        if (sm == null || !sm.Enabled)
+        {
+            return "PROPRIETARY SERVER MODE: DESKTOP BASELINE (PAUSED)";
+        }
+        string lvl = string.IsNullOrWhiteSpace(sm.Level) ? "AGGRESSIVE" : sm.Level.ToUpperInvariant();
+        string sweepTag = sm.ClusterAppliance ? " + CLUSTER APPLIANCE" : string.Empty;
+        return $"PROPRIETARY SERVER MODE: {lvl} (ON){sweepTag}";
+    }
+
+    public static string FormatReclaimedSummary(NodeServerModeStatus? sm)
+    {
+        if (sm == null) return "0 MB RAM · 0 MB VRAM · 0 SWEPT";
+        return $"{sm.ReclaimedRamMb:0.#} MB RAM · {sm.ReclaimedVramMb:0.#} MB VRAM · {sm.SweptProcessCount} SWEPT";
+    }
+
+    public static string FormatLeaseSummary(NodeActiveLease? lease)
+    {
+        if (lease == null || string.IsNullOrWhiteSpace(lease.Role) ||
+            lease.Role.Equals("Idle", StringComparison.OrdinalIgnoreCase))
+        {
+            return "IDLE — AWAITING COORDINATOR LEASE";
+        }
+        string model = string.IsNullOrWhiteSpace(lease.ModelTag) ? "cluster-model" : lease.ModelTag;
+        if (lease.Role.Equals("Backbone", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"BACKBONE · {model} · LAYERS {lease.LayerStart}..{lease.LayerEnd} · RPC :{lease.RpcPort} · EPOCH #{lease.ClusterEpoch}";
+        }
+        return $"ELASTIC HELPER · {model} · DRAFT :{lease.DraftPort} · EPOCH #{lease.ClusterEpoch}";
+    }
+}

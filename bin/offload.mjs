@@ -28,6 +28,7 @@ const RELEASE_API_URL =
   process.env.OFLO_RELEASE_API_URL ||
   "https://api.github.com/repos/robloxbot012-wq/Oflo/releases/latest";
 const RELEASE_ASSET_NAME = "offload-win-x64.zip";
+const NODE_RELEASE_ASSET_NAME = "oflo-node-win-x64.zip";
 
 const VALID_ROUTE_MODES = Object.freeze(["low", "medium", "aggressive"]);
 const ROLE_MAP = Object.freeze({
@@ -35,6 +36,8 @@ const ROLE_MAP = Object.freeze({
   server: "Host",
   host: "Host",
   client: "Client",
+  cluster: "Cluster",
+  node: "Node",
 });
 const VOLATILE_CONFIG_KEYS = new Set(["configVersion", "updatedUtc", "evaluatedUtc"]);
 const RUST_BIN_NAMES = Object.freeze([
@@ -43,6 +46,8 @@ const RUST_BIN_NAMES = Object.freeze([
   "jstack-fast.exe",
   "jstack_graph_engine.dll",
 ]);
+const NODE_BIN_NAMES = Object.freeze(["oflo-node.exe"]);
+const NODE_FIREWALL_PORTS = Object.freeze([11434, 11435, 11437, 11438, 11440, 50052]);
 
 const ROUTING_MODE_SPECS = Object.freeze({
   low: {
@@ -106,6 +111,14 @@ function getLocalAideBinDir() {
 
 function getDefaultInstallDir() {
   return join(getHomeDir(), "Offload");
+}
+
+function getDefaultNodeInstallDir() {
+  return join(getHomeDir(), "OfloNode");
+}
+
+function isNodeApplianceMode(opts) {
+  return Boolean(opts?.node || normalizeRole(opts?.role) === "Node");
 }
 
 function normalizeRouteMode(raw) {
@@ -395,10 +408,119 @@ function stopRunningOfloProcesses() {
   );
 }
 
+function stopRunningOfloNodeProcesses() {
+  runPowerShell(
+    [
+      "-Command",
+      "foreach ($p in @('OfloNode','oflo-node')) { Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 400",
+    ],
+    { capture: true }
+  );
+}
+
 const APP_DISPLAY_NAME = "Oflo";
 const APP_DISPLAY_VERSION = "2.1.0";
 const APP_USER_MODEL_ID = "Oflo.Desktop";
 const APP_DESCRIPTION = "Oflo — Local GPU AI Offloading & Training";
+
+const NODE_APP_DISPLAY_NAME = "OfloNode";
+const NODE_APP_USER_MODEL_ID = "Oflo.Node";
+const NODE_APP_DESCRIPTION = "OfloNode — Dedicated Oflo LAN Cluster Compute Appliance";
+
+function buildNodeWindowsRegistrationSpec(ofloNodeExePath, iconPath = null) {
+  const exePath = resolve(String(ofloNodeExePath));
+  const installDir = dirname(exePath);
+  const bundledIcon = join(installDir, "app.ico");
+  const nodeAssetIcon = join(PACKAGE_ROOT, "local-aide", "oflo-node-ui", "Assets", "app.ico");
+  const repoAssetIcon = join(PACKAGE_ROOT, "local-aide", "monitor", "Assets", "app.ico");
+  const resolvedIconPath =
+    iconPath && String(iconPath).trim()
+      ? resolve(String(iconPath))
+      : existsSync(bundledIcon)
+        ? bundledIcon
+        : existsSync(nodeAssetIcon)
+          ? nodeAssetIcon
+          : existsSync(repoAssetIcon)
+            ? repoAssetIcon
+            : exePath;
+
+  const appData = process.env.APPDATA?.trim() || join(getHomeDir(), "AppData", "Roaming");
+  const programsDir = join(appData, "Microsoft", "Windows", "Start Menu", "Programs");
+
+  return {
+    displayName: NODE_APP_DISPLAY_NAME,
+    displayVersion: APP_DISPLAY_VERSION,
+    publisher: APP_DISPLAY_NAME,
+    appUserModelId: NODE_APP_USER_MODEL_ID,
+    description: NODE_APP_DESCRIPTION,
+    exePath,
+    installDir,
+    iconPath: resolvedIconPath,
+    iconLocation: `${resolvedIconPath},0`,
+    startupRunKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\OfloNode",
+    startupRunValue: `"${exePath}" --minimized`,
+    startMenuShortcut: join(programsDir, "OfloNode.lnk"),
+    appPaths: ["HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\OfloNode.exe"],
+    uninstallKey: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OfloNode",
+    uninstallValues: {
+      DisplayName: NODE_APP_DISPLAY_NAME,
+      DisplayIcon: `${exePath},0`,
+      Publisher: APP_DISPLAY_NAME,
+      DisplayVersion: APP_DISPLAY_VERSION,
+      InstallLocation: installDir,
+      NoModify: 1,
+      NoRepair: 1,
+    },
+  };
+}
+
+function registerNodeWindowsStartup(ofloNodeExePath, iconPath = null) {
+  const spec = buildNodeWindowsRegistrationSpec(ofloNodeExePath, iconPath);
+  const res = runPowerShell(
+    [
+      "-Command",
+      "$ErrorActionPreference = 'Stop'; " +
+        "$exe = $env:OFLO_STARTUP_EXE; " +
+        "$dir = Split-Path -Parent $exe; " +
+        "$icon = $env:OFLO_ICON_PATH; " +
+        "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'; " +
+        "Set-ItemProperty -Path $runKey -Name 'OfloNode' -Value ('\"' + $exe + '\" --minimized'); " +
+        "$programsDir = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'; " +
+        "if (-not (Test-Path -LiteralPath $programsDir)) { New-Item -ItemType Directory -Path $programsDir -Force | Out-Null }; " +
+        "$lnkPath = Join-Path $programsDir 'OfloNode.lnk'; " +
+        "$wsh = New-Object -ComObject WScript.Shell; " +
+        "$lnk = $wsh.CreateShortcut($lnkPath); " +
+        "$lnk.TargetPath = $exe; $lnk.WorkingDirectory = $dir; " +
+        "$lnk.Description = $env:OFLO_APP_DESC; $lnk.IconLocation = ($icon + ',0'); $lnk.Save(); " +
+        "$ap = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\OfloNode.exe'; " +
+        "if (-not (Test-Path -LiteralPath $ap)) { New-Item -Path $ap -Force | Out-Null }; " +
+        "Set-ItemProperty -Path $ap -Name '(Default)' -Value $exe; " +
+        "Set-ItemProperty -Path $ap -Name 'Path' -Value $dir; " +
+        "$uk = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OfloNode'; " +
+        "if (-not (Test-Path -LiteralPath $uk)) { New-Item -Path $uk -Force | Out-Null }; " +
+        "Set-ItemProperty -Path $uk -Name 'DisplayName' -Value 'OfloNode'; " +
+        "Set-ItemProperty -Path $uk -Name 'DisplayIcon' -Value ($exe + ',0'); " +
+        "Set-ItemProperty -Path $uk -Name 'Publisher' -Value 'Oflo'; " +
+        "Set-ItemProperty -Path $uk -Name 'DisplayVersion' -Value $env:OFLO_APP_VERSION; " +
+        "Set-ItemProperty -Path $uk -Name 'InstallLocation' -Value $dir; " +
+        "New-ItemProperty -Path $uk -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null; " +
+        "New-ItemProperty -Path $uk -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null",
+    ],
+    {
+      capture: true,
+      env: {
+        OFLO_STARTUP_EXE: spec.exePath,
+        OFLO_ICON_PATH: spec.iconPath,
+        OFLO_APP_DESC: spec.description,
+        OFLO_APP_VERSION: spec.displayVersion,
+      },
+    }
+  );
+  if (res.status !== 0) {
+    throw new Error(`Windows OfloNode app & startup registration failed: ${(res.stderr || res.stdout || "").trim()}`);
+  }
+  return spec;
+}
 
 function buildWindowsRegistrationSpec(ofloExePath, iconPath = null) {
   const exePath = resolve(String(ofloExePath));
@@ -533,7 +655,158 @@ function launchOfloDetached(ofloExePath) {
   child.unref();
 }
 
+function buildNodeInstallPlan(opts, action = "install") {
+  const installDir = resolve(expandHome(opts.dir || getDefaultNodeInstallDir()));
+  const stateDir = getStateDir();
+  const nodeGuiTarget = join(installDir, "OfloNode.exe");
+  const nodeDaemonTarget = join(installDir, "oflo-node.exe");
+  const serverModeDirTarget = join(installDir, "server-mode");
+  const serverModeScriptTarget = join(serverModeDirTarget, "server-mode.ps1");
+  const restoreScriptTarget = join(serverModeDirTarget, "restore-server-mode.ps1");
+  const serverModeConfigTarget = join(serverModeDirTarget, "server-mode.local.json");
+  const configPath = join(stateDir, "oflo-config.json");
+  const applyServerMode = !opts.noServerMode;
+  const applyCommand = `powershell -NoProfile -ExecutionPolicy Bypass -File "${serverModeScriptTarget}" -Action Apply -Level Aggressive -ClusterAppliance -ForceHost`;
+
+  const steps = [];
+  if (opts.fromSource) {
+    steps.push({
+      step: 1,
+      id: "acquire-node-source",
+      action: "Clone/pull GitHub repo and build OfloNode appliance from source via scripts/build-oflo-node.ps1",
+      repoUrl: REPO_URL,
+      installDir,
+      command: `powershell -NoProfile -ExecutionPolicy Bypass -File "${join(installDir, "scripts", "build-oflo-node.ps1")}"${opts.noStartup ? " -SkipStartupRegistration" : ""}${opts.noLaunch ? " -NoLaunch" : ""}`,
+      targets: {
+        guiExe: nodeGuiTarget,
+        daemonExe: nodeDaemonTarget,
+        serverModeDir: serverModeDirTarget,
+      },
+    });
+  } else {
+    steps.push({
+      step: 1,
+      id: "acquire-node-release",
+      action: `Query latest GitHub Release for ${NODE_RELEASE_ASSET_NAME} (fallback to scripts/build-oflo-node.ps1) and install OfloNode.exe + oflo-node.exe + server-mode/ only`,
+      releaseApiUrl: RELEASE_API_URL,
+      assetName: NODE_RELEASE_ASSET_NAME,
+      fallbackRepoUrl: REPO_URL,
+      targets: {
+        guiExe: nodeGuiTarget,
+        daemonExe: nodeDaemonTarget,
+        serverModeDir: serverModeDirTarget,
+        binaries: NODE_BIN_NAMES,
+      },
+    });
+  }
+
+  steps.push({
+    step: 2,
+    id: "configure-node-state",
+    action: "Configure minimal cluster node state (role=Node, zero AI harness wiring) and write Aggressive + ClusterAppliance server-mode.local.json",
+    configPath,
+    role: "Node",
+    harnessesWired: false,
+    serverModeConfigPath: serverModeConfigTarget,
+    serverModeDefaults: {
+      defaultLevel: "Aggressive",
+      defaultProfile: "DedicatedAI",
+      allowThisHost: true,
+      clusterApplianceEnabled: true,
+      firewallPorts: [...NODE_FIREWALL_PORTS],
+    },
+  });
+
+  steps.push({
+    step: 3,
+    id: "verify-and-apply-server-mode",
+    action: applyServerMode
+      ? "Run oflo-node.exe --self-test and apply Oflo Proprietary Server Mode (Aggressive + ClusterAppliance, write-once baseline + restore-server-mode.ps1 rollback)"
+      : "Run oflo-node.exe --self-test (skipping Server Mode apply due to --no-server-mode)",
+    daemonBinary: nodeDaemonTarget,
+    applyServerMode,
+    serverModeCommand: applyCommand,
+    restoreScriptPath: restoreScriptTarget,
+  });
+
+  const regSpec = buildNodeWindowsRegistrationSpec(nodeGuiTarget, join(installDir, "app.ico"));
+  steps.push({
+    step: 4,
+    id: "startup-and-launch-node",
+    action: "Register OfloNode Start Menu shortcut, App Paths, Uninstall entry, Windows Startup Run entry and launch OfloNode.exe",
+    registerStartup: !opts.noStartup,
+    startupRegistryKey: regSpec.startupRunKey,
+    startupValue: regSpec.startupRunValue,
+    windowsRegistration: {
+      displayName: regSpec.displayName,
+      displayVersion: regSpec.displayVersion,
+      appUserModelId: regSpec.appUserModelId,
+      startMenuShortcut: regSpec.startMenuShortcut,
+      iconLocation: regSpec.iconLocation,
+      appPaths: regSpec.appPaths,
+      uninstallKey: regSpec.uninstallKey,
+    },
+    launchGui: !opts.noLaunch,
+    guiBinary: nodeGuiTarget,
+  });
+
+  return {
+    ok: true,
+    mode: "dry-run",
+    action,
+    applianceMode: true,
+    product: NODE_APP_DISPLAY_NAME,
+    version: VERSION,
+    platform: process.platform,
+    source: opts.fromSource ? "source" : "github-release-with-source-fallback",
+    installDir,
+    stateDir,
+    configPath,
+    serverModeDir: serverModeDirTarget,
+    serverModeConfigPath: serverModeConfigTarget,
+    role: "Node",
+    harnessesWired: false,
+    includedComponents: ["OfloNode.exe", "oflo-node.exe", "server-mode/"],
+    excludedComponents: [
+      "Oflo.exe",
+      "oflo-mcp.exe",
+      "jstack-router.exe",
+      "jstack-fast.exe",
+      "jstack_graph_engine.dll",
+      "harnesses.json",
+      "graphify",
+      "training",
+    ],
+    serverMode: {
+      enabledByDefault: applyServerMode,
+      level: "Aggressive",
+      profile: "DedicatedAI",
+      clusterAppliance: true,
+      allowThisHost: true,
+      firewallPorts: [...NODE_FIREWALL_PORTS],
+      scriptPath: serverModeScriptTarget,
+      restoreScriptPath: restoreScriptTarget,
+      applyCommand,
+    },
+    flags: {
+      node: true,
+      fromSource: Boolean(opts.fromSource),
+      noLaunch: Boolean(opts.noLaunch),
+      noStartup: Boolean(opts.noStartup),
+      noServerMode: Boolean(opts.noServerMode),
+      connectAll: false,
+      yes: Boolean(opts.yes),
+    },
+    mutations: "none",
+    summary: `Dry-run ${action} plan for OfloNode dedicated cluster appliance v${VERSION} -> ${installDir} (role=Node, serverMode=${applyServerMode ? "Aggressive+ClusterAppliance" : "skipped"}, harnessesWired=false, source=${opts.fromSource ? "build-from-source" : "release-zip"})`,
+    steps,
+  };
+}
+
 function buildInstallPlan(opts, action = "install") {
+  if (isNodeApplianceMode(opts)) {
+    return buildNodeInstallPlan(opts, action);
+  }
   const installDir = resolve(expandHome(opts.dir || getDefaultInstallDir()));
   const stateDir = getStateDir();
   const localAideBinDir = getLocalAideBinDir();
@@ -636,7 +909,7 @@ function buildInstallPlan(opts, action = "install") {
   };
 }
 
-async function fetchLatestReleaseAsset() {
+async function fetchLatestReleaseAsset(assetName = RELEASE_ASSET_NAME) {
   const headers = {
     Accept: "application/vnd.github+json",
     "User-Agent": `offload-ai/${VERSION}`,
@@ -654,7 +927,7 @@ async function fetchLatestReleaseAsset() {
   const release = await resp.json();
   const assets = Array.isArray(release?.assets) ? release.assets : [];
   const match = assets.find(
-    (a) => typeof a?.name === "string" && a.name.toLowerCase() === RELEASE_ASSET_NAME.toLowerCase()
+    (a) => typeof a?.name === "string" && a.name.toLowerCase() === assetName.toLowerCase()
   );
   if (!match || typeof match.browser_download_url !== "string") {
     return null;
@@ -664,6 +937,217 @@ async function fetchLatestReleaseAsset() {
     assetName: match.name,
     downloadUrl: match.browser_download_url,
     sizeBytes: Number(match.size) || 0,
+  };
+}
+
+function copyDirectoryRecursive(srcDir, destDir) {
+  if (!existsSync(srcDir)) return;
+  mkdirSync(destDir, { recursive: true });
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = join(srcDir, entry.name);
+    const dstPath = join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirectoryRecursive(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function copyCleanServerModeDir(srcDir, destDir) {
+  if (!existsSync(join(srcDir, "server-mode.ps1"))) return false;
+  mkdirSync(destDir, { recursive: true });
+  for (const file of [
+    "server-mode.ps1",
+    "restore-server-mode.ps1",
+    "setup-server-mode.ps1",
+    "server-mode.example.json",
+    "README.md",
+    "LICENSE",
+  ]) {
+    const s = join(srcDir, file);
+    if (existsSync(s)) copyFileSync(s, join(destDir, file));
+  }
+  copyDirectoryRecursive(join(srcDir, "lib"), join(destDir, "lib"));
+  copyDirectoryRecursive(join(srcDir, "scripts"), join(destDir, "scripts"));
+  return true;
+}
+
+function writeNodeServerModeLocalConfig(serverModeDir) {
+  const cfgPath = join(serverModeDir, "server-mode.local.json");
+  let existing = {};
+  if (existsSync(cfgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, ""));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      existing = {};
+    }
+  }
+  const merged = {
+    ...existing,
+    schemaVersion: 2,
+    defaultLevel: "Aggressive",
+    defaultProfile: "DedicatedAI",
+    allowThisHost: true,
+    clusterApplianceEnabled: true,
+    firewallPorts: Array.isArray(existing.firewallPorts) && existing.firewallPorts.length > 0
+      ? Array.from(new Set([...existing.firewallPorts, ...NODE_FIREWALL_PORTS]))
+      : [...NODE_FIREWALL_PORTS],
+  };
+  writeFileAtomic(cfgPath, JSON.stringify(merged, null, 2) + "\n");
+  return cfgPath;
+}
+
+async function installNodeFromReleaseZip(asset, installDir) {
+  const workDir = join(tmpdir(), `oflonode-release-${process.pid}-${randomBytes(4).toString("hex")}`);
+  const zipPath = join(workDir, asset.assetName);
+  const stageDir = join(workDir, "extracted");
+  mkdirSync(stageDir, { recursive: true });
+
+  try {
+    console.log(`[1/4] Downloading ${asset.assetName} (${asset.tagName})...`);
+    const resp = await fetch(asset.downloadUrl, {
+      headers: { "User-Agent": `offload-ai/${VERSION}` },
+      redirect: "follow",
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!resp.ok) {
+      throw new Error(`Node release download failed (${resp.status} ${resp.statusText})`);
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length === 0) {
+      throw new Error("Downloaded OfloNode release archive is empty");
+    }
+    writeFileSync(zipPath, buf);
+    const mb = (buf.length / (1024 * 1024)).toFixed(2);
+    console.log(`      Downloaded ${mb} MB. Extracting OfloNode appliance to ${installDir}...`);
+
+    const expand = runPowerShell(
+      [
+        "-Command",
+        "Expand-Archive -LiteralPath $env:OFLO_ZIP_PATH -DestinationPath $env:OFLO_STAGE_DIR -Force",
+      ],
+      {
+        capture: true,
+        env: { OFLO_ZIP_PATH: zipPath, OFLO_STAGE_DIR: stageDir },
+      }
+    );
+    if (expand.status !== 0) {
+      throw new Error(`Expand-Archive failed: ${(expand.stderr || expand.stdout || "").trim()}`);
+    }
+
+    const extractedFiles = walkFiles(stageDir);
+    const byName = new Map();
+    let extractedServerModeDir = null;
+    for (const file of extractedFiles) {
+      const base = file.split(/[\\/]/).pop().toLowerCase();
+      if (!byName.has(base)) byName.set(base, file);
+      if (base === "server-mode.ps1" && !extractedServerModeDir) {
+        extractedServerModeDir = dirname(file);
+      }
+    }
+
+    mkdirSync(installDir, { recursive: true });
+    stopRunningOfloNodeProcesses();
+
+    const uiExeSrc = byName.get("oflonode.exe");
+    const uiExeTarget = join(installDir, "OfloNode.exe");
+    if (uiExeSrc) {
+      copyFileSync(uiExeSrc, uiExeTarget);
+    }
+
+    const daemonExeSrc = byName.get("oflo-node.exe");
+    const daemonExeTarget = join(installDir, "oflo-node.exe");
+    if (daemonExeSrc) {
+      const res = copyBinarySkipIfIdentical(daemonExeSrc, daemonExeTarget);
+      if (res.locked) {
+        console.warn(`      Warning: ${daemonExeTarget} is in use; skipped overwrite (${res.error}).`);
+      }
+    }
+
+    const iconSrc =
+      byName.get("app.ico") ||
+      (existsSync(join(PACKAGE_ROOT, "local-aide", "oflo-node-ui", "Assets", "app.ico"))
+        ? join(PACKAGE_ROOT, "local-aide", "oflo-node-ui", "Assets", "app.ico")
+        : join(PACKAGE_ROOT, "local-aide", "monitor", "Assets", "app.ico"));
+    if (existsSync(iconSrc)) {
+      copyFileSync(iconSrc, join(installDir, "app.ico"));
+    }
+
+    const smSource = extractedServerModeDir || join(PACKAGE_ROOT, "server-mode");
+    const smTarget = join(installDir, "server-mode");
+    copyCleanServerModeDir(smSource, smTarget);
+
+    return {
+      installedVia: "release-zip",
+      tagName: asset.tagName,
+      ofloNodeExe: existsSync(uiExeTarget) ? uiExeTarget : null,
+      daemonExe: existsSync(daemonExeTarget) ? daemonExeTarget : null,
+      serverModeDir: existsSync(join(smTarget, "server-mode.ps1")) ? smTarget : null,
+    };
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+function installNodeFromSource(installDir, opts) {
+  console.log(`[1/4] Building OfloNode appliance from source (${installDir})...`);
+  const localBuildScript = join(PACKAGE_ROOT, "scripts", "build-oflo-node.ps1");
+  let sourceRoot = installDir;
+
+  if (existsSync(join(installDir, "scripts", "build-oflo-node.ps1"))) {
+    if (existsSync(join(installDir, ".git"))) {
+      console.log("      Updating existing git checkout...");
+      const pull = spawnSync("git", ["-C", installDir, "pull", "--ff-only"], { stdio: "inherit" });
+      if (pull.status !== 0) {
+        throw new Error(`git pull failed in ${installDir} (exit ${pull.status ?? 1})`);
+      }
+    }
+  } else if (existsSync(localBuildScript)) {
+    sourceRoot = PACKAGE_ROOT;
+  } else {
+    mkdirSync(dirname(installDir), { recursive: true });
+    console.log(`      Cloning ${REPO_URL}...`);
+    const clone = spawnSync("git", ["clone", "--depth", "1", REPO_URL, installDir], {
+      stdio: "inherit",
+    });
+    if (clone.status !== 0) {
+      throw new Error(`git clone failed (exit ${clone.status ?? 1}). Ensure git is installed.`);
+    }
+  }
+
+  const buildScript = join(sourceRoot, "scripts", "build-oflo-node.ps1");
+  if (!existsSync(buildScript)) {
+    throw new Error(`OfloNode build script not found at ${buildScript}`);
+  }
+
+  const psArgs = ["-File", buildScript, "-SkipStartupRegistration", "-NoLaunch"];
+  const build = runPowerShell(psArgs, { cwd: sourceRoot, windowsHide: false });
+  if (build.status !== 0) {
+    throw new Error(`scripts/build-oflo-node.ps1 failed (exit ${build.status ?? 1})`);
+  }
+
+  const builtDistNode = join(sourceRoot, "dist-node");
+  mkdirSync(installDir, { recursive: true });
+  if (resolve(builtDistNode) !== resolve(installDir)) {
+    stopRunningOfloNodeProcesses();
+    for (const f of ["OfloNode.exe", "oflo-node.exe", "app.ico"]) {
+      const s = join(builtDistNode, f);
+      if (existsSync(s)) copyFileSync(s, join(installDir, f));
+    }
+    copyCleanServerModeDir(join(builtDistNode, "server-mode"), join(installDir, "server-mode"));
+  }
+
+  return {
+    installedVia: "source",
+    ofloNodeExe: existsSync(join(installDir, "OfloNode.exe")) ? join(installDir, "OfloNode.exe") : null,
+    daemonExe: existsSync(join(installDir, "oflo-node.exe")) ? join(installDir, "oflo-node.exe") : null,
+    serverModeDir: existsSync(join(installDir, "server-mode", "server-mode.ps1"))
+      ? join(installDir, "server-mode")
+      : null,
   };
 }
 
@@ -860,12 +1344,15 @@ async function probeHttpReachable(url, timeoutMs = 800) {
 function parseInstallFlags(args) {
   const opts = {
     role: null,
+    node: false,
     route: "medium",
     routeExplicit: false,
     dir: getDefaultInstallDir(),
+    dirExplicit: false,
     fromSource: false,
     noLaunch: false,
     noStartup: false,
+    noServerMode: false,
     connectAll: false,
     dryRun: false,
     yes: false,
@@ -877,12 +1364,16 @@ function parseInstallFlags(args) {
     const arg = args[i];
     if (arg === "--help" || arg === "-h") {
       opts.help = true;
+    } else if (arg === "--node") {
+      opts.node = true;
     } else if (arg === "--from-source") {
       opts.fromSource = true;
     } else if (arg === "--no-launch") {
       opts.noLaunch = true;
     } else if (arg === "--no-startup") {
       opts.noStartup = true;
+    } else if (arg === "--no-server-mode") {
+      opts.noServerMode = true;
     } else if (arg === "--connect-all") {
       opts.connectAll = true;
     } else if (arg === "--dry-run") {
@@ -893,12 +1384,16 @@ function parseInstallFlags(args) {
       opts.json = true;
     } else if (arg === "--role" || arg.startsWith("--role=")) {
       const val = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : args[++i];
-      if (!val || !normalizeRole(val)) {
+      const normRole = normalizeRole(val);
+      if (!val || !normRole) {
         throw new CliUsageError(
-          `Invalid --role "${val ?? ""}". Expected one of: standalone, server, client.`
+          `Invalid --role "${val ?? ""}". Expected one of: standalone, server, client, cluster, node.`
         );
       }
       opts.role = val;
+      if (normRole === "Node") {
+        opts.node = true;
+      }
     } else if (arg === "--route" || arg.startsWith("--route=")) {
       const val = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : args[++i];
       const norm = normalizeRouteMode(val);
@@ -915,8 +1410,26 @@ function parseInstallFlags(args) {
         throw new CliUsageError("Missing path value for --dir.");
       }
       opts.dir = val;
+      opts.dirExplicit = true;
     } else {
       throw new CliUsageError(`Unknown option "${arg}". Run "offload --help" for usage.`);
+    }
+  }
+
+  if (opts.node) {
+    if (opts.role && normalizeRole(opts.role) !== "Node") {
+      throw new CliUsageError(
+        `Cannot combine --node with --role "${opts.role}". Dedicated cluster node mode always uses role "Node".`
+      );
+    }
+    if (opts.connectAll) {
+      throw new CliUsageError(
+        "--connect-all is not supported in dedicated --node appliance mode (OfloNode installs without AI harness wiring)."
+      );
+    }
+    opts.role = "node";
+    if (!opts.dirExplicit) {
+      opts.dir = getDefaultNodeInstallDir();
     }
   }
   return opts;
@@ -927,6 +1440,122 @@ class CliUsageError extends Error {
     super(message);
     this.exitCode = 2;
   }
+}
+
+async function cmdInstallNode(opts, action = "install") {
+  const installDir = resolve(expandHome(opts.dir || getDefaultNodeInstallDir()));
+  const stateDir = getStateDir();
+
+  let acquired = null;
+  if (!opts.fromSource) {
+    let asset = null;
+    try {
+      asset = await fetchLatestReleaseAsset(NODE_RELEASE_ASSET_NAME);
+    } catch {
+      asset = null;
+    }
+    if (asset) {
+      acquired = await installNodeFromReleaseZip(asset, installDir);
+    } else {
+      console.log(
+        `[1/4] Prebuilt ${NODE_RELEASE_ASSET_NAME} not found on GitHub Releases; falling back to scripts/build-oflo-node.ps1...`
+      );
+      acquired = installNodeFromSource(installDir, opts);
+    }
+  } else {
+    acquired = installNodeFromSource(installDir, opts);
+  }
+
+  // Step 2: Write minimal dedicated Node config (zero AI harness wiring) & Aggressive ClusterAppliance server-mode.local.json
+  console.log(`[2/4] Configuring OfloNode state (${join(stateDir, "oflo-config.json")})...`);
+  const saved = updateOfloConfig(stateDir, (draft) => {
+    draft.role = "Node";
+    if (!Array.isArray(draft.connectedHarnesses)) {
+      draft.connectedHarnesses = [];
+    }
+  });
+  const serverModeDir = acquired.serverModeDir || join(installDir, "server-mode");
+  let smCfgPath = null;
+  if (existsSync(join(serverModeDir, "server-mode.ps1"))) {
+    smCfgPath = writeNodeServerModeLocalConfig(serverModeDir);
+  }
+  console.log(
+    `      role=${saved.config.role}  config=v${saved.config.configVersion}` +
+      (smCfgPath ? `  serverMode=Aggressive+ClusterAppliance (${smCfgPath})` : "")
+  );
+
+  // Step 3: Self-test oflo-node.exe & apply Oflo Proprietary Server Mode (Aggressive + ClusterAppliance)
+  const daemonExe = acquired.daemonExe || join(installDir, "oflo-node.exe");
+  if (existsSync(daemonExe)) {
+    console.log(`[3/4] Running self-test (${daemonExe})...`);
+    const st = spawnSync(daemonExe, ["--self-test"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      env: { ...process.env, LOCAL_AIDE_STATE_DIR: stateDir },
+      windowsHide: true,
+    });
+    if (st.status !== 0) {
+      throw new Error(
+        `oflo-node.exe --self-test failed (exit ${st.status ?? 1}): ${(st.stderr || st.stdout || "").trim()}`
+      );
+    }
+    console.log("      oflo-node.exe --self-test passed.");
+  } else {
+    console.log("[3/4] Note: oflo-node.exe not found; skipping self-test.");
+  }
+
+  const smScript = join(serverModeDir, "server-mode.ps1");
+  if (!opts.noServerMode && existsSync(smScript)) {
+    console.log("      Applying Oflo Proprietary Server Mode (Aggressive + ClusterAppliance)...");
+    const smRes = runPowerShell(
+      [
+        "-File",
+        smScript,
+        "-Action",
+        "Apply",
+        "-Level",
+        "Aggressive",
+        "-ClusterAppliance",
+        "-ForceHost",
+      ],
+      { cwd: serverModeDir, capture: true }
+    );
+    if (smRes.status === 0) {
+      console.log("      Server Mode Aggressive + ClusterAppliance active (baseline-snapshot.json preserved).");
+    } else {
+      console.warn(
+        `      Warning: Server Mode Apply requires Administrator privileges (exit ${smRes.status ?? 1}). Run elevated:`
+      );
+      console.warn(
+        `        powershell -NoProfile -ExecutionPolicy Bypass -File "${smScript}" -Action Apply -Level Aggressive -ClusterAppliance -ForceHost`
+      );
+    }
+  } else if (opts.noServerMode) {
+    console.log("      Skipping Server Mode apply (--no-server-mode).");
+  }
+
+  // Step 4: Register OfloNode startup & launch
+  const ofloNodeExe = acquired.ofloNodeExe || join(installDir, "OfloNode.exe");
+  if (existsSync(ofloNodeExe)) {
+    if (!opts.noStartup) {
+      console.log("[4/4] Registering Windows Startup (HKCU\\...\\Run\\OfloNode)...");
+      registerNodeWindowsStartup(ofloNodeExe);
+    } else {
+      console.log("[4/4] Skipping Windows Startup registration (--no-startup).");
+    }
+    if (!opts.noLaunch) {
+      console.log(`      Launching ${ofloNodeExe}...`);
+      launchOfloDetached(ofloNodeExe);
+    }
+  } else {
+    console.log("[4/4] Note: OfloNode.exe not found in install directory; skipping startup/launch.");
+  }
+
+  console.log("");
+  console.log(`[ OK ] OfloNode dedicated cluster appliance v${VERSION} ready (${installDir})`);
+  console.log("Rollback desktop baseline anytime with:");
+  console.log(`  powershell -NoProfile -ExecutionPolicy Bypass -File "${join(serverModeDir, "restore-server-mode.ps1")}"`);
+  return 0;
 }
 
 async function cmdInstallOrUpdate(args, action = "install") {
@@ -947,6 +1576,10 @@ async function cmdInstallOrUpdate(args, action = "install") {
       `Offload native desktop & Rust binary installer currently targets Windows (win32); detected ${process.platform}.`
     );
     return 1;
+  }
+
+  if (isNodeApplianceMode(opts)) {
+    return cmdInstallNode(opts, action);
   }
 
   const installDir = resolve(expandHome(opts.dir));
@@ -1360,18 +1993,22 @@ Usage:
   offload --version | --help            Print version or this help
 
 Install / Update Options:
-  --role <standalone|server|client>     Set node role (Host / Client / Standalone)
+  --node                                Dedicated cluster PC appliance mode (OfloNode + oflo-node.exe + server-mode/ only, Aggressive + ClusterAppliance ON by default)
+  --role <standalone|server|client|cluster|node>
+                                        Set node role (Standalone / Host / Client / Cluster / Node)
   --route <low|medium|aggressive>       Set initial routing mode (default: medium)
-  --dir <path>                          Install directory (default: ~/Offload)
-  --from-source                         Build from source via scripts/build-oflo.ps1
-  --connect-all                         Auto-connect all detected AI harnesses
+  --dir <path>                          Install directory (default: ~/Offload or ~/OfloNode with --node)
+  --from-source                         Build from source via scripts/build-oflo.ps1 (or scripts/build-oflo-node.ps1 with --node)
+  --connect-all                         Auto-connect all detected AI harnesses (desktop installs only)
+  --no-server-mode                      Skip automatic Aggressive + ClusterAppliance Server Mode apply in --node mode
   --no-startup                          Skip Windows Startup registry entry
-  --no-launch                           Skip launching Oflo.exe after install
+  --no-launch                           Skip launching Oflo.exe / OfloNode.exe after install
   --dry-run                             Print structured install plan JSON (no changes)
   --yes, -y                             Non-interactive mode
 
 Quick Start:
   npx github:robloxbot012-wq/Oflo
+  npx github:robloxbot012-wq/Oflo --node
   offload route medium
   offload connect all`);
 }
@@ -1436,8 +2073,14 @@ export {
   APP_DISPLAY_NAME,
   APP_DISPLAY_VERSION,
   APP_USER_MODEL_ID,
+  NODE_APP_DISPLAY_NAME,
+  NODE_APP_USER_MODEL_ID,
+  NODE_FIREWALL_PORTS,
   buildInstallPlan,
+  buildNodeInstallPlan,
+  buildNodeWindowsRegistrationSpec,
   buildWindowsRegistrationSpec,
+  registerNodeWindowsStartup,
   registerWindowsStartup,
 };
 

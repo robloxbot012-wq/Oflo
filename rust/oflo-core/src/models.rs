@@ -20,6 +20,7 @@ pub enum OfloRole {
     Standalone,
     Host,
     Client,
+    Cluster,
 }
 
 impl OfloRole {
@@ -28,11 +29,16 @@ impl OfloRole {
             OfloRole::Standalone => "THIS PC ONLY",
             OfloRole::Host => "GPU SERVER",
             OfloRole::Client => "CLIENT PC",
+            OfloRole::Cluster => "LAN CLUSTER",
         }
     }
 
     pub fn is_host_or_standalone(self) -> bool {
         matches!(self, OfloRole::Standalone | OfloRole::Host)
+    }
+
+    pub fn is_cluster(self) -> bool {
+        matches!(self, OfloRole::Cluster)
     }
 }
 
@@ -176,6 +182,22 @@ pub struct GgufHeaderInfo {
     pub expert_count: i32,
     #[serde(default)]
     pub expert_used_count: i32,
+    #[serde(default)]
+    pub embedding_length: i32,
+    #[serde(default)]
+    pub expert_shared_count: i32,
+    #[serde(default)]
+    pub encoder_block_count: i32,
+    #[serde(default)]
+    pub has_engram_tensors: bool,
+    #[serde(default)]
+    pub engram_bytes: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub engram_tensor_names: Vec<String>,
+    #[serde(default)]
+    pub routed_expert_bytes: u64,
+    #[serde(default)]
+    pub non_expert_bytes: u64,
     #[serde(default)]
     pub has_mtp_tensors: bool,
     #[serde(default)]
@@ -649,6 +671,8 @@ pub struct OfloConfig {
     #[serde(default)]
     pub routing: RoutingConfig,
     #[serde(default)]
+    pub cluster: crate::cluster::models::ClusterConfig,
+    #[serde(default)]
     pub ollama_models_dir: String,
     #[serde(default)]
     pub training_dir: String,
@@ -686,6 +710,7 @@ impl Default for OfloConfig {
             slots: SlotConfig::default(),
             training: TrainingSelectionConfig::default(),
             routing: RoutingConfig::default(),
+            cluster: crate::cluster::models::ClusterConfig::default(),
             ollama_models_dir: String::new(),
             training_dir: String::new(),
             updated_utc: Utc::now(),
@@ -772,6 +797,12 @@ pub struct DiscoveredLanHost {
     pub slots: i32,
     pub pairing_open: bool,
     pub last_seen_utc: DateTime<Utc>,
+    #[serde(default)]
+    pub cluster_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_class: Option<crate::cluster::models::LinkClass>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1751,6 +1782,8 @@ pub enum ServerModeActionKind {
     ApplySafe,
     #[serde(rename = "ApplyDedicatedAI")]
     ApplyDedicatedAi,
+    ApplyClusterAppliance,
+    SweepProcesses,
     RestoreLive,
     RestoreFull,
     Reconcile,
@@ -1825,8 +1858,10 @@ pub struct ServerModeSnapshot {
     pub failed_modules: Vec<String>,
     #[serde(default)]
     pub summary: Option<ServerModeSummary>,
-    #[serde(default, alias = "metrics")]
+    #[serde(default)]
     pub reclaimed: Option<ReclaimedMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ReclaimedMetrics>,
     // Flat metrics fields emitted by PowerShell ServerMode.Core.psm1 v2:
     #[serde(default)]
     pub before_ram_used_mb: Option<f64>,
@@ -1895,6 +1930,7 @@ impl Default for ServerModeSnapshot {
             failed_modules: Vec::new(),
             summary: None,
             reclaimed: None,
+            metrics: None,
             before_ram_used_mb: None,
             after_ram_used_mb: None,
             ram_reclaimed_mb: None,
@@ -1941,6 +1977,9 @@ impl ServerModeSnapshot {
         if let Some(ref r) = self.reclaimed {
             return r.clone();
         }
+        if let Some(ref m) = self.metrics {
+            return m.clone();
+        }
         ReclaimedMetrics {
             before_ram_used_mb: self.before_ram_used_mb.unwrap_or(0.0),
             after_ram_used_mb: self.after_ram_used_mb.unwrap_or(0.0),
@@ -1962,7 +2001,36 @@ impl ServerModeSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct ServerModeSweptProcess {
+    #[serde(default)]
+    pub pid: i32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ram_mb: f64,
+    #[serde(default)]
+    pub vram_mb: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerModeClusterSweepSummary {
+    #[serde(default)]
+    pub would_kill_count: i32,
+    #[serde(default)]
+    pub killed_count: i32,
+    #[serde(default)]
+    pub estimated_reclaimed_mb: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub would_kill: Vec<ServerModeSweptProcess>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub killed: Vec<ServerModeSweptProcess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerModeOperationResult {
+    #[serde(default)]
     pub ok: bool,
     #[serde(default)]
     pub operation_id: String,
@@ -1982,8 +2050,88 @@ pub struct ServerModeOperationResult {
     pub finished_utc: Option<String>,
     #[serde(default)]
     pub cancelled_by_user: bool,
-    #[serde(default, alias = "metrics")]
+    #[serde(default)]
     pub reclaimed: Option<ReclaimedMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ReclaimedMetrics>,
+    #[serde(default)]
+    pub would_kill_count: i32,
+    #[serde(default)]
+    pub killed_count: i32,
+    #[serde(default)]
+    pub estimated_reclaimed_mb: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub would_kill: Vec<ServerModeSweptProcess>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub killed: Vec<ServerModeSweptProcess>,
+    #[serde(default)]
+    pub cluster_sweep: Option<ServerModeClusterSweepSummary>,
+}
+
+impl ServerModeOperationResult {
+    pub fn effective_would_kill_count(&self) -> i32 {
+        if let Some(ref cs) = self.cluster_sweep {
+            if cs.would_kill_count > 0 {
+                return cs.would_kill_count;
+            }
+            if cs.killed_count > 0 {
+                return cs.killed_count;
+            }
+            if !cs.would_kill.is_empty() {
+                return cs.would_kill.len() as i32;
+            }
+            if !cs.killed.is_empty() {
+                return cs.killed.len() as i32;
+            }
+        }
+        if self.would_kill_count > 0 {
+            self.would_kill_count
+        } else if self.killed_count > 0 {
+            self.killed_count
+        } else if !self.would_kill.is_empty() {
+            self.would_kill.len() as i32
+        } else {
+            self.killed.len() as i32
+        }
+    }
+
+    pub fn effective_estimated_reclaimed_mb(&self) -> f64 {
+        if let Some(ref cs) = self.cluster_sweep {
+            if cs.estimated_reclaimed_mb > 0.0 {
+                return cs.estimated_reclaimed_mb;
+            }
+        }
+        if self.estimated_reclaimed_mb > 0.0 {
+            return self.estimated_reclaimed_mb;
+        }
+        self.reclaimed
+            .as_ref()
+            .or(self.metrics.as_ref())
+            .map(|r| r.ram_reclaimed_mb + r.gpu_vram_freed_mb)
+            .unwrap_or(0.0)
+    }
+
+    pub fn effective_swept_processes(&self, dry_run: bool) -> Vec<ServerModeSweptProcess> {
+        if let Some(ref cs) = self.cluster_sweep {
+            let list = if dry_run { &cs.would_kill } else { &cs.killed };
+            if !list.is_empty() {
+                return list.clone();
+            }
+            let alt = if dry_run { &cs.killed } else { &cs.would_kill };
+            if !alt.is_empty() {
+                return alt.clone();
+            }
+        }
+        let primary = if dry_run { &self.would_kill } else { &self.killed };
+        if !primary.is_empty() {
+            return primary.clone();
+        }
+        if dry_run {
+            self.killed.clone()
+        } else {
+            self.would_kill.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2065,6 +2213,8 @@ pub struct StatsSnapshot {
     pub server_mode: Option<ServerModeSnapshot>,
     #[serde(default)]
     pub router_status: Option<RouterStatusSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<crate::cluster::models::NetcodeTelemetry>,
     #[serde(default)]
     pub config_version: u64,
 }
@@ -2106,6 +2256,7 @@ impl Default for StatsSnapshot {
             training_status: TrainingStatus::default(),
             server_mode: None,
             router_status: None,
+            cluster: None,
             config_version: 0,
         }
     }

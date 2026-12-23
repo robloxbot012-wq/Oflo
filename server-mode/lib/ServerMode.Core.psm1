@@ -29,8 +29,17 @@ $script:CoreProtectedProcesses = @(
     'StartMenuExperienceHost', 'TextInputHost', 'RuntimeBroker',
     'taskhostw', 'conhost', 'OpenConsole', 'powershell', 'pwsh', 'cmd',
     'sshd', 'ssh-agent', 'tailscaled', 'wireguard',
-    'Oflo', 'oflo-mcp', 'jstack-router', 'jstack-fast', 'llama-server', 'ollama',
+    'Oflo', 'OfloNode', 'oflo-node', 'oflo-mcp', 'oflo-verifyd', 'rpc-server', 'ggml-rpc-server',
+    'jstack-router', 'jstack-fast', 'llama-server', 'ollama',
     'FanControl', 'NVDisplay.Container'
+)
+
+$script:ClusterApplianceSweepProcesses = @(
+    'chrome', 'msedge', 'firefox', 'brave', 'opera',
+    'discord', 'steam', 'steamwebhelper', 'epicgameslauncher', 'spotify',
+    'ms-teams', 'teams', 'onedrive', 'widgets', 'widgetservice',
+    'wallpaper32', 'wallpaper64', 'icue', 'lghub', 'armourycrate',
+    'nzxt_cam', 'razercentral'
 )
 
 $script:TrainingCommandLinePatterns = @(
@@ -48,6 +57,7 @@ $script:CoreProtectedServices = @(
 $script:CoreProtectedTasks = @(
     '\LocalAideServerMode\*',
     '*Oflo*',
+    '*OfloNode*',
     '*JStack*',
     '*LocalAideEngineEnsure*',
     '*LocalAideCloudGateway*'
@@ -180,7 +190,8 @@ function Resolve-ServerModeLevel {
 function Get-ServerModeLevelPlan {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('Low', 'Medium', 'Aggressive')][string]$Level,
-        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Config
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Config,
+        [switch]$ClusterAppliance
     )
     $killProcs = New-Object System.Collections.ArrayList
     $stopServices = New-Object System.Collections.ArrayList
@@ -218,23 +229,41 @@ function Get-ServerModeLevelPlan {
         $standbyPurge = $true
     }
 
+    $clusterSweepProcs = @()
+    if ($ClusterAppliance) {
+        $baseClusterSweep = if ($Config.Contains('clusterApplianceSweepProcesses') -and $null -ne $Config['clusterApplianceSweepProcesses']) {
+            @($Config['clusterApplianceSweepProcesses'])
+        } else {
+            @($script:ClusterApplianceSweepProcesses)
+        }
+        $extraClusterSweep = if ($Config.Contains('clusterApplianceExtraSweepProcesses') -and $null -ne $Config['clusterApplianceExtraSweepProcesses']) {
+            @($Config['clusterApplianceExtraSweepProcesses'])
+        } else {
+            @()
+        }
+        $clusterSweepProcs = Merge-UniqueStringArray $baseClusterSweep $extraClusterSweep
+        foreach ($cp in @($clusterSweepProcs)) { [void]$killProcs.Add([string]$cp) }
+    }
+
     foreach ($p in @($Config['extraKillProcesses'])) { [void]$killProcs.Add([string]$p) }
     foreach ($s in @($Config['extraDisableServices'])) { [void]$stopServices.Add([string]$s) }
     foreach ($t in @($Config['extraDisableTasks'])) { [void]$disableTasks.Add([string]$t) }
     foreach ($r in @($Config['extraDisableStartupRun'])) { [void]$disableRun.Add([string]$r) }
 
     return [ordered]@{
-        level               = $Level
-        activeLevel         = $Level.ToLowerInvariant()
-        killProcesses       = (Merge-UniqueStringArray @() $killProcs.ToArray())
-        stopServices        = (Merge-UniqueStringArray @() $stopServices.ToArray())
-        disableTasks        = (Merge-UniqueStringArray @() $disableTasks.ToArray())
-        disableStartupRun   = (Merge-UniqueStringArray @() $disableRun.ToArray())
-        trimWorkingSet      = $trimWorkingSet
-        standbyPurge        = $standbyPurge
-        tuneScheduler       = $tuneScheduler
-        disableStartupBloat = $disableStartupBloat
-        allowWslShutdown    = $allowWslShutdown
+        level                          = $Level
+        activeLevel                    = $Level.ToLowerInvariant()
+        clusterAppliance               = [bool]$ClusterAppliance
+        clusterApplianceSweepProcesses = $clusterSweepProcs
+        killProcesses                  = (Merge-UniqueStringArray @() $killProcs.ToArray())
+        stopServices                   = (Merge-UniqueStringArray @() $stopServices.ToArray())
+        disableTasks                   = (Merge-UniqueStringArray @() $disableTasks.ToArray())
+        disableStartupRun              = (Merge-UniqueStringArray @() $disableRun.ToArray())
+        trimWorkingSet                 = $trimWorkingSet
+        standbyPurge                   = $standbyPurge
+        tuneScheduler                  = $tuneScheduler
+        disableStartupBloat            = $disableStartupBloat
+        allowWslShutdown               = $allowWslShutdown
     }
 }
 
@@ -286,16 +315,19 @@ function Get-DefaultServerModeConfig {
         cpuMinStateAcPct               = 5
         videoIdleSecAc                 = 600
         win32PrioritySeparationHex     = '0x18'
-        closeBrowsersInSafe            = $false
-        closeBrowsersInDedicatedAI     = $false
-        disableHypervisorLaunch        = $false
-        includeWslShutdown             = $true
-        terminalIdleThresholdMb        = 500
-        ramGuardDelaySec               = 45
-        protectedProcesses             = @($script:CoreProtectedProcesses)
-        protectedCommandLinePatterns   = @('llama-router\.mjs', 'local-aide-mcp\.mjs', 'oflo-mcp', 'cloud-gateway\.mjs')
-        protectedServices              = @($script:CoreProtectedServices)
-        protectedTasks                 = @($script:CoreProtectedTasks)
+        closeBrowsersInSafe                 = $false
+        closeBrowsersInDedicatedAI          = $false
+        clusterApplianceEnabled             = $false
+        disableHypervisorLaunch             = $false
+        includeWslShutdown                  = $true
+        terminalIdleThresholdMb             = 500
+        ramGuardDelaySec                    = 45
+        protectedProcesses                  = @($script:CoreProtectedProcesses)
+        protectedCommandLinePatterns        = @('llama-router\.mjs', 'local-aide-mcp\.mjs', 'oflo-mcp', 'oflo-node', 'oflo-verifyd', 'rpc-server', 'ggml-rpc-server', 'cloud-gateway\.mjs')
+        protectedServices                   = @($script:CoreProtectedServices)
+        protectedTasks                      = @($script:CoreProtectedTasks)
+        clusterApplianceSweepProcesses      = @($script:ClusterApplianceSweepProcesses)
+        clusterApplianceExtraSweepProcesses = @()
         # 3-tier reboot-safe definitions
         lowDisableServices             = @()
         mediumDisableServices          = $mediumServices
@@ -325,14 +357,15 @@ function Get-DefaultServerModeConfig {
         extraQuarantineStartupFiles    = @()
         defenderExcludePaths           = @()
         defenderExcludeProcesses       = @()
-        firewallPorts                  = @(11434, 11435, 11437)
+        firewallPorts                  = @(11434, 11435, 11437, 11438, 11440, 50052)
+        clusterFirewallPorts           = @(11438, 11440, 50052)
         inference                      = [ordered]@{
             endpoint          = 'http://127.0.0.1:11434'
             engineEndpoint    = 'http://127.0.0.1:11436'
             protocol          = 'openai'
             model             = ''
             priorityClass     = 'High'
-            priorityProcesses = @('llama-server', 'jstack-router', 'ollama')
+            priorityProcesses = @('llama-server', 'jstack-router', 'ollama', 'oflo-node', 'rpc-server', 'ggml-rpc-server', 'oflo-verifyd')
         }
     }
 }
@@ -437,7 +470,7 @@ function Import-ServerModeConfig {
         }
         if ($cfg['videoIdleSecAc'] -lt 0) { throw "videoIdleSecAc must be >= 0." }
 
-        foreach ($boolKey in @('allowThisHost', 'closeBrowsersInSafe', 'closeBrowsersInDedicatedAI', 'disableHypervisorLaunch', 'includeWslShutdown')) {
+        foreach ($boolKey in @('allowThisHost', 'closeBrowsersInSafe', 'closeBrowsersInDedicatedAI', 'clusterApplianceEnabled', 'disableHypervisorLaunch', 'includeWslShutdown')) {
             if ($user.Contains($boolKey) -and $null -ne $user[$boolKey]) {
                 $cfg[$boolKey] = [bool]$user[$boolKey]
             }
@@ -456,11 +489,14 @@ function Import-ServerModeConfig {
 
         # Union protected allowlists (user can extend protections, NEVER shrink core protections)
         $cfg['protectedProcesses'] = Merge-UniqueStringArray $cfg['protectedProcesses'] $user['protectedProcesses']
+        if ($user.Contains('customAllowlistProcesses') -and $null -ne $user['customAllowlistProcesses']) {
+            $cfg['protectedProcesses'] = Merge-UniqueStringArray $cfg['protectedProcesses'] $user['customAllowlistProcesses']
+        }
         $cfg['protectedCommandLinePatterns'] = Merge-UniqueStringArray $cfg['protectedCommandLinePatterns'] $user['protectedCommandLinePatterns']
         $cfg['protectedServices'] = Merge-UniqueStringArray $cfg['protectedServices'] $user['protectedServices']
         $cfg['protectedTasks'] = Merge-UniqueStringArray $cfg['protectedTasks'] $user['protectedTasks']
 
-        foreach ($listKey in @('extraDisableServices', 'extraDisableTasks', 'extraKillProcesses', 'extraDisableStartupRun', 'extraQuarantineStartupFiles')) {
+        foreach ($listKey in @('extraDisableServices', 'extraDisableTasks', 'extraKillProcesses', 'extraDisableStartupRun', 'extraQuarantineStartupFiles', 'clusterApplianceExtraSweepProcesses')) {
             if ($user.Contains($listKey) -and $null -ne $user[$listKey]) {
                 foreach ($entry in @($user[$listKey])) {
                     if (-not (Test-SafeNamePattern ([string]$entry))) {
@@ -469,6 +505,14 @@ function Import-ServerModeConfig {
                 }
                 $cfg[$listKey] = Merge-UniqueStringArray @() $user[$listKey]
             }
+        }
+        if ($user.Contains('clusterApplianceSweepProcesses') -and $null -ne $user['clusterApplianceSweepProcesses']) {
+            foreach ($entry in @($user['clusterApplianceSweepProcesses'])) {
+                if (-not (Test-SafeNamePattern ([string]$entry))) {
+                    throw "Rejected unsafe pattern '$entry' in clusterApplianceSweepProcesses."
+                }
+            }
+            $cfg['clusterApplianceSweepProcesses'] = Merge-UniqueStringArray @() $user['clusterApplianceSweepProcesses']
         }
 
         if ($user.Contains('defenderExcludePaths') -and $null -ne $user['defenderExcludePaths']) {
@@ -544,7 +588,8 @@ function Test-OfloHostRole {
     try {
         $obj = Read-JsonHashtable -Path $path
         if ($null -ne $obj -and $obj.Contains('role') -and $null -ne $obj['role']) {
-            return ([string]$obj['role']).Trim() -ieq 'Host'
+            $roleName = ([string]$obj['role']).Trim()
+            return ($roleName -ieq 'Host' -or $roleName -ieq 'Cluster' -or $roleName -ieq 'Node')
         }
     } catch {}
     return $false
@@ -593,8 +638,19 @@ function Test-ProtectedProcess {
         [Parameter(Mandatory = $true)]$Config
     )
     $cleanName = if ($ProcessName) { $ProcessName -replace '\.exe$', '' } else { '' }
-    if (Test-WildcardListMatch -Target $cleanName -Patterns $Config['protectedProcesses']) { return $true }
-    if ($ProcessName -and (Test-WildcardListMatch -Target $ProcessName -Patterns $Config['protectedProcesses'])) { return $true }
+    $normalizedPatterns = New-Object System.Collections.ArrayList
+    foreach ($p in @($Config['protectedProcesses'])) {
+        $ps = [string]$p
+        if ([string]::IsNullOrWhiteSpace($ps)) { continue }
+        [void]$normalizedPatterns.Add($ps)
+        $stripped = $ps -replace '\.exe$', ''
+        if ($stripped -ne $ps -and -not [string]::IsNullOrWhiteSpace($stripped)) {
+            [void]$normalizedPatterns.Add($stripped)
+        }
+    }
+    $allPatterns = $normalizedPatterns.ToArray()
+    if (Test-WildcardListMatch -Target $cleanName -Patterns $allPatterns) { return $true }
+    if ($ProcessName -and (Test-WildcardListMatch -Target $ProcessName -Patterns $allPatterns)) { return $true }
     if ($cleanName -in @('python', 'pythonw') -and -not [string]::IsNullOrWhiteSpace($CommandLine)) {
         foreach ($trx in @($script:TrainingCommandLinePatterns)) {
             if ($CommandLine -match [string]$trx) { return $true }
@@ -1162,6 +1218,251 @@ function New-ServerModeMetricsDelta {
     }
 }
 
+function Get-GpuVramByPidMap {
+    $map = @{}
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $nvCmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+        if ($null -ne $nvCmd) {
+            $xmlOut = (@(& $nvCmd.Source -q -x 2>$null) | ForEach-Object { [string]$_ }) -join "`n"
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($xmlOut)) {
+                $gpus = @(Parse-NvidiaSmiXml -XmlText $xmlOut)
+                foreach ($gpu in $gpus) {
+                    if ($null -eq $gpu -or -not $gpu.Contains('clients')) { continue }
+                    foreach ($client in @($gpu['clients'])) {
+                        if ($null -eq $client) { continue }
+                        $cPid = [int]$client['pid']
+                        if ($cPid -le 0) { continue }
+                        $cVram = if ($null -ne $client['usedVramMb']) { [double]$client['usedVramMb'] } else { 0.0 }
+                        if ($map.ContainsKey($cPid)) {
+                            $map[$cPid] = [math]::Round(([double]$map[$cPid]) + $cVram, 2)
+                        } else {
+                            $map[$cPid] = [math]::Round($cVram, 2)
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return $map
+}
+
+function Get-ClusterApplianceSweepPlan {
+    param(
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Config,
+        [object[]]$Processes,
+        [hashtable]$GpuVramByPid,
+        [int]$SelfPid = $PID
+    )
+    $allProcs = if ($null -ne $Processes) {
+        @($Processes)
+    } else {
+        @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
+    }
+    $vramMap = if ($null -ne $GpuVramByPid) { $GpuVramByPid } else { @{} }
+
+    $baseSweep = if ($Config.Contains('clusterApplianceSweepProcesses') -and $null -ne $Config['clusterApplianceSweepProcesses']) {
+        @($Config['clusterApplianceSweepProcesses'])
+    } else {
+        @($script:ClusterApplianceSweepProcesses)
+    }
+    $extraSweep = if ($Config.Contains('clusterApplianceExtraSweepProcesses') -and $null -ne $Config['clusterApplianceExtraSweepProcesses']) {
+        @($Config['clusterApplianceExtraSweepProcesses'])
+    } else {
+        @()
+    }
+    $extraKills = if ($Config.Contains('extraKillProcesses') -and $null -ne $Config['extraKillProcesses']) {
+        @($Config['extraKillProcesses'])
+    } else {
+        @()
+    }
+    $sweepPatterns = Merge-UniqueStringArray (Merge-UniqueStringArray $baseSweep $extraSweep) $extraKills
+
+    $targets = New-Object System.Collections.ArrayList
+    $skippedProtected = New-Object System.Collections.ArrayList
+    $estRamMb = 0.0
+    $estVramMb = 0.0
+
+    foreach ($proc in $allProcs) {
+        if ($null -eq $proc) { continue }
+        $pidProp = $proc.PSObject.Properties['ProcessId']
+        if ($null -eq $pidProp) { $pidProp = $proc.PSObject.Properties['Id'] }
+        if ($null -eq $pidProp -or $null -eq $pidProp.Value) { continue }
+        $procId = [int]$pidProp.Value
+        if ($procId -le 4 -or $procId -eq $SelfPid) { continue }
+
+        $nameProp = $proc.PSObject.Properties['Name']
+        if ($null -eq $nameProp) { $nameProp = $proc.PSObject.Properties['ProcessName'] }
+        $rawName = if ($null -ne $nameProp -and $null -ne $nameProp.Value) { [string]$nameProp.Value } else { '' }
+        if ([string]::IsNullOrWhiteSpace($rawName)) { continue }
+        $cleanName = $rawName -replace '\.exe$', ''
+
+        $cmdProp = $proc.PSObject.Properties['CommandLine']
+        $cmdLine = if ($null -ne $cmdProp -and $null -ne $cmdProp.Value) { [string]$cmdProp.Value } else { '' }
+
+        $matched = $false
+        foreach ($pat in @($sweepPatterns)) {
+            $patStr = [string]$pat
+            $patClean = $patStr -replace '\.exe$', ''
+            if ($cleanName -like $patClean -or $rawName -like $patStr) {
+                $matched = $true
+                break
+            }
+        }
+        if (-not $matched) { continue }
+
+        # Strict Protected Allowlist & user server-mode.local.json allowlist check FIRST
+        if (Test-ProtectedProcess -ProcessName $rawName -CommandLine $cmdLine -Config $Config) {
+            [void]$skippedProtected.Add([ordered]@{
+                pid    = $procId
+                name   = $cleanName
+                reason = 'StrictProtectedAllowlist'
+            })
+            continue
+        }
+        if ($cleanName -ieq 'msedgewebview2') {
+            $ppidProp = $proc.PSObject.Properties['ParentProcessId']
+            $parentId = if ($null -ne $ppidProp -and $null -ne $ppidProp.Value) { [int]$ppidProp.Value } else { 0 }
+            if (Test-ProtectedWebView2 -ParentProcessId $parentId -AllProcesses $allProcs -Config $Config) {
+                [void]$skippedProtected.Add([ordered]@{
+                    pid    = $procId
+                    name   = $cleanName
+                    reason = 'ProtectedWebView2Parent'
+                })
+                continue
+            }
+        }
+
+        $wsBytes = 0L
+        $wsProp = $proc.PSObject.Properties['WorkingSetSize']
+        if ($null -eq $wsProp) { $wsProp = $proc.PSObject.Properties['WorkingSet64'] }
+        if ($null -ne $wsProp -and $null -ne $wsProp.Value) {
+            try { $wsBytes = [long]$wsProp.Value } catch { $wsBytes = 0L }
+        }
+        $ramMb = [math]::Round(($wsBytes / 1MB), 2)
+        $vramMb = if ($vramMap.ContainsKey($procId)) { [math]::Round([double]$vramMap[$procId], 2) } else { 0.0 }
+
+        $estRamMb += $ramMb
+        $estVramMb += $vramMb
+        [void]$targets.Add([ordered]@{
+            pid    = $procId
+            name   = $cleanName
+            ramMb  = $ramMb
+            vramMb = $vramMb
+        })
+    }
+
+    $estRamMb = [math]::Round($estRamMb, 2)
+    $estVramMb = [math]::Round($estVramMb, 2)
+    $estTotalMb = [math]::Round($estRamMb + $estVramMb, 2)
+
+    return [ordered]@{
+        targets                = @($targets.ToArray())
+        targetCount            = $targets.Count
+        skippedProtected       = @($skippedProtected.ToArray())
+        skippedProtectedCount  = $skippedProtected.Count
+        estimatedRamReclaimMb  = $estRamMb
+        estimatedVramReclaimMb = $estVramMb
+        estimatedReclaimedMb   = $estTotalMb
+    }
+}
+
+function Invoke-ClusterApplianceProcessSweep {
+    param(
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Config,
+        [switch]$DryRun,
+        [object[]]$Processes,
+        [hashtable]$GpuVramByPid,
+        [int]$SelfPid = $PID
+    )
+    $effectiveVramMap = if ($null -ne $GpuVramByPid) {
+        $GpuVramByPid
+    } elseif ($null -eq $Processes) {
+        Get-GpuVramByPidMap
+    } else {
+        @{}
+    }
+
+    $plan = Get-ClusterApplianceSweepPlan -Config $Config -Processes $Processes -GpuVramByPid $effectiveVramMap -SelfPid $SelfPid
+    $targets = @($plan['targets'])
+    $skipped = @($plan['skippedProtected'])
+    $warnings = @()
+    $errors = @()
+
+    if ($DryRun) {
+        return [ordered]@{
+            status                 = if ($targets.Count -gt 0) { 'DryRun' } else { 'Clean' }
+            dryRun                 = $true
+            killedCount            = 0
+            killed                 = @()
+            wouldKillCount         = $targets.Count
+            wouldKill              = $targets
+            skippedProtectedCount  = $skipped.Count
+            skippedProtected       = $skipped
+            estimatedRamReclaimMb  = [double]$plan['estimatedRamReclaimMb']
+            estimatedVramReclaimMb = [double]$plan['estimatedVramReclaimMb']
+            estimatedReclaimedMb   = [double]$plan['estimatedReclaimedMb']
+            actualRamReclaimedMb   = 0.0
+            warnings               = $warnings
+            errors                 = $errors
+            sweptAtUtc             = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        }
+    }
+
+    $killedList = New-Object System.Collections.ArrayList
+    $ramBeforeMb = $null
+    if ($null -eq $Processes -and $targets.Count -gt 0) {
+        try {
+            $osB = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+            $ramBeforeMb = [math]::Round(([double]$osB.FreePhysicalMemory) / 1024.0, 2)
+        } catch {}
+    }
+
+    foreach ($t in $targets) {
+        $tPid = [int]$t['pid']
+        $tName = [string]$t['name']
+        try {
+            Stop-Process -Id $tPid -Force -ErrorAction Stop
+            [void]$killedList.Add($t)
+        } catch {
+            $warnings += "Could not stop $tName (PID $tPid): $_"
+        }
+    }
+
+    $actualReclaimedMb = 0.0
+    if ($null -ne $ramBeforeMb -and $killedList.Count -gt 0) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $osA = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+            $ramAfterMb = [math]::Round(([double]$osA.FreePhysicalMemory) / 1024.0, 2)
+            $actualReclaimedMb = [math]::Round([math]::Max(0.0, $ramAfterMb - $ramBeforeMb), 2)
+        } catch {}
+    }
+
+    $status = if ($errors.Count -gt 0) { 'Failed' } elseif ($killedList.Count -gt 0) { 'Applied' } else { 'Clean' }
+    return [ordered]@{
+        status                 = $status
+        dryRun                 = $false
+        killedCount            = $killedList.Count
+        killed                 = @($killedList.ToArray())
+        wouldKillCount         = $targets.Count
+        wouldKill              = $targets
+        skippedProtectedCount  = $skipped.Count
+        skippedProtected       = $skipped
+        estimatedRamReclaimMb  = [double]$plan['estimatedRamReclaimMb']
+        estimatedVramReclaimMb = [double]$plan['estimatedVramReclaimMb']
+        estimatedReclaimedMb   = [double]$plan['estimatedReclaimedMb']
+        actualRamReclaimedMb   = $actualReclaimedMb
+        warnings               = $warnings
+        errors                 = $errors
+        sweptAtUtc             = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }
+}
+
 # --- 8-State Machine & Boot-ID Reconciliation ---
 
 function New-DefaultServerModeState {
@@ -1195,6 +1496,7 @@ function New-DefaultServerModeState {
         phase                  = 'NormalDesktop'
         enabled                = $false
         activeLevel            = 'desktop'
+        clusterAppliance       = $false
         rebootSafe             = $true
         activeProfile          = $null
         bootTierApplied        = $false
@@ -1284,6 +1586,7 @@ function Resolve-ReconciledState {
         $copy['phase'] = 'NormalDesktop'
         $copy['enabled'] = $false
         $copy['activeLevel'] = 'desktop'
+        $copy['clusterAppliance'] = $false
         $copy['activeProfile'] = $null
         $copy['bootTierApplied'] = $false
         $copy['rebootPending'] = $false
@@ -1297,6 +1600,7 @@ function Resolve-ReconciledState {
         $copy['phase'] = 'NormalDesktop'
         $copy['enabled'] = $false
         $copy['activeLevel'] = 'desktop'
+        $copy['clusterAppliance'] = $false
         $copy['activeProfile'] = $null
         $copy['bootTierApplied'] = $false
         $copy['rebootPending'] = $false
@@ -1336,6 +1640,9 @@ Export-ModuleMember -Function @(
     'Test-ProtectedTask',
     'Test-ProtectedWebView2',
     'Test-IdleRunawayTerminal',
+    'Get-GpuVramByPidMap',
+    'Get-ClusterApplianceSweepPlan',
+    'Invoke-ClusterApplianceProcessSweep',
     'Parse-PowerCfgActiveGuid',
     'Parse-PowerCfgAcIndex',
     'Parse-NvidiaSmiXml',

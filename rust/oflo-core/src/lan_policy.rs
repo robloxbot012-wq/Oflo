@@ -1,9 +1,20 @@
+use crate::cluster::models::{ClusterTransportMode, LinkClass};
 use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalLanInterface {
     pub address: Ipv4Addr,
     pub broadcast: Ipv4Addr,
+    pub link_class: LinkClass,
+    pub link_speed_mbps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterLanInterface {
+    pub iface: LocalLanInterface,
+    pub adapter_name: String,
+    pub description: String,
+    pub is_link_local: bool,
 }
 
 pub fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -47,6 +58,18 @@ pub fn is_rfc1918_lan(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns true for RFC 3927 APIPA link-local IPv4 range `169.254.0.0/16` (used for zero-config
+/// direct PC-to-PC Ethernet cables when no DHCP router is present).
+pub fn is_rfc3927_link_local(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            let b = v4.octets();
+            b[0] == 169 && b[1] == 254
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
 /// Permits loopback and RFC1918 private LAN; explicitly rejects Tailscale `100.64.0.0/10`,
 /// APIPA link-local `169.254.0.0/16`, multicast, and all public IPv4/IPv6 addresses.
 pub fn is_trusted_lan_or_loopback(ip: IpAddr) -> bool {
@@ -55,6 +78,23 @@ pub fn is_trusted_lan_or_loopback(ip: IpAddr) -> bool {
         return false;
     }
     is_loopback(norm) || is_rfc1918_lan(norm)
+}
+
+/// Cluster-specific private LAN boundary policy (Invariant #8):
+/// - Permits loopback and RFC1918 private LAN (`10/8`, `172.16/12`, `192.168/16`).
+/// - Permits RFC 3927 `169.254.0.0/16` link-local EXCLUSIVELY on verified physical wired Ethernet
+///   adapters (`LinkClass::WiredEthernet`) for direct PC-to-PC Ethernet cables.
+/// - Strictly rejects public IPs, Tailscale/CGNAT `100.64.0.0/10`, Wi-Fi/Unknown `169.254/16`,
+///   multicast, and non-mapped IPv6 addresses.
+pub fn is_trusted_cluster_lan_ip(ip: IpAddr, link_class: LinkClass) -> bool {
+    let norm = normalize_ip(ip);
+    if is_tailscale_cgnat(norm) {
+        return false;
+    }
+    if is_loopback(norm) || is_rfc1918_lan(norm) {
+        return true;
+    }
+    link_class == LinkClass::WiredEthernet && is_rfc3927_link_local(norm)
 }
 
 pub fn validate_manual_lan_ip(raw: &str) -> Result<String, String> {
@@ -84,10 +124,228 @@ pub fn validate_manual_lan_ip(raw: &str) -> Result<String, String> {
     Ok(norm.to_string())
 }
 
-/// Enumerates active local RFC1918 IPv4 network interfaces (skipping Loopback, Tunnel, Tailscale,
-/// WireGuard, and ZeroTier adapters) together with their subnet broadcast addresses.
+/// Validates a manual cluster peer IP. Allows RFC1918 + loopback, plus RFC 3927 `169.254.0.0/16`
+/// when `allow_wired_link_local == true` (direct Ethernet-to-Ethernet cable mode). Strictly rejects
+/// Tailscale `100.64.0.0/10` and public IPs.
+pub fn validate_cluster_peer_ip(raw: &str, allow_wired_link_local: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a private LAN or direct-Ethernet IPv4 address.".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok("127.0.0.1".to_string());
+    }
+    let ip: IpAddr = trimmed
+        .parse()
+        .map_err(|_| format!("'{trimmed}' is not a valid IPv4 address."))?;
+    let norm = normalize_ip(ip);
+    if is_tailscale_cgnat(norm) {
+        return Err(format!(
+            "Tailscale / CGNAT address '{norm}' is forbidden in Oflo LAN Cluster."
+        ));
+    }
+    let lc = if allow_wired_link_local {
+        LinkClass::WiredEthernet
+    } else {
+        LinkClass::Unknown
+    };
+    if !is_trusted_cluster_lan_ip(norm, lc) {
+        return Err(format!(
+            "Address '{norm}' is outside trusted private cluster LAN ranges."
+        ));
+    }
+    Ok(norm.to_string())
+}
+
+/// Classifies an adapter using IANA `IfType` (`6` = Ethernet CSMA/CD, `71` = IEEE 802.11 Wi-Fi)
+/// plus adapter description/name heuristics, returning `(LinkClass, is_vpn_or_tunnel)`.
+pub fn classify_adapter_link_class(
+    if_type: u32,
+    description: &str,
+    friendly_name: &str,
+) -> (LinkClass, bool) {
+    const IANA_ETHERNET_CSMACD: u32 = 6;
+    const IANA_LOOPBACK: u32 = 24;
+    const IANA_IEEE80211: u32 = 71;
+    const IANA_TUNNEL: u32 = 131;
+
+    let combined = format!("{description} {friendly_name}").to_ascii_lowercase();
+    let is_vpn = if_type == IANA_TUNNEL
+        || combined.contains("tailscale")
+        || combined.contains("wireguard")
+        || combined.contains("zerotier")
+        || combined.contains("openvpn")
+        || combined.contains("wintun")
+        || combined.contains("nordlynx")
+        || combined.contains("tap-windows")
+        || combined.contains("cloudflare warp")
+        || combined.contains("mullvad")
+        || combined.contains("anyconnect")
+        || combined.contains("vpn")
+        || combined.contains("hamachi")
+        || combined.contains("radmin");
+    if is_vpn {
+        return (LinkClass::Unknown, true);
+    }
+
+    if if_type == IANA_LOOPBACK {
+        return (LinkClass::Loopback, false);
+    }
+
+    let looks_wireless = if_type == IANA_IEEE80211
+        || combined.contains("wi-fi")
+        || combined.contains("wifi")
+        || combined.contains("wireless")
+        || combined.contains("802.11")
+        || combined.contains("wlan");
+    if looks_wireless {
+        return (LinkClass::Wifi, false);
+    }
+
+    let is_virtual_non_physical = combined.contains("bluetooth")
+        || combined.contains("hyper-v")
+        || combined.contains("vethernet")
+        || combined.contains("wsl")
+        || combined.contains("virtualbox")
+        || combined.contains("vmware");
+    if is_virtual_non_physical {
+        return (LinkClass::Unknown, false);
+    }
+
+    if if_type == IANA_ETHERNET_CSMACD {
+        return (LinkClass::WiredEthernet, false);
+    }
+
+    (LinkClass::Unknown, false)
+}
+
+/// Classifies a Linux `/sys/class/net/<iface>` adapter from its sysfs metadata.
+pub fn classify_linux_sysfs_adapter(
+    iface_name: &str,
+    sys_type: u32,
+    has_wireless_dir: bool,
+    speed_mbps: i64,
+) -> (LinkClass, u64, bool /*skip_vpn*/) {
+    let lower = iface_name.to_ascii_lowercase();
+    let is_vpn = lower.starts_with("tailscale")
+        || lower.starts_with("wg")
+        || lower.starts_with("zt")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("docker")
+        || lower.starts_with("veth")
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr");
+    if is_vpn {
+        return (LinkClass::Unknown, 0, true);
+    }
+    let speed = if speed_mbps > 0 {
+        speed_mbps as u64
+    } else {
+        0
+    };
+    if lower == "lo" || sys_type == 772 {
+        return (LinkClass::Loopback, speed, false);
+    }
+    if has_wireless_dir || lower.starts_with("wl") {
+        return (LinkClass::Wifi, speed, false);
+    }
+    // ARPHRD_ETHER == 1
+    if sys_type == 1 {
+        return (LinkClass::WiredEthernet, speed, false);
+    }
+    (LinkClass::Unknown, speed, false)
+}
+
+/// Sorts interfaces Ethernet-first: `WiredEthernet` > highest `link_speed_mbps` > RFC1918 before
+/// link-local > `Wifi` > `Unknown`.
+pub fn sort_interfaces_ethernet_first(ifaces: &mut [LocalLanInterface]) {
+    ifaces.sort_by(|a, b| {
+        b.link_class
+            .priority_rank()
+            .cmp(&a.link_class.priority_rank())
+            .then_with(|| b.link_speed_mbps.cmp(&a.link_speed_mbps))
+            .then_with(|| {
+                let a_ll = is_rfc3927_link_local(IpAddr::V4(a.address));
+                let b_ll = is_rfc3927_link_local(IpAddr::V4(b.address));
+                a_ll.cmp(&b_ll)
+            })
+            .then_with(|| a.address.cmp(&b.address))
+    });
+}
+
+/// Selects the best interface for a given `ClusterTransportMode` and optional remote peer IP,
+/// strictly preferring physical wired Ethernet NICs over Wi-Fi on dual-homed hosts.
+pub fn select_ethernet_first_interface(
+    ifaces: &[LocalLanInterface],
+    mode: ClusterTransportMode,
+    remote_ip: Option<IpAddr>,
+) -> Option<LocalLanInterface> {
+    let mut candidates: Vec<LocalLanInterface> = ifaces
+        .iter()
+        .copied()
+        .filter(|i| {
+            let ip = IpAddr::V4(i.address);
+            if !is_trusted_cluster_lan_ip(ip, i.link_class) {
+                return false;
+            }
+            let is_ll = is_rfc3927_link_local(ip);
+            match mode {
+                ClusterTransportMode::EthernetDirect => i.link_class == LinkClass::WiredEthernet,
+                ClusterTransportMode::EthernetSwitch => {
+                    i.link_class == LinkClass::WiredEthernet && !is_ll
+                }
+                ClusterTransportMode::MixedLan => !is_ll,
+                ClusterTransportMode::Auto => {
+                    !is_ll || i.link_class == LinkClass::WiredEthernet
+                }
+            }
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    sort_interfaces_ethernet_first(&mut candidates);
+
+    // If a specific remote IP is given, prefer an interface in the same /24 or /16 subnet
+    // while keeping Ethernet-first ordering intact.
+    if let Some(IpAddr::V4(remote_v4)) = remote_ip.map(normalize_ip) {
+        let rb = remote_v4.octets();
+        if let Some(m) = candidates.iter().find(|i| {
+            let ab = i.address.octets();
+            ab[0] == rb[0] && ab[1] == rb[1] && ab[2] == rb[2]
+        }) {
+            return Some(*m);
+        }
+        if let Some(m) = candidates.iter().find(|i| {
+            let ab = i.address.octets();
+            ab[0] == rb[0] && ab[1] == rb[1]
+        }) {
+            return Some(*m);
+        }
+    }
+
+    // In EthernetDirect mode, prefer a physical wired link-local NIC if present alongside no RFC1918
+    // or if both exist, direct-cable mode specifically favors wired NICs (already filtered above).
+    if mode == ClusterTransportMode::EthernetDirect {
+        if let Some(ll) = candidates
+            .iter()
+            .find(|i| is_rfc3927_link_local(IpAddr::V4(i.address)))
+        {
+            return Some(*ll);
+        }
+    }
+
+    candidates.first().copied()
+}
+
+/// Enumerates active local cluster-eligible IPv4 network interfaces (skipping Loopback, Tunnel,
+/// Tailscale, WireGuard, ZeroTier, and VPN adapters). Includes physical wired-NIC RFC 3927
+/// `169.254.0.0/16` when `include_wired_link_local == true`.
 #[cfg(windows)]
-pub fn get_local_rfc1918_interfaces() -> Vec<LocalLanInterface> {
+fn enumerate_windows_interfaces(include_wired_link_local: bool) -> Vec<ClusterLanInterface> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
@@ -95,7 +353,7 @@ pub fn get_local_rfc1918_interfaces() -> Vec<LocalLanInterface> {
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
-    let mut results = Vec::new();
+    let mut results: Vec<ClusterLanInterface> = Vec::new();
     let mut buf_len: u32 = 16 * 1024;
     let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
 
@@ -130,10 +388,12 @@ pub fn get_local_rfc1918_interfaces() -> Vec<LocalLanInterface> {
         if is_up && !skip_type {
             let desc = unsafe { wide_ptr_to_string(adapter.Description) };
             let name = unsafe { wide_ptr_to_string(adapter.FriendlyName) };
-            let combined = format!("{desc} {name}").to_ascii_lowercase();
-            let is_vpn = combined.contains("tailscale")
-                || combined.contains("wireguard")
-                || combined.contains("zerotier");
+            let (link_class, is_vpn) = classify_adapter_link_class(adapter.IfType, &desc, &name);
+            let link_speed_mbps = if adapter.TransmitLinkSpeed != u64::MAX {
+                adapter.TransmitLinkSpeed / 1_000_000
+            } else {
+                0
+            };
 
             if !is_vpn {
                 let mut uni = adapter.FirstUnicastAddress;
@@ -146,7 +406,14 @@ pub fn get_local_rfc1918_interfaces() -> Vec<LocalLanInterface> {
                             let raw_u32 = unsafe { sin.sin_addr.S_un.S_addr };
                             let octets = raw_u32.to_ne_bytes();
                             let ip = Ipv4Addr::from(octets);
-                            if is_rfc1918_lan(IpAddr::V4(ip)) {
+                            let ip_addr = IpAddr::V4(ip);
+                            let is_ll = is_rfc3927_link_local(ip_addr);
+                            let allowed = is_rfc1918_lan(ip_addr)
+                                || (include_wired_link_local
+                                    && is_ll
+                                    && link_class == LinkClass::WiredEthernet);
+
+                            if allowed {
                                 let prefix_len = ua.OnLinkPrefixLength.min(32);
                                 let mask: u32 = if prefix_len == 0 {
                                     0
@@ -156,10 +423,17 @@ pub fn get_local_rfc1918_interfaces() -> Vec<LocalLanInterface> {
                                 let ip_u32 = u32::from_be_bytes(octets);
                                 let bcast_u32 = ip_u32 | !mask;
                                 let broadcast = Ipv4Addr::from(bcast_u32.to_be_bytes());
-                                if !results.iter().any(|x: &LocalLanInterface| x.address == ip) {
-                                    results.push(LocalLanInterface {
-                                        address: ip,
-                                        broadcast,
+                                if !results.iter().any(|x| x.iface.address == ip) {
+                                    results.push(ClusterLanInterface {
+                                        iface: LocalLanInterface {
+                                            address: ip,
+                                            broadcast,
+                                            link_class,
+                                            link_speed_mbps,
+                                        },
+                                        adapter_name: name.clone(),
+                                        description: desc.clone(),
+                                        is_link_local: is_ll,
                                     });
                                 }
                             }
@@ -172,6 +446,15 @@ pub fn get_local_rfc1918_interfaces() -> Vec<LocalLanInterface> {
         cur = adapter.Next;
     }
 
+    results.sort_by(|a, b| {
+        b.iface
+            .link_class
+            .priority_rank()
+            .cmp(&a.iface.link_class.priority_rank())
+            .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+            .then_with(|| a.is_link_local.cmp(&b.is_link_local))
+            .then_with(|| a.iface.address.cmp(&b.iface.address))
+    });
     results
 }
 
@@ -188,9 +471,182 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(slice)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn probe_linux_sysfs_link(iface_name: &str) -> (LinkClass, u64, bool) {
+    let base = std::path::Path::new("/sys/class/net").join(iface_name);
+    let operstate = std::fs::read_to_string(base.join("operstate"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if operstate != "up" && operstate != "unknown" {
+        return (LinkClass::Unknown, 0, true);
+    }
+    let sys_type = std::fs::read_to_string(base.join("type"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let has_wireless = base.join("wireless").is_dir();
+    let speed = std::fs::read_to_string(base.join("speed"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    classify_linux_sysfs_adapter(iface_name, sys_type, has_wireless, speed)
+}
+
+#[cfg(target_os = "linux")]
+fn enumerate_linux_interfaces(include_wired_link_local: bool) -> Vec<ClusterLanInterface> {
+    let mut results = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return results;
+    };
+    // Parse IPv4 local addresses via `ip -4 -o addr show` if present (zero extra crates).
+    let output = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+        .ok();
+    let mut iface_addrs: rustc_hash::FxHashMap<String, Vec<(Ipv4Addr, u8)>> =
+        rustc_hash::FxHashMap::default();
+    if let Some(out) = output {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4 {
+                    let name = parts[1].to_string();
+                    if let Some((ip_s, prefix_s)) = parts[3].split_once('/') {
+                        if let (Ok(ip), Ok(prefix)) =
+                            (ip_s.parse::<Ipv4Addr>(), prefix_s.parse::<u8>())
+                        {
+                            iface_addrs.entry(name).or_default().push((ip, prefix));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let (link_class, speed_mbps, skip) = probe_linux_sysfs_link(&name);
+        if skip || link_class == LinkClass::Loopback {
+            continue;
+        }
+        let Some(addrs) = iface_addrs.get(&name) else {
+            continue;
+        };
+        for &(ip, prefix_len) in addrs {
+            let ip_addr = IpAddr::V4(ip);
+            let is_ll = is_rfc3927_link_local(ip_addr);
+            let allowed = is_rfc1918_lan(ip_addr)
+                || (include_wired_link_local && is_ll && link_class == LinkClass::WiredEthernet);
+            if !allowed {
+                continue;
+            }
+            let mask: u32 = if prefix_len == 0 {
+                0
+            } else {
+                u32::MAX
+                    .checked_shl(32 - prefix_len.min(32) as u32)
+                    .unwrap_or(0)
+            };
+            let ip_u32 = u32::from_be_bytes(ip.octets());
+            let broadcast = Ipv4Addr::from((ip_u32 | !mask).to_be_bytes());
+            if !results.iter().any(|x: &ClusterLanInterface| x.iface.address == ip) {
+                results.push(ClusterLanInterface {
+                    iface: LocalLanInterface {
+                        address: ip,
+                        broadcast,
+                        link_class,
+                        link_speed_mbps: speed_mbps,
+                    },
+                    adapter_name: name.clone(),
+                    description: name.clone(),
+                    is_link_local: is_ll,
+                });
+            }
+        }
+    }
+    results.sort_by(|a, b| {
+        b.iface
+            .link_class
+            .priority_rank()
+            .cmp(&a.iface.link_class.priority_rank())
+            .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+            .then_with(|| a.is_link_local.cmp(&b.is_link_local))
+            .then_with(|| a.iface.address.cmp(&b.iface.address))
+    });
+    results
+}
+
+/// Enumerates active local RFC1918 IPv4 network interfaces (skipping Loopback, Tunnel, Tailscale,
+/// WireGuard, and ZeroTier adapters) sorted Ethernet-first, together with `link_class` and
+/// `link_speed_mbps`.
 pub fn get_local_rfc1918_interfaces() -> Vec<LocalLanInterface> {
-    Vec::new()
+    #[cfg(windows)]
+    {
+        enumerate_windows_interfaces(false)
+            .into_iter()
+            .map(|c| c.iface)
+            .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        enumerate_linux_interfaces(false)
+            .into_iter()
+            .map(|c| c.iface)
+            .collect()
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Enumerates cluster-eligible local interfaces respecting `ClusterTransportMode` (including
+/// physical wired-NIC RFC 3927 `169.254.0.0/16` in `Auto` and `EthernetDirect` modes) and
+/// optional preferred NIC name pinning.
+pub fn get_local_cluster_interfaces(
+    mode: ClusterTransportMode,
+    preferred_nic: Option<&str>,
+) -> Vec<ClusterLanInterface> {
+    let include_ll = mode.allows_wired_link_local();
+    #[cfg(windows)]
+    let mut list = enumerate_windows_interfaces(include_ll);
+    #[cfg(target_os = "linux")]
+    let mut list = enumerate_linux_interfaces(include_ll);
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    let mut list: Vec<ClusterLanInterface> = Vec::new();
+
+    list.retain(|c| match mode {
+        ClusterTransportMode::EthernetDirect => c.iface.link_class == LinkClass::WiredEthernet,
+        ClusterTransportMode::EthernetSwitch => {
+            c.iface.link_class == LinkClass::WiredEthernet && !c.is_link_local
+        }
+        ClusterTransportMode::MixedLan => !c.is_link_local,
+        ClusterTransportMode::Auto => {
+            !c.is_link_local || c.iface.link_class == LinkClass::WiredEthernet
+        }
+    });
+
+    if let Some(pref) = preferred_nic.map(str::trim).filter(|s| !s.is_empty()) {
+        let pref_l = pref.to_ascii_lowercase();
+        list.sort_by(|a, b| {
+            let a_match = a.adapter_name.to_ascii_lowercase().contains(&pref_l)
+                || a.description.to_ascii_lowercase().contains(&pref_l);
+            let b_match = b.adapter_name.to_ascii_lowercase().contains(&pref_l)
+                || b.description.to_ascii_lowercase().contains(&pref_l);
+            b_match
+                .cmp(&a_match)
+                .then_with(|| {
+                    b.iface
+                        .link_class
+                        .priority_rank()
+                        .cmp(&a.iface.link_class.priority_rank())
+                })
+                .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+        });
+    }
+    list
 }
 
 pub fn get_local_lan_ips() -> Vec<String> {
@@ -205,22 +661,153 @@ pub fn select_matching_local_lan_ip(remote_ip: Option<IpAddr>) -> String {
     if ifaces.is_empty() {
         return String::new();
     }
-    if let Some(ip) = remote_ip.map(normalize_ip) {
-        if let IpAddr::V4(v4) = ip {
-            let rb = v4.octets();
-            if let Some(m) = ifaces.iter().find(|i| {
-                let ab = i.address.octets();
-                ab[0] == rb[0] && ab[1] == rb[1] && ab[2] == rb[2]
-            }) {
-                return m.address.to_string();
-            }
-            if let Some(m) = ifaces.iter().find(|i| {
-                let ab = i.address.octets();
-                ab[0] == rb[0] && ab[1] == rb[1]
-            }) {
-                return m.address.to_string();
-            }
-        }
+    if let Some(selected) =
+        select_ethernet_first_interface(&ifaces, ClusterTransportMode::MixedLan, remote_ip)
+    {
+        return selected.address.to_string();
     }
     ifaces[0].address.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_lan_ip_policy_allows_rfc1918_and_wired_link_local_only() {
+        let rfc1918: IpAddr = "192.168.10.5".parse().unwrap();
+        let link_local: IpAddr = "169.254.42.7".parse().unwrap();
+        let tailscale: IpAddr = "100.64.12.34".parse().unwrap();
+        let tailscale_hi: IpAddr = "100.127.255.254".parse().unwrap();
+        let public_ip: IpAddr = "8.8.8.8".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Existing RFC1918 / non-cluster policy remains 100% strict (rejects 169.254.x.x)
+        assert!(is_rfc1918_lan(rfc1918));
+        assert!(!is_rfc1918_lan(link_local));
+        assert!(!is_trusted_lan_or_loopback(link_local));
+        assert!(!is_trusted_lan_or_loopback(tailscale));
+        assert!(!is_trusted_lan_or_loopback(public_ip));
+
+        // Cluster policy allows 169.254.0.0/16 EXCLUSIVELY on physical WiredEthernet
+        assert!(is_rfc3927_link_local(link_local));
+        assert!(is_trusted_cluster_lan_ip(link_local, LinkClass::WiredEthernet));
+        assert!(!is_trusted_cluster_lan_ip(link_local, LinkClass::Wifi));
+        assert!(!is_trusted_cluster_lan_ip(link_local, LinkClass::Unknown));
+
+        // RFC1918 and loopback allowed on cluster links
+        assert!(is_trusted_cluster_lan_ip(rfc1918, LinkClass::WiredEthernet));
+        assert!(is_trusted_cluster_lan_ip(rfc1918, LinkClass::Wifi));
+        assert!(is_trusted_cluster_lan_ip(loopback, LinkClass::Loopback));
+
+        // Public & Tailscale CGNAT strictly forbidden on ALL link classes (even WiredEthernet)
+        for lc in [
+            LinkClass::WiredEthernet,
+            LinkClass::Wifi,
+            LinkClass::Loopback,
+            LinkClass::Unknown,
+        ] {
+            assert!(!is_trusted_cluster_lan_ip(tailscale, lc));
+            assert!(!is_trusted_cluster_lan_ip(tailscale_hi, lc));
+            assert!(!is_trusted_cluster_lan_ip(public_ip, lc));
+        }
+
+        // Manual validation
+        assert!(validate_cluster_peer_ip("169.254.1.2", true).is_ok());
+        assert!(validate_cluster_peer_ip("169.254.1.2", false).is_err());
+        assert!(validate_cluster_peer_ip("100.64.0.1", true).is_err());
+        assert!(validate_cluster_peer_ip("1.1.1.1", true).is_err());
+    }
+
+    #[test]
+    fn adapter_classification_distinguishes_wired_wifi_and_vpns() {
+        assert_eq!(
+            classify_adapter_link_class(6, "Realtek PCIe 2.5GbE Family Controller", "Ethernet"),
+            (LinkClass::WiredEthernet, false)
+        );
+        assert_eq!(
+            classify_adapter_link_class(71, "Intel(R) Wi-Fi 6E AX211 160MHz", "Wi-Fi"),
+            (LinkClass::Wifi, false)
+        );
+        assert_eq!(
+            classify_adapter_link_class(6, "Tailscale Tunnel", "Tailscale"),
+            (LinkClass::Unknown, true)
+        );
+        assert_eq!(
+            classify_adapter_link_class(131, "WireGuard Tunnel", "wg0"),
+            (LinkClass::Unknown, true)
+        );
+        assert_eq!(
+            classify_linux_sysfs_adapter("enp5s0", 1, false, 2500),
+            (LinkClass::WiredEthernet, 2500, false)
+        );
+        assert_eq!(
+            classify_linux_sysfs_adapter("wlp3s0", 1, true, 866),
+            (LinkClass::Wifi, 866, false)
+        );
+        assert_eq!(
+            classify_linux_sysfs_adapter("tailscale0", 65534, false, -1),
+            (LinkClass::Unknown, 0, true)
+        );
+    }
+
+    #[test]
+    fn ethernet_first_nic_selection_prefers_wired_over_wifi_and_handles_direct_cable() {
+        let wifi = LocalLanInterface {
+            address: Ipv4Addr::new(192, 168, 1, 50),
+            broadcast: Ipv4Addr::new(192, 168, 1, 255),
+            link_class: LinkClass::Wifi,
+            link_speed_mbps: 1200,
+        };
+        let wired_1g = LocalLanInterface {
+            address: Ipv4Addr::new(192, 168, 1, 20),
+            broadcast: Ipv4Addr::new(192, 168, 1, 255),
+            link_class: LinkClass::WiredEthernet,
+            link_speed_mbps: 1000,
+        };
+        let wired_2_5g = LocalLanInterface {
+            address: Ipv4Addr::new(10, 0, 0, 10),
+            broadcast: Ipv4Addr::new(10, 0, 0, 255),
+            link_class: LinkClass::WiredEthernet,
+            link_speed_mbps: 2500,
+        };
+        let direct_ll = LocalLanInterface {
+            address: Ipv4Addr::new(169, 254, 42, 2),
+            broadcast: Ipv4Addr::new(169, 254, 255, 255),
+            link_class: LinkClass::WiredEthernet,
+            link_speed_mbps: 2500,
+        };
+
+        let all = [wifi, wired_1g, wired_2_5g, direct_ll];
+
+        // Auto prefers fastest wired RFC1918 NIC over Wi-Fi
+        let auto_pick = select_ethernet_first_interface(&all, ClusterTransportMode::Auto, None)
+            .expect("auto pick");
+        assert_eq!(auto_pick.address, Ipv4Addr::new(10, 0, 0, 10));
+
+        // Direct Ethernet-to-Ethernet mode prefers wired link-local when present
+        let direct_pick =
+            select_ethernet_first_interface(&all, ClusterTransportMode::EthernetDirect, None)
+                .expect("direct pick");
+        assert_eq!(direct_pick.address, Ipv4Addr::new(169, 254, 42, 2));
+
+        // EthernetSwitch rejects link-local and Wi-Fi
+        let switch_only = [wifi, direct_ll];
+        assert!(select_ethernet_first_interface(
+            &switch_only,
+            ClusterTransportMode::EthernetSwitch,
+            None
+        )
+        .is_none());
+
+        // Remote subnet affinity still chooses wired over Wi-Fi on 192.168.1.x
+        let peer_pick = select_ethernet_first_interface(
+            &all,
+            ClusterTransportMode::Auto,
+            Some("192.168.1.99".parse().unwrap()),
+        )
+        .expect("subnet pick");
+        assert_eq!(peer_pick.address, Ipv4Addr::new(192, 168, 1, 20));
+        assert_eq!(peer_pick.link_class, LinkClass::WiredEthernet);
+    }
 }

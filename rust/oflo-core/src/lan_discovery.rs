@@ -1,3 +1,4 @@
+use crate::cluster::models::{ClusterTransportMode, LinkClass};
 use crate::lan_policy;
 use crate::models::{DiscoveredLanHost, LanBeaconPacket};
 use chrono::{DateTime, Duration, Utc};
@@ -15,12 +16,33 @@ pub const HOST_EXPIRY_SECS: i64 = 12;
 const MAX_DATAGRAM_BYTES: usize = 4096;
 
 /// Validates and parses a raw UDP beacon datagram. Strictly rejects Tailscale CGNAT (`100.64.0.0/10`)
-/// and all non-RFC1918 sender/payload addresses.
+/// and all non-RFC1918 sender/payload addresses (preserving existing non-cluster behavior).
 pub fn try_parse_beacon_datagram(
     datagram: &[u8],
     sender_ip: IpAddr,
     now_utc: DateTime<Utc>,
     allow_loopback_for_test: bool,
+) -> Option<DiscoveredLanHost> {
+    try_parse_beacon_datagram_with_policy(
+        datagram,
+        sender_ip,
+        now_utc,
+        allow_loopback_for_test,
+        false,
+        LinkClass::Unknown,
+    )
+}
+
+/// Cluster-aware UDP beacon parser permitting physical wired-NIC RFC 3927 `169.254.0.0/16`
+/// link-local beacons when `allow_wired_link_local == true` and `rx_link_class == WiredEthernet`,
+/// while strictly rejecting Tailscale `100.64.0.0/10` and public IPs.
+pub fn try_parse_beacon_datagram_with_policy(
+    datagram: &[u8],
+    sender_ip: IpAddr,
+    now_utc: DateTime<Utc>,
+    allow_loopback_for_test: bool,
+    allow_wired_link_local: bool,
+    rx_link_class: LinkClass,
 ) -> Option<DiscoveredLanHost> {
     if datagram.is_empty() || datagram.len() > MAX_DATAGRAM_BYTES {
         return None;
@@ -30,12 +52,16 @@ pub fn try_parse_beacon_datagram(
         return None;
     }
     let sender_allowed = lan_policy::is_rfc1918_lan(sender)
+        || (allow_wired_link_local
+            && rx_link_class == LinkClass::WiredEthernet
+            && lan_policy::is_rfc3927_link_local(sender))
         || (allow_loopback_for_test && lan_policy::is_loopback(sender));
     if !sender_allowed {
         return None;
     }
 
-    let pkt: LanBeaconPacket = serde_json::from_slice(datagram).ok()?;
+    let raw_val: serde_json::Value = serde_json::from_slice(datagram).ok()?;
+    let pkt: LanBeaconPacket = serde_json::from_value(raw_val.clone()).ok()?;
     if pkt.proto != BEACON_PROTOCOL {
         return None;
     }
@@ -49,12 +75,29 @@ pub fn try_parse_beacon_datagram(
             return None;
         }
         let adv_allowed = lan_policy::is_rfc1918_lan(adv)
+            || (allow_wired_link_local
+                && rx_link_class == LinkClass::WiredEthernet
+                && lan_policy::is_rfc3927_link_local(adv))
             || (allow_loopback_for_test && lan_policy::is_loopback(adv));
         if !adv_allowed {
             return None;
         }
         adv.to_string()
     };
+
+    let cluster_capable = raw_val
+        .get("clusterCapable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let cluster_port = raw_val
+        .get("clusterPort")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0);
+    let pkt_link_class = raw_val
+        .get("linkClass")
+        .and_then(|v| serde_json::from_value::<LinkClass>(v.clone()).ok())
+        .or_else(|| (rx_link_class != LinkClass::Unknown).then_some(rx_link_class));
 
     Some(DiscoveredLanHost {
         host_name: if pkt.host_name.trim().is_empty() {
@@ -79,7 +122,31 @@ pub fn try_parse_beacon_datagram(
         slots: pkt.slots.clamp(1, 8),
         pairing_open: pkt.pairing_open,
         last_seen_utc: now_utc,
+        cluster_capable,
+        cluster_port,
+        link_class: pkt_link_class,
     })
+}
+
+/// Encodes a backward-compatible `oflo-lan-v1` beacon payload enriched with optional cluster
+/// capability tags (`clusterCapable`, `clusterPort`, `linkClass`).
+pub fn encode_cluster_beacon_datagram(
+    pkt: &LanBeaconPacket,
+    cluster_capable: bool,
+    cluster_port: Option<u16>,
+    link_class: LinkClass,
+) -> Option<Vec<u8>> {
+    let mut val = serde_json::to_value(pkt).ok()?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("clusterCapable".to_string(), serde_json::json!(cluster_capable));
+        if let Some(port) = cluster_port.filter(|&p| p > 0) {
+            obj.insert("clusterPort".to_string(), serde_json::json!(port));
+        }
+        if let Ok(lc) = serde_json::to_value(link_class) {
+            obj.insert("linkClass".to_string(), lc);
+        }
+    }
+    serde_json::to_vec(&val).ok()
 }
 
 pub fn is_valid_probe_datagram(
@@ -235,12 +302,26 @@ impl LanDiscoveryService {
     }
 
     pub async fn scan_once(&self, timeout: std::time::Duration) -> Vec<DiscoveredLanHost> {
+        self.scan_once_for_mode(timeout, ClusterTransportMode::MixedLan, None)
+            .await
+    }
+
+    /// Multi-NIC cluster-aware UDP `:11437` scan broadcasting across physical wired Ethernet and
+    /// direct-cable RFC 3927 `169.254.0.0/16` adapters when permitted by `mode`.
+    pub async fn scan_once_for_mode(
+        &self,
+        timeout: std::time::Duration,
+        mode: ClusterTransportMode,
+        preferred_nic: Option<&str>,
+    ) -> Vec<DiscoveredLanHost> {
         let probe_payload = format!(r#"{{"proto":"{PROBE_PROTOCOL}"}}"#).into_bytes();
-        let ifaces = lan_policy::get_local_rfc1918_interfaces();
+        let cluster_ifaces = lan_policy::get_local_cluster_interfaces(mode, preferred_nic);
+        let allow_ll = mode.allows_wired_link_local();
         let mut handles = Vec::new();
         let window = timeout.max(std::time::Duration::from_millis(250));
 
-        for iface in ifaces {
+        for ciface in cluster_ifaces {
+            let iface = ciface.iface;
             let discovered = Arc::clone(&self.discovered);
             let payload = probe_payload.clone();
             let port = self.port;
@@ -263,9 +344,14 @@ impl LanDiscoveryService {
                     }
                     match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
                         Ok(Ok((len, peer))) => {
-                            if let Some(host) =
-                                try_parse_beacon_datagram(&buf[..len], peer.ip(), Utc::now(), false)
-                            {
+                            if let Some(host) = try_parse_beacon_datagram_with_policy(
+                                &buf[..len],
+                                peer.ip(),
+                                Utc::now(),
+                                false,
+                                allow_ll,
+                                iface.link_class,
+                            ) {
                                 if let Ok(mut g) = discovered.lock() {
                                     g.insert(host.lan_ip.clone(), host);
                                 }
@@ -282,11 +368,183 @@ impl LanDiscoveryService {
         }
         self.get_discovered_hosts(None)
     }
+
+    /// Starts multi-NIC cluster-aware UDP `:11437` host beacon across physical wired Ethernet
+    /// (including `169.254.0.0/16` direct cables when `mode` permits) and optional cluster tags.
+    pub fn start_cluster_beacon<F>(
+        &self,
+        mode: ClusterTransportMode,
+        preferred_nic: Option<String>,
+        cluster_port: u16,
+        packet_factory: F,
+    ) where
+        F: Fn(&str) -> LanBeaconPacket + Send + Sync + 'static,
+    {
+        self.stop_host_beacon();
+        let (tx, mut rx) = watch::channel(false);
+        *self.host_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+
+        let factory = Arc::new(packet_factory);
+        let port = self.port;
+        let factory_bcast = Arc::clone(&factory);
+        let mut rx_bcast = rx.clone();
+        let pref_bcast = preferred_nic.clone();
+
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(BEACON_INTERVAL_SECS));
+            loop {
+                tokio::select! {
+                    _ = rx_bcast.changed() => {
+                        if *rx_bcast.borrow() { break; }
+                    }
+                    _ = interval.tick() => {
+                        let ifaces = lan_policy::get_local_cluster_interfaces(mode, pref_bcast.as_deref());
+                        for cif in ifaces {
+                            let iface = cif.iface;
+                            let ip_str = iface.address.to_string();
+                            let mut pkt = factory_bcast(&ip_str);
+                            pkt.proto = BEACON_PROTOCOL.to_string();
+                            pkt.lan_ip = ip_str;
+                            if let Some(payload) = encode_cluster_beacon_datagram(
+                                &pkt,
+                                true,
+                                Some(cluster_port),
+                                iface.link_class,
+                            ) {
+                                if payload.len() <= MAX_DATAGRAM_BYTES {
+                                    if let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(iface.address), 0)).await {
+                                        let _ = sock.set_broadcast(true);
+                                        let target = SocketAddr::new(IpAddr::V4(iface.broadcast), port);
+                                        let _ = sock.send_to(&payload, target).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Probe responder supporting wired link-local peers when mode allows it
+        let allow_ll = mode.allows_wired_link_local();
+        tokio::spawn(async move {
+            let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await else {
+                return;
+            };
+            let mut buf = [0u8; MAX_DATAGRAM_BYTES];
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() { break; }
+                    }
+                    recv = sock.recv_from(&mut buf) => {
+                        if let Ok((len, peer)) = recv {
+                            let peer_ip = lan_policy::normalize_ip(peer.ip());
+                            let probe_ok = is_valid_probe_datagram(&buf[..len], peer_ip, false)
+                                || (allow_ll
+                                    && lan_policy::is_rfc3927_link_local(peer_ip)
+                                    && serde_json::from_slice::<serde_json::Value>(&buf[..len])
+                                        .ok()
+                                        .and_then(|v| v.get("proto").and_then(|p| p.as_str()).map(|p| p == PROBE_PROTOCOL))
+                                        .unwrap_or(false));
+                            if probe_ok {
+                                let ifaces = lan_policy::get_local_cluster_interfaces(mode, preferred_nic.as_deref());
+                                let raw_ifaces: Vec<lan_policy::LocalLanInterface> = ifaces.iter().map(|c| c.iface).collect();
+                                if let Some(chosen) = lan_policy::select_ethernet_first_interface(&raw_ifaces, mode, Some(peer_ip)) {
+                                    let reply_ip = chosen.address.to_string();
+                                    let mut pkt = factory(&reply_ip);
+                                    pkt.proto = BEACON_PROTOCOL.to_string();
+                                    pkt.lan_ip = reply_ip;
+                                    if let Some(payload) = encode_cluster_beacon_datagram(
+                                        &pkt,
+                                        true,
+                                        Some(cluster_port),
+                                        chosen.link_class,
+                                    ) {
+                                        let _ = sock.send_to(&payload, peer).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl Drop for LanDiscoveryService {
     fn drop(&mut self) {
         self.stop_host_beacon();
         self.stop_client_listener();
+    }
+}
+
+#[cfg(test)]
+mod cluster_beacon_tests {
+    use super::*;
+
+    #[test]
+    fn cluster_beacon_allows_wired_link_local_and_rejects_wifi_link_local_and_tailscale() {
+        let base_pkt = LanBeaconPacket {
+            proto: BEACON_PROTOCOL.to_string(),
+            host_name: "CLUSTER-HOST".to_string(),
+            lan_ip: "169.254.10.1".to_string(),
+            router_port: 11434,
+            monitor_port: 11435,
+            gpu_name: "RTX 5080".to_string(),
+            vram_total_mb: 16384,
+            active_model: "glm-4.5-air".to_string(),
+            slots: 4,
+            pairing_open: true,
+        };
+        let bytes = encode_cluster_beacon_datagram(
+            &base_pkt,
+            true,
+            Some(11438),
+            LinkClass::WiredEthernet,
+        )
+        .unwrap();
+
+        let ll_sender: IpAddr = "169.254.10.1".parse().unwrap();
+        let ts_sender: IpAddr = "100.64.0.1".parse().unwrap();
+
+        // Standard non-cluster parser rejects 169.254.x.x (preserving legacy behavior!)
+        assert!(try_parse_beacon_datagram(&bytes, ll_sender, Utc::now(), false).is_none());
+
+        // Cluster policy allows 169.254.x.x on WiredEthernet with cluster tags populated
+        let parsed = try_parse_beacon_datagram_with_policy(
+            &bytes,
+            ll_sender,
+            Utc::now(),
+            false,
+            true,
+            LinkClass::WiredEthernet,
+        )
+        .expect("wired link-local cluster beacon must parse");
+        assert!(parsed.cluster_capable);
+        assert_eq!(parsed.cluster_port, Some(11438));
+        assert_eq!(parsed.link_class, Some(LinkClass::WiredEthernet));
+
+        // Wi-Fi 169.254.x.x and Tailscale 100.64.x.x strictly rejected
+        assert!(try_parse_beacon_datagram_with_policy(
+            &bytes,
+            ll_sender,
+            Utc::now(),
+            false,
+            true,
+            LinkClass::Wifi,
+        )
+        .is_none());
+        assert!(try_parse_beacon_datagram_with_policy(
+            &bytes,
+            ts_sender,
+            Utc::now(),
+            false,
+            true,
+            LinkClass::WiredEthernet,
+        )
+        .is_none());
     }
 }

@@ -1,3 +1,4 @@
+use crate::cluster::models::MoEModelProfile;
 use crate::models::{GgufHeaderInfo, ModelCapabilityFlags};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
@@ -100,10 +101,16 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
         skip_gguf_value(reader, val_type).ok()?;
     }
 
-    // Read tensor info table to detect MTP tensors and hybrid SSM / linear_attn layers
+    // Read tensor info table to detect MTP tensors, Engram tables, routed/shared experts,
+    // and hybrid SSM / linear_attn layers.
     let mut has_mtp = false;
+    let mut has_shared_expert_tensors = false;
     let mut linear_layers: FxHashSet<i32> = FxHashSet::default();
     let mut attn_layers: FxHashSet<i32> = FxHashSet::default();
+    let mut engram_tensor_names: Vec<String> = Vec::new();
+    let mut engram_bytes: u64 = 0;
+    let mut routed_expert_bytes: u64 = 0;
+    let mut non_expert_bytes: u64 = 0;
 
     for _ in 0..tensor_count {
         let pos = reader.stream_position().ok()?;
@@ -112,12 +119,19 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
         }
         let name = read_gguf_string(reader, 256).ok()?;
         let n_dims = read_u32(reader).ok()?;
-        let skip_bytes = (n_dims as i64) * 8 + 4 + 8; // dims[u64] + ggml_type(u32) + offset(u64)
+        let need_bytes = (n_dims as u64).saturating_mul(8).saturating_add(12);
         let cur = reader.stream_position().ok()?;
-        if skip_bytes < 0 || cur.saturating_add(skip_bytes as u64) > total_len {
+        if n_dims > 16 || cur.saturating_add(need_bytes) > total_len {
             break;
         }
-        reader.seek(SeekFrom::Current(skip_bytes)).ok()?;
+        let mut n_elem: u64 = if n_dims == 0 { 0 } else { 1 };
+        for _ in 0..n_dims {
+            let d = read_u64(reader).ok()?;
+            n_elem = n_elem.saturating_mul(d);
+        }
+        let ggml_type = read_u32(reader).ok()?;
+        let _offset = read_u64(reader).ok()?;
+        let tensor_bytes = ggml_tensor_nbytes(n_elem, ggml_type);
 
         let name_lower = name.to_ascii_lowercase();
         if !has_mtp
@@ -126,6 +140,25 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
                 || name_lower.contains("nextn"))
         {
             has_mtp = true;
+        }
+
+        if name_lower.contains("engram") {
+            engram_bytes = engram_bytes.saturating_add(tensor_bytes);
+            if engram_tensor_names.len() < 256 {
+                engram_tensor_names.push(name.clone());
+            }
+        } else if name_lower.contains("shexp") || name_lower.contains("shared_exp") {
+            has_shared_expert_tensors = true;
+            non_expert_bytes = non_expert_bytes.saturating_add(tensor_bytes);
+        } else if name_lower.contains("_exps")
+            || name_lower.contains(".experts.")
+            || name_lower.contains("ffn_gate_exp")
+            || name_lower.contains("ffn_up_exp")
+            || name_lower.contains("ffn_down_exp")
+        {
+            routed_expert_bytes = routed_expert_bytes.saturating_add(tensor_bytes);
+        } else {
+            non_expert_bytes = non_expert_bytes.saturating_add(tensor_bytes);
         }
 
         if let Some(rest) = name_lower.strip_prefix("blk.") {
@@ -174,6 +207,30 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
     let ctx_len = get_int_kv(&int_kvs, &format!("{prefix}.context_length"), 32768) as i32;
     let expert_count = get_int_kv(&int_kvs, &format!("{prefix}.expert_count"), 0) as i32;
     let expert_used = get_int_kv(&int_kvs, &format!("{prefix}.expert_used_count"), 0) as i32;
+    let raw_shared = get_first_int_kv(
+        &int_kvs,
+        &[
+            &format!("{prefix}.expert_shared_count"),
+            &format!("{prefix}.shared_expert_count"),
+            &format!("{prefix}.num_shared_experts"),
+        ],
+        0,
+    ) as i32;
+    let expert_shared_count = if raw_shared > 0 {
+        raw_shared
+    } else if has_shared_expert_tensors {
+        1
+    } else {
+        0
+    };
+    let encoder_block_count = get_first_int_kv(
+        &int_kvs,
+        &[
+            &format!("{prefix}.encoder.block_count"),
+            &format!("{prefix}.encoder_block_count"),
+        ],
+        0,
+    ) as i32;
 
     let kv_layer_count = if !linear_layers.is_empty() {
         if !attn_layers.is_empty() {
@@ -187,6 +244,7 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
 
     let quant = map_gguf_file_type(file_type).to_string();
     let param_b = estimate_param_billions(total_len as i64, &quant);
+    let has_engram_tensors = !engram_tensor_names.is_empty() || engram_bytes > 0;
 
     Some(GgufHeaderInfo {
         gguf_version: version,
@@ -201,10 +259,165 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
         context_length: ctx_len.max(2048),
         expert_count: expert_count.max(0),
         expert_used_count: expert_used.max(0),
+        embedding_length: emb_len.max(64),
+        expert_shared_count: expert_shared_count.max(0),
+        encoder_block_count: encoder_block_count.max(0),
+        has_engram_tensors,
+        engram_bytes,
+        engram_tensor_names,
+        routed_expert_bytes,
+        non_expert_bytes,
         has_mtp_tensors: has_mtp,
         has_chat_template,
         param_billions_est: param_b,
     })
+}
+
+/// Builds a `MoEModelProfile` from a parsed `GgufHeaderInfo` and optional total on-disk bytes
+/// (including across multi-shard GGUF files).
+pub fn build_moe_model_profile(
+    model_id: &str,
+    gguf: &GgufHeaderInfo,
+    total_file_bytes: Option<u64>,
+) -> MoEModelProfile {
+    let layers = gguf.block_count.max(1) as u32;
+    let kv_layers = gguf.kv_layer_count.max(1) as u32;
+    let emb_len = if gguf.embedding_length > 0 {
+        gguf.embedding_length as u32
+    } else {
+        (gguf.head_count.max(1) * gguf.head_dim_k.max(64)) as u32
+    };
+    let expert_count = gguf.expert_count.max(0) as u32;
+    let expert_used_count = if expert_count > 1 {
+        gguf.expert_used_count.max(1) as u32
+    } else {
+        0
+    };
+
+    let summed_bytes = gguf
+        .engram_bytes
+        .saturating_add(gguf.routed_expert_bytes)
+        .saturating_add(gguf.non_expert_bytes);
+
+    let (engram_bytes, routed_expert_bytes, non_expert_bytes) = if summed_bytes > 0 {
+        if let Some(total) = total_file_bytes.filter(|&t| t > summed_bytes.saturating_mul(2)) {
+            // Multi-shard fallback when only shard-0 header was parsed: preserve measured proportions.
+            let scale = total as f64 / summed_bytes as f64;
+            (
+                (gguf.engram_bytes as f64 * scale).round() as u64,
+                (gguf.routed_expert_bytes as f64 * scale).round() as u64,
+                (gguf.non_expert_bytes as f64 * scale).round() as u64,
+            )
+        } else {
+            (
+                gguf.engram_bytes,
+                gguf.routed_expert_bytes,
+                gguf.non_expert_bytes,
+            )
+        }
+    } else {
+        let total = total_file_bytes.unwrap_or(0);
+        if expert_count > 1 {
+            // Conservative MoE split when tensor sizes were unavailable
+            let routed = ((total as f64) * 0.88).round() as u64;
+            let non_exp = total.saturating_sub(routed);
+            (0, routed, non_exp)
+        } else {
+            (0, 0, total)
+        }
+    };
+
+    let backbone_bytes = routed_expert_bytes.saturating_add(non_expert_bytes);
+    let total_model_bytes = backbone_bytes
+        .saturating_add(engram_bytes)
+        .max(total_file_bytes.unwrap_or(0));
+
+    let total_params_b = if gguf.param_billions_est > 0.0 {
+        gguf.param_billions_est
+    } else {
+        estimate_param_billions(total_model_bytes as i64, &gguf.quantization)
+    };
+    let active_params_b = if expert_count > 1 && backbone_bytes > 0 {
+        let active_bytes = non_expert_bytes.saturating_add(
+            ((routed_expert_bytes as f64) * (expert_used_count as f64 / expert_count as f64))
+                .round() as u64,
+        );
+        let ratio = (active_bytes as f64 / total_model_bytes.max(1) as f64).clamp(0.02, 1.0);
+        ((total_params_b * ratio) * 10.0).round() / 10.0
+    } else {
+        total_params_b
+    };
+
+    let has_engram = gguf.has_engram_tensors || engram_bytes > 0;
+    MoEModelProfile {
+        model_id: model_id.to_string(),
+        architecture: gguf.architecture.clone(),
+        quantization: gguf.quantization.clone(),
+        total_params_b,
+        active_params_b,
+        total_layers: layers,
+        kv_layer_count: kv_layers,
+        embedding_length: emb_len,
+        expert_count,
+        expert_used_count,
+        expert_shared_count: gguf.expert_shared_count.max(0) as u32,
+        encoder_block_count: gguf.encoder_block_count.max(0) as u32,
+        has_mtp_tensors: gguf.has_mtp_tensors,
+        has_engram,
+        engram_bytes,
+        engram_tensor_names: gguf.engram_tensor_names.clone(),
+        total_model_bytes,
+        routed_expert_bytes,
+        non_expert_bytes,
+        backbone_bytes,
+        bytes_per_layer_routed: routed_expert_bytes / layers as u64,
+        bytes_per_layer_non_expert: non_expert_bytes / layers as u64,
+        activation_bytes_per_token: (emb_len as u64).saturating_mul(2),
+        engram_lookup_bytes_per_token: if has_engram {
+            ((emb_len as u64).saturating_mul(4)).max(16_384)
+        } else {
+            0
+        },
+    }
+}
+
+/// Aggregates tensor byte breakdowns across one or more GGUF shard paths on disk into a single
+/// `MoEModelProfile`.
+pub fn build_moe_model_profile_from_paths<P: AsRef<Path>>(
+    model_id: &str,
+    shard_paths: &[P],
+) -> Option<MoEModelProfile> {
+    let mut primary: Option<GgufHeaderInfo> = None;
+    let mut total_bytes: u64 = 0;
+
+    for p in shard_paths {
+        let path = p.as_ref();
+        let file_len = std::fs::metadata(path).ok()?.len();
+        total_bytes = total_bytes.saturating_add(file_len);
+        if let Some(info) = read_gguf_header_from_path(path) {
+            if let Some(ref mut base) = primary {
+                base.engram_bytes = base.engram_bytes.saturating_add(info.engram_bytes);
+                base.routed_expert_bytes = base
+                    .routed_expert_bytes
+                    .saturating_add(info.routed_expert_bytes);
+                base.non_expert_bytes = base.non_expert_bytes.saturating_add(info.non_expert_bytes);
+                base.has_engram_tensors |= info.has_engram_tensors;
+                base.has_mtp_tensors |= info.has_mtp_tensors;
+                for name in info.engram_tensor_names {
+                    if base.engram_tensor_names.len() < 256
+                        && !base.engram_tensor_names.contains(&name)
+                    {
+                        base.engram_tensor_names.push(name);
+                    }
+                }
+            } else {
+                primary = Some(info);
+            }
+        }
+    }
+
+    let merged = primary?;
+    Some(build_moe_model_profile(model_id, &merged, Some(total_bytes)))
 }
 
 pub fn classify_model(
@@ -355,6 +568,8 @@ fn has_moe_tag_pattern(lower: &str) -> bool {
 
 fn is_geometry_key(key_lower: &str) -> bool {
     key_lower.ends_with(".block_count")
+        || key_lower.ends_with(".encoder.block_count")
+        || key_lower.ends_with(".encoder_block_count")
         || key_lower.ends_with(".context_length")
         || key_lower.ends_with(".embedding_length")
         || key_lower.ends_with(".attention.head_count")
@@ -363,6 +578,64 @@ fn is_geometry_key(key_lower: &str) -> bool {
         || key_lower.ends_with(".attention.value_length")
         || key_lower.ends_with(".expert_count")
         || key_lower.ends_with(".expert_used_count")
+        || key_lower.ends_with(".expert_shared_count")
+        || key_lower.ends_with(".shared_expert_count")
+        || key_lower.ends_with(".num_shared_experts")
+}
+
+fn get_first_int_kv(map: &FxHashMap<String, i64>, keys: &[&str], fallback: i64) -> i64 {
+    for k in keys {
+        if let Some(&v) = map.get(*k) {
+            if v > 0 {
+                return v;
+            }
+        }
+    }
+    fallback
+}
+
+/// Computes exact tensor byte length from element count and `ggml_type` enum code.
+pub fn ggml_tensor_nbytes(n_elem: u64, ggml_type: u32) -> u64 {
+    if n_elem == 0 {
+        return 0;
+    }
+    let (block_elems, block_bytes): (u64, u64) = match ggml_type {
+        0 => (1, 4),     // F32
+        1 => (1, 2),     // F16
+        2 => (32, 18),   // Q4_0
+        3 => (32, 20),   // Q4_1
+        6 => (32, 22),   // Q5_0
+        7 => (32, 24),   // Q5_1
+        8 => (32, 34),   // Q8_0
+        9 => (32, 36),   // Q8_1
+        10 => (256, 84), // Q2_K
+        11 => (256, 110), // Q3_K
+        12 => (256, 144), // Q4_K
+        13 => (256, 176), // Q5_K
+        14 => (256, 210), // Q6_K
+        15 => (256, 292), // Q8_K
+        16 => (256, 66), // IQ2_XXS
+        17 => (256, 74), // IQ2_XS
+        18 => (256, 98), // IQ3_XXS
+        19 => (256, 50), // IQ1_S
+        20 => (32, 18),  // IQ4_NL
+        21 => (256, 110), // IQ3_S
+        22 => (256, 82), // IQ2_S
+        23 => (256, 136), // IQ4_XS
+        24 => (1, 1),    // I8
+        25 => (1, 2),    // I16
+        26 => (1, 4),    // I32
+        27 => (1, 8),    // I64
+        28 => (1, 8),    // F64
+        29 => (256, 56), // IQ1_M
+        30 => (1, 2),    // BF16
+        34 => (256, 54), // TQ1_0
+        35 => (256, 66), // TQ2_0
+        39 => (32, 17),  // MXFP4
+        _ => (1, 2),     // Safe F16 default
+    };
+    let blocks = n_elem.div_ceil(block_elems);
+    blocks.saturating_mul(block_bytes)
 }
 
 fn get_int_kv(map: &FxHashMap<String, i64>, key: &str, fallback: i64) -> i64 {
@@ -501,5 +774,140 @@ fn map_gguf_file_type(ft: u32) -> &'static str {
         31 => "IQ1_M",
         32 => "BF16",
         _ => "GGUF",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
+        push_gguf_str(buf, key);
+        buf.extend_from_slice(&TYPE_STRING.to_le_bytes());
+        push_gguf_str(buf, val);
+    }
+
+    fn push_kv_u32(buf: &mut Vec<u8>, key: &str, val: u32) {
+        push_gguf_str(buf, key);
+        buf.extend_from_slice(&TYPE_UINT32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn push_tensor(buf: &mut Vec<u8>, name: &str, dims: &[u64], ggml_type: u32) {
+        push_gguf_str(buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ggml_type.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+    }
+
+    #[test]
+    fn gguf_moe_engram_synthetic_fixture_extracts_exact_bytes_and_profile() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes()); // GGUF v3
+        buf.extend_from_slice(&7u64.to_le_bytes()); // 7 tensors
+        buf.extend_from_slice(&10u64.to_le_bytes()); // 10 KVs
+
+        push_kv_str(&mut buf, "general.architecture", "deepseek2");
+        push_kv_u32(&mut buf, "general.file_type", 19); // IQ2_XXS
+        push_kv_str(&mut buf, "tokenizer.chat_template", "{{ prompt }}");
+        push_kv_u32(&mut buf, "deepseek2.block_count", 40);
+        push_kv_u32(&mut buf, "deepseek2.embedding_length", 7168);
+        push_kv_u32(&mut buf, "deepseek2.attention.head_count", 64);
+        push_kv_u32(&mut buf, "deepseek2.expert_count", 384);
+        push_kv_u32(&mut buf, "deepseek2.expert_used_count", 6);
+        push_kv_u32(&mut buf, "deepseek2.expert_shared_count", 1);
+        push_kv_u32(&mut buf, "deepseek2.encoder.block_count", 2);
+
+        // 1. Engram tables (IQ2_XXS = ggml_type 16 -> 66 bytes per 256 elems)
+        push_tensor(&mut buf, "engram.ngram_table.0.weight", &[256, 1024], 16);
+        push_tensor(&mut buf, "engram.ngram_table.1.weight", &[256, 512], 16);
+        // 2. Routed experts (IQ2_XXS)
+        push_tensor(&mut buf, "blk.0.ffn_gate_exps.weight", &[384, 256, 16], 16);
+        push_tensor(&mut buf, "blk.0.ffn_up_exps.weight", &[384, 256, 16], 16);
+        // 3. Shared expert (F16 = ggml_type 1 -> 2 bytes/elem) -> non-expert
+        push_tensor(&mut buf, "blk.0.ffn_gate_shexp.weight", &[512, 128], 1);
+        // 4. Attention & MTP (F16) -> non-expert
+        push_tensor(&mut buf, "blk.0.attn_k.weight", &[512, 128], 1);
+        push_tensor(&mut buf, "blk.0.mtp.head.weight", &[256, 128], 1);
+
+        let total_len = buf.len() as u64;
+        let mut cur = Cursor::new(buf);
+        let hdr = read_gguf_header(&mut cur, total_len).expect("valid synthetic DeepSeek MoE GGUF");
+
+        assert_eq!(hdr.architecture, "deepseek2");
+        assert_eq!(hdr.quantization, "IQ2_XXS");
+        assert_eq!(hdr.block_count, 40);
+        assert_eq!(hdr.embedding_length, 7168);
+        assert_eq!(hdr.expert_count, 384);
+        assert_eq!(hdr.expert_used_count, 6);
+        assert_eq!(hdr.expert_shared_count, 1);
+        assert_eq!(hdr.encoder_block_count, 2);
+        assert!(hdr.has_mtp_tensors);
+        assert!(hdr.has_engram_tensors);
+        assert_eq!(
+            hdr.engram_tensor_names,
+            vec![
+                "engram.ngram_table.0.weight".to_string(),
+                "engram.ngram_table.1.weight".to_string()
+            ]
+        );
+
+        let expected_engram = (1024 + 512) * 66;
+        let expected_routed = 2 * (384 * 16) * 66;
+        let expected_non_exp = (512 * 128 * 2) * 2 + (256 * 128 * 2);
+        assert_eq!(hdr.engram_bytes, expected_engram);
+        assert_eq!(hdr.routed_expert_bytes, expected_routed);
+        assert_eq!(hdr.non_expert_bytes, expected_non_exp);
+
+        let profile = build_moe_model_profile("deepseek-v4.1-flash:iq2_xxs", &hdr, None);
+        assert!(profile.is_moe());
+        assert!(profile.has_engram);
+        assert_eq!(profile.total_layers, 40);
+        assert_eq!(profile.embedding_length, 7168);
+        assert_eq!(profile.expert_count, 384);
+        assert_eq!(profile.expert_used_count, 6);
+        assert_eq!(profile.expert_shared_count, 1);
+        assert_eq!(profile.encoder_block_count, 2);
+        assert_eq!(profile.engram_bytes, expected_engram);
+        assert_eq!(profile.routed_expert_bytes, expected_routed);
+        assert_eq!(profile.non_expert_bytes, expected_non_exp);
+        assert_eq!(profile.backbone_bytes, expected_routed + expected_non_exp);
+        assert_eq!(profile.activation_bytes_per_token, 7168 * 2);
+        assert!(profile.engram_lookup_bytes_per_token >= 16_384);
+    }
+
+    #[test]
+    fn gguf_shared_expert_inferred_from_shexp_tensor_and_dense_fallback() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+
+        push_kv_str(&mut buf, "general.architecture", "qwen3moe");
+        push_kv_u32(&mut buf, "qwen3moe.block_count", 24);
+        push_kv_u32(&mut buf, "qwen3moe.expert_count", 128);
+        push_kv_u32(&mut buf, "qwen3moe.expert_used_count", 8);
+
+        push_tensor(&mut buf, "blk.0.ffn_gate_exps.weight", &[128, 256], 23); // IQ4_XS
+        push_tensor(&mut buf, "blk.0.ffn_up_shexp.weight", &[256, 256], 1);
+
+        let total = buf.len() as u64;
+        let hdr = read_gguf_header(&mut Cursor::new(buf), total).unwrap();
+        assert_eq!(hdr.expert_shared_count, 1, "shexp tensor should infer shared expert count >= 1");
+        assert!(!hdr.has_engram_tensors);
+        assert_eq!(hdr.engram_bytes, 0);
+        assert_eq!(hdr.routed_expert_bytes, 128 * 136);
+        assert_eq!(hdr.non_expert_bytes, 256 * 256 * 2);
     }
 }

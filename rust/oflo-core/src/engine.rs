@@ -619,6 +619,87 @@ pub fn build_llama_server_args(
         a.push("--lora-scaled".into());
         a.push(format!("{lora}:{scale}"));
     }
+
+    // LAN Cluster pooling & speculative draft extensions (--rpc, --split-mode, --tensor-split, -ot, --model-draft)
+    if let Some(rpc_val) = cfg.get("rpcEndpoints") {
+        let joined = match rpc_val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        };
+        if !joined.is_empty() {
+            a.push("--rpc".into());
+            a.push(joined);
+        }
+    }
+    if let Some(split_mode) = cfg
+        .get("splitMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        a.push("--split-mode".into());
+        a.push(split_mode.to_string());
+    }
+    if let Some(ts_val) = cfg.get("tensorSplit") {
+        let joined = match ts_val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| {
+                    v.as_f64()
+                        .map(|f| format!("{f:.2}"))
+                        .or_else(|| v.as_str().map(str::to_string))
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        };
+        if !joined.is_empty() {
+            a.push("--tensor-split".into());
+            a.push(joined);
+        }
+    }
+    if let Some(overrides) = cfg.get("tensorOverrides").and_then(Value::as_array) {
+        for item in overrides {
+            if let Some(rule) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                a.push("-ot".into());
+                a.push(rule.to_string());
+            } else if let (Some(pat), Some(dev)) = (
+                item.get("pattern").and_then(Value::as_str),
+                item.get("device").and_then(Value::as_str),
+            ) {
+                if !pat.trim().is_empty() && !dev.trim().is_empty() {
+                    a.push("-ot".into());
+                    a.push(format!("{}={}", pat.trim(), dev.trim()));
+                }
+            }
+        }
+    }
+    if let Some(draft_model) = cfg
+        .get("modelDraft")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        a.push("--model-draft".into());
+        a.push(draft_model.to_string());
+    }
+    if let Some(api_key) = cfg
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        a.push("--api-key".into());
+        a.push(api_key.to_string());
+    }
     a
 }
 
@@ -769,7 +850,14 @@ pub fn stop_engine_stack() -> EngineStopResult {
 
     #[cfg(windows)]
     {
-        for img in ["jstack-router.exe", "llama-server.exe", "ollama.exe"] {
+        for img in [
+            "jstack-router.exe",
+            "llama-server.exe",
+            "ggml-rpc-server.exe",
+            "rpc-server.exe",
+            "oflo-verifyd.exe",
+            "ollama.exe",
+        ] {
             let mut cmd = Command::new("taskkill");
             cmd.args(["/F", "/T", "/IM", img])
                 .stdin(Stdio::null())
@@ -786,7 +874,14 @@ pub fn stop_engine_stack() -> EngineStopResult {
 
     #[cfg(not(windows))]
     {
-        for img in ["jstack-router", "llama-server", "ollama"] {
+        for img in [
+            "jstack-router",
+            "llama-server",
+            "ggml-rpc-server",
+            "rpc-server",
+            "oflo-verifyd",
+            "ollama",
+        ] {
             let status = Command::new("pkill")
                 .args(["-f", img])
                 .stdin(Stdio::null())
@@ -1399,6 +1494,49 @@ pub fn resolve_llama_server_exe(engine_dir: &Path) -> PathBuf {
     PathBuf::from(exe_name)
 }
 
+/// Resolves pinned upstream `ggml-rpc-server` (or legacy `rpc-server`) executable for Backbone workers.
+pub fn resolve_rpc_server_exe(engine_dir: &Path) -> PathBuf {
+    if let Ok(env_exe) = env::var("OFLO_RPC_SERVER_EXE") {
+        let p = PathBuf::from(env_exe.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    let names: [&str; 2] = if cfg!(windows) {
+        ["ggml-rpc-server.exe", "rpc-server.exe"]
+    } else {
+        ["ggml-rpc-server", "rpc-server"]
+    };
+    for exe_name in names {
+        for c in [engine_dir.join("bin").join(exe_name), engine_dir.join(exe_name)] {
+            if c.is_file() {
+                return c;
+            }
+        }
+    }
+    for exe_name in names {
+        if let Some(in_path) = find_in_path(exe_name) {
+            return in_path;
+        }
+    }
+    PathBuf::from(names[0])
+}
+
+/// Resolves first-class loopback `oflo-verifyd` sidecar executable.
+pub fn resolve_verifyd_exe(
+    state_dir: &Path,
+    engine_dir: &Path,
+    repo_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Ok(env_exe) = env::var("OFLO_VERIFYD_BIN") {
+        let p = PathBuf::from(env_exe.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    resolve_binary("oflo-verifyd", state_dir, engine_dir, repo_root)
+}
+
 pub fn resolve_binary(
     base_name: &str,
     state_dir: &Path,
@@ -1605,3 +1743,50 @@ fn hide_window(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_window(_cmd: &mut Command) {}
+
+#[cfg(test)]
+mod cluster_engine_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn llama_server_args_emit_cluster_rpc_split_tensor_override_and_draft_flags() {
+        let cfg = json!({
+            "rpcEndpoints": ["192.168.1.20:50052", "192.168.1.21:50052"],
+            "splitMode": "layer",
+            "tensorSplit": [0.30, 0.35, 0.35],
+            "tensorOverrides": [
+                ".*engram.*=CPU",
+                { "pattern": "blk\\.(20|21)\\.ffn_.*_exps\\.weight", "device": "CPU" }
+            ],
+            "modelDraft": "C:\\models\\draft.gguf",
+            "apiKey": "ephemeral-secret"
+        });
+        let args = build_llama_server_args(&cfg, "127.0.0.1", 11436, "C:\\models\\main.gguf");
+        assert!(args.windows(2).any(|w| w[0] == "--rpc" && w[1] == "192.168.1.20:50052,192.168.1.21:50052"));
+        assert!(args.windows(2).any(|w| w[0] == "--split-mode" && w[1] == "layer"));
+        assert!(args.windows(2).any(|w| w[0] == "--tensor-split" && w[1] == "0.30,0.35,0.35"));
+        assert!(args.windows(2).any(|w| w[0] == "-ot" && w[1] == ".*engram.*=CPU"));
+        assert!(args.windows(2).any(|w| w[0] == "-ot" && w[1] == "blk\\.(20|21)\\.ffn_.*_exps\\.weight=CPU"));
+        assert!(args.windows(2).any(|w| w[0] == "--model-draft" && w[1] == "C:\\models\\draft.gguf"));
+        assert!(args.windows(2).any(|w| w[0] == "--api-key" && w[1] == "ephemeral-secret"));
+    }
+
+    #[test]
+    fn resolve_rpc_server_exe_finds_both_ggml_rpc_server_and_legacy_rpc_server() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let legacy_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
+        let modern_name = if cfg!(windows) { "ggml-rpc-server.exe" } else { "ggml-rpc-server" };
+
+        let legacy = bin_dir.join(legacy_name);
+        fs::write(&legacy, b"stub").unwrap();
+        assert_eq!(resolve_rpc_server_exe(tmp.path()), legacy);
+
+        let modern = bin_dir.join(modern_name);
+        fs::write(&modern, b"stub").unwrap();
+        assert_eq!(resolve_rpc_server_exe(tmp.path()), modern);
+    }
+}

@@ -1,3 +1,8 @@
+use crate::cluster::models::{NodeHardwareProfile, PlacementPlan, DEFAULT_CLUSTER_DAEMON_PORT};
+use crate::cluster::supervisor::{
+    ClusterActionResponse, ClusterPlanRequest, ClusterRebalanceRequest, ClusterRoleUpdateRequest,
+    ClusterStatusSnapshot, WorkerLeaseRequest, WorkerLeaseResponse,
+};
 use crate::config::{merge_remote_host_config, OfloConfigStore};
 use crate::lan_policy;
 use crate::models::{
@@ -201,6 +206,94 @@ impl OfloControlClient {
                 merged.lan_host = Some(binding.clone());
                 merged.last_known_lan_host = Some(binding);
                 let _ = store.save(merged, true);
+            }
+        }
+        res
+    }
+
+    /// Cluster-aware PIN pairing against Coordinator `POST /pair/claim`:
+    /// - Validates `host_ip` via `validate_cluster_peer_ip(host_ip, allow_wired_link_local)`
+    ///   (permitting RFC1918 + physical wired-NIC `169.254.0.0/16` while strictly rejecting Tailscale & public IPs).
+    /// - Enforces strict 6-digit numeric PIN (`400` if malformed).
+    /// - Preserves `OfloRole::Cluster` (`cluster.enabled = true, cluster.is_coordinator = false`)
+    ///   and persists `paired_host_token` + `lan_host` ONLY on real HTTP 200 claim success.
+    pub async fn claim_cluster_pair(
+        &self,
+        host_ip: &str,
+        pin: &str,
+        client_name: Option<&str>,
+        monitor_port: u16,
+        allow_wired_link_local: bool,
+        persist_to_store: bool,
+    ) -> OfloApiResult<PairClaimResponse> {
+        let norm_ip = match lan_policy::validate_cluster_peer_ip(host_ip, allow_wired_link_local) {
+            Ok(ip) => ip,
+            Err(err) => return OfloApiResult::fail(403, err),
+        };
+        let clean_pin = pin.trim();
+        if clean_pin.len() != 6 || !clean_pin.bytes().all(|b| b.is_ascii_digit()) {
+            return OfloApiResult::fail(400, "Pairing PIN must be exactly 6 numeric digits.");
+        }
+        let cname = client_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                std::env::var("COMPUTERNAME").unwrap_or_else(|_| "oflo-node".to_string())
+            });
+        let req_payload = PairClaimRequest {
+            pin: clean_pin.to_string(),
+            client_name: cname,
+        };
+        let port = if monitor_port > 0 { monitor_port } else { 11435 };
+
+        let res: OfloApiResult<PairClaimResponse> = self
+            .send_cluster_json(
+                reqwest::Method::POST,
+                "/pair/claim",
+                Some(&req_payload),
+                false,
+                &norm_ip,
+                port,
+                None,
+                allow_wired_link_local,
+                Duration::from_secs(8),
+            )
+            .await;
+
+        if res.ok && persist_to_store {
+            if let (Some(ref claimed), Some(ref store)) = (&res.data, &self.config_store) {
+                let mut sec = store.load_secrets();
+                sec.paired_host_token = claimed.token.clone();
+                let _ = store.save_secrets(&sec);
+
+                let local = store.load();
+                let mut merged = merge_remote_host_config(&local, &claimed.config);
+                merged.role = OfloRole::Cluster;
+                merged.cluster.enabled = true;
+                merged.cluster.is_coordinator = false;
+                let binding = LanHostBinding {
+                    ip: norm_ip.clone(),
+                    host_name: if claimed.host_name.trim().is_empty() {
+                        norm_ip
+                    } else {
+                        claimed.host_name.clone()
+                    },
+                    router_port: if claimed.router_port > 0 {
+                        claimed.router_port
+                    } else {
+                        11434
+                    },
+                    monitor_port: if claimed.monitor_port > 0 {
+                        claimed.monitor_port
+                    } else {
+                        port
+                    },
+                    paired_at_utc: claimed.paired_at_utc,
+                };
+                merged.lan_host = Some(binding.clone());
+                merged.last_known_lan_host = Some(binding);
+                let _ = store.save(merged, false);
             }
         }
         res
@@ -432,6 +525,8 @@ impl OfloControlClient {
         let action_str = match action {
             ServerModeActionKind::ApplySafe => "ApplySafe",
             ServerModeActionKind::ApplyDedicatedAi => "ApplyDedicatedAI",
+            ServerModeActionKind::ApplyClusterAppliance => "ApplyClusterAppliance",
+            ServerModeActionKind::SweepProcesses => "SweepProcesses",
             ServerModeActionKind::RestoreLive => "RestoreLive",
             ServerModeActionKind::RestoreFull => "RestoreFull",
             ServerModeActionKind::Reconcile => "Reconcile",
@@ -450,6 +545,244 @@ impl OfloControlClient {
             Duration::from_secs(95),
         )
         .await
+    }
+
+    // ========================================================================
+    // LAN Cluster Control Plane Client Methods (:11438 / proxied :11435)
+    // ========================================================================
+
+    pub async fn get_cluster_status(
+        &self,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterStatusSnapshot> {
+        self.send_cluster_json(
+            reqwest::Method::GET,
+            "/oflo/cluster/status",
+            Option::<&()>::None,
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
+    pub async fn get_cluster_profile(
+        &self,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<NodeHardwareProfile> {
+        self.send_cluster_json(
+            reqwest::Method::GET,
+            "/oflo/cluster/profile",
+            Option::<&()>::None,
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_plan(
+        &self,
+        req: &ClusterPlanRequest,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<PlacementPlan> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/plan",
+            Some(req),
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(12),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_start(
+        &self,
+        req: &ClusterPlanRequest,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterActionResponse> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/start",
+            Some(req),
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_stop(
+        &self,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterActionResponse> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/stop",
+            Option::<&()>::None,
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(12),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_rebalance(
+        &self,
+        req: &ClusterRebalanceRequest,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterActionResponse> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/rebalance",
+            Some(req),
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(12),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_role(
+        &self,
+        req: &ClusterRoleUpdateRequest,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterActionResponse> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/role",
+            Some(req),
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
+    pub async fn post_worker_lease(
+        &self,
+        req: &WorkerLeaseRequest,
+        peer_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<WorkerLeaseResponse> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/worker/lease",
+            Some(req),
+            true,
+            peer_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_cluster_json<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        route: &str,
+        body: Option<&B>,
+        include_bearer: bool,
+        peer_ip: &str,
+        port: u16,
+        bearer_override: Option<&str>,
+        allow_wired_link_local: bool,
+        timeout: Duration,
+    ) -> OfloApiResult<R> {
+        let norm_ip = match lan_policy::validate_cluster_peer_ip(peer_ip, allow_wired_link_local) {
+            Ok(ip) => ip,
+            Err(err) => return OfloApiResult::fail(403, err),
+        };
+        let token = if !include_bearer {
+            None
+        } else if let Some(b) = bearer_override.filter(|s| !s.trim().is_empty()) {
+            Some(b.trim().to_string())
+        } else if let Some(ref store) = self.config_store {
+            let sec = store.load_secrets();
+            let candidate = if !sec.paired_host_token.trim().is_empty() {
+                sec.paired_host_token
+            } else {
+                sec.host_auth_token
+            };
+            (!candidate.trim().is_empty()).then_some(candidate.trim().to_string())
+        } else {
+            None
+        };
+
+        let url = format!("http://{norm_ip}:{port}{route}");
+        let mut req = self.http.request(method, &url).timeout(timeout);
+        if let Some(ref tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let code = if e.is_timeout() { 408 } else { 0 };
+                return OfloApiResult::fail(code, e.to_string());
+            }
+        };
+        let code = resp.status().as_u16();
+        let ok = resp.status().is_success();
+        let text = resp.text().await.unwrap_or_default();
+        if !ok {
+            let err_msg = extract_error_msg(&text, &format!("HTTP {code}"));
+            return OfloApiResult::fail(code, err_msg);
+        }
+        match serde_json::from_str::<R>(&text) {
+            Ok(parsed) => OfloApiResult::success(parsed, code),
+            Err(e) => OfloApiResult::fail(code, format!("Failed to parse cluster JSON: {e}")),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

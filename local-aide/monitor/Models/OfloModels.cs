@@ -10,7 +10,8 @@ public enum OfloRole
 {
     Standalone,
     Host,
-    Client
+    Client,
+    Cluster
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -163,6 +164,7 @@ public sealed record OfloConfig
     [JsonPropertyName("connectedHarnesses")] public List<string> ConnectedHarnesses { get; init; } = new();
     [JsonPropertyName("optedOutHarnesses")] public List<string> OptedOutHarnesses { get; init; } = new();
     [JsonPropertyName("serverMode")] public ServerModeConfig ServerMode { get; init; } = ServerModeConfig.Default;
+    [JsonPropertyName("cluster")] public ClusterConfigDto Cluster { get; init; } = ClusterConfigDto.Default;
     [JsonPropertyName("updatedUtc")] public DateTimeOffset UpdatedUtc { get; init; } = DateTimeOffset.UtcNow;
 
     public static OfloConfig Default { get; } = new();

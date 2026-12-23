@@ -43,6 +43,7 @@ public partial class SettingsSheet : UserControl
     private ModelPricingService? _pricingService;
     private LiteLlmPricingCatalogService? _pricingCatalog;
     private ServerModeController? _serverModeController;
+    private ClusterDaemonService? _clusterDaemonService;
     private Func<long>? _gpuVramMbProvider;
     private Func<AppSettings?, EnvironmentDiscoveryReport>? _discoveryOverride;
     private bool _ofloPanelsWired;
@@ -52,6 +53,7 @@ public partial class SettingsSheet : UserControl
     private string _originalThemePref = "dark";
     private string _activeTabKey = "connect";
     private bool _serverTabVisible;
+    private bool _clusterTabVisible;
 
     public event Action? Closed;
     public event Action<AppSettings>? SettingsSaved;
@@ -63,6 +65,7 @@ public partial class SettingsSheet : UserControl
     public EngineSettingsPanel EnginePanel => EngineTabPanel;
     public TrainingSettingsPanel TrainingPanel => TrainingTabPanel;
     public ServerSettingsPanel ServerPanel => ServerTabPanel;
+    public ClusterSettingsPanel ClusterPanel => ClusterTabPanel;
 
     public string ActiveTabName => _tabs.FirstOrDefault(t => string.Equals(t.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase))?.Label ?? "CONNECT";
 
@@ -99,10 +102,12 @@ public partial class SettingsSheet : UserControl
             EngineTabPanel.RefreshView();
             TrainingTabPanel.RefreshFromConfig();
             ServerTabPanel.RefreshView();
+            ClusterTabPanel.RefreshView();
             OfloConfigChanged?.Invoke(cfg);
         };
 
         ConnectTabPanel.GoToServerTabRequested += () => SelectTab("server");
+        ConnectTabPanel.GoToClusterTabRequested += () => SelectTab("cluster");
 
         HarnessesTabPanel.HarnessesChanged += () =>
         {
@@ -132,6 +137,12 @@ public partial class SettingsSheet : UserControl
             OfloConfigChanged?.Invoke(cfg);
         };
 
+        ClusterTabPanel.ConfigUpdated += cfg =>
+        {
+            RebuildTabStrip(cfg, force: false);
+            OfloConfigChanged?.Invoke(cfg);
+        };
+
         TrainingTabPanel.OpenFullDashboardRequested += () =>
         {
             TrainingTabPanel.TryCommitPendingLocalChanges();
@@ -150,19 +161,27 @@ public partial class SettingsSheet : UserControl
         Visibility = Visibility.Collapsed;
     }
 
-    private static bool ShouldShowServerTab(OfloConfig cfg)
+    public static bool ShouldShowServerTab(OfloConfig cfg)
     {
         return cfg.Role == OfloRole.Host
+            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true))
             || (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip));
+    }
+
+    public static bool ShouldShowClusterTab(OfloConfig cfg)
+    {
+        return cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true;
     }
 
     private void RebuildTabStrip(OfloConfig cfg, bool force)
     {
         bool showServer = ShouldShowServerTab(cfg);
-        if (!force && showServer == _serverTabVisible && _tabs.Count > 0)
+        bool showCluster = ShouldShowClusterTab(cfg);
+        if (!force && showServer == _serverTabVisible && showCluster == _clusterTabVisible && _tabs.Count > 0)
             return;
 
         _serverTabVisible = showServer;
+        _clusterTabVisible = showCluster;
         _tabs.Clear();
         _tabs.Add(new TabSpec("connect", "CONNECT"));
         _tabs.Add(new TabSpec("harnesses", "HARNESSES"));
@@ -170,6 +189,8 @@ public partial class SettingsSheet : UserControl
         _tabs.Add(new TabSpec("training", "TRAINING"));
         if (showServer)
             _tabs.Add(new TabSpec("server", "SERVER"));
+        if (showCluster)
+            _tabs.Add(new TabSpec("cluster", "CLUSTER"));
         _tabs.Add(new TabSpec("general", "GENERAL"));
 
         _tabButtons.Clear();
@@ -401,7 +422,8 @@ public partial class SettingsSheet : UserControl
         ModelPricingService? pricingService = null,
         LiteLlmPricingCatalogService? pricingCatalog = null,
         ServerModeController? serverModeController = null,
-        TrainingOrchestratorService? trainingOrchestrator = null)
+        TrainingOrchestratorService? trainingOrchestrator = null,
+        ClusterDaemonService? clusterDaemonService = null)
     {
         _ofloConfigStore = configStore;
         _discoveryService = discoveryService;
@@ -416,6 +438,7 @@ public partial class SettingsSheet : UserControl
         _pricingService = pricingService ?? App.Instance?.PricingService ?? new ModelPricingService(configStore.StateDir);
         _pricingCatalog = pricingCatalog ?? App.Instance?.PricingCatalog ?? new LiteLlmPricingCatalogService(_pricingService);
         _serverModeController = serverModeController ?? App.Instance?.ServerModeController ?? new ServerModeController();
+        _clusterDaemonService = clusterDaemonService ?? App.Instance?.ClusterDaemonService;
 
         ConnectTabPanel.Configure(
             configStore: _ofloConfigStore,
@@ -438,6 +461,10 @@ public partial class SettingsSheet : UserControl
             configStore: _ofloConfigStore,
             controlClient: _controlClient,
             serverModeController: _serverModeController);
+        ClusterTabPanel.Configure(
+            configStore: _ofloConfigStore,
+            controlClient: _controlClient,
+            daemonService: _clusterDaemonService);
         RebuildTabStrip(_ofloConfigStore.Load(), force: true);
         _ofloPanelsWired = true;
     }
@@ -464,7 +491,8 @@ public partial class SettingsSheet : UserControl
             "models & slots" or "models" or "slots" or "engine" or "models-slots" or "models_slots" or "2" => "models",
             "training" or "schedule" or "train" or "window" or "3" => "training",
             "server" or "server-mode" or "server_mode" or "server mode" => _serverTabVisible ? "server" : "connect",
-            "general" or "preferences" or "4" or "5" => "general",
+            "cluster" or "lan-cluster" or "lan_cluster" or "mesh" => _clusterTabVisible ? "cluster" : "connect",
+            "general" or "preferences" or "4" or "5" or "6" => "general",
             _ => "connect"
         };
         ApplyTabKey(resolved);
@@ -518,6 +546,7 @@ public partial class SettingsSheet : UserControl
         EngineTabPanel.RefreshView();
         TrainingTabPanel.RefreshFromConfig();
         ServerTabPanel.RefreshView();
+        ClusterTabPanel.RefreshView();
 
         Visibility = Visibility.Visible;
         SheetScrollViewer.ScrollToHome();
@@ -536,6 +565,7 @@ public partial class SettingsSheet : UserControl
         ConnectTabPanel.StopTimers();
         EngineTabPanel.StopTimers();
         TrainingTabPanel.StopTimers();
+        ClusterTabPanel.StopTimers();
         Visibility = Visibility.Collapsed;
         Closed?.Invoke();
     }
@@ -558,6 +588,7 @@ public partial class SettingsSheet : UserControl
         EngineTabPanel.Visibility = string.Equals(key, "models", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
         TrainingTabPanel.Visibility = string.Equals(key, "training", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
         ServerTabPanel.Visibility = string.Equals(key, "server", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        ClusterTabPanel.Visibility = string.Equals(key, "cluster", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
         GeneralTabPanel.Visibility = string.Equals(key, "general", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
 
         UpdateTabButtonStyles();
@@ -571,6 +602,7 @@ public partial class SettingsSheet : UserControl
             else if (string.Equals(key, "models", StringComparison.OrdinalIgnoreCase)) EngineTabPanel.RefreshView();
             else if (string.Equals(key, "training", StringComparison.OrdinalIgnoreCase)) TrainingTabPanel.RefreshFromConfig();
             else if (string.Equals(key, "server", StringComparison.OrdinalIgnoreCase)) ServerTabPanel.RefreshView();
+            else if (string.Equals(key, "cluster", StringComparison.OrdinalIgnoreCase)) ClusterTabPanel.RefreshView();
             else if (string.Equals(key, "general", StringComparison.OrdinalIgnoreCase))
             {
                 RefreshEnvironmentDiscovery();
@@ -859,6 +891,7 @@ public partial class SettingsSheet : UserControl
     {
         TrainingTabPanel.TryCommitPendingLocalChanges();
         EngineTabPanel.TryCommitPendingLocalChanges();
+        ClusterTabPanel.TryCommitPendingLocalChanges();
 
         if (_settingsStore != null)
         {

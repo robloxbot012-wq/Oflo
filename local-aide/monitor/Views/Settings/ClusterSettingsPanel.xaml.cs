@@ -1,0 +1,839 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using LocalAideMonitor.Domain;
+using LocalAideMonitor.Models;
+using LocalAideMonitor.Services;
+
+namespace LocalAideMonitor.Views.Settings;
+
+public sealed record WifiBackboneDecision(
+    bool Allowed,
+    bool ManualWifiOverride,
+    string AdvisoryMessage
+);
+
+public partial class ClusterSettingsPanel : UserControl
+{
+    private OfloConfigStore? _configStore;
+    private OfloControlClient? _controlClient;
+    private ClusterDaemonService? _daemonService;
+    private bool _suppressUiEvents = true;
+    private bool _hasPendingLocalEdits;
+    private ClusterStatusSnapshot? _lastStatus;
+    private List<StorageDriveProfileDto> _knownDrives = new();
+
+    /// <summary>
+    /// Optional test hook overriding the interactive modal when promoting a Wi-Fi peer to Backbone.
+    /// </summary>
+    public Func<ClusterPeerDto, bool>? WifiBackboneConfirmationOverride { get; set; }
+
+    public event Action<OfloConfig>? ConfigUpdated;
+
+    public ClusterSettingsPanel()
+    {
+        _suppressUiEvents = true;
+        InitializeComponent();
+        SelectTransportModeInCombo(ClusterTransportMode.Auto);
+        _suppressUiEvents = false;
+    }
+
+    public void Configure(
+        OfloConfigStore configStore,
+        OfloControlClient? controlClient = null,
+        ClusterDaemonService? daemonService = null)
+    {
+        _configStore = configStore;
+        _controlClient = controlClient;
+        _daemonService = daemonService;
+        RefreshView();
+    }
+
+    /// <summary>
+    /// Enforces Hard Invariant I1 (No Silent Wi-Fi Backbone) in the WPF UI layer:
+    /// wired/loopback peers promote cleanly; Wi-Fi peers require explicit user confirmation
+    /// and record an explicit advisory warning.
+    /// </summary>
+    public static WifiBackboneDecision EvaluateWifiBackboneOverride(
+        ClusterPeerDto peer,
+        string requestedRole,
+        Func<ClusterPeerDto, bool> confirmPrompt)
+    {
+        if (!string.Equals(requestedRole, "backbone", StringComparison.OrdinalIgnoreCase))
+            return new WifiBackboneDecision(true, false, "");
+
+        if (peer.LinkClass != ClusterLinkClass.Wifi)
+            return new WifiBackboneDecision(true, false, "");
+
+        bool confirmed = confirmPrompt(peer);
+        if (!confirmed)
+        {
+            return new WifiBackboneDecision(
+                false,
+                false,
+                $"Kept Wi-Fi peer '{peer.HostName}' ({peer.LanIp}) as Elastic Helper to protect Backbone RTT and disconnect stability.");
+        }
+
+        return new WifiBackboneDecision(
+            true,
+            true,
+            $"Wi-Fi Backbone override confirmed for '{peer.HostName}' ({peer.LanIp}). Halda will widen k* to amortize Wi-Fi RTT; sleeping this peer triggers Backbone fail-open.");
+    }
+
+    /// <summary>
+    /// Selects the fastest eligible fixed drive on the main Server PC under <see cref="FastestDrivePolicyDto"/>,
+    /// returning an explicit low-space advisory if the fastest drive lacks capacity rather than silently using a slower drive.
+    /// </summary>
+    public static DriveSelectionResultDto EvaluateLocalFastestDrive(
+        IReadOnlyList<StorageDriveProfileDto> drives,
+        FastestDrivePolicyDto policy,
+        long requiredBytes = 0)
+    {
+        if (drives == null || drives.Count == 0)
+        {
+            return new DriveSelectionResultDto
+            {
+                SelectedDriveRoot = null,
+                PolicyUsed = policy ?? FastestDrivePolicyDto.AutoPolicy,
+                RequiredBytes = requiredBytes,
+                AvailableBytes = 0,
+                IsFastestDrive = false,
+                LowSpaceAdvisory = "No fixed storage volumes detected on main Server PC."
+            };
+        }
+
+        var ranked = drives
+            .OrderByDescending(d => d.BusType switch
+            {
+                StorageBusType.Nvme => 3,
+                StorageBusType.SataSsd => 2,
+                StorageBusType.Unknown => 1,
+                _ => 0
+            })
+            .ThenByDescending(d => d.SeqReadMbps)
+            .ThenByDescending(d => d.FreeBytes)
+            .ToList();
+
+        var fastest = ranked[0];
+        var effPolicy = policy ?? FastestDrivePolicyDto.AutoPolicy;
+
+        if (!effPolicy.IsAuto && !string.IsNullOrWhiteSpace(effPolicy.DriveRoot))
+        {
+            var chosen = ranked.FirstOrDefault(d =>
+                string.Equals(d.DriveRoot.TrimEnd('\\'), effPolicy.DriveRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                ?? fastest;
+            string? advisory = requiredBytes > 0 && chosen.FreeBytes < requiredBytes
+                ? $"Selected drive {chosen.DriveRoot} has {chosen.FreeGb:0.0} GB free (needs {requiredBytes / (1024.0 * 1024.0 * 1024.0):0.0} GB)."
+                : null;
+            return new DriveSelectionResultDto
+            {
+                SelectedDriveRoot = chosen.DriveRoot,
+                PolicyUsed = effPolicy,
+                RequiredBytes = requiredBytes,
+                AvailableBytes = chosen.FreeBytes,
+                IsFastestDrive = string.Equals(chosen.DriveRoot, fastest.DriveRoot, StringComparison.OrdinalIgnoreCase),
+                LowSpaceAdvisory = advisory
+            };
+        }
+
+        if (requiredBytes > 0 && fastest.FreeBytes < requiredBytes)
+        {
+            var nextFit = ranked.Skip(1).FirstOrDefault(d => d.FreeBytes >= requiredBytes);
+            string suggestion = nextFit != null
+                ? $" Fast alternative {nextFit.DriveRoot} ({nextFit.BusBadge}, {nextFit.FreeGb:0.0} GB free) is available via manual override."
+                : " Free space on the fastest drive before launching this model.";
+            return new DriveSelectionResultDto
+            {
+                SelectedDriveRoot = fastest.DriveRoot,
+                PolicyUsed = FastestDrivePolicyDto.AutoPolicy,
+                RequiredBytes = requiredBytes,
+                AvailableBytes = fastest.FreeBytes,
+                IsFastestDrive = true,
+                LowSpaceAdvisory = $"Fastest drive {fastest.DriveRoot} ({fastest.BusBadge}) has only {fastest.FreeGb:0.0} GB free (model needs {requiredBytes / (1024.0 * 1024.0 * 1024.0):0.0} GB).{suggestion}"
+            };
+        }
+
+        return new DriveSelectionResultDto
+        {
+            SelectedDriveRoot = fastest.DriveRoot,
+            PolicyUsed = FastestDrivePolicyDto.AutoPolicy,
+            RequiredBytes = requiredBytes,
+            AvailableBytes = fastest.FreeBytes,
+            IsFastestDrive = true,
+            LowSpaceAdvisory = null
+        };
+    }
+
+    public void RefreshView()
+    {
+        if (_configStore == null) return;
+        var cfg = _configStore.Load();
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+
+        _suppressUiEvents = true;
+        try
+        {
+            SelectTransportModeInCombo(cluster.TransportMode);
+            AutoRolesBox.IsChecked = cluster.AutoRoleAssignment;
+            AutoHaldaBox.IsChecked = cluster.AutoHaldaPlacement;
+            AutoNetcodeBox.IsChecked = cluster.AutoSpeculativeNetcode;
+            AutoBinaryRelayBox.IsChecked = cluster.AutoBinaryRelay;
+            AutoFastestDriveBox.IsChecked = cluster.FastestDriveAuto;
+            ManualDriveCombo.IsEnabled = !cluster.FastestDriveAuto;
+            WifiOverrideAdvisoryBanner.Visibility = cluster.AllowWifiBackboneOverride
+                || cluster.PeerOverrides.Any(p => p.ManualWifiOverride)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+
+        RefreshLocalNicReadout(cluster.TransportMode);
+        PopulateLocalDrivesFallback(cluster, cfg.ActiveModel?.SizeBytes ?? 0);
+        _ = PollLiveClusterStatusAsync();
+    }
+
+    public void StopTimers() { }
+
+    /// <summary>
+    /// Flushes any pending local Cluster settings edits synchronously when [ DONE ] or scrim closes
+    /// (preserving commit 33cf0e6 settings-flush guarantees).
+    /// </summary>
+    public bool TryCommitPendingLocalChanges()
+    {
+        if (_configStore == null || !_hasPendingLocalEdits)
+            return false;
+
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            ConfigUpdated?.Invoke(saved);
+            return true;
+        }
+        return false;
+    }
+
+    private OfloConfig? PersistCurrentClusterInputs()
+    {
+        if (_configStore == null) return null;
+        var cur = _configStore.Load();
+        var curCluster = cur.Cluster ?? ClusterConfigDto.Default;
+
+        var mode = ReadSelectedTransportMode();
+        bool autoDrive = AutoFastestDriveBox.IsChecked != false;
+        FastestDrivePolicyDto drivePolicy = autoDrive
+            ? FastestDrivePolicyDto.AutoPolicy
+            : FastestDrivePolicyDto.ManualPolicy(ReadSelectedDriveRoot());
+
+        var nextCluster = curCluster with
+        {
+            TransportMode = mode,
+            FastestDrivePolicy = drivePolicy,
+            AutoRoleAssignment = AutoRolesBox.IsChecked != false,
+            AutoHaldaPlacement = AutoHaldaBox.IsChecked != false,
+            AutoSpeculativeNetcode = AutoNetcodeBox.IsChecked != false,
+            AutoBinaryRelay = AutoBinaryRelayBox.IsChecked != false
+        };
+
+        var (saved, changed) = _configStore.SaveConfig(cur with { Cluster = nextCluster }, projectCompatFiles: false);
+        return changed ? saved : cur;
+    }
+
+    private void SelectTransportModeInCombo(ClusterTransportMode mode)
+    {
+        string targetTag = mode.ToString();
+        for (int i = 0; i < TransportModeCombo.Items.Count; i++)
+        {
+            if (TransportModeCombo.Items[i] is ComboBoxItem item
+                && string.Equals(item.Tag?.ToString(), targetTag, StringComparison.OrdinalIgnoreCase))
+            {
+                TransportModeCombo.SelectedIndex = i;
+                return;
+            }
+        }
+        if (TransportModeCombo.Items.Count > 0)
+            TransportModeCombo.SelectedIndex = 0;
+    }
+
+    private ClusterTransportMode ReadSelectedTransportMode()
+    {
+        if (TransportModeCombo.SelectedItem is ComboBoxItem item
+            && Enum.TryParse<ClusterTransportMode>(item.Tag?.ToString(), ignoreCase: true, out var parsed))
+        {
+            return parsed;
+        }
+        return ClusterTransportMode.Auto;
+    }
+
+    private string ReadSelectedDriveRoot()
+    {
+        if (ManualDriveCombo.SelectedItem is ComboBoxItem item && item.Tag is string root && !string.IsNullOrWhiteSpace(root))
+            return root;
+        return _knownDrives.FirstOrDefault()?.DriveRoot ?? "";
+    }
+
+    private void RefreshLocalNicReadout(ClusterTransportMode mode)
+    {
+        var ifaces = LanAddressPolicy.GetLocalClusterInterfaces();
+        if (ifaces.Count == 0)
+        {
+            NicReadoutText.Text = "LOOPBACK ONLY (127.0.0.1)";
+            NicReadoutText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+            return;
+        }
+
+        var preferred = ifaces[0];
+        string linkTag = preferred.LinkClass == ClusterLinkClass.WiredEthernet
+            ? (preferred.IsLinkLocal ? "DIRECT ETH" : "WIRED ETH")
+            : "WI-FI";
+        string speed = preferred.SpeedMbps >= 1000
+            ? $"{preferred.SpeedMbps / 1000.0:0.#} Gbps"
+            : (preferred.SpeedMbps > 0 ? $"{preferred.SpeedMbps} Mbps" : "LAN");
+        NicReadoutText.Text = $"{linkTag} · {preferred.NicName} ({speed}) · {preferred.Address}";
+        NicReadoutText.SetResourceReference(
+            TextBlock.ForegroundProperty,
+            preferred.LinkClass == ClusterLinkClass.WiredEthernet ? "SignalLocal" : "SignalWarning");
+
+        TransportHintText.Text = mode switch
+        {
+            ClusterTransportMode.EthernetDirect =>
+                "Direct Ethernet cable mode: permits RFC 3927 169.254.0.0/16 strictly on physical wired Ethernet NICs while Wi-Fi continues serving internet.",
+            ClusterTransportMode.EthernetSwitch =>
+                "Wired switch mode: binds cluster traffic exclusively to RFC1918 physical wired Ethernet interfaces (link-local 169.254.x.x disabled).",
+            ClusterTransportMode.MixedLan =>
+                "Mixed LAN mode: wired PCs hold stationary Backbone stages; Wi-Fi laptops join as hot-swappable Elastic Helpers.",
+            _ =>
+                "Auto prefers physical wired Ethernet over Wi-Fi on dual-homed PCs and enables zero-config Direct Ethernet cables (169.254.x.x). Tailscale & public IPs always return 403."
+        };
+    }
+
+    private void PopulateLocalDrivesFallback(ClusterConfigDto cluster, long requiredModelBytes)
+    {
+        var drives = new List<StorageDriveProfileDto>();
+        try
+        {
+            foreach (var d in DriveInfo.GetDrives())
+            {
+                if (!d.IsReady || d.DriveType != DriveType.Fixed) continue;
+                drives.Add(new StorageDriveProfileDto
+                {
+                    DriveRoot = d.RootDirectory.FullName,
+                    VolumeLabel = string.IsNullOrWhiteSpace(d.VolumeLabel) ? "Local Disk" : d.VolumeLabel,
+                    BusType = StorageBusType.Unknown,
+                    SeqReadMbps = 0,
+                    TotalBytes = d.TotalSize,
+                    FreeBytes = d.AvailableFreeSpace,
+                    Provenance = "local-driveinfo"
+                });
+            }
+        }
+        catch { }
+
+        if (_lastStatus?.LocalDrives is { Count: > 0 } daemonDrives)
+            drives = daemonDrives;
+
+        RenderDrives(drives, cluster.FastestDrivePolicy, _lastStatus?.DriveSelection, requiredModelBytes);
+    }
+
+    private void RenderDrives(
+        List<StorageDriveProfileDto> drives,
+        FastestDrivePolicyDto policy,
+        DriveSelectionResultDto? daemonSelection,
+        long requiredBytes)
+    {
+        _knownDrives = drives;
+        var selection = daemonSelection ?? EvaluateLocalFastestDrive(drives, policy, requiredBytes);
+
+        _suppressUiEvents = true;
+        try
+        {
+            ManualDriveCombo.Items.Clear();
+            int selectedIdx = 0;
+            for (int i = 0; i < drives.Count; i++)
+            {
+                var d = drives[i];
+                string speedStr = d.SeqReadMbps > 0 ? $" · {d.SeqReadMbps:0} MB/s" : "";
+                string fastTag = d.IsSelectedFastest || string.Equals(d.DriveRoot, selection.SelectedDriveRoot, StringComparison.OrdinalIgnoreCase)
+                    ? " [SELECTED]"
+                    : "";
+                var item = new ComboBoxItem
+                {
+                    Tag = d.DriveRoot,
+                    Content = $"{d.DriveRoot} [{d.BusBadge}] {d.VolumeLabel}{speedStr} · {d.FreeGb:0.0} GB free{fastTag}"
+                };
+                ManualDriveCombo.Items.Add(item);
+                if (!policy.IsAuto && string.Equals(d.DriveRoot, policy.DriveRoot, StringComparison.OrdinalIgnoreCase))
+                    selectedIdx = i;
+                else if (policy.IsAuto && string.Equals(d.DriveRoot, selection.SelectedDriveRoot, StringComparison.OrdinalIgnoreCase))
+                    selectedIdx = i;
+            }
+            if (ManualDriveCombo.Items.Count > 0)
+                ManualDriveCombo.SelectedIndex = selectedIdx;
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(selection.SelectedDriveRoot))
+        {
+            DriveRoutingSummaryText.Text = policy.IsAuto
+                ? $"Auto selected fastest eligible drive: {selection.SelectedDriveRoot} ({selection.AvailableBytes / (1024.0 * 1024.0 * 1024.0):0.0} GB free)."
+                : $"Manual override pinned to drive: {selection.SelectedDriveRoot} ({selection.AvailableBytes / (1024.0 * 1024.0 * 1024.0):0.0} GB free).";
+        }
+
+        if (!string.IsNullOrWhiteSpace(selection.LowSpaceAdvisory))
+        {
+            DriveLowSpaceText.Text = selection.LowSpaceAdvisory;
+            DriveLowSpaceBanner.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            DriveLowSpaceBanner.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private async Task PollLiveClusterStatusAsync()
+    {
+        if (_configStore == null) return;
+        OfloControlClient? owned = null;
+        try
+        {
+            var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
+            var res = await client.GetClusterStatusAsync(ct: CancellationToken.None);
+            if (res.Ok && res.Data != null)
+            {
+                _lastStatus = res.Data;
+                RenderLiveStatus(res.Data);
+            }
+            else
+            {
+                RenderOfflineStatus(res.Error);
+            }
+        }
+        catch (Exception ex)
+        {
+            RenderOfflineStatus(ex.Message);
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
+    }
+
+    private void RenderOfflineStatus(string detail)
+    {
+        ClusterStatusPillText.Text = "DAEMON STANDBY";
+        ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
+        ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+        RooflineBottleneckText.Text = string.IsNullOrWhiteSpace(detail)
+            ? "Cluster daemon (:11438) offline — click [ START CLUSTER ] to launch."
+            : $"Cluster daemon (:11438) standby ({detail}).";
+    }
+
+    public void RenderLiveStatus(ClusterStatusSnapshot status)
+    {
+        _lastStatus = status;
+        if (status.Active)
+        {
+            ClusterStatusPillText.Text = $"ACTIVE · EPOCH {status.ClusterEpoch}";
+            ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "SignalLocal");
+            ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+        }
+        else if (status.DaemonOnline)
+        {
+            ClusterStatusPillText.Text = "READY";
+            ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "AccentPrimary");
+            ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "AccentPrimary");
+        }
+        else
+        {
+            ClusterStatusPillText.Text = "STANDBY";
+            ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
+            ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+        }
+
+        if (!string.IsNullOrWhiteSpace(status.ActiveNicIp))
+        {
+            string spd = status.ActiveLinkSpeedMbps >= 1000
+                ? $"{status.ActiveLinkSpeedMbps / 1000.0:0.#} Gbps"
+                : $"{status.ActiveLinkSpeedMbps} Mbps";
+            NicReadoutText.Text = $"{status.ActiveNicName} ({spd}) · {status.ActiveNicIp}";
+        }
+
+        var cfg = _configStore?.Load() ?? OfloConfig.Default;
+        if (status.LocalDrives is { Count: > 0 })
+            RenderDrives(status.LocalDrives, cfg.Cluster.FastestDrivePolicy, status.DriveSelection, cfg.ActiveModel?.SizeBytes ?? 0);
+
+        RenderPeers(status.Peers ?? new List<ClusterPeerDto>());
+
+        var roof = status.ActivePlan?.Roofline;
+        var tel = status.Telemetry;
+        double predTps = tel?.PredictedTps > 0 ? tel.PredictedTps : (roof?.NetcodeAsyncTps ?? 0);
+        double liveTps = tel?.LiveTps ?? 0;
+        double alpha = tel?.EmaAcceptanceAlpha > 0 ? tel.EmaAcceptanceAlpha : (roof?.AcceptanceAlpha ?? 0);
+        int dynK = tel?.CurrentK > 0 ? tel.CurrentK : (roof?.OptimalK ?? 0);
+        double hitRate = tel?.PrespecHitRate > 0 ? tel.PrespecHitRate : (roof?.PrespecHitRateEst ?? 0);
+
+        RooflinePredTpsText.Text = predTps > 0 ? $"{predTps:0.0} tok/s" : "-- tok/s";
+        RooflineLiveTpsText.Text = liveTps > 0 ? $"{liveTps:0.0} tok/s" : "-- tok/s";
+        RooflineAlphaKText.Text = alpha > 0 ? $"{alpha * 100:0}% / k={dynK}" : $"-- / k={dynK}";
+        RooflineHitRateText.Text = hitRate > 0 ? $"{hitRate * 100:0}%" : "--%";
+
+        if (!string.IsNullOrWhiteSpace(tel?.DegradedReason))
+        {
+            RooflineBottleneckText.Text = $"DEGRADED: {tel.DegradedReason}";
+            RooflineBottleneckText.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
+        }
+        else if (!string.IsNullOrWhiteSpace(roof?.PrimaryBottleneck))
+        {
+            RooflineBottleneckText.Text = $"Bottleneck: {roof.PrimaryBottleneck} · 1-Tok Sync {roof.Sync1tokRpcTps:0.0} -> Netcode Async {roof.NetcodeAsyncTps:0.0} tok/s";
+            RooflineBottleneckText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        }
+    }
+
+    private void RenderPeers(List<ClusterPeerDto> peers)
+    {
+        PeerListPanel.Children.Clear();
+        PeerSummaryCountText.Text = $"{peers.Count} peer(s)";
+        if (peers.Count == 0)
+        {
+            var empty = new TextBlock
+            {
+                Text = "No remote cluster peers joined yet. Pair a Worker PC or dedicated OfloNode PC on your private LAN.",
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 11
+            };
+            empty.SetResourceReference(StyleProperty, "TypeCallout");
+            PeerListPanel.Children.Add(empty);
+            return;
+        }
+
+        bool anyWifiBackbone = false;
+        foreach (var peer in peers)
+        {
+            if (peer.ManualWifiOverride) anyWifiBackbone = true;
+
+            var row = new Border
+            {
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(0),
+                Padding = new Thickness(8, 6, 8, 6),
+                Margin = new Thickness(0, 0, 0, 5)
+            };
+            row.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
+            row.SetResourceReference(Border.BorderBrushProperty, peer.Healthy ? "BorderHairline" : "SignalDanger");
+
+            var dock = new DockPanel();
+
+            var roleCombo = new ComboBox
+            {
+                Width = 128,
+                FontSize = 10.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsEnabled = !peer.IsCoordinator
+            };
+            roleCombo.Items.Add(new ComboBoxItem { Tag = "auto", Content = "Auto" });
+            roleCombo.Items.Add(new ComboBoxItem { Tag = "backbone", Content = "Backbone" });
+            roleCombo.Items.Add(new ComboBoxItem { Tag = "helper", Content = "Elastic Helper" });
+            roleCombo.SelectedIndex = (peer.Role ?? "auto").Trim().ToLowerInvariant() switch
+            {
+                "backbone" => 1,
+                "helper" or "elastichelper" => 2,
+                _ => 0
+            };
+
+            var capturedPeer = peer;
+            roleCombo.SelectionChanged += async (_, _) =>
+            {
+                if (_suppressUiEvents || roleCombo.SelectedItem is not ComboBoxItem sel) return;
+                string reqRole = sel.Tag?.ToString() ?? "auto";
+                var decision = EvaluateWifiBackboneOverride(capturedPeer, reqRole, PromptWifiBackboneConfirm);
+                if (!decision.Allowed)
+                {
+                    _suppressUiEvents = true;
+                    roleCombo.SelectedIndex = 2; // Revert cleanly to Elastic Helper
+                    _suppressUiEvents = false;
+                    SetFeedback(decision.AdvisoryMessage, isError: false);
+                    return;
+                }
+                if (!string.IsNullOrWhiteSpace(decision.AdvisoryMessage))
+                {
+                    WifiOverrideAdvisoryText.Text = decision.AdvisoryMessage;
+                    WifiOverrideAdvisoryBanner.Visibility = Visibility.Visible;
+                }
+                await ApplyPeerRoleOverrideAsync(capturedPeer, reqRole, decision.ManualWifiOverride);
+            };
+            DockPanel.SetDock(roleCombo, Dock.Right);
+            dock.Children.Add(roleCombo);
+
+            var left = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
+            string linkBadge = peer.LinkClass switch
+            {
+                ClusterLinkClass.WiredEthernet => "[WIRED]",
+                ClusterLinkClass.Wifi => "[WI-FI]",
+                ClusterLinkClass.Loopback => "[LOCAL]",
+                _ => "[LAN]"
+            };
+            string coordTag = peer.IsCoordinator ? " [MAIN SERVER]" : "";
+            var headline = new TextBlock
+            {
+                Text = $"{linkBadge} {peer.HostName} ({peer.LanIp}){coordTag}",
+                FontSize = 11.5
+            };
+            headline.SetResourceReference(StyleProperty, "TypeHeadline");
+            headline.SetResourceReference(
+                TextBlock.ForegroundProperty,
+                peer.LinkClass == ClusterLinkClass.Wifi ? "SignalWarning" : "TextPrimary");
+            left.Children.Add(headline);
+
+            string driveInfo = !string.IsNullOrWhiteSpace(peer.SelectedModelDrive) ? $" · Drive {peer.SelectedModelDrive}" : "";
+            string leaseInfo = peer.LeaseRemainingSec > 0 ? $" · Lease {peer.LeaseRemainingSec}s" : "";
+            var detail = new TextBlock
+            {
+                Text = $"VRAM {peer.EffectiveVramTotalMb / 1024.0:0.#} GB · RAM {peer.RamTotalMb / 1024.0:0.#} GB · RTT {peer.RttMsP50:0.0} ms · {peer.GoodputMbps:0} Mbps{driveInfo}{leaseInfo}",
+                FontSize = 10
+            };
+            detail.SetResourceReference(StyleProperty, "TypeCaption");
+            left.Children.Add(detail);
+
+            dock.Children.Add(left);
+            row.Child = dock;
+            PeerListPanel.Children.Add(row);
+        }
+
+        WifiOverrideAdvisoryBanner.Visibility = anyWifiBackbone ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private bool PromptWifiBackboneConfirm(ClusterPeerDto peer)
+    {
+        if (WifiBackboneConfirmationOverride != null)
+            return WifiBackboneConfirmationOverride(peer);
+
+        var result = MessageBox.Show(
+            $"'{peer.HostName}' ({peer.LanIp}) is connected over WI-FI ({peer.RttMsP50:0.0} ms RTT).\n\n"
+            + "Placing a Wi-Fi peer into the stationary Backbone adds Wi-Fi round-trip latency to every verification step and will trigger Backbone fail-open if this laptop sleeps or disconnects.\n\n"
+            + "Promote this Wi-Fi peer to Backbone anyway (Halda will widen k* automatically)?",
+            "Confirm Wi-Fi Backbone Override",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        return result == MessageBoxResult.Yes;
+    }
+
+    private async Task ApplyPeerRoleOverrideAsync(ClusterPeerDto peer, string preferredRole, bool manualWifiOverride)
+    {
+        if (_configStore == null) return;
+        var cur = _configStore.Load();
+        var cluster = cur.Cluster ?? ClusterConfigDto.Default;
+        var list = (cluster.PeerOverrides ?? new List<ClusterPeerOverrideDto>())
+            .Where(o => !string.Equals(o.NodeId, peer.NodeId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        list.Add(new ClusterPeerOverrideDto
+        {
+            NodeId = peer.NodeId,
+            LanIp = peer.LanIp,
+            PreferredRole = preferredRole,
+            ManualWifiOverride = manualWifiOverride
+        });
+        var saved = _configStore.Save(cur with
+        {
+            Cluster = cluster with
+            {
+                AllowWifiBackboneOverride = cluster.AllowWifiBackboneOverride || manualWifiOverride,
+                PeerOverrides = list
+            }
+        }, projectCompatFiles: false);
+        ConfigUpdated?.Invoke(saved);
+
+        if (_controlClient != null)
+        {
+            var res = await _controlClient.UpdateClusterPeerRoleAsync(
+                new ClusterRoleUpdateRequest(peer.NodeId, peer.LanIp, preferredRole, manualWifiOverride));
+            SetFeedback(
+                res.Ok ? $"Updated peer '{peer.HostName}' role -> {preferredRole}." : $"Saved locally (daemon sync: {res.Error}).",
+                isError: false);
+        }
+    }
+
+    private void TransportModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || TransportModeCombo == null || NicReadoutText == null) return;
+        _hasPendingLocalEdits = true;
+        var mode = ReadSelectedTransportMode();
+        RefreshLocalNicReadout(mode);
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null) ConfigUpdated?.Invoke(saved);
+        SetFeedback($"Cluster transport mode set to {mode.ToDisplayLabel()}.", isError: false);
+    }
+
+    private void AutoToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || AutoRolesBox == null) return;
+        _hasPendingLocalEdits = true;
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null) ConfigUpdated?.Invoke(saved);
+    }
+
+    private void FastestDriveMode_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || AutoFastestDriveBox == null || ManualDriveCombo == null) return;
+        bool isAuto = AutoFastestDriveBox.IsChecked != false;
+        ManualDriveCombo.IsEnabled = !isAuto;
+        _hasPendingLocalEdits = true;
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            RenderDrives(_knownDrives, saved.Cluster.FastestDrivePolicy, null, saved.ActiveModel?.SizeBytes ?? 0);
+            ConfigUpdated?.Invoke(saved);
+        }
+    }
+
+    private void ManualDriveCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || AutoFastestDriveBox == null || ManualDriveCombo == null || AutoFastestDriveBox.IsChecked != false) return;
+        _hasPendingLocalEdits = true;
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            RenderDrives(_knownDrives, saved.Cluster.FastestDrivePolicy, null, saved.ActiveModel?.SizeBytes ?? 0);
+            ConfigUpdated?.Invoke(saved);
+        }
+    }
+
+    private async void RefreshCluster_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshClusterBtn.IsEnabled = false;
+        try
+        {
+            RefreshView();
+            await PollLiveClusterStatusAsync();
+            SetFeedback("Refreshed LAN Cluster status, NICs, and fastest-drive telemetry.", isError: false);
+        }
+        finally
+        {
+            RefreshClusterBtn.IsEnabled = true;
+        }
+    }
+
+    private async void StartCluster_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null) return;
+        StartClusterBtn.IsEnabled = false;
+        SetFeedback("Starting LAN Cluster daemon and applying Halda placement plan...", isError: false);
+        try
+        {
+            TryCommitPendingLocalChanges();
+            var cfg = _configStore.Load();
+            if (_daemonService != null)
+            {
+                var (daemonOk, daemonMsg) = await _daemonService.EnsureStartedAsync(cfg);
+                if (!daemonOk)
+                {
+                    SetFeedback(daemonMsg, isError: true);
+                    return;
+                }
+            }
+
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
+                var res = await client.StartClusterAsync();
+                if (res.Ok && res.Data != null)
+                {
+                    if (res.Data.Status != null) RenderLiveStatus(res.Data.Status);
+                    SetFeedback(string.IsNullOrWhiteSpace(res.Data.Message) ? "LAN Cluster started." : res.Data.Message, isError: false);
+                }
+                else
+                {
+                    SetFeedback($"Cluster start failed: {res.Error}", isError: true);
+                }
+            }
+            finally
+            {
+                owned?.Dispose();
+            }
+        }
+        finally
+        {
+            StartClusterBtn.IsEnabled = true;
+        }
+    }
+
+    private async void RebalanceCluster_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null) return;
+        RebalanceClusterBtn.IsEnabled = false;
+        SetFeedback("Recomputing Halda contiguous layer placement and rebalancing cluster...", isError: false);
+        try
+        {
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
+                var res = await client.RebalanceClusterAsync();
+                if (res.Ok && res.Data != null)
+                {
+                    if (res.Data.Status != null) RenderLiveStatus(res.Data.Status);
+                    SetFeedback(string.IsNullOrWhiteSpace(res.Data.Message) ? "Cluster rebalanced." : res.Data.Message, isError: false);
+                }
+                else
+                {
+                    SetFeedback($"Rebalance failed: {res.Error}", isError: true);
+                }
+            }
+            finally
+            {
+                owned?.Dispose();
+            }
+        }
+        finally
+        {
+            RebalanceClusterBtn.IsEnabled = true;
+        }
+    }
+
+    private async void StopCluster_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null) return;
+        StopClusterBtn.IsEnabled = false;
+        SetFeedback("Stopping LAN Cluster workers and releasing leases...", isError: false);
+        try
+        {
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
+                var res = await client.StopClusterAsync();
+                SetFeedback(res.Ok ? "LAN Cluster stopped cleanly." : $"Stop cluster: {res.Error}", isError: !res.Ok);
+                await PollLiveClusterStatusAsync();
+            }
+            finally
+            {
+                owned?.Dispose();
+            }
+        }
+        finally
+        {
+            StopClusterBtn.IsEnabled = true;
+        }
+    }
+
+    private void SetFeedback(string message, bool isError)
+    {
+        ClusterFeedbackText.Text = message;
+        ClusterFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, isError ? "SignalDanger" : "SignalLocal");
+    }
+}

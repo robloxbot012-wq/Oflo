@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 [CmdletBinding()]
 param(
     [switch]$DebugBuild,
@@ -45,8 +46,8 @@ function Copy-BinarySafe {
     }
 }
 
-Write-Host "[build-rust] Building JStack / Oflo Rust workspace ($Profile): oflo-mcp, jstack-fast, jstack-router..." -ForegroundColor Cyan
-$cargoArgs = @('build', '--manifest-path', $RustManifest)
+Write-Host "[build-rust] Building JStack / Oflo Rust workspace ($Profile): oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-node..." -ForegroundColor Cyan
+$cargoArgs = @('build', '--manifest-path', $RustManifest, '--workspace')
 if (-not $DebugBuild) {
     $cargoArgs += '--release'
 }
@@ -81,7 +82,13 @@ if ($InstallToLocalAide) {
     New-Item -ItemType Directory -Force -Path $localBin | Out-Null
 }
 
-$cliBins = @('oflo-mcp.exe', 'jstack-fast.exe', 'jstack-router.exe')
+$cliBins = @(
+    'oflo-mcp.exe',
+    'jstack-fast.exe',
+    'jstack-router.exe',
+    'oflo-verifyd.exe',
+    'oflo-node.exe'
+)
 foreach ($b in $cliBins) {
     $src = Join-Path $TargetProfileDir $b
     if (-not (Test-Path -LiteralPath $src)) {

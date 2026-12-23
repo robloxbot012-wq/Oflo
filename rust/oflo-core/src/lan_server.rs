@@ -1,3 +1,4 @@
+use crate::cluster::supervisor::{build_cluster_router, ClusterSupervisorState};
 use crate::config::{write_atomic, OfloConfigStore};
 use crate::lan_pairing::{constant_time_eq, LanPairingManager, PairClaimOutcome};
 use crate::lan_policy;
@@ -127,6 +128,7 @@ pub struct LanServerState {
     pub pairing: Arc<LanPairingManager>,
     pub catalog: Arc<OllamaCatalogService>,
     pub server_mode: Arc<ServerModeController>,
+    pub cluster_supervisor: Arc<ClusterSupervisorState>,
     pub bound_port: Mutex<u16>,
     pub latest_gpu: Mutex<GpuInfo>,
     pub latest_models: Mutex<Vec<OllamaModelInfo>>,
@@ -147,12 +149,18 @@ impl LanServerState {
         catalog: Arc<OllamaCatalogService>,
         server_mode: Arc<ServerModeController>,
     ) -> Self {
+        let cluster_supervisor = Arc::new(ClusterSupervisorState::new(
+            Arc::clone(&config_store),
+            Arc::clone(&pairing),
+            Arc::clone(&server_mode),
+        ));
         Self {
             store,
             config_store,
             pairing,
             catalog,
             server_mode,
+            cluster_supervisor,
             bound_port: Mutex::new(DEFAULT_LAN_PORT),
             latest_gpu: Mutex::new(GpuInfo::default()),
             latest_models: Mutex::new(Vec::new()),
@@ -357,6 +365,12 @@ impl LanServerState {
         snap.training_status =
             read_training_status(&self.effective_training_state_dir().join("training-status.json"));
         snap.server_mode = Some(self.server_mode.read_status());
+        snap.cluster = self
+            .cluster_supervisor
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         snap
     }
 
@@ -396,8 +410,9 @@ impl LanServerState {
     }
 }
 
-/// Builds the complete `axum` `:11435` LAN server router.
+/// Builds the complete `axum` `:11435` LAN server router (including mounted `/oflo/cluster/*` routes).
 pub fn build_lan_router(state: Arc<LanServerState>) -> Router {
+    let cluster_router = build_cluster_router(Arc::clone(&state.cluster_supervisor));
     Router::new()
         .route("/", get(handle_stats))
         .route("/stats", get(handle_stats))
@@ -430,6 +445,7 @@ pub fn build_lan_router(state: Arc<LanServerState>) -> Router {
         .route("/ingest/finish", post(handle_ingest_finish))
         .route("/ingest/sample", post(handle_ingest_sample))
         .with_state(state)
+        .merge(cluster_router)
 }
 
 /// Starts the `axum` LAN server on `0.0.0.0:<port>` (pass `0` for an OS-assigned test port).
@@ -551,11 +567,30 @@ async fn handle_stats(
     Json(st.build_stats_snapshot()).into_response()
 }
 
+fn check_lan_or_cluster_pairing_boundary(st: &LanServerState, remote_ip: IpAddr) -> Result<(), Response> {
+    if check_lan_boundary(remote_ip).is_ok() {
+        return Ok(());
+    }
+    let cfg = st.config_store.load();
+    if (cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled)
+        && cfg.cluster.transport_mode.allows_wired_link_local()
+        && st.cluster_supervisor.has_physical_wired_link_local_nic()
+        && lan_policy::is_trusted_cluster_lan_ip(remote_ip, crate::cluster::models::LinkClass::WiredEthernet)
+    {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(json!({ "ok": false, "error": "forbidden" })),
+    )
+        .into_response())
+}
+
 async fn handle_oflo_info(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(st): State<Arc<LanServerState>>,
 ) -> Response {
-    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
         return resp;
     }
     Json(st.build_host_info()).into_response()
@@ -578,7 +613,7 @@ async fn handle_pair_claim(
     Json(req): Json<PairClaimRequest>,
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
-    if let Err(resp) = check_lan_boundary(ip) {
+    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, ip) {
         return resp;
     }
     let port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());

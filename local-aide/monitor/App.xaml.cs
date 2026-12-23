@@ -54,6 +54,7 @@ public partial class App : System.Windows.Application
     private OfloControlClient? _controlClient;
     private HarnessRegistryService? _harnessRegistry;
     private TrainingOrchestratorService? _trainingOrchestrator;
+    private ClusterDaemonService? _clusterDaemonService;
     private StatsPoller? _poller;
     private SettingsStore? _settingsStore;
     private Domain.ModelPricingService? _pricingService;
@@ -69,6 +70,7 @@ public partial class App : System.Windows.Application
     public EnvironmentDiscoveryService? EnvironmentDiscovery => _envDiscovery;
     public GitHubAuthService? GitHubAuth => _githubAuth;
     public TrainingOrchestratorService? TrainingOrchestrator => _trainingOrchestrator;
+    public ClusterDaemonService? ClusterDaemonService => _clusterDaemonService;
     public OfloConfigStore? OfloConfigStore => _ofloStore;
     public ServerModeController ServerModeController { get; } = new();
     public OfloControlClient? ControlClient => _controlClient;
@@ -152,6 +154,7 @@ public partial class App : System.Windows.Application
         _lanDiscovery = new LanDiscoveryService();
         _pairingManager = new LanPairingManager(_ofloStore);
         _harnessRegistry = new HarnessRegistryService(_ofloStore);
+        _clusterDaemonService = new ClusterDaemonService(_ofloStore);
 
         _store = new TelemetryStore(stateDir);
         _poller = new StatsPoller(_store, _ofloStore, _controlClient);
@@ -183,12 +186,15 @@ public partial class App : System.Windows.Application
         {
             _poller?.ReloadOfloConfig();
             SyncLanDiscoveryForRole(cfg);
+            SyncClusterDaemonForRole(cfg);
         };
         _pairingManager.PairingStateChanged += () =>
         {
             if (_ofloStore != null) SyncLanDiscoveryForRole(_ofloStore.Load());
         };
-        SyncLanDiscoveryForRole(_ofloStore.Load());
+        var initialCfg = _ofloStore.Load();
+        SyncLanDiscoveryForRole(initialCfg);
+        SyncClusterDaemonForRole(initialCfg);
 
         _settingsStore = new SettingsStore(stateDir);
         var settings = _settingsStore.LoadSettings();
@@ -229,7 +235,8 @@ public partial class App : System.Windows.Application
             pricingService: _pricingService,
             pricingCatalog: _pricingCatalog,
             serverModeController: ServerModeController,
-            githubAuth: _githubAuth);
+            githubAuth: _githubAuth,
+            clusterDaemonService: _clusterDaemonService);
         _miniBar = new MiniBarWindow(_poller, OpenDashboard, _cloudCoord);
 
         SetupTrayIcon();
@@ -340,12 +347,25 @@ public partial class App : System.Windows.Application
         catch { }
     }
 
+    private void SyncClusterDaemonForRole(OfloConfig cfg)
+    {
+        if (_clusterDaemonService == null) return;
+        if (cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true)
+        {
+            _ = Task.Run(() => _clusterDaemonService.EnsureStartedAsync(cfg));
+        }
+        else
+        {
+            _clusterDaemonService.Stop();
+        }
+    }
+
     private void SyncLanDiscoveryForRole(OfloConfig cfg)
     {
         if (_lanDiscovery == null || _ofloStore == null) return;
         try
         {
-            if (cfg.Role == OfloRole.Host)
+            if (cfg.Role == OfloRole.Host || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true)))
             {
                 _lanDiscovery.StopClientListener();
                 if (!_lanDiscovery.IsHostBeaconing)
@@ -532,6 +552,7 @@ public partial class App : System.Windows.Application
                 mw.SelectSettingsTab("models");
                 mw.SelectSettingsTab("training");
                 mw.SelectSettingsTab("server");
+                mw.SelectSettingsTab("cluster");
                 mw.SelectSettingsTab("general");
                 mw.DismissSettings();
 
@@ -1902,6 +1923,7 @@ public partial class App : System.Windows.Application
             try { pop.Close(); } catch { }
         }
         _popOutWindows.Clear();
+        _clusterDaemonService?.Dispose();
         _lanDiscovery?.Dispose();
         _controlClient?.Dispose();
         _workflowCoord?.Dispose();

@@ -174,14 +174,14 @@ if ($baselineDirty -and -not $simOnly) {
     Write-BaselineSnapshot -StateDir $StateDir -Baseline $baseline
 }
 
-$reportedStopped = if ($Restore) { @() } else { @($newlyStopped.ToArray()) }
-$status = if ($errors.Count -gt 0) { 'Failed' } elseif ($changes -gt 0) { 'Applied' } else { 'Unchanged' }
+$reportedStopped = @(if ($Restore) { @() } else { @($newlyStopped.ToArray()) })
+$status = if (@($errors).Count -gt 0) { 'Failed' } elseif ($changes -gt 0) { 'Applied' } else { 'Unchanged' }
 return [ordered]@{
     status              = $status
     level               = $resolvedLevel
     changes             = $changes
-    stoppedServiceCount = $reportedStopped.Count
-    stoppedServices     = $reportedStopped
-    warnings            = $warnings
-    errors              = $errors
+    stoppedServiceCount = @($reportedStopped).Count
+    stoppedServices     = @($reportedStopped)
+    warnings            = @($warnings)
+    errors              = @($errors)
 }

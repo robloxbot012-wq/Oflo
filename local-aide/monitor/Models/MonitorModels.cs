@@ -325,6 +325,7 @@ public sealed class StatsSnapshot
     [JsonPropertyName("trainingStatus")] public TrainingStatus TrainingStatus { get; set; } = new();
     [JsonPropertyName("serverMode")] public ServerModeSnapshot? ServerMode { get; set; }
     [JsonPropertyName("routerStatus")] public RouterStatusSnapshot? RouterStatus { get; set; }
+    [JsonPropertyName("cluster")] public NetcodeTelemetryDto? Cluster { get; set; }
     [JsonPropertyName("configVersion")] public long ConfigVersion { get; set; }
 }
 

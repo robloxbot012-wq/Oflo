@@ -242,16 +242,23 @@ public sealed class OfloControlClient : IDisposable
         string? clientName = null,
         int monitorPort = LanStatsServer.DefaultPort,
         bool persistToStore = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool allowEthernetDirectLinkLocal = false,
+        bool preserveClusterRole = false)
     {
-        if (!LanAddressPolicy.TryValidateManualLanIp(hostIp, out string normalizedIp, out string ipError))
+        string normalizedIp;
+        string ipError;
+        bool validIp = allowEthernetDirectLinkLocal
+            ? LanAddressPolicy.TryValidateClusterLanIp(hostIp, allowEthernetDirectLinkLocal: true, out normalizedIp, out ipError)
+            : LanAddressPolicy.TryValidateManualLanIp(hostIp, out normalizedIp, out ipError);
+        if (!validIp)
             return OfloApiResult<PairClaimResponse>.Fail(403, ipError);
 
         string cleanPin = (pin ?? "").Trim();
         string effectiveClientName = string.IsNullOrWhiteSpace(clientName) ? Environment.MachineName : clientName.Trim();
         var reqPayload = new PairClaimRequest(cleanPin, effectiveClientName);
 
-        var result = await SendJsonAsync<PairClaimResponse>(
+        var result = await SendJsonCoreAsync<PairClaimResponse>(
             HttpMethod.Post,
             "/pair/claim",
             bodyObj: reqPayload,
@@ -259,6 +266,7 @@ public sealed class OfloControlClient : IDisposable
             hostIpOverride: normalizedIp,
             monitorPortOverride: monitorPort,
             bearerTokenOverride: null,
+            allowEthernetDirectLinkLocal: allowEthernetDirectLinkLocal,
             timeout: DefaultRequestTimeout,
             ct: ct);
 
@@ -281,14 +289,39 @@ public sealed class OfloControlClient : IDisposable
                 MonitorPort: boundPort,
                 PairedAtUtc: claimed.PairedAtUtc);
 
-            var updated = OfloConfigStore.MergeRemoteHostConfig(
-                localCfg with
+            bool keepCluster = preserveClusterRole || localCfg.Role == OfloRole.Cluster;
+            var localWithBinding = keepCluster
+                ? localCfg with
+                {
+                    Role = OfloRole.Cluster,
+                    Cluster = (localCfg.Cluster ?? ClusterConfigDto.Default) with
+                    {
+                        Enabled = true,
+                        IsCoordinator = false
+                    },
+                    LanHost = binding,
+                    LastKnownLanHost = binding
+                }
+                : localCfg with
                 {
                     Role = OfloRole.Client,
                     LanHost = binding,
                     LastKnownLanHost = binding
-                },
-                remoteCfg);
+                };
+
+            var updated = OfloConfigStore.MergeRemoteHostConfig(localWithBinding, remoteCfg);
+            if (keepCluster)
+            {
+                updated = updated with
+                {
+                    Role = OfloRole.Cluster,
+                    Cluster = (updated.Cluster ?? ClusterConfigDto.Default) with
+                    {
+                        Enabled = true,
+                        IsCoordinator = false
+                    }
+                };
+            }
             _configStore.SaveConfig(updated, projectCompatFiles: true);
         }
 
@@ -665,7 +698,190 @@ public sealed class OfloControlClient : IDisposable
             ct: ct);
     }
 
-    private async Task<OfloApiResult<T>> SendJsonAsync<T>(
+    // ── LAN Cluster Control Plane (/oflo/cluster/* -> :11435 -> 127.0.0.1:11438) ──
+
+    private bool ResolveClusterEthernetDirectAllowed()
+    {
+        if (_configStore == null) return true;
+        return (_configStore.Load().Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+    }
+
+    public Task<OfloApiResult<ClusterStatusSnapshot>> GetClusterStatusAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterStatusSnapshot>(
+            HttpMethod.Get,
+            "/oflo/cluster/status",
+            bodyObj: null,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ClusterPeerDto>> GetClusterProfileAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterPeerDto>(
+            HttpMethod.Get,
+            "/oflo/cluster/profile",
+            bodyObj: null,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(15),
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<PlacementPlanDto>> ComputeClusterPlanAsync(
+        object? request = null,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<PlacementPlanDto>(
+            HttpMethod.Post,
+            "/oflo/cluster/plan",
+            bodyObj: request ?? new { },
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(15),
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ClusterActionResponse>> StartClusterAsync(
+        object? request = null,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterActionResponse>(
+            HttpMethod.Post,
+            "/oflo/cluster/start",
+            bodyObj: request ?? new { },
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: EngineApplyTimeout,
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ClusterActionResponse>> StopClusterAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterActionResponse>(
+            HttpMethod.Post,
+            "/oflo/cluster/stop",
+            bodyObj: new { },
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(30),
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ClusterActionResponse>> RebalanceClusterAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterActionResponse>(
+            HttpMethod.Post,
+            "/oflo/cluster/rebalance",
+            bodyObj: new { },
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: EngineApplyTimeout,
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ClusterActionResponse>> UpdateClusterPeerRoleAsync(
+        ClusterRoleUpdateRequest request,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterActionResponse>(
+            HttpMethod.Post,
+            "/oflo/cluster/role",
+            bodyObj: request,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(15),
+            ct: ct);
+    }
+
+    private Task<OfloApiResult<T>> SendClusterJsonAsync<T>(
+        HttpMethod method,
+        string route,
+        object? bodyObj,
+        string? hostIpOverride,
+        int? monitorPortOverride,
+        string? bearerTokenOverride,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        string effectiveHost = hostIpOverride ?? "";
+        int effectivePort = monitorPortOverride ?? 0;
+        if (string.IsNullOrWhiteSpace(effectiveHost) && _configStore != null)
+        {
+            var cfg = _configStore.Load();
+            if (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true))
+            {
+                effectiveHost = "127.0.0.1";
+                if (effectivePort <= 0)
+                    effectivePort = cfg.Cluster?.CoordinatorPort is >= 1024 and <= 65535
+                        ? cfg.Cluster.CoordinatorPort
+                        : ClusterConfigDto.DefaultCoordinatorPort;
+            }
+            else if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            {
+                effectiveHost = cfg.LanHost.Ip;
+                if (effectivePort <= 0) effectivePort = cfg.LanHost.MonitorPort;
+            }
+            else
+            {
+                effectiveHost = "127.0.0.1";
+                if (effectivePort <= 0) effectivePort = ClusterConfigDto.DefaultCoordinatorPort;
+            }
+        }
+        else if (string.IsNullOrWhiteSpace(effectiveHost))
+        {
+            effectiveHost = "127.0.0.1";
+            if (effectivePort <= 0) effectivePort = ClusterConfigDto.DefaultCoordinatorPort;
+        }
+
+        return SendJsonCoreAsync<T>(
+            method,
+            route,
+            bodyObj,
+            includeBearer: true,
+            hostIpOverride: effectiveHost,
+            monitorPortOverride: effectivePort,
+            bearerTokenOverride: bearerTokenOverride,
+            allowEthernetDirectLinkLocal: ResolveClusterEthernetDirectAllowed(),
+            timeout: timeout,
+            ct: ct);
+    }
+
+    private Task<OfloApiResult<T>> SendJsonAsync<T>(
         HttpMethod method,
         string route,
         object? bodyObj,
@@ -676,15 +892,61 @@ public sealed class OfloControlClient : IDisposable
         TimeSpan timeout,
         CancellationToken ct)
     {
-        if (!TryResolveTarget(
+        return SendJsonCoreAsync<T>(
+            method,
+            route,
+            bodyObj,
+            includeBearer,
+            hostIpOverride,
+            monitorPortOverride,
+            bearerTokenOverride,
+            allowEthernetDirectLinkLocal: false,
+            timeout: timeout,
+            ct: ct);
+    }
+
+    private async Task<OfloApiResult<T>> SendJsonCoreAsync<T>(
+        HttpMethod method,
+        string route,
+        object? bodyObj,
+        bool includeBearer,
+        string? hostIpOverride,
+        int? monitorPortOverride,
+        string? bearerTokenOverride,
+        bool allowEthernetDirectLinkLocal,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        Uri? baseUri;
+        string? token;
+        string policyError;
+        if (allowEthernetDirectLinkLocal)
+        {
+            string rawIp = hostIpOverride ?? "127.0.0.1";
+            int port = monitorPortOverride is >= 1 and <= 65535
+                ? monitorPortOverride.Value
+                : LanStatsServer.DefaultPort;
+            if (!LanAddressPolicy.TryValidateClusterLanIp(rawIp, allowEthernetDirectLinkLocal: true, out var normIp, out policyError))
+                return OfloApiResult<T>.Fail(403, policyError);
+
+            baseUri = new Uri($"http://{normIp}:{port}", UriKind.Absolute);
+            token = !string.IsNullOrWhiteSpace(bearerTokenOverride)
+                ? bearerTokenOverride.Trim()
+                : (_configStore != null
+                    ? ((_configStore.LoadSecrets().PairedHostToken ?? "").Trim() is { Length: > 0 } pt
+                        ? pt
+                        : (_configStore.LoadSecrets().HostAuthToken ?? "").Trim())
+                    : null);
+        }
+        else if (!TryResolveTarget(
                 hostIpOverride,
                 monitorPortOverride,
                 bearerTokenOverride,
-                out var baseUri,
+                out baseUri,
                 out _,
                 out _,
-                out var token,
-                out var policyError))
+                out token,
+                out policyError))
         {
             return OfloApiResult<T>.Fail(403, policyError);
         }

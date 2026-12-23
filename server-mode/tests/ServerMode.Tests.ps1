@@ -339,6 +339,152 @@ try {
             Assert-True -Condition ($txt -notmatch $fp.Regex) -Message "Zero hardcode '$($fp.Label)' in $(Split-Path -Leaf $sf)"
         }
     }
+
+    Write-Host '=== 9. Cluster Appliance (OfloNode) Protected Binaries, Private Firewall Ports & Sweeper ===' -ForegroundColor Cyan
+
+    # 9a. Cluster binaries strictly protected (with and without .exe)
+    foreach ($clusterBin in @('oflo-node.exe', 'OfloNode.exe', 'rpc-server.exe', 'ggml-rpc-server.exe', 'oflo-verifyd.exe', 'oflo-mcp.exe', 'jstack-router.exe', 'oflo-node', 'OfloNode', 'rpc-server', 'ggml-rpc-server', 'oflo-verifyd')) {
+        Assert-True -Condition (Test-ProtectedProcess -ProcessName $clusterBin -CommandLine '' -Config $cfg) -Message "Strict Protected Allowlist protects $clusterBin"
+    }
+
+    # 9b. Private LAN cluster firewall ports (:11438, :50052, :11440) open; loopback-only ports never exposed; strictly Private profile
+    foreach ($cPort in @(11434, 11435, 11437, 11438, 11440, 50052)) {
+        Assert-True -Condition (@($cfg['firewallPorts']) -contains $cPort) -Message "Default firewallPorts includes Private LAN port $cPort"
+    }
+    foreach ($loopbackPort in @(11436, 11439, 11441, 50053)) {
+        Assert-True -Condition (@($cfg['firewallPorts']) -notcontains $loopbackPort) -Message "Default firewallPorts NEVER opens loopback-only port $loopbackPort"
+    }
+    $fwSrc = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'scripts\configure-firewall.ps1'), [System.Text.Encoding]::UTF8)
+    Assert-True -Condition ($fwSrc -match '-Profile\s+Private\b' -and $fwSrc -notmatch '-Profile[^\r\n]*Public') -Message 'configure-firewall.ps1 strictly pins rules to Private profile (never Public)'
+
+    # 9c. Oflo role=Node and role=Cluster authorize Server Mode automatically
+    $ofloNodeCfg = Join-Path $tmpState 'oflo-node.json'
+    $ofloClusterCfg = Join-Path $tmpState 'oflo-cluster.json'
+    Write-AtomicJson -Path $ofloNodeCfg -Object ([ordered]@{ role = 'Node' })
+    Write-AtomicJson -Path $ofloClusterCfg -Object ([ordered]@{ role = 'Cluster' })
+    Assert-True -Condition (Test-ServerModeHostAllowed -ComputerName 'CLUSTER-APPLIANCE-01' -Config $cfg -OfloConfigPath $ofloNodeCfg) -Message 'Oflo role=Node authorizes Server Mode automatically'
+    Assert-True -Condition (Test-ServerModeHostAllowed -ComputerName 'CLUSTER-COORD-01' -Config $cfg -OfloConfigPath $ofloClusterCfg) -Message 'Oflo role=Cluster authorizes Server Mode automatically'
+
+    # 9d. ClusterAppliance sweep plan targets all required browsers & apps/overlays, NEVER touches protected binaries or user allowlist
+    $expectedSweepNames = @(
+        'chrome', 'msedge', 'firefox', 'brave', 'opera',
+        'discord', 'steam', 'steamwebhelper', 'epicgameslauncher', 'spotify',
+        'ms-teams', 'teams', 'onedrive', 'widgets', 'widgetservice',
+        'wallpaper32', 'wallpaper64', 'icue', 'lghub', 'armourycrate',
+        'nzxt_cam', 'razercentral'
+    )
+    $planCluster = Get-ServerModeLevelPlan -Level 'Aggressive' -Config $cfg -ClusterAppliance
+    Assert-Equal -Actual ([bool]$planCluster['clusterAppliance']) -Expected $true -Message 'Get-ServerModeLevelPlan -ClusterAppliance sets clusterAppliance=true'
+    foreach ($swName in $expectedSweepNames) {
+        Assert-True -Condition (@($planCluster['clusterApplianceSweepProcesses']) -contains $swName) -Message "ClusterAppliance sweep list includes $swName"
+    }
+
+    # Build deterministic mock process table with: all 22 hogs + all protected cluster binaries + OS core + custom user allowlist entries (including .exe-suffixed customAllowlistProcesses)
+    $customLocalCfgPath = Join-Path $tmpState 'server-mode.local.json'
+    Write-AtomicJson -Path $customLocalCfgPath -Object ([ordered]@{
+        allowThisHost            = $true
+        protectedProcesses       = @('firefox.exe')
+        customAllowlistProcesses = @('spotify.exe', 'discord.exe')
+        extraKillProcesses       = @('oflo-node', 'rpc-server', 'ggml-rpc-server', 'oflo-verifyd', 'OfloNode', 'oflo-mcp', 'jstack-router', 'explorer')
+    })
+    $customCfg = Import-ServerModeConfig -ConfigPath $customLocalCfgPath
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'oflo-node.exe' -CommandLine '' -Config $customCfg) -Message 'Custom server-mode.local.json CANNOT weaken core protection of oflo-node.exe'
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'Spotify' -CommandLine '' -Config $customCfg) -Message 'Custom .exe allowlist (spotify.exe) protects bare process name Spotify'
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'Spotify.exe' -CommandLine '' -Config $customCfg) -Message 'Custom .exe allowlist (spotify.exe) protects Spotify.exe'
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'Discord' -CommandLine '' -Config $customCfg) -Message 'Custom .exe allowlist (discord.exe) protects bare process name Discord'
+    Assert-True -Condition (Test-ProtectedProcess -ProcessName 'firefox' -CommandLine '' -Config $customCfg) -Message 'Protected .exe entry (firefox.exe) protects bare process name firefox'
+
+    $mockSweepProcs = New-Object System.Collections.ArrayList
+    $mockVram = @{}
+    $nextPid = 5000
+    foreach ($hog in $expectedSweepNames) {
+        [void]$mockSweepProcs.Add([pscustomobject]@{
+            ProcessId       = $nextPid
+            ParentProcessId = 4
+            Name            = "$hog.exe"
+            CommandLine     = "C:\Apps\$hog.exe"
+            WorkingSetSize  = [long](100MB)
+        })
+        if ($hog -in @('chrome', 'msedge', 'wallpaper64')) {
+            $mockVram[$nextPid] = 250.0
+        }
+        $nextPid++
+    }
+    foreach ($prot in @('oflo-node.exe', 'OfloNode.exe', 'rpc-server.exe', 'ggml-rpc-server.exe', 'oflo-verifyd.exe', 'oflo-mcp.exe', 'jstack-router.exe', 'llama-server.exe', 'explorer.exe', 'dwm.exe', 'NVDisplay.Container.exe')) {
+        [void]$mockSweepProcs.Add([pscustomobject]@{
+            ProcessId       = $nextPid
+            ParentProcessId = 4
+            Name            = $prot
+            CommandLine     = "C:\System\$prot"
+            WorkingSetSize  = [long](512MB)
+        })
+        $mockVram[$nextPid] = 4096.0
+        $nextPid++
+    }
+
+    $drySweep = Invoke-ClusterApplianceProcessSweep -Config $customCfg -DryRun -Processes $mockSweepProcs.ToArray() -GpuVramByPid $mockVram
+    Assert-Equal -Actual $drySweep['status'] -Expected 'DryRun' -Message 'ClusterAppliance sweep DryRun reports status=DryRun'
+    Assert-Equal -Actual ([bool]$drySweep['dryRun']) -Expected $true -Message 'ClusterAppliance sweep DryRun sets dryRun=true'
+    Assert-Equal -Actual ([int]$drySweep['killedCount']) -Expected 0 -Message 'ClusterAppliance sweep DryRun kills ZERO processes'
+    # 22 hogs minus 3 user-allowlisted (.exe-suffixed spotify.exe, discord.exe, firefox.exe) = 19 would-kill targets
+    Assert-Equal -Actual ([int]$drySweep['wouldKillCount']) -Expected 19 -Message 'ClusterAppliance sweep targets 19 non-allowlisted hogs (22 minus 3 .exe-suffixed user-protected)'
+    Assert-Equal -Actual ([double]$drySweep['estimatedRamReclaimMb']) -Expected 1900.0 -Message 'ClusterAppliance sweep estimates exact RAM reclaim (19 * 100 MB = 1900 MB)'
+    Assert-Equal -Actual ([double]$drySweep['estimatedVramReclaimMb']) -Expected 750.0 -Message 'ClusterAppliance sweep estimates exact VRAM reclaim (3 * 250 MB = 750 MB)'
+    Assert-Equal -Actual ([double]$drySweep['estimatedReclaimedMb']) -Expected 2650.0 -Message 'ClusterAppliance sweep estimates exact total reclaim (2650 MB)'
+    $wouldKillNames = @($drySweep['wouldKill'] | ForEach-Object { [string]$_['name'] })
+    Assert-True -Condition ($wouldKillNames -notcontains 'spotify' -and $wouldKillNames -notcontains 'discord' -and $wouldKillNames -notcontains 'firefox') -Message 'User .exe-suffixed allowlist (spotify.exe, discord.exe, firefox.exe) excluded from wouldKill'
+    foreach ($neverKill in @('oflo-node', 'OfloNode', 'rpc-server', 'ggml-rpc-server', 'oflo-verifyd', 'oflo-mcp', 'jstack-router', 'llama-server', 'explorer', 'dwm', 'NVDisplay.Container')) {
+        Assert-True -Condition ($wouldKillNames -notcontains $neverKill) -Message "Protected binary '$neverKill' NEVER appears in wouldKill even when injected in extraKillProcesses"
+    }
+    Assert-True -Condition ([int]$drySweep['skippedProtectedCount'] -ge 10) -Message 'ClusterAppliance sweep reports skippedProtected entries for blocked binaries and .exe-suffixed user allowlist'
+
+    # 9e. End-to-end controller DryRun tests for Apply -ClusterAppliance, SweepProcesses, Reconcile, and Restore (zero disk mutations!)
+    $clusterDryStateDir = Join-Path $tmpState 'cluster-dry'
+    $applyClusterResFile = Join-Path $tmpState 'cluster-apply-dry.json'
+    $null = & (Join-Path $repoRoot 'server-mode.ps1') -Action Apply -Level Aggressive -ClusterAppliance -DryRun -ConfigPath $customLocalCfgPath -StateDir $clusterDryStateDir -ResultFile $applyClusterResFile -Json 2>&1
+    Assert-Equal -Actual $LASTEXITCODE -Expected 0 -Message 'server-mode.ps1 -Action Apply -Level Aggressive -ClusterAppliance -DryRun exits 0'
+    Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $clusterDryStateDir 'server-mode-state.json'))) -Message 'Apply -ClusterAppliance -DryRun creates zero server-mode-state.json'
+    Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $clusterDryStateDir 'baseline-snapshot.json'))) -Message 'Apply -ClusterAppliance -DryRun creates zero baseline-snapshot.json'
+    $applyClusterObj = Read-JsonHashtable -Path $applyClusterResFile
+    Assert-Equal -Actual ([bool]$applyClusterObj['clusterAppliance']) -Expected $true -Message 'Apply -ClusterAppliance emits clusterAppliance=true'
+    Assert-Equal -Actual $applyClusterObj['activeLevel'] -Expected 'aggressive' -Message 'Apply -ClusterAppliance emits activeLevel=aggressive'
+    Assert-True -Condition ($null -ne $applyClusterObj['clusterSweep'] -and $applyClusterObj['clusterSweep'].Contains('wouldKill') -and $applyClusterObj['clusterSweep'].Contains('estimatedReclaimedMb')) -Message 'Apply -ClusterAppliance emits clusterSweep wouldKill & estimatedReclaimedMb'
+
+    $sweepResFile = Join-Path $tmpState 'cluster-sweep-dry.json'
+    $null = & (Join-Path $repoRoot 'server-mode.ps1') -Action SweepProcesses -DryRun -ConfigPath $customLocalCfgPath -StateDir $clusterDryStateDir -ResultFile $sweepResFile -Json 2>&1
+    Assert-Equal -Actual $LASTEXITCODE -Expected 0 -Message 'server-mode.ps1 -Action SweepProcesses -DryRun exits 0'
+    $sweepObj = Read-JsonHashtable -Path $sweepResFile
+    Assert-Equal -Actual $sweepObj['action'] -Expected 'SweepProcesses' -Message 'SweepProcesses emits action=SweepProcesses'
+    Assert-Equal -Actual ([int]$sweepObj['killedCount']) -Expected 0 -Message 'SweepProcesses -DryRun kills ZERO processes'
+    Assert-True -Condition ($sweepObj.Contains('wouldKill') -and $sweepObj.Contains('estimatedReclaimedMb')) -Message 'SweepProcesses -DryRun reports wouldKill and estimatedReclaimedMb'
+
+    $reconcileResFile = Join-Path $tmpState 'cluster-reconcile-dry.json'
+    $null = & (Join-Path $repoRoot 'server-mode.ps1') -Action Reconcile -ClusterAppliance -DryRun -ConfigPath $customLocalCfgPath -StateDir $clusterDryStateDir -ResultFile $reconcileResFile -Json 2>&1
+    Assert-Equal -Actual $LASTEXITCODE -Expected 0 -Message 'server-mode.ps1 -Action Reconcile -ClusterAppliance -DryRun exits 0'
+    $reconcileObj = Read-JsonHashtable -Path $reconcileResFile
+    Assert-Equal -Actual ([bool]$reconcileObj['clusterAppliance']) -Expected $true -Message 'Reconcile -ClusterAppliance emits clusterAppliance=true'
+    Assert-True -Condition ($null -ne $reconcileObj['clusterSweep']) -Message 'Reconcile -ClusterAppliance integrates clusterSweep report'
+
+    # 9f. 1-command restore-server-mode.ps1 DryRun rollback preserves immutable baseline-snapshot.json
+    $rollbackStateDir = Join-Path $tmpState 'rollback-check'
+    $rbBase = Read-BaselineSnapshot -StateDir $rollbackStateDir
+    $null = Save-BaselineKeyOnce -Baseline $rbBase -PathSegments @('power', 'originalSchemeGuid') -Value 'orig-scheme-guid-aaa'
+    $rbBase['firewallRulesAdded'] = @('ServerModeLanPort-11438', 'ServerModeLanPort-11440', 'ServerModeLanPort-50052')
+    Write-BaselineSnapshot -StateDir $rollbackStateDir -Baseline $rbBase
+    $rbHashBefore = Get-FileSha256Hex -Path (Get-BaselineSnapshotPath -StateDir $rollbackStateDir)
+    $null = & (Join-Path $repoRoot 'restore-server-mode.ps1') -DryRun -ConfigPath $customLocalCfgPath -StateDir $rollbackStateDir -Json 2>&1
+    Assert-Equal -Actual $LASTEXITCODE -Expected 0 -Message 'restore-server-mode.ps1 -DryRun exits 0'
+    $rbHashAfter = Get-FileSha256Hex -Path (Get-BaselineSnapshotPath -StateDir $rollbackStateDir)
+    Assert-Equal -Actual $rbHashAfter -Expected $rbHashBefore -Message 'restore-server-mode.ps1 -DryRun preserves baseline-snapshot.json SHA-256 unchanged'
+
+    # 9g. Independent scripts/build-oflo-node.ps1 PowerShell 5.1 AST syntax validation
+    $buildNodeScript = Join-Path (Split-Path -Parent $repoRoot) 'scripts\build-oflo-node.ps1'
+    if (Test-Path -LiteralPath $buildNodeScript) {
+        $bnTokens = $null
+        $bnErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($buildNodeScript, [ref]$bnTokens, [ref]$bnErrors)
+        Assert-Equal -Actual $bnErrors.Count -Expected 0 -Message 'AST parse clean: scripts/build-oflo-node.ps1 (PS 5.1)'
+    }
 } finally {
     if (Test-Path -LiteralPath $tmpState) { Remove-Item -LiteralPath $tmpState -Recurse -Force -ErrorAction SilentlyContinue }
 }

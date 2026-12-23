@@ -1,0 +1,21 @@
+[package]
+name = "oflo-node"
+version = "2.1.0"
+edition = "2021"
+description = "Standalone pure-Rust Dedicated Cluster PC Appliance daemon for Oflo LAN Cluster"
+
+[[bin]]
+name = "oflo-node"
+path = "src/main.rs"
+
+[dependencies]
+oflo-core = { path = "../oflo-core" }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"

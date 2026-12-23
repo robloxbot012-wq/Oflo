@@ -1,5 +1,6 @@
 mod agent_worker;
 mod cli;
+mod cluster_cli;
 mod llm_client;
 mod mcp;
 mod switch_engine;
@@ -26,6 +27,9 @@ fn print_usage() {
     eprintln!("  oflo-mcp connect <id|all>                       Connect harness(es) via Oflo registry");
     eprintln!("  oflo-mcp disconnect <id|all>                    Disconnect harness(es)");
     eprintln!("  oflo-mcp status                                 Inspect Oflo config, LAN routes & environment");
+    eprintln!("  oflo-mcp cluster <sim|plan|probe|status|start|stop|rebalance|bench> [--json]");
+    eprintln!("  oflo-mcp cluster-daemon [--port 11438]          Run unified LAN Cluster coordinator daemon");
+    eprintln!("  oflo-mcp worker [--join <ip>] [--port 11438]    Run headless LAN Cluster worker supervisor");
     eprintln!("  oflo-mcp --self-test                            Run isolated self-test suite");
     eprintln!("  oflo-mcp --version                              Print version");
 }
@@ -89,6 +93,9 @@ fn main() {
             "switch-engine" => switch_engine::run_cli(&args[1..]).await,
             "start-engine" => switch_engine::run_start_engine_cli(&args[1..]).await,
             "agent-worker" => agent_worker::run_worker(&args[1..]).await,
+            "cluster" => cluster_cli::run_cluster_cli(&args[1..]).await,
+            "cluster-daemon" => cluster_cli::run_cluster_daemon_cli(&args[1..], false).await,
+            "worker" => cluster_cli::run_cluster_daemon_cli(&args[1..], true).await,
             "--self-test" | "self-test" => cli::cmd_self_test().await,
             other => {
                 eprintln!("Unknown subcommand: {other}");
