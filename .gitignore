@@ -7,6 +7,10 @@ dist/
 **/dist/
 dist-stage/
 **/dist-stage/
+dist-node/
+**/dist-node/
+dist-node-stage/
+**/dist-node-stage/
 rust/target/
 local-aide/monitor/rust-engine/target/
 **/target/

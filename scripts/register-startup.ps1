@@ -1,4 +1,4 @@
-# Register Hybrid WPF Oflo.exe as native Windows app ("Offload") & login auto-start (no admin required)
+﻿# Register Hybrid WPF Oflo.exe as native Windows app ("Offload") & login auto-start (no admin required)
 $ErrorActionPreference = 'Stop'
 $RepoRoot       = Split-Path -Parent $PSScriptRoot
 $DistExe        = Join-Path $RepoRoot 'dist\Oflo.exe'
@@ -14,7 +14,7 @@ $BundledIcon = Join-Path $InstallDir 'app.ico'
 $AssetIcon   = Join-Path $RepoRoot 'local-aide\monitor\Assets\app.ico'
 $IconPath    = if (Test-Path -LiteralPath $BundledIcon) { $BundledIcon } elseif (Test-Path -LiteralPath $AssetIcon) { $AssetIcon } else { $ExePath }
 $AppUserModelId = 'Oflo.Desktop'
-$DisplayVersion = '2.1.0'
+$DisplayVersion = '2.2.0'
 
 function Set-ShortcutAppUserModelId {
     param(
@@ -121,6 +121,26 @@ try {
     Write-Warning "Could not stamp AppUserModelID on ${shortcutPath}: $_"
 }
 Write-Host "Registered Start Menu shortcut: $shortcutPath (AppUserModelID=$AppUserModelId)"
+
+# 2. (b) Refresh existing Taskbar pin target/icon in place without unpinning
+$taskbarDir = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+foreach ($pinName in @('Oflo.lnk', 'Offload.lnk')) {
+    $pinPath = Join-Path $taskbarDir $pinName
+    if (Test-Path -LiteralPath $pinPath) {
+        try {
+            $pin = $wsh.CreateShortcut($pinPath)
+            $pin.TargetPath = $ExePath
+            $pin.WorkingDirectory = $InstallDir
+            $pin.Description = 'Oflo — Local GPU AI Offloading & Training'
+            $pin.IconLocation = "$IconPath,0"
+            $pin.Save()
+            try { Set-ShortcutAppUserModelId -ShortcutPath $pinPath -AppId $AppUserModelId } catch { }
+            Write-Host "Refreshed Taskbar pin shortcut: $pinPath -> $ExePath"
+        } catch {
+            Write-Warning "Could not refresh Taskbar pin ${pinPath}: $_"
+        }
+    }
+}
 
 # 3. (b) Windows App Paths (Offload.exe and Oflo.exe)
 foreach ($aliasExe in @('Offload.exe', 'Oflo.exe')) {

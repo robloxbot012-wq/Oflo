@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -44,6 +44,8 @@ const RUST_BIN_NAMES = Object.freeze([
   "oflo-mcp.exe",
   "jstack-router.exe",
   "jstack-fast.exe",
+  "oflo-verifyd.exe",
+  "oflo-node.exe",
   "jstack_graph_engine.dll",
 ]);
 const NODE_BIN_NAMES = Object.freeze(["oflo-node.exe"]);
@@ -355,6 +357,36 @@ function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
+function sleepSyncMs(ms) {
+  const clamped = Math.max(0, Number(ms) || 0);
+  if (clamped <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, clamped);
+  } catch {
+    const end = Date.now() + clamped;
+    while (Date.now() < end) {
+      // Fallback busy-wait only if SharedArrayBuffer is unavailable.
+    }
+  }
+}
+
+function copyFileWithRetry(src, dest, maxAttempts = 8, delayMs = 350) {
+  mkdirSync(dirname(dest), { recursive: true });
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      copyFileSync(src, dest);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        sleepSyncMs(delayMs);
+      }
+    }
+  }
+  throw lastErr;
+}
+
 function copyBinarySkipIfIdentical(src, dest) {
   mkdirSync(dirname(dest), { recursive: true });
   if (existsSync(dest)) {
@@ -367,11 +399,155 @@ function copyBinarySkipIfIdentical(src, dest) {
     }
   }
   try {
-    copyFileSync(src, dest);
+    copyFileWithRetry(src, dest, 5, 250);
     return { copied: true, skipped: false };
   } catch (err) {
     return { copied: false, skipped: false, locked: true, error: err.message };
   }
+}
+
+function resolveInstallDirFromShortcutTarget(targetPath, kind = "oflo") {
+  const raw = String(targetPath || "").trim().replace(/^"(.*)"$/, "$1").trim();
+  if (!raw) return null;
+  const normalized = resolve(expandHome(raw));
+  const exeName = basename(normalized).toLowerCase();
+
+  if (kind === "node") {
+    if (exeName !== "oflonode.exe") return null;
+    return {
+      installDir: dirname(normalized),
+      exePath: normalized,
+      isMonitorDist: false,
+      isFlat: true,
+    };
+  }
+
+  if (exeName !== "oflo.exe") return null;
+  const parent = dirname(normalized);
+  const parentName = basename(parent).toLowerCase();
+  if (parentName === "dist") {
+    const grand = dirname(parent);
+    const grandName = basename(grand).toLowerCase();
+    const greatGrand = dirname(grand);
+    const greatGrandName = basename(greatGrand).toLowerCase();
+    if (grandName === "monitor" && greatGrandName === "local-aide") {
+      return {
+        installDir: dirname(greatGrand),
+        exePath: normalized,
+        isMonitorDist: true,
+        isFlat: false,
+      };
+    }
+    return {
+      installDir: grand,
+      exePath: normalized,
+      isMonitorDist: false,
+      isFlat: false,
+    };
+  }
+
+  return {
+    installDir: parent,
+    exePath: normalized,
+    isMonitorDist: false,
+    isFlat: true,
+  };
+}
+
+function detectPinnedInstallTarget(kind = "oflo") {
+  if (process.env.OFLO_SKIP_PINNED_DETECT === "1") {
+    return null;
+  }
+
+  const overrideTarget = process.env.OFLO_PINNED_TARGET_OVERRIDE?.trim();
+  if (overrideTarget) {
+    const parsed = resolveInstallDirFromShortcutTarget(overrideTarget, kind);
+    return parsed ? { ...parsed, source: "env-override", shortcutPath: null } : null;
+  }
+
+  if (process.platform !== "win32" || hasStateDirOverride()) {
+    return null;
+  }
+
+  const psScript =
+    "$kind = $env:OFLO_DETECT_KIND; " +
+    "$taskbarDir = Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'; " +
+    "$programsDir = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'; " +
+    "$lnkNames = if ($kind -eq 'node') { @('OfloNode.lnk') } else { @('Oflo.lnk','Offload.lnk') }; " +
+    "$appPathNames = if ($kind -eq 'node') { @('OfloNode.exe') } else { @('Oflo.exe','Offload.exe') }; " +
+    "$wsh = New-Object -ComObject WScript.Shell; " +
+    "foreach ($name in $lnkNames) { " +
+    "  $p = Join-Path $taskbarDir $name; " +
+    "  if (Test-Path -LiteralPath $p) { " +
+    "    try { $t = $wsh.CreateShortcut($p).TargetPath; if ($t) { ConvertTo-Json -Compress @{ source = 'taskbar'; shortcutPath = $p; targetPath = $t }; exit 0 } } catch { } " +
+    "  } " +
+    "}; " +
+    "foreach ($name in $lnkNames) { " +
+    "  $p = Join-Path $programsDir $name; " +
+    "  if (Test-Path -LiteralPath $p) { " +
+    "    try { $t = $wsh.CreateShortcut($p).TargetPath; if ($t) { ConvertTo-Json -Compress @{ source = 'start-menu'; shortcutPath = $p; targetPath = $t }; exit 0 } } catch { } " +
+    "  } " +
+    "}; " +
+    "foreach ($alias in $appPathNames) { " +
+    "  $reg = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\' + $alias; " +
+    "  if (Test-Path -LiteralPath $reg) { " +
+    "    try { $t = (Get-ItemProperty -LiteralPath $reg -ErrorAction SilentlyContinue).'(Default)'; if ($t) { ConvertTo-Json -Compress @{ source = 'app-paths'; shortcutPath = $reg; targetPath = $t }; exit 0 } } catch { } " +
+    "  } " +
+    "}";
+
+  const res = runPowerShell(["-Command", psScript], {
+    capture: true,
+    env: { OFLO_DETECT_KIND: kind },
+  });
+  if (res.status !== 0) return null;
+  const raw = String(res.stdout || "").trim();
+  if (!raw) return null;
+
+  try {
+    const hit = JSON.parse(raw);
+    const parsed = resolveInstallDirFromShortcutTarget(hit?.targetPath, kind);
+    if (!parsed) return null;
+    if (!existsSync(parsed.exePath) && !existsSync(parsed.installDir)) {
+      return null;
+    }
+    return {
+      ...parsed,
+      source: String(hit.source || "shortcut"),
+      shortcutPath: hit.shortcutPath ? String(hit.shortcutPath) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveTargetInstall(opts, kind = "oflo") {
+  const defaultDir = kind === "node" ? getDefaultNodeInstallDir() : getDefaultInstallDir();
+  const hasExplicitDir =
+    Boolean(opts.dirExplicit) ||
+    (Boolean(opts.dir) && resolve(expandHome(opts.dir)) !== resolve(defaultDir));
+
+  if (hasExplicitDir) {
+    return {
+      installDir: resolve(expandHome(opts.dir)),
+      detectedFrom: null,
+      pinned: null,
+    };
+  }
+
+  const pinned = detectPinnedInstallTarget(kind);
+  if (pinned) {
+    return {
+      installDir: pinned.installDir,
+      detectedFrom: pinned.source,
+      pinned,
+    };
+  }
+
+  return {
+    installDir: resolve(defaultDir),
+    detectedFrom: null,
+    pinned: null,
+  };
 }
 
 function walkFiles(rootDir) {
@@ -402,7 +578,7 @@ function stopRunningOfloProcesses() {
   runPowerShell(
     [
       "-Command",
-      "foreach ($p in @('Oflo','LocalAideMonitor')) { Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 400",
+      "foreach ($p in @('Oflo','LocalAideMonitor','jstack-router','oflo-verifyd','oflo-node','oflo-mcp')) { Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700",
     ],
     { capture: true }
   );
@@ -412,14 +588,14 @@ function stopRunningOfloNodeProcesses() {
   runPowerShell(
     [
       "-Command",
-      "foreach ($p in @('OfloNode','oflo-node')) { Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 400",
+      "foreach ($p in @('OfloNode','oflo-node')) { Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700",
     ],
     { capture: true }
   );
 }
 
 const APP_DISPLAY_NAME = "Oflo";
-const APP_DISPLAY_VERSION = "2.1.0";
+const APP_DISPLAY_VERSION = VERSION;
 const APP_USER_MODEL_ID = "Oflo.Desktop";
 const APP_DESCRIPTION = "Oflo — Local GPU AI Offloading & Training";
 
@@ -504,7 +680,11 @@ function registerNodeWindowsStartup(ofloNodeExePath, iconPath = null) {
         "Set-ItemProperty -Path $uk -Name 'DisplayVersion' -Value $env:OFLO_APP_VERSION; " +
         "Set-ItemProperty -Path $uk -Name 'InstallLocation' -Value $dir; " +
         "New-ItemProperty -Path $uk -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null; " +
-        "New-ItemProperty -Path $uk -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null",
+        "New-ItemProperty -Path $uk -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null; " +
+        "$tbDir = Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'; " +
+        "$tbPin = Join-Path $tbDir 'OfloNode.lnk'; " +
+        "if (Test-Path -LiteralPath $tbPin) { " +
+        "try { $p = $wsh.CreateShortcut($tbPin); $p.TargetPath = $exe; $p.WorkingDirectory = $dir; $p.Description = $env:OFLO_APP_DESC; $p.IconLocation = ($icon + ',0'); $p.Save() } catch { } }",
     ],
     {
       capture: true,
@@ -625,7 +805,13 @@ function registerWindowsStartup(ofloExePath, iconPath = null) {
         "try { Marshal.ThrowExceptionForHR(st.SetValue(ref k, ref v)); Marshal.ThrowExceptionForHR(st.Commit()); pf.Save(lnk, true); } " +
         "finally { PropVariantClear(ref v); Marshal.ReleaseComObject(l); } } }'; " +
         "Add-Type -TypeDefinition $cs -Language CSharp -ErrorAction Stop; " +
-        "[OfloAumid]::Set($lnkPath, $env:OFLO_APP_ID) " +
+        "[OfloAumid]::Set($lnkPath, $env:OFLO_APP_ID); " +
+        "$tbDir = Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'; " +
+        "foreach ($pinName in @('Oflo.lnk','Offload.lnk')) { " +
+        "$tbPin = Join-Path $tbDir $pinName; " +
+        "if (Test-Path -LiteralPath $tbPin) { " +
+        "try { $p = $wsh.CreateShortcut($tbPin); $p.TargetPath = $exe; $p.WorkingDirectory = $dir; $p.Description = $env:OFLO_APP_DESC; $p.IconLocation = ($icon + ',0'); $p.Save(); [OfloAumid]::Set($tbPin, $env:OFLO_APP_ID) } catch { } " +
+        "} } " +
         "} catch { }",
     ],
     {
@@ -656,7 +842,8 @@ function launchOfloDetached(ofloExePath) {
 }
 
 function buildNodeInstallPlan(opts, action = "install") {
-  const installDir = resolve(expandHome(opts.dir || getDefaultNodeInstallDir()));
+  const target = resolveTargetInstall(opts, "node");
+  const installDir = target.installDir;
   const stateDir = getStateDir();
   const nodeGuiTarget = join(installDir, "OfloNode.exe");
   const nodeDaemonTarget = join(installDir, "oflo-node.exe");
@@ -760,6 +947,7 @@ function buildNodeInstallPlan(opts, action = "install") {
     platform: process.platform,
     source: opts.fromSource ? "source" : "github-release-with-source-fallback",
     installDir,
+    detectedFrom: target.detectedFrom,
     stateDir,
     configPath,
     serverModeDir: serverModeDirTarget,
@@ -790,6 +978,7 @@ function buildNodeInstallPlan(opts, action = "install") {
     },
     flags: {
       node: true,
+      overwrite: Boolean(opts.overwrite || action === "update"),
       fromSource: Boolean(opts.fromSource),
       noLaunch: Boolean(opts.noLaunch),
       noStartup: Boolean(opts.noStartup),
@@ -807,7 +996,8 @@ function buildInstallPlan(opts, action = "install") {
   if (isNodeApplianceMode(opts)) {
     return buildNodeInstallPlan(opts, action);
   }
-  const installDir = resolve(expandHome(opts.dir || getDefaultInstallDir()));
+  const target = resolveTargetInstall(opts, "oflo");
+  const installDir = target.installDir;
   const stateDir = getStateDir();
   const localAideBinDir = getLocalAideBinDir();
   const mappedRole = opts.role ? normalizeRole(opts.role) : null;
@@ -891,12 +1081,14 @@ function buildInstallPlan(opts, action = "install") {
     platform: process.platform,
     source: opts.fromSource ? "source" : "github-release-with-source-fallback",
     installDir,
+    detectedFrom: target.detectedFrom,
     stateDir,
     localAideBinDir,
     configPath,
     role: mappedRole,
     routing: buildDefaultRouting(routeMode),
     flags: {
+      overwrite: Boolean(opts.overwrite || action === "update"),
       fromSource: Boolean(opts.fromSource),
       noLaunch: Boolean(opts.noLaunch),
       noStartup: Boolean(opts.noStartup),
@@ -1056,7 +1248,7 @@ async function installNodeFromReleaseZip(asset, installDir) {
     const uiExeSrc = byName.get("oflonode.exe");
     const uiExeTarget = join(installDir, "OfloNode.exe");
     if (uiExeSrc) {
-      copyFileSync(uiExeSrc, uiExeTarget);
+      copyFileWithRetry(uiExeSrc, uiExeTarget);
     }
 
     const daemonExeSrc = byName.get("oflo-node.exe");
@@ -1151,7 +1343,7 @@ function installNodeFromSource(installDir, opts) {
   };
 }
 
-async function installFromReleaseZip(asset, installDir, localAideBinDir) {
+async function installFromReleaseZip(asset, installDir, localAideBinDir, pinnedTarget = null) {
   const workDir = join(tmpdir(), `offload-release-${process.pid}-${randomBytes(4).toString("hex")}`);
   const zipPath = join(workDir, asset.assetName);
   const stageDir = join(workDir, "extracted");
@@ -1191,9 +1383,13 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir) {
 
     const extractedFiles = walkFiles(stageDir);
     const byName = new Map();
+    let extractedServerModeDir = null;
     for (const file of extractedFiles) {
       const base = file.split(/[\\/]/).pop().toLowerCase();
       if (!byName.has(base)) byName.set(base, file);
+      if (base === "server-mode.ps1" && !extractedServerModeDir) {
+        extractedServerModeDir = dirname(file);
+      }
     }
 
     const distDir = join(installDir, "dist");
@@ -1202,17 +1398,30 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir) {
     mkdirSync(rustBinDir, { recursive: true });
     mkdirSync(localAideBinDir, { recursive: true });
 
+    // Stop running Oflo GUI and helper daemons before overwriting dist/Oflo.exe or rust/bin/*.exe.
+    stopRunningOfloProcesses();
+
     const ofloExeSrc = byName.get("oflo.exe");
+    const targetExe = join(distDir, "Oflo.exe");
     if (ofloExeSrc) {
-      stopRunningOfloProcesses();
-      const targetExe = join(distDir, "Oflo.exe");
-      copyFileSync(ofloExeSrc, targetExe);
+      copyFileWithRetry(ofloExeSrc, targetExe);
+      const monitorDistExe = join(installDir, "local-aide", "monitor", "dist", "Oflo.exe");
+      if (existsSync(monitorDistExe) || pinnedTarget?.isMonitorDist) {
+        copyFileWithRetry(ofloExeSrc, monitorDistExe);
+      }
+      if (pinnedTarget?.isFlat && pinnedTarget.exePath && resolve(pinnedTarget.exePath) !== resolve(targetExe)) {
+        copyFileWithRetry(ofloExeSrc, pinnedTarget.exePath);
+      }
     }
 
     const iconSrc =
       byName.get("app.ico") || join(PACKAGE_ROOT, "local-aide", "monitor", "Assets", "app.ico");
     if (existsSync(iconSrc)) {
       copyFileSync(iconSrc, join(distDir, "app.ico"));
+      const monitorDistDir = join(installDir, "local-aide", "monitor", "dist");
+      if (existsSync(monitorDistDir)) {
+        copyFileSync(iconSrc, join(monitorDistDir, "app.ico"));
+      }
     }
 
     for (const binName of RUST_BIN_NAMES) {
@@ -1235,6 +1444,7 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir) {
     const scriptsDir = join(installDir, "scripts");
     for (const scriptName of [
       "build-oflo.ps1",
+      "build-oflo-node.ps1",
       "build-rust.ps1",
       "register-startup.ps1",
       "reset-server-backend.ps1",
@@ -1246,10 +1456,23 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir) {
       }
     }
 
+    if (extractedServerModeDir) {
+      copyCleanServerModeDir(extractedServerModeDir, join(installDir, "server-mode"));
+    }
+
+    const trainingStagingTarget = join(installDir, "local-aide", "training-staging");
+    for (const trainFile of ["cluster_trainer.py", "run-training.ps1"]) {
+      const src = byName.get(trainFile);
+      if (src) {
+        mkdirSync(trainingStagingTarget, { recursive: true });
+        copyFileSync(src, join(trainingStagingTarget, trainFile));
+      }
+    }
+
     return {
       installedVia: "release-zip",
       tagName: asset.tagName,
-      ofloExe: existsSync(join(distDir, "Oflo.exe")) ? join(distDir, "Oflo.exe") : null,
+      ofloExe: existsSync(targetExe) ? targetExe : null,
       mcpExe: existsSync(join(rustBinDir, "oflo-mcp.exe"))
         ? join(rustBinDir, "oflo-mcp.exe")
         : join(localAideBinDir, "oflo-mcp.exe"),
@@ -1349,6 +1572,7 @@ function parseInstallFlags(args) {
     routeExplicit: false,
     dir: getDefaultInstallDir(),
     dirExplicit: false,
+    overwrite: false,
     fromSource: false,
     noLaunch: false,
     noStartup: false,
@@ -1366,6 +1590,8 @@ function parseInstallFlags(args) {
       opts.help = true;
     } else if (arg === "--node") {
       opts.node = true;
+    } else if (arg === "--overwrite") {
+      opts.overwrite = true;
     } else if (arg === "--from-source") {
       opts.fromSource = true;
     } else if (arg === "--no-launch") {
@@ -1443,8 +1669,14 @@ class CliUsageError extends Error {
 }
 
 async function cmdInstallNode(opts, action = "install") {
-  const installDir = resolve(expandHome(opts.dir || getDefaultNodeInstallDir()));
+  const target = resolveTargetInstall(opts, "node");
+  const installDir = target.installDir;
   const stateDir = getStateDir();
+  if (target.detectedFrom) {
+    console.log(
+      `[0/4] Detected ${target.detectedFrom}-pinned OfloNode (${target.pinned?.exePath}) -> overwriting ${installDir}`
+    );
+  }
 
   let acquired = null;
   if (!opts.fromSource) {
@@ -1582,9 +1814,15 @@ async function cmdInstallOrUpdate(args, action = "install") {
     return cmdInstallNode(opts, action);
   }
 
-  const installDir = resolve(expandHome(opts.dir));
+  const target = resolveTargetInstall(opts, "oflo");
+  const installDir = target.installDir;
   const stateDir = getStateDir();
   const localAideBinDir = getLocalAideBinDir();
+  if (target.detectedFrom) {
+    console.log(
+      `[0/4] Detected ${target.detectedFrom}-pinned Oflo (${target.pinned?.exePath}) -> overwriting ${installDir}`
+    );
+  }
 
   let acquired = null;
   if (!opts.fromSource) {
@@ -1595,7 +1833,7 @@ async function cmdInstallOrUpdate(args, action = "install") {
       asset = null;
     }
     if (asset) {
-      acquired = await installFromReleaseZip(asset, installDir, localAideBinDir);
+      acquired = await installFromReleaseZip(asset, installDir, localAideBinDir, target.pinned);
     } else {
       console.log(
         `[1/4] Prebuilt ${RELEASE_ASSET_NAME} not found on GitHub Releases; falling back to source build...`
@@ -1997,7 +2235,8 @@ Install / Update Options:
   --role <standalone|server|client|cluster|node>
                                         Set node role (Standalone / Host / Client / Cluster / Node)
   --route <low|medium|aggressive>       Set initial routing mode (default: medium)
-  --dir <path>                          Install directory (default: ~/Offload or ~/OfloNode with --node)
+  --dir <path>                          Install directory (default: auto-detect taskbar/Start Menu pin, else ~/Offload or ~/OfloNode)
+  --overwrite                           Stop running Oflo/OfloNode processes and overwrite the pinned installation in place
   --from-source                         Build from source via scripts/build-oflo.ps1 (or scripts/build-oflo-node.ps1 with --node)
   --connect-all                         Auto-connect all detected AI harnesses (desktop installs only)
   --no-server-mode                      Skip automatic Aggressive + ClusterAppliance Server Mode apply in --node mode
@@ -2007,8 +2246,9 @@ Install / Update Options:
   --yes, -y                             Non-interactive mode
 
 Quick Start:
-  npx github:robloxbot012-wq/Oflo
-  npx github:robloxbot012-wq/Oflo --node
+  npx -y github:robloxbot012-wq/Oflo update
+  npx -y github:robloxbot012-wq/Oflo update --node
+  npx -y github:robloxbot012-wq/Oflo
   offload route medium
   offload connect all`);
 }
@@ -2076,12 +2316,14 @@ export {
   NODE_APP_DISPLAY_NAME,
   NODE_APP_USER_MODEL_ID,
   NODE_FIREWALL_PORTS,
+  RUST_BIN_NAMES,
   buildInstallPlan,
   buildNodeInstallPlan,
   buildNodeWindowsRegistrationSpec,
   buildWindowsRegistrationSpec,
   registerNodeWindowsStartup,
   registerWindowsStartup,
+  resolveInstallDirFromShortcutTarget,
 };
 
 if (isDirectRun) {

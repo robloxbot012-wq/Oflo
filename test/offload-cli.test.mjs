@@ -55,14 +55,15 @@ function withTempDir(fn) {
 test("--help and --version exit 0 with expected output", () => {
   const help = runCli(["--help"]);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /offload v2\.1\.0/);
+  assert.match(help.stdout, /offload v2\.2\.0/);
   assert.match(help.stdout, /offload route \[low\|medium\|aggressive\]/);
   assert.match(help.stdout, /offload connect <harness\|all>/);
+  assert.match(help.stdout, /--overwrite/);
   assert.match(help.stdout, /--dry-run/);
 
   const ver = runCli(["--version"]);
   assert.equal(ver.status, 0, ver.stderr);
-  assert.equal(ver.stdout.trim(), "offload 2.1.0");
+  assert.equal(ver.stdout.trim(), "offload 2.2.0");
 });
 
 test("install --dry-run --role server --route aggressive outputs valid plan with zero disk mutations", () => {
@@ -325,10 +326,11 @@ test("npm pack --dry-run succeeds and includes bin/offload.mjs", () => {
   assert.ok(Array.isArray(parsed) && parsed.length === 1);
   const pkg = parsed[0];
   assert.equal(pkg.name, "offload-ai");
-  assert.equal(pkg.version, "2.1.0");
+  assert.equal(pkg.version, "2.2.0");
   const packedPaths = pkg.files.map((f) => f.path);
   assert.ok(packedPaths.includes("bin/offload.mjs"), `bin/offload.mjs missing from pack: ${packedPaths.join(", ")}`);
   assert.ok(packedPaths.includes("harnesses.json"), "harnesses.json missing from pack");
+  assert.ok(packedPaths.includes("scripts/build-oflo-node.ps1"), "scripts/build-oflo-node.ps1 missing from pack");
   assert.ok(packedPaths.includes("package.json"), "package.json missing from pack");
 });
 
@@ -343,7 +345,7 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
 
     const spec = buildWindowsRegistrationSpec(exePath);
     assert.equal(spec.displayName, "Oflo");
-    assert.equal(spec.displayVersion, "2.1.0");
+    assert.equal(spec.displayVersion, "2.2.0");
     assert.equal(spec.publisher, "Oflo");
     assert.equal(spec.appUserModelId, "Oflo.Desktop");
     assert.equal(spec.description, "Oflo — Local GPU AI Offloading & Training");
@@ -363,7 +365,7 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
       DisplayName: "Oflo",
       DisplayIcon: `${exePath},0`,
       Publisher: "Oflo",
-      DisplayVersion: "2.1.0",
+      DisplayVersion: "2.2.0",
       InstallLocation: distDir,
       NoModify: 1,
       NoRepair: 1,
@@ -378,7 +380,7 @@ test("native Windows Search registration spec covers Start Menu, App Paths, and 
     const step4 = plan.steps.find((s) => s.id === "startup-and-launch");
     assert.ok(step4?.windowsRegistration);
     assert.equal(step4.windowsRegistration.displayName, "Oflo");
-    assert.equal(step4.windowsRegistration.displayVersion, "2.1.0");
+    assert.equal(step4.windowsRegistration.displayVersion, "2.2.0");
     assert.equal(step4.windowsRegistration.appUserModelId, "Oflo.Desktop");
   });
 });
@@ -389,7 +391,8 @@ test("register-startup.ps1 and build-oflo.ps1 contain Offload Start Menu, App Pa
   assert.match(regPs, /Oflo\.Desktop/);
   assert.match(regPs, /App Paths\\\$aliasExe/);
   assert.match(regPs, /Uninstall\\Oflo/);
-  assert.match(regPs, /DisplayVersion.*2\.1\.0|DisplayVersion = '2\.1\.0'/);
+  assert.match(regPs, /DisplayVersion.*2\.2\.0|DisplayVersion = '2\.2\.0'/);
+  assert.match(regPs, /TaskBar/);
   assert.match(regPs, /NoModify/);
   assert.match(regPs, /NoRepair/);
   assert.match(regPs, /Remove-Item.*LocalAideMonitor/);
@@ -493,4 +496,78 @@ test("scripts/build-oflo-node.ps1 and --help advertise OfloNode appliance build 
     assert.equal(spec.startupRunKey, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\OfloNode");
     assert.equal(spec.uninstallKey, "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OfloNode");
   });
+});
+
+test("update --overwrite targets taskbar-pinned Oflo/OfloNode installs and bundles all cluster Rust binaries", async () => {
+  const { RUST_BIN_NAMES, resolveInstallDirFromShortcutTarget } = await import("../bin/offload.mjs");
+
+  assert.ok(RUST_BIN_NAMES.includes("oflo-verifyd.exe"), "RUST_BIN_NAMES must include oflo-verifyd.exe");
+  assert.ok(RUST_BIN_NAMES.includes("oflo-node.exe"), "RUST_BIN_NAMES must include oflo-node.exe");
+
+  const stdDist = resolveInstallDirFromShortcutTarget("C:\\Users\\alice\\CustomOflo\\dist\\Oflo.exe", "oflo");
+  assert.equal(stdDist?.installDir, resolve("C:\\Users\\alice\\CustomOflo"));
+  assert.equal(stdDist?.isMonitorDist, false);
+  assert.equal(stdDist?.isFlat, false);
+
+  const monDist = resolveInstallDirFromShortcutTarget(
+    "C:\\Users\\alice\\Work\\Offload\\local-aide\\monitor\\dist\\Oflo.exe",
+    "oflo"
+  );
+  assert.equal(monDist?.installDir, resolve("C:\\Users\\alice\\Work\\Offload"));
+  assert.equal(monDist?.isMonitorDist, true);
+
+  const nodePin = resolveInstallDirFromShortcutTarget("D:\\ClusterBox\\OfloNode.exe", "node");
+  assert.equal(nodePin?.installDir, resolve("D:\\ClusterBox"));
+  assert.equal(resolveInstallDirFromShortcutTarget("C:\\Windows\\notepad.exe", "oflo"), null);
+  assert.equal(resolveInstallDirFromShortcutTarget("C:\\Users\\alice\\dist\\Oflo.exe", "node"), null);
+
+  withTempDir((tmp) => {
+    const stateDir = join(tmp, "state");
+    const pinnedRoot = join(tmp, "PinnedOflo");
+    const pinnedExe = join(pinnedRoot, "dist", "Oflo.exe");
+    const explicitDir = join(tmp, "ExplicitDir");
+
+    const upd = runCli(["update", "--overwrite", "--dry-run"], {
+      LOCAL_AIDE_STATE_DIR: stateDir,
+      OFLO_PINNED_TARGET_OVERRIDE: pinnedExe,
+    });
+    assert.equal(upd.status, 0, upd.stderr);
+    const plan = JSON.parse(upd.stdout);
+    assert.equal(plan.action, "update");
+    assert.equal(plan.installDir, pinnedRoot);
+    assert.equal(plan.detectedFrom, "env-override");
+    assert.equal(plan.flags.overwrite, true);
+    assert.ok(plan.steps[0].targets.binaries.includes("oflo-verifyd.exe"));
+    assert.ok(plan.steps[0].targets.binaries.includes("oflo-node.exe"));
+
+    // Explicit --dir overrides taskbar pin detection
+    const explicit = runCli(["update", "--overwrite", "--dir", explicitDir, "--dry-run"], {
+      LOCAL_AIDE_STATE_DIR: stateDir,
+      OFLO_PINNED_TARGET_OVERRIDE: pinnedExe,
+    });
+    assert.equal(explicit.status, 0, explicit.stderr);
+    const explicitPlan = JSON.parse(explicit.stdout);
+    assert.equal(explicitPlan.installDir, explicitDir);
+    assert.equal(explicitPlan.detectedFrom, null);
+
+    // Dedicated OfloNode pin detection
+    const pinnedNodeRoot = join(tmp, "PinnedNode");
+    const nodeUpd = runCli(["update", "--node", "--overwrite", "--dry-run"], {
+      LOCAL_AIDE_STATE_DIR: stateDir,
+      OFLO_PINNED_TARGET_OVERRIDE: join(pinnedNodeRoot, "OfloNode.exe"),
+    });
+    assert.equal(nodeUpd.status, 0, nodeUpd.stderr);
+    const nodePlan = JSON.parse(nodeUpd.stdout);
+    assert.equal(nodePlan.action, "update");
+    assert.equal(nodePlan.applianceMode, true);
+    assert.equal(nodePlan.installDir, pinnedNodeRoot);
+    assert.equal(nodePlan.detectedFrom, "env-override");
+    assert.equal(nodePlan.flags.overwrite, true);
+  });
+
+  const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.version, "2.2.0");
+  assert.match(pkg.scripts.update, /offload\.mjs update --overwrite/);
+  assert.match(pkg.scripts["update:node"], /offload\.mjs update --node --overwrite/);
+  assert.match(pkg.scripts["update:source"], /offload\.mjs update --from-source --overwrite/);
 });
