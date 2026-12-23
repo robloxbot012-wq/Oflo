@@ -74,9 +74,11 @@ function Write-Manifest {
     param([string]$StageDir, [string]$ProductName, [string]$Ver)
     $stageFull = (Resolve-Path -LiteralPath $StageDir).Path.TrimEnd('\')
     $entries = New-Object 'System.Collections.Generic.List[object]'
+    [long]$totalBytes = 0
     foreach ($f in (Get-ChildItem -LiteralPath $stageFull -Recurse -File | Sort-Object FullName)) {
         if ($f.Name -eq "MANIFEST.json") { continue }
         $rel = $f.FullName.Substring($stageFull.Length).TrimStart('\').Replace('\', '/')
+        $totalBytes += $f.Length
         $entries.Add([ordered]@{
             path = $rel
             bytes = $f.Length
@@ -87,7 +89,7 @@ function Write-Manifest {
         version = $Ver
         builtUtc = [DateTime]::UtcNow.ToString("o")
         fileCount = $entries.Count
-        totalBytes = ($entries | Measure-Object -Property bytes -Sum).Sum
+        totalBytes = $totalBytes
         externalBootstrapper = "Install-Oflo-Dependencies.bat"
         externalBootstrapperScript = "scripts/install-dependencies.ps1"
         externalRuntimes = @(
