@@ -273,6 +273,71 @@ public sealed class StatsPoller : IDisposable
         return false;
     }
 
+    private bool _localClusterWorkerActive;
+
+    /// <summary>
+    /// Starts or stops the local GPU as a DiLoCo Cluster Training worker when this PC is a
+    /// contributing Cluster Host (e.g. RTX 5080 joining ServerPC's RTX PRO 4000 Blackwell).
+    /// </summary>
+    public bool TryLocalClusterWorkerAction(
+        bool start,
+        bool forceStop,
+        string coordinatorUrl,
+        string? authToken,
+        out string error)
+    {
+        error = "";
+        if (_hostServer == null)
+        {
+            error = "Local cluster worker host service not attached";
+            return false;
+        }
+        var (status, body) = start
+            ? _hostServer.HandleClusterWorkerStart(coordinatorUrl, authToken)
+            : _hostServer.HandleTrainStop(forceStop);
+        if (status.StartsWith("200", StringComparison.Ordinal) || status.StartsWith("409", StringComparison.Ordinal))
+        {
+            _localClusterWorkerActive = start;
+            return true;
+        }
+        error = $"{status}: {body}";
+        return false;
+    }
+
+    private void SyncLocalClusterTrainingWorker(StatsSnapshot remoteSnap, OfloConfig ofloCfg, bool contributeHost, string serverIp)
+    {
+        if (_hostServer == null) return;
+        var trainCfg = ofloCfg.Cluster?.Training ?? ClusterTrainingConfigDto.Default;
+        bool eligibleWorker = contributeHost && trainCfg.IncludeContributingHost;
+
+        var ts = remoteSnap.TrainingStatus;
+        string state = (ts?.State ?? "idle").Trim().ToLowerInvariant();
+        bool serverTrainingActive = ts != null
+            && ts.ClusterTrainingActive
+            && (state == "running" || state == "evaluating");
+
+        if (eligibleWorker && serverTrainingActive)
+        {
+            if (!_localClusterWorkerActive)
+            {
+                string coordUrl = !string.IsNullOrWhiteSpace(ts?.ClusterCoordinatorUrl)
+                    ? ts!.ClusterCoordinatorUrl.Trim()
+                    : $"http://{serverIp}:11439";
+                // Ensure the URL uses the reachable paired LAN/Ethernet server IP rather than 127.0.0.1
+                if (coordUrl.Contains("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                    || coordUrl.Contains("localhost", StringComparison.OrdinalIgnoreCase))
+                {
+                    coordUrl = $"http://{serverIp}:11439";
+                }
+                TryLocalClusterWorkerAction(true, false, coordUrl, _remoteGatewayToken, out _);
+            }
+        }
+        else if (_localClusterWorkerActive)
+        {
+            TryLocalClusterWorkerAction(false, false, "", null, out _);
+        }
+    }
+
     public async Task<ServerModeOperationResult> ExecuteServerModeActionAsync(
         ServerModeActionKind action,
         CancellationToken ct = default)
@@ -1485,6 +1550,7 @@ public sealed class StatsPoller : IDisposable
                     remote.Source = $"lan-host ({serverIp})";
                     remote.SourceKind = SnapshotSourceKind.RemoteLanHost;
                     remote = ApplyClusterHostContributionProjection(remote, ofloCfg, contributeHost);
+                    SyncLocalClusterTrainingWorker(remote, ofloCfg, contributeHost, serverIp);
                     _lastRemoteSnap = remote;
                     _lastRemoteSnapUtc = DateTime.UtcNow;
                     TriggerBackgroundTelemetrySync(serverIp);

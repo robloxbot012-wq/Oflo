@@ -24,10 +24,13 @@ public partial class SettingsSheet : UserControl
     private readonly SpringChannel _slideY;
     private readonly List<TabSpec> _tabs = new();
     private readonly Dictionary<string, Button> _tabButtons = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly SpringSpec TabScrollSpring = new(DampingRatio: 1.0, ResponseSeconds: 0.12);
     private double _tabScrollPos;
     private double _tabScrollVel;
     private double _tabScrollTarget;
     private bool _tabScrollAnimating;
+    private double _lastLeftFade = -1.0;
+    private double _lastRightFade = -1.0;
     private long _lastRenderTicks;
 
     private SettingsStore? _settingsStore;
@@ -177,8 +180,43 @@ public partial class SettingsSheet : UserControl
             }
         };
 
-        Unloaded += (_, _) => StopTabScrollAnimation();
+        Loaded += (_, _) =>
+        {
+            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+            ThemeManager.Instance.ThemeChanged += OnThemeChanged;
+            RefreshTabFadeBrushes();
+            UpdateTabOverflowIndicators();
+        };
+        Unloaded += (_, _) =>
+        {
+            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
+            StopTabScrollAnimation();
+        };
         Visibility = Visibility.Collapsed;
+    }
+
+    private void OnThemeChanged(AppAppearance _) => RefreshTabFadeBrushes();
+
+    private void RefreshTabFadeBrushes()
+    {
+        var baseColor = Colors.Black;
+        if (TryFindResource("SurfaceWindow") is SolidColorBrush sb)
+            baseColor = sb.Color;
+        var solid = Color.FromArgb(242, baseColor.R, baseColor.G, baseColor.B);
+        var clear = Color.FromArgb(0, baseColor.R, baseColor.G, baseColor.B);
+
+        if (TabOverflowLeftFadeEdge != null)
+        {
+            var leftBrush = new LinearGradientBrush(solid, clear, new Point(0, 0), new Point(1, 0));
+            leftBrush.Freeze();
+            TabOverflowLeftFadeEdge.Background = leftBrush;
+        }
+        if (TabOverflowRightFadeEdge != null)
+        {
+            var rightBrush = new LinearGradientBrush(clear, solid, new Point(0, 0), new Point(1, 0));
+            rightBrush.Freeze();
+            TabOverflowRightFadeEdge.Background = rightBrush;
+        }
     }
 
     public static bool ShouldShowServerTab(OfloConfig cfg)
@@ -318,10 +356,13 @@ public partial class SettingsSheet : UserControl
         double max = SettingsTabsScroller.ScrollableWidth;
         if (max <= 0.5) return;
 
-        if (!_tabScrollAnimating)
-            _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
-
-        _tabScrollTarget = Math.Clamp(_tabScrollTarget - e.Delta * 0.9, 0.0, max);
+        // Immediate low-latency response on wheel input with snappy glide tail
+        double current = _tabScrollAnimating ? _tabScrollPos : SettingsTabsScroller.HorizontalOffset;
+        double step = -e.Delta * 0.85;
+        _tabScrollTarget = Math.Clamp((_tabScrollAnimating ? _tabScrollTarget : current) + step, 0.0, max);
+        _tabScrollPos = Math.Clamp(current + step * 0.45, 0.0, max);
+        SettingsTabsScroller.ScrollToHorizontalOffset(_tabScrollPos);
+        UpdateTabOverflowIndicators(_tabScrollPos);
         StartTabScrollAnimation();
     }
 
@@ -345,46 +386,60 @@ public partial class SettingsSheet : UserControl
 
     private void SettingsTabsScroller_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (!_tabScrollAnimating)
-        {
-            _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
-            _tabScrollTarget = _tabScrollPos;
-        }
-        UpdateTabOverflowIndicators();
+        if (_tabScrollAnimating)
+            return;
+
+        _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
+        _tabScrollTarget = _tabScrollPos;
+        UpdateTabOverflowIndicators(_tabScrollPos);
     }
 
     private void SettingsTabsScroller_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        _lastLeftFade = -1.0;
+        _lastRightFade = -1.0;
         UpdateTabOverflowIndicators();
     }
 
-    internal static double ComputeTabOverflowFade(double remainingPx, double fadeRangePx = 64.0)
+    internal static double ComputeTabOverflowFade(double remainingPx, double fadeRangePx = 48.0)
     {
         if (remainingPx <= 0.5 || fadeRangePx <= 0.0) return 0.0;
         double t = Math.Clamp(remainingPx / fadeRangePx, 0.0, 1.0);
         return t * t * (3.0 - 2.0 * t); // smoothstep cubic fade
     }
 
-    private void UpdateTabOverflowIndicators()
+    private void UpdateTabOverflowIndicators() => UpdateTabOverflowIndicators(null);
+
+    private void UpdateTabOverflowIndicators(double? explicitOffset)
     {
         if (SettingsTabsScroller == null || TabOverflowLeftOverlay == null || TabOverflowRightOverlay == null)
             return;
 
         double scrollable = SettingsTabsScroller.ScrollableWidth;
-        double offset = SettingsTabsScroller.HorizontalOffset;
+        double offset = Math.Clamp(explicitOffset ?? SettingsTabsScroller.HorizontalOffset, 0.0, Math.Max(0.0, scrollable));
 
         double leftFade = scrollable > 1.0 ? ComputeTabOverflowFade(offset) : 0.0;
         double rightFade = scrollable > 1.0 ? ComputeTabOverflowFade(scrollable - offset) : 0.0;
 
-        TabOverflowLeftOverlay.Opacity = leftFade;
-        TabOverflowLeftOverlay.IsHitTestVisible = leftFade > 0.12;
-        if (TabOverflowLeftSlide != null)
-            TabOverflowLeftSlide.X = (1.0 - leftFade) * -6.0;
+        if (Math.Abs(leftFade - _lastLeftFade) >= 0.004)
+        {
+            _lastLeftFade = leftFade;
+            TabOverflowLeftOverlay.Visibility = leftFade > 0.005 ? Visibility.Visible : Visibility.Collapsed;
+            TabOverflowLeftOverlay.Opacity = leftFade;
+            TabOverflowLeftOverlay.IsHitTestVisible = leftFade > 0.12;
+            if (TabOverflowLeftSlide != null)
+                TabOverflowLeftSlide.X = (1.0 - leftFade) * -4.0;
+        }
 
-        TabOverflowRightOverlay.Opacity = rightFade;
-        TabOverflowRightOverlay.IsHitTestVisible = rightFade > 0.12;
-        if (TabOverflowRightSlide != null)
-            TabOverflowRightSlide.X = (1.0 - rightFade) * 6.0;
+        if (Math.Abs(rightFade - _lastRightFade) >= 0.004)
+        {
+            _lastRightFade = rightFade;
+            TabOverflowRightOverlay.Visibility = rightFade > 0.005 ? Visibility.Visible : Visibility.Collapsed;
+            TabOverflowRightOverlay.Opacity = rightFade;
+            TabOverflowRightOverlay.IsHitTestVisible = rightFade > 0.12;
+            if (TabOverflowRightSlide != null)
+                TabOverflowRightSlide.X = (1.0 - rightFade) * 4.0;
+        }
     }
 
     private void StartTabScrollAnimation()
@@ -417,19 +472,19 @@ public partial class SettingsSheet : UserControl
         double max = SettingsTabsScroller.ScrollableWidth;
         _tabScrollTarget = Math.Clamp(_tabScrollTarget, 0.0, max);
 
-        var st = SpringSolver.Step(_tabScrollPos, _tabScrollVel, _tabScrollTarget, dt, SpringSpec.UiDefault, 0.35, 0.5);
+        var st = SpringSolver.Step(_tabScrollPos, _tabScrollVel, _tabScrollTarget, dt, TabScrollSpring, 0.4, 0.6);
         _tabScrollPos = Math.Clamp(st.Position, 0.0, max);
         _tabScrollVel = st.Velocity;
         SettingsTabsScroller.ScrollToHorizontalOffset(_tabScrollPos);
 
-        if (st.IsSettled || Math.Abs(_tabScrollTarget - _tabScrollPos) < 0.4)
+        if (st.IsSettled || Math.Abs(_tabScrollTarget - _tabScrollPos) < 0.5)
         {
             _tabScrollPos = _tabScrollTarget;
             _tabScrollVel = 0.0;
             SettingsTabsScroller.ScrollToHorizontalOffset(_tabScrollTarget);
             StopTabScrollAnimation();
         }
-        UpdateTabOverflowIndicators();
+        UpdateTabOverflowIndicators(_tabScrollPos);
     }
 
     private void EnsureActiveTabVisible(bool immediate = false)

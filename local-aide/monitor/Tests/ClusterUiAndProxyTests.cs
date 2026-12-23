@@ -2380,6 +2380,63 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal(ClusterGpuLayoutMode.ExpandedSideScroll, ClusterGpuChartsControl.ComputeLayoutMode(8));
     }
 
+    [Fact]
+    public void TelemetryCharts_ComputeDailyBarWidth_UsesFatBarForTodayWindow()
+    {
+        double todayW = TelemetryCharts.ComputeDailyBarWidth(plotW: 600.0, pointCount: 1);
+        double weekW = TelemetryCharts.ComputeDailyBarWidth(plotW: 600.0, pointCount: 7);
+        double monthW = TelemetryCharts.ComputeDailyBarWidth(plotW: 600.0, pointCount: 30);
+
+        Assert.True(todayW >= 300.0, $"Expected fat Today bar >= 300px on 600px canvas, got {todayW}");
+        Assert.True(todayW > weekW * 3.0);
+        Assert.True(weekW > monthW);
+    }
+
+    [Fact]
+    public void LanStatsServer_ClusterTraining_AutoEngagesMultiGpuPoolAndSupportsWorkerOverride()
+    {
+        // Even if Cluster.Training.Enabled was left at legacy default (false),
+        // >=2 active contributing GPUs in Cluster Mode (e.g. ServerPC 24GB + Host RTX 5080 16GB)
+        // must automatically emit -ClusterMode and pool both GPUs.
+        var cfg = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with
+            {
+                Enabled = true,
+                NodeMode = ClusterMachineRole.Server,
+                ContributeHostHardware = true,
+                Training = ClusterTrainingConfigDto.Default with { Enabled = false, IncludeContributingHost = true }
+            }
+        };
+        var participants = new List<ClusterTrainParticipantDto>
+        {
+            new() { NodeId = "serverpc", HostName = "ServerPC", NodeMode = "server", GpuName = "RTX PRO 4000 Blackwell", VramTotalMb = 24467, Included = true },
+            new() { NodeId = "host-5080", HostName = "DESKTOP-UG77E1I", NodeMode = "host", GpuName = "RTX 5080", VramTotalMb = 16303, ContributeHostHardware = true, Included = true }
+        };
+
+        string serverArgs = LanStatsServer.BuildTrainingScriptArguments(
+            @"C:\oflo\training\run-training.ps1",
+            @"C:\oflo\training",
+            enableContinuous: true,
+            cfg,
+            participants);
+        Assert.Contains("-ClusterMode", serverArgs);
+        Assert.Contains("-ClusterRole \"server\"", serverArgs);
+        Assert.Contains("DESKTOP-UG77E1I", serverArgs);
+        Assert.Contains("16303", serverArgs);
+
+        string workerArgs = LanStatsServer.BuildTrainingScriptArguments(
+            @"C:\oflo\training\run-training.ps1",
+            @"C:\oflo\training",
+            enableContinuous: true,
+            cfg,
+            participants,
+            clusterRoleOverride: "worker");
+        Assert.Contains("-ClusterMode", workerArgs);
+        Assert.Contains("-ClusterRole \"worker\"", workerArgs);
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

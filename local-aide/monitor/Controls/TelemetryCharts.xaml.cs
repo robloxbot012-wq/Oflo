@@ -15,7 +15,7 @@ namespace LocalAideMonitor.Controls;
 
 public partial class TelemetryCharts : UserControl
 {
-    private enum ChartMode { None, DailyTokens, PeakBuckets, GitHubCadence }
+    private enum ChartMode { None, DailyTokens, PeakBuckets, GitHubCadence, CacheEfficiency }
 
     private const double PadLeft = 44.0;
     private const double PadRight = 8.0;
@@ -77,6 +77,30 @@ public partial class TelemetryCharts : UserControl
         Redraw();
     }
 
+    public void SetCacheEfficiencySeries(string title, IReadOnlyList<DailyUsagePoint> series, string summaryHint)
+    {
+        _mode = ChartMode.CacheEfficiency;
+        _daily = series;
+        _hoverIndex = -1;
+        _defaultReadout = summaryHint;
+        TitleText.Text = title;
+        HoverReadout.Text = summaryHint;
+        SetLegend(("Cache Hit %", "SignalGemini"), ("API Value ($)", "SignalWarning"));
+        AutomationProperties.SetName(PlotCanvas, $"{title}. {summaryHint}");
+        Redraw();
+    }
+
+    public static double ComputeDailyBarWidth(double plotW, int pointCount)
+    {
+        if (pointCount <= 0 || plotW <= 0) return 4.0;
+        double slotW = plotW / pointCount;
+        if (pointCount == 1)
+            return Math.Clamp(plotW * 0.58, 96.0, Math.Max(96.0, plotW * 0.68));
+        if (pointCount <= 7)
+            return Math.Clamp(slotW * 0.68, 18.0, 80.0);
+        return Math.Clamp(slotW * 0.62, 6.0, 44.0);
+    }
+
     private void SetLegend(params (string Label, string BrushKey)[] items)
     {
         LegendPanel.Children.Clear();
@@ -130,6 +154,7 @@ public partial class TelemetryCharts : UserControl
         int count = _mode switch
         {
             ChartMode.DailyTokens => _daily.Count,
+            ChartMode.CacheEfficiency => _daily.Count,
             ChartMode.PeakBuckets => _peaks.Count,
             ChartMode.GitHubCadence => _ghDaily.Count,
             _ => 0
@@ -147,6 +172,13 @@ public partial class TelemetryCharts : UserControl
         {
             var p = _daily[idx];
             HoverReadout.Text = $"{p.LocalDate:MMM dd}: Cloud {Formatters.FormatCount(p.CloudTokens)} · Local {Formatters.FormatCount(p.LocalTokens)} · Cache {Formatters.FormatCount(p.CacheReadTokens)}";
+        }
+        else if (_mode == ChartMode.CacheEfficiency)
+        {
+            var p = _daily[idx];
+            long totalIn = p.InputTokens + p.CacheReadTokens;
+            double hitPct = totalIn > 0 ? Math.Clamp(p.CacheReadTokens * 100.0 / totalIn, 0.0, 100.0) : 0.0;
+            HoverReadout.Text = $"{p.LocalDate:MMM dd}: {hitPct:0.0}% cache hit · Cache {Formatters.FormatCount(p.CacheReadTokens)} · In {Formatters.FormatCount(p.InputTokens)} · {Formatters.FormatCost(p.CostUsd, false)}";
         }
         else if (_mode == ChartMode.PeakBuckets)
         {
@@ -181,6 +213,9 @@ public partial class TelemetryCharts : UserControl
             case ChartMode.DailyTokens:
                 DrawDailyTokens(plotW, plotH, labelBrush, gridBrush);
                 break;
+            case ChartMode.CacheEfficiency:
+                DrawCacheEfficiency(plotW, plotH, labelBrush, gridBrush);
+                break;
             case ChartMode.PeakBuckets:
                 DrawPeakBuckets(plotW, plotH, labelBrush, gridBrush);
                 break;
@@ -200,7 +235,7 @@ public partial class TelemetryCharts : UserControl
         var localBrush = Res("SignalLocal", Color.FromRgb(52, 208, 88));
 
         double slotW = plotW / _daily.Count;
-        double barW = Math.Clamp(slotW * 0.56, 4.0, 36.0);
+        double barW = ComputeDailyBarWidth(plotW, _daily.Count);
         bool showTopLabels = _daily.Count <= 10;
 
         for (int i = 0; i < _daily.Count; i++)
@@ -232,7 +267,12 @@ public partial class TelemetryCharts : UserControl
                 }
 
                 if (showTopLabels)
-                    AddTopValueLabel(slotX, slotW, y - 14, Formatters.FormatCount(mainTot), labelBrush);
+                {
+                    string topLabel = _daily.Count == 1
+                        ? $"{Formatters.FormatCount(mainTot)} main (Cloud {Formatters.FormatCount(d.CloudTokens)} · Local {Formatters.FormatCount(d.LocalTokens)})"
+                        : Formatters.FormatCount(mainTot);
+                    AddTopValueLabel(slotX, slotW, y - 14, topLabel, labelBrush);
+                }
             }
             else
             {
@@ -240,7 +280,63 @@ public partial class TelemetryCharts : UserControl
             }
 
             if (ShouldShowXLabel(i, _daily.Count))
-                AddXLabel(slotX, slotW, PadTop + plotH + 4, d.LocalDate.ToString(_daily.Count <= 7 ? "ddd dd" : "MM/dd"), labelBrush);
+                AddXLabel(slotX, slotW, PadTop + plotH + 4, d.LocalDate.ToString(_daily.Count == 1 ? "ddd MMM dd" : (_daily.Count <= 7 ? "ddd dd" : "MM/dd")), labelBrush);
+        }
+    }
+
+    private void DrawCacheEfficiency(double plotW, double plotH, Brush labelBrush, Brush gridBrush)
+    {
+        if (_daily.Count == 0) return;
+        DrawYAxisAndGrid(plotW, plotH, 100L, v => $"{v}%", labelBrush, gridBrush);
+
+        var cacheBrush = Res("SignalGemini", Color.FromRgb(167, 139, 250));
+        var costBrush = Res("SignalWarning", Color.FromRgb(255, 179, 64));
+
+        double slotW = plotW / _daily.Count;
+        double barW = ComputeDailyBarWidth(plotW, _daily.Count);
+        bool showTopLabels = _daily.Count <= 10;
+        decimal maxCost = _daily.Max(d => d.CostUsd);
+
+        for (int i = 0; i < _daily.Count; i++)
+        {
+            double slotX = PadLeft + i * slotW;
+            if (i == _hoverIndex)
+                DrawHoverBand(slotX, slotW, plotH);
+
+            var d = _daily[i];
+            long totalIn = d.InputTokens + d.CacheReadTokens;
+            double hitPct = totalIn > 0 ? Math.Clamp(d.CacheReadTokens * 100.0 / totalIn, 0.0, 100.0) : 0.0;
+            double x = slotX + (slotW - barW) / 2.0;
+
+            if (totalIn > 0 && hitPct > 0.1)
+            {
+                double h = Math.Max(4.0, (hitPct / 100.0) * plotH);
+                double y = PadTop + plotH - h;
+                AddBar(x, y, barW, h, cacheBrush, 2.5);
+
+                // Overlay a crisp API-cost cap strip at the top of the bar proportional to spend intensity
+                if (d.CostUsd > 0m && maxCost > 0m)
+                {
+                    double capW = Math.Max(4.0, barW * (double)(d.CostUsd / maxCost));
+                    double capX = x + (barW - capW) / 2.0;
+                    AddBar(capX, Math.Max(PadTop, y - 3.0), capW, 3.0, costBrush, 0);
+                }
+
+                if (showTopLabels)
+                {
+                    string lbl = _daily.Count == 1
+                        ? $"{hitPct:0.0}% cache hit ({Formatters.FormatCount(d.CacheReadTokens)} cached · {Formatters.FormatCost(d.CostUsd, false)})"
+                        : $"{hitPct:0}%";
+                    AddTopValueLabel(slotX, slotW, y - 16, lbl, labelBrush);
+                }
+            }
+            else
+            {
+                AddBar(x, PadTop + plotH - 2, barW, 2, gridBrush, 1);
+            }
+
+            if (ShouldShowXLabel(i, _daily.Count))
+                AddXLabel(slotX, slotW, PadTop + plotH + 4, d.LocalDate.ToString(_daily.Count == 1 ? "ddd MMM dd" : (_daily.Count <= 7 ? "ddd dd" : "MM/dd")), labelBrush);
         }
     }
 

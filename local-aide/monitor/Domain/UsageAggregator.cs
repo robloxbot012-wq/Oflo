@@ -177,6 +177,7 @@ public static class UsageAggregator
         }
 
         long grandMain = localTotals.MainTokens + cloudTotals.MainTokens;
+        long grandAllIn = localTotals.TotalTokens + cloudTotals.TotalTokens;
 
         var topModels = byModel
             .Select(kv =>
@@ -185,15 +186,17 @@ public static class UsageAggregator
                 var first = kv.Value[0];
                 var primaryTool = kv.Value
                     .GroupBy(x => x.Tool)
-                    .OrderByDescending(g => g.Sum(x => x.MainTokens))
+                    .OrderByDescending(g => g.Sum(x => x.TotalTokens))
                     .ThenByDescending(g => g.Sum(x => x.RequestCount))
                     .First().Key;
                 var primaryHarnessId = kv.Value
                     .GroupBy(x => x.EffectiveHarnessId, StringComparer.OrdinalIgnoreCase)
-                    .OrderByDescending(g => g.Sum(x => x.MainTokens))
+                    .OrderByDescending(g => g.Sum(x => x.TotalTokens))
                     .ThenByDescending(g => g.Sum(x => x.RequestCount))
                     .First().Key;
-                double share = grandMain > 0 ? Math.Clamp((t.MainTokens * 100.0) / grandMain, 0.0, 100.0) : 0.0;
+                double share = grandAllIn > 0
+                    ? Math.Clamp((t.TotalTokens * 100.0) / grandAllIn, 0.0, 100.0)
+                    : (grandMain > 0 ? Math.Clamp((t.MainTokens * 100.0) / grandMain, 0.0, 100.0) : 0.0);
                 return new LeaderboardEntry(
                     Key: kv.Key,
                     DisplayName: first.CanonicalModelName,
@@ -210,7 +213,7 @@ public static class UsageAggregator
                     Provenance: RollupProvenance(kv.Value),
                     HarnessId: primaryHarnessId);
             })
-            .OrderByDescending(e => e.MainTokens)
+            .OrderByDescending(e => e.TotalTokens)
             .ThenByDescending(e => e.RequestCount)
             .ToList();
 

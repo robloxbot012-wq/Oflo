@@ -754,6 +754,39 @@ class CliAndRunTrainingPs1ClusterIntegrationTests(unittest.TestCase):
             self.assertEqual(status_rust["combinedVramMb"], 16384 + 12288)
             self.assertEqual(status_rust["participatingNodes"], ["server-5080", "oflonode-4070"])
 
+    def test_hardware_maximizer_and_coordinator_shard_streaming(self) -> None:
+        peers = [
+            {"nodeId": "server-pro4000", "hostName": "ServerPC", "nodeMode": "server", "vramTotalMb": 24467, "gpuName": "RTX PRO 4000 Blackwell"},
+            {"nodeId": "host-5080", "hostName": "DESKTOP-UG77E1I", "nodeMode": "host", "vramTotalMb": 16303, "gpuName": "RTX 5080", "contributeHostHardware": True},
+        ]
+        srv_prof = ct.compute_hardware_training_profile(peers, "server-pro4000", {"batch_size": 2, "lora_r": 16})
+        host_prof = ct.compute_hardware_training_profile(peers, "host-5080", {"batch_size": 2, "lora_r": 16})
+        # Combined 40GB pool scales unified LoRA rank to 32 on BOTH nodes so DiLoCo averaging matches exact shapes
+        self.assertEqual(srv_prof["lora_r"], 32)
+        self.assertEqual(host_prof["lora_r"], 32)
+        self.assertEqual(srv_prof["batch_size"], 4)
+        self.assertEqual(srv_prof["max_seq_len"], 2048)
+        self.assertEqual(host_prof["batch_size"], 2)
+        self.assertEqual(host_prof["max_seq_len"], 1536)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds = root / "train.jsonl"
+            ds.write_text("\n".join(json.dumps({"id": i, "text": f"sample {i}"}) for i in range(20)) + "\n", encoding="utf-8")
+            plan = ct.plan_cluster_training_shards(peers, dataset_path=ds, output_dir=root / "shards", write_shards=True)
+            state = ct.ClusterTrainCoordinatorState(auth_token="test-tok", peers=peers)
+            state.plan = plan
+            state.active = True
+            srv = ct.ClusterTrainHttpServer(state, host="127.0.0.1", port=0)
+            url = srv.start()
+            try:
+                cli = ct.ClusterTrainHttpClient(url, auth_token="test-tok")
+                pulled = cli.download_shard(1, "host-5080", dest_path=root / "pulled_host.jsonl", poll_timeout_sec=5.0)
+                self.assertGreater(pulled["sampleCount"], 0)
+                self.assertTrue(Path(pulled["shardPath"]).is_file())
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

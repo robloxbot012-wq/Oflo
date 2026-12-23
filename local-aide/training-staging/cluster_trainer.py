@@ -2000,6 +2000,58 @@ class ClusterTrainHttpServer:
                         return
                     self._send_json(200, cp)
                     return
+                shard_prefix = "/oflo/cluster/train/shard/"
+                if path.startswith(shard_prefix):
+                    rest = path[len(shard_prefix) :].strip("/")
+                    parts = rest.split("/", 1)
+                    if len(parts) != 2:
+                        self._send_json(400, {"ok": False, "error": "expected /shard/<round>/<nodeId>"})
+                        return
+                    try:
+                        req_round = int(parts[0])
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "error": "invalid round number"})
+                        return
+                    req_node = parts[1].strip()
+                    plan_obj = coord_state.plan or {}
+                    participants_list = plan_obj.get("participants") or []
+                    match = next(
+                        (
+                            p
+                            for p in participants_list
+                            if str(p.get("nodeId") or "").lower() == req_node.lower()
+                            or str(p.get("hostName") or "").lower() == req_node.lower()
+                        ),
+                        None,
+                    )
+                    if match is None and len(participants_list) > 1:
+                        match = next(
+                            (p for p in participants_list if str(p.get("nodeMode") or "").lower() != "server"),
+                            participants_list[-1],
+                        )
+                    if match is None or not match.get("shardPath"):
+                        self._send_json(404, {"ok": False, "error": f"shard not ready for round {req_round} node {req_node}"})
+                        return
+                    sp = Path(str(match["shardPath"]))
+                    if not sp.is_file():
+                        self._send_json(404, {"ok": False, "error": f"shard file missing: {sp.name}"})
+                        return
+                    raw_shard = sp.read_bytes()
+                    sha_hex = hashlib.sha256(raw_shard).hexdigest()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "round": req_round,
+                            "nodeId": str(match.get("nodeId") or req_node),
+                            "sampleCount": int(match.get("sampleCount") or 0),
+                            "vramTotalMb": int(match.get("vramTotalMb") or 0),
+                            "sha256": sha_hex,
+                            "payloadBase64": base64.b64encode(raw_shard).decode("ascii"),
+                            "participants": participants_list,
+                        },
+                    )
+                    return
                 self._send_json(404, {"ok": False, "error": "not found"})
 
             def do_POST(self) -> None:
@@ -2209,6 +2261,129 @@ class ClusterTrainHttpClient:
                 time.sleep(min(poll_interval_sec, max(0.05, deadline - time.monotonic())))
                 continue
             raise RuntimeError(f"GET /oflo/cluster/train/checkpoint/{round_num} failed (HTTP {code}): {obj}")
+
+
+    def download_shard(
+        self,
+        round_num: int,
+        node_id: str,
+        *,
+        dest_path: Union[str, Path],
+        poll_timeout_sec: float = 45.0,
+        poll_interval_sec: float = 0.5,
+    ) -> Dict[str, Any]:
+        deadline = time.monotonic() + max(0.2, float(poll_timeout_sec))
+        while True:
+            code, obj = self._request_json("GET", f"/oflo/cluster/train/shard/{int(round_num)}/{node_id}")
+            if code == 200:
+                payload_b64 = str(obj.get("payloadBase64") or "")
+                expected_sha = str(obj.get("sha256") or "")
+                raw = base64.b64decode(payload_b64.encode("ascii"), validate=True)
+                actual_sha = hashlib.sha256(raw).hexdigest()
+                if expected_sha and actual_sha.lower() != expected_sha.lower():
+                    raise RuntimeError(f"Shard SHA-256 mismatch for {node_id}: expected {expected_sha}, got {actual_sha}")
+                atomic_write_bytes(dest_path, raw)
+                return {
+                    "round": int(obj.get("round", round_num)),
+                    "nodeId": str(obj.get("nodeId") or node_id),
+                    "sampleCount": int(obj.get("sampleCount") or 0),
+                    "vramTotalMb": int(obj.get("vramTotalMb") or 0),
+                    "shardPath": str(dest_path),
+                    "participants": list(obj.get("participants") or []),
+                }
+            if code in (404, 202) and time.monotonic() < deadline:
+                time.sleep(min(poll_interval_sec, max(0.05, deadline - time.monotonic())))
+                continue
+            raise RuntimeError(f"GET /oflo/cluster/train/shard/{round_num}/{node_id} failed (HTTP {code}): {obj}")
+
+
+def compute_hardware_training_profile(
+    participants: Sequence[Mapping[str, Any]],
+    local_node_id: str,
+    base_cfg: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Maximizes local GPU utilization while keeping LoRA rank unified across all cluster GPUs.
+
+    Each GPU gets its own optimal micro-batch size, sequence length, and gradient accumulation
+    based on its individual VRAM tier, while unified LoRA rank (`lora_r`, `lora_alpha`) and
+    effective cluster step budget scale up with the combined cluster VRAM pool (e.g. 24 GB + 16 GB).
+    """
+    cfg = dict(base_cfg or {})
+    total_vram_mb = sum(max(0.0, _float_field(p, "vramTotalMb", "vram_total_mb", default=0.0)) for p in participants)
+    active_count = max(1, len(participants))
+    local_entry = next(
+        (
+            p
+            for p in participants
+            if str(p.get("nodeId") or "").lower() == str(local_node_id or "").lower()
+            or str(p.get("hostName") or "").lower() == str(local_node_id or "").lower()
+        ),
+        participants[0] if participants else {},
+    )
+    local_vram_gb = max(0.0, _float_field(local_entry, "vramTotalMb", "vram_total_mb", default=0.0)) / 1024.0
+    combined_vram_gb = total_vram_mb / 1024.0
+
+    # Per-GPU hardware-maximized micro-batch & context length
+    if local_vram_gb >= 22.0:
+        batch_size = max(int(cfg.get("batch_size") or 2), 4)
+        max_seq_len = max(int(cfg.get("max_seq_len") or 1536), 2048)
+        grad_accum = 2
+    elif local_vram_gb >= 14.5:
+        batch_size = max(int(cfg.get("batch_size") or 2), 2)
+        max_seq_len = max(int(cfg.get("max_seq_len") or 1536), 1536)
+        grad_accum = 4
+    elif local_vram_gb >= 10.5:
+        batch_size = 2
+        max_seq_len = 1280
+        grad_accum = 4
+    else:
+        batch_size = 1
+        max_seq_len = 1024
+        grad_accum = 8
+
+    # Unified LoRA rank across ALL participating GPUs (mandatory for exact DiLoCo weight averaging)
+    base_lora_r = int(cfg.get("lora_r") or 16)
+    if combined_vram_gb >= 36.0 and active_count >= 2:
+        unified_lora_r = max(base_lora_r, 32)
+    elif combined_vram_gb >= 22.0:
+        unified_lora_r = max(base_lora_r, 24)
+    else:
+        unified_lora_r = base_lora_r
+    unified_lora_alpha = int(cfg.get("lora_alpha") or (unified_lora_r * 2))
+    if unified_lora_alpha < unified_lora_r:
+        unified_lora_alpha = unified_lora_r * 2
+
+    # Scale effective sync steps smoothly with combined hardware capacity (capped to avoid stale drift)
+    base_steps = max(1, int(cfg.get("sync_every_steps") or DEFAULT_SYNC_EVERY_STEPS))
+    hw_scale = 1.0 + min(0.75, max(0.0, (active_count - 1) * 0.35))
+
+    return {
+        "localNodeId": str(local_entry.get("nodeId") or local_node_id),
+        "localVramGb": round(local_vram_gb, 1),
+        "combinedVramGb": round(combined_vram_gb, 1),
+        "activeNodes": active_count,
+        "batch_size": batch_size,
+        "gradient_accumulation_steps": grad_accum,
+        "max_seq_len": max_seq_len,
+        "lora_r": unified_lora_r,
+        "lora_alpha": unified_lora_alpha,
+        "recommended_sync_steps": max(base_steps, int(round(base_steps * hw_scale))),
+    }
+
+
+def write_hardware_maximized_config(
+    base_config_path: Path,
+    profile: Mapping[str, Any],
+    dest_path: Path,
+) -> Path:
+    merged = load_config_safe(base_config_path)
+    merged["batch_size"] = int(profile["batch_size"])
+    merged["gradient_accumulation_steps"] = int(profile["gradient_accumulation_steps"])
+    merged["max_seq_len"] = int(profile["max_seq_len"])
+    merged["lora_r"] = int(profile["lora_r"])
+    merged["lora_alpha"] = int(profile["lora_alpha"])
+    atomic_write_json(dest_path, merged)
+    return dest_path
 
 
 # ---------------------------------------------------------------------------
@@ -2902,12 +3077,41 @@ def run_cli(args: argparse.Namespace) -> int:
     if args.role == "worker":
         client = ClusterTrainHttpClient(coordinator_url, auth_token=auth_token)
         my_entry = next((p for p in plan["participants"] if p["nodeId"] == local_node_id), plan["participants"][-1])
-        shard_file = Path(my_entry["shardPath"] or dataset_path)
+        worker_shards_dir = state_dir / "cluster_worker_shards"
+        worker_shards_dir.mkdir(parents=True, exist_ok=True)
         for rd in range(1, max(1, int(args.rounds)) + 1):
             round_ver = f"cluster_worker_{local_node_id}_r{rd}"
+            shard_file = Path(my_entry["shardPath"] or dataset_path)
+            active_participants_for_hw = list(plan["participants"])
+            sample_count = max(1, int(my_entry["sampleCount"]))
+            try:
+                pulled = client.download_shard(
+                    rd,
+                    local_node_id,
+                    dest_path=worker_shards_dir / f"round_{rd}_{local_node_id}.jsonl",
+                    poll_timeout_sec=min(45.0, float(args.round_timeout_sec)),
+                )
+                shard_file = Path(pulled["shardPath"])
+                if pulled.get("sampleCount"):
+                    sample_count = max(1, int(pulled["sampleCount"]))
+                if pulled.get("participants"):
+                    active_participants_for_hw = list(pulled["participants"])
+                log(f"Worker {local_node_id} pulled round {rd} shard ({sample_count} samples) from coordinator.")
+            except Exception as exc:
+                log(f"Worker {local_node_id} using local shard fallback ({shard_file}): {exc}")
+
+            hw_profile = compute_hardware_training_profile(active_participants_for_hw, local_node_id, cfg)
+            node_cfg_path = write_hardware_maximized_config(
+                config_path, hw_profile, state_dir / f"cluster_worker_cfg_{local_node_id}.json"
+            )
+            log(
+                f"Worker {local_node_id} maximized hardware profile: {hw_profile['localVramGb']}GB/{hw_profile['combinedVramGb']}GB "
+                f"batch={hw_profile['batch_size']} grad_accum={hw_profile['gradient_accumulation_steps']} "
+                f"seq={hw_profile['max_seq_len']} lora_r={hw_profile['lora_r']}"
+            )
             rc = _run_local_shard_training(
                 trainer_script=args.trainer_script,
-                config_path=config_path,
+                config_path=node_cfg_path,
                 shard_path=shard_file,
                 sync_every_steps=sync_every_steps,
                 version=round_ver,
@@ -2919,7 +3123,7 @@ def run_cli(args: argparse.Namespace) -> int:
             client.upload_delta(
                 round_num=rd,
                 node_id=local_node_id,
-                sample_count=max(1, int(my_entry["sampleCount"])),
+                sample_count=sample_count,
                 weights=peft_dir,
                 node_mode=my_entry["nodeMode"],
                 vram_total_mb=my_entry["vramTotalMb"],
@@ -2968,9 +3172,18 @@ def run_cli(args: argparse.Namespace) -> int:
             coord_state.plan = round_plan
             server_entry = round_plan["participants"][0]
             round_ver = f"cluster_srv_r{rd}"
+            srv_hw_profile = compute_hardware_training_profile(round_plan["participants"], server_entry["nodeId"], cfg)
+            srv_cfg_path = write_hardware_maximized_config(
+                config_path, srv_hw_profile, state_dir / f"cluster_server_cfg_r{rd}.json"
+            )
+            log(
+                f"Server {server_entry['nodeId']} maximized hardware profile: {srv_hw_profile['localVramGb']}GB/{srv_hw_profile['combinedVramGb']}GB "
+                f"({srv_hw_profile['activeNodes']} GPUs) batch={srv_hw_profile['batch_size']} grad_accum={srv_hw_profile['gradient_accumulation_steps']} "
+                f"seq={srv_hw_profile['max_seq_len']} lora_r={srv_hw_profile['lora_r']}"
+            )
             rc = _run_local_shard_training(
                 trainer_script=args.trainer_script,
-                config_path=config_path,
+                config_path=srv_cfg_path,
                 shard_path=Path(server_entry["shardPath"] or dataset_path),
                 sync_every_steps=sync_every_steps,
                 version=round_ver,

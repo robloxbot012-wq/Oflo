@@ -34,10 +34,24 @@ public partial class OverviewView : UserControl
     private List<(DateOnly LocalDate, decimal AvoidedUsd)> _cachedAvoidedEvents = new();
 
     public event Action<NavSection>? NavigateRequested;
+    public event Action<TimeWindow>? TimeWindowSelected;
 
     public OverviewView()
     {
         InitializeComponent();
+        OverviewWindowSegmented.SetItems("Today", "7d", "30d", "All");
+        OverviewWindowSegmented.SelectIndex(1, raiseEvent: false);
+        OverviewWindowSegmented.SelectionChanged += idx =>
+        {
+            var win = idx switch
+            {
+                0 => TimeWindow.Today,
+                1 => TimeWindow.Days7,
+                2 => TimeWindow.Days30,
+                _ => TimeWindow.AllTime
+            };
+            TimeWindowSelected?.Invoke(win);
+        };
         Loaded += (_, _) =>
         {
             ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
@@ -147,6 +161,14 @@ public partial class OverviewView : UserControl
             TimeWindow.Days30 => "30d",
             _ => "All-Time"
         };
+        int winIdx = window switch
+        {
+            TimeWindow.Today => 0,
+            TimeWindow.Days7 => 1,
+            TimeWindow.Days30 => 2,
+            _ => 3
+        };
+        OverviewWindowSegmented.SelectIndex(winIdx, raiseEvent: false);
 
         BalanceBar.Update(agg, winLabel);
 
@@ -205,10 +227,10 @@ public partial class OverviewView : UserControl
         KpiActiveProjects.Text = (projCount + repoCount).ToString("N0");
         KpiActiveProjectsSub.Text = $"{projCount} AI project{(projCount == 1 ? "" : "s")} · {repoCount} GH repo{(repoCount == 1 ? "" : "s")}";
 
-        OverviewDailyChart.SetDailyTokenSeries(
-            $"DAILY MAIN TOKENS · CLOUD VS. LOCAL ({winLabel.ToUpperInvariant()})",
+        OverviewDailyChart.SetCacheEfficiencySeries(
+            $"DAILY PROMPT CACHE EFFICIENCY ({winLabel.ToUpperInvariant()})",
             agg.DailySeries,
-            $"{agg.DailySeries.Count}d trend · hover bars for cache & split");
+            $"{agg.DailySeries.Count}d trend · hover bars for cache hit % & daily API value");
 
         RenderTokenAccountingLedger(agg, avoidedUsd, avoidedIsExact);
     }
@@ -321,8 +343,11 @@ public partial class OverviewView : UserControl
         var optedOut = GetOptedOutHarnessSet();
         var visibleModels = agg.TopModels
             .Where(m => !optedOut.Contains((m.HarnessId ?? "").Trim().ToLowerInvariant()))
+            .OrderByDescending(m => m.TotalTokens > 0 ? m.TotalTokens : m.MainTokens)
+            .ThenByDescending(m => m.RequestCount)
             .ToList();
-        long maxMain = Math.Max(1L, visibleModels.Count > 0 ? visibleModels.Max(x => x.MainTokens) : 1L);
+        long visibleGrandTotal = visibleModels.Sum(x => x.TotalTokens > 0 ? x.TotalTokens : x.MainTokens);
+        long maxTotal = Math.Max(1L, visibleModels.Count > 0 ? visibleModels.Max(x => x.TotalTokens > 0 ? x.TotalTokens : x.MainTokens) : 1L);
         foreach (var m in visibleModels.Take(8))
         {
             var row = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
@@ -351,15 +376,20 @@ public partial class OverviewView : UserControl
             badge.Margin = new Thickness(8, 0, 10, 0);
             Grid.SetColumn(badge, 1);
 
-            string metricText = m.MainTokens > 0
-                ? $"{Formatters.FormatCount(m.MainTokens)} ({Math.Clamp(m.SharePct, 0.0, 100.0).ToString("0.0", CultureInfo.InvariantCulture)}%)"
+            long displayedTokens = m.TotalTokens > 0 ? m.TotalTokens : m.MainTokens;
+            double sharePct = visibleGrandTotal > 0
+                ? Math.Clamp(displayedTokens * 100.0 / visibleGrandTotal, 0.0, 100.0)
+                : Math.Clamp(m.SharePct, 0.0, 100.0);
+            string metricText = displayedTokens > 0
+                ? $"{Formatters.FormatCount(displayedTokens)} ({sharePct.ToString("0.0", CultureInfo.InvariantCulture)}%)"
                 : $"{m.RequestCount:N0} ops";
             var val = new TextBlock
             {
                 Text = metricText,
                 Style = (Style)FindResource("TypeBody"),
                 FontWeight = FontWeights.SemiBold,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = $"All-in {Formatters.FormatCount(m.TotalTokens)} · In {Formatters.FormatCount(m.InputTokens)} · Cache {Formatters.FormatCount(m.CacheReadTokens)} · Out {Formatters.FormatCount(m.OutputTokens)}"
             };
             Grid.SetColumn(val, 2);
 
@@ -392,7 +422,7 @@ public partial class OverviewView : UserControl
                 CornerRadius = new CornerRadius(0),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Background = (Brush)FindResource(fillKey),
-                Width = m.MainTokens > 0 ? Math.Max(10, 320.0 * m.MainTokens / maxMain) : 10
+                Width = displayedTokens > 0 ? Math.Max(10, 320.0 * displayedTokens / maxTotal) : 10
             };
             row.Children.Add(track);
             FavoriteModelsPanel.Children.Add(row);

@@ -90,4 +90,31 @@ public sealed class UsageAggregatorTests
         Assert.Equal(3, current);
         Assert.Equal(4, longest);
     }
+
+    [Fact]
+    public void FavoriteModels_SharePctAndOrdering_MatchAllInHeadlineTokenTotal()
+    {
+        // Regression test: headline KPI shows 430M all-in tokens (Input + CacheRead + Output);
+        // TopModels must order by TotalTokens and compute SharePct against all-in total so model shares sum to 100%.
+        var now = new DateTimeOffset(2026, 12, 23, 12, 0, 0, TimeSpan.Zero);
+        var records = new[]
+        {
+            // Model A: 11M main + 390M cache = 401M total (~93.3%)
+            new UsageRecord(now.AddHours(-1), AiTool.Antigravity, ModelFamily.Gemini, "gemini-3-pro", "Gemini 3 Pro", "Offload", 9_000_000, 390_000_000, 2_000_000, 120, null, 12.0m, DataProvenance.Exact, "m:a"),
+            // Model B: 14M main + 15M cache = 29M total (~6.7%)
+            new UsageRecord(now.AddHours(-2), AiTool.ClaudeCode, ModelFamily.Claude, "claude-opus-4-6", "Claude Opus 4.6", "Offload", 10_000_000, 15_000_000, 4_000_000, 80, null, 8.0m, DataProvenance.Exact, "m:b")
+        };
+
+        var snap = UsageAggregator.Aggregate(records, AppSettings.Default, now);
+        var w = snap.ByWindow[TimeWindow.Today];
+
+        long headlineTotal = w.LocalTotals.TotalTokens + w.CloudTotals.TotalTokens;
+        Assert.Equal(430_000_000L, headlineTotal);
+        Assert.Equal(2, w.TopModels.Count);
+        Assert.Equal("Gemini 3 Pro", w.TopModels[0].DisplayName);
+        Assert.Equal(401_000_000L, w.TopModels[0].TotalTokens);
+        Assert.Equal(29_000_000L, w.TopModels[1].TotalTokens);
+        Assert.Equal(headlineTotal, w.TopModels.Sum(m => m.TotalTokens));
+        Assert.InRange(w.TopModels.Sum(m => m.SharePct), 99.9, 100.1);
+    }
 }

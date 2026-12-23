@@ -1416,6 +1416,9 @@ public sealed class LanStatsServer : IDisposable
         s.SyncStrategy = syncStrat;
         s.CombinedVramMb = GetInt("combinedVramMb") ?? GetInt("combined_vram_mb") ?? 0;
         s.ClusterSyncRound = GetInt("clusterSyncRound") ?? GetInt("cluster_sync_round") ?? s.Round;
+        var coordUrl = GetStr("clusterCoordinatorUrl");
+        if (string.IsNullOrEmpty(coordUrl)) coordUrl = GetStr("cluster_coordinator_url");
+        s.ClusterCoordinatorUrl = coordUrl;
         return s;
     }
 
@@ -1865,7 +1868,8 @@ public sealed class LanStatsServer : IDisposable
         string trainingWorkDir,
         bool enableContinuous,
         OfloConfig? cfg,
-        IReadOnlyList<ClusterTrainParticipantDto>? activeParticipants = null)
+        IReadOnlyList<ClusterTrainParticipantDto>? activeParticipants = null,
+        string? clusterRoleOverride = null)
     {
         var sb = new StringBuilder();
         sb.Append(enableContinuous
@@ -1874,18 +1878,22 @@ public sealed class LanStatsServer : IDisposable
 
         var cluster = cfg?.Cluster;
         var trainCfg = cluster?.Training;
-        bool clusterTrainActive = cfg != null
-            && cluster != null
-            && trainCfg != null
-            && (cfg.Role == OfloRole.Cluster || cluster.Enabled)
-            && trainCfg.Enabled;
+        bool hasMultiGpuPool = activeParticipants != null && activeParticipants.Count >= 2;
+        bool clusterTrainActive = !string.IsNullOrWhiteSpace(clusterRoleOverride)
+            || (cfg != null
+                && cluster != null
+                && trainCfg != null
+                && (cfg.Role == OfloRole.Cluster || cluster.Enabled)
+                && (trainCfg.Enabled || hasMultiGpuPool));
 
         if (clusterTrainActive)
         {
-            string clusterRoleArg = cluster!.NodeMode == ClusterMachineRole.Host ? "worker" : "server";
-            string syncStrategyArg = trainCfg!.SyncStrategy.ToCliArg();
-            int syncEverySteps = Math.Clamp(trainCfg.SyncEverySteps > 0 ? trainCfg.SyncEverySteps : 8, 1, 256);
-            string networkModeArg = cluster.NetworkLinkMode.ToCliArg();
+            string clusterRoleArg = !string.IsNullOrWhiteSpace(clusterRoleOverride)
+                ? clusterRoleOverride.Trim()
+                : (cluster != null && cluster.NodeMode == ClusterMachineRole.Host ? "worker" : "server");
+            string syncStrategyArg = (trainCfg?.SyncStrategy ?? ClusterTrainSyncStrategy.DiLoCo).ToCliArg();
+            int syncEverySteps = Math.Clamp(trainCfg != null && trainCfg.SyncEverySteps > 0 ? trainCfg.SyncEverySteps : 8, 1, 256);
+            string networkModeArg = (cluster?.NetworkLinkMode ?? ClusterNetworkLinkMode.Lan).ToCliArg();
 
             sb.Append(" -ClusterMode");
             sb.Append($" -ClusterRole \"{clusterRoleArg}\"");
@@ -1902,6 +1910,71 @@ public sealed class LanStatsServer : IDisposable
         }
 
         return sb.ToString();
+    }
+
+    internal List<ClusterPeerDto> BuildCombinedClusterPeersForTraining()
+    {
+        var merged = new List<ClusterPeerDto>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenMachines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var livePeers = TryFetchLiveClusterPeersSync();
+        if (livePeers != null)
+        {
+            foreach (var p in livePeers)
+            {
+                if (p == null) continue;
+                merged.Add(p);
+                if (!string.IsNullOrWhiteSpace(p.NodeId)) seenIds.Add(p.NodeId.Trim());
+                if (!string.IsNullOrWhiteSpace(p.HostName)) seenMachines.Add(p.HostName.Trim());
+            }
+        }
+
+        // Merge live contributing Host PCs reported via /oflo/cluster/host-contribution (:11435)
+        // so paired workstations (e.g. RTX 5080 Host) are ALWAYS pooled with ServerPC even when
+        // they report on :11435 rather than the :11438 Rust supervisor.
+        var now = DateTime.UtcNow;
+        foreach (var kv in _hostContributions)
+        {
+            var entry = kv.Value;
+            if ((now - entry.RecordedUtc) > HostContributionTtl) continue;
+            var r = entry.Report;
+            if (!r.ContributeHostHardware) continue;
+            if (r.VramTotalMb <= 0 && string.IsNullOrWhiteSpace(r.GpuName)) continue;
+
+            string nodeId = !string.IsNullOrWhiteSpace(r.NodeId) ? r.NodeId.Trim() : kv.Key;
+            string machine = !string.IsNullOrWhiteSpace(r.MachineName) ? r.MachineName.Trim() : nodeId;
+            if (seenIds.Contains(nodeId) || seenMachines.Contains(machine)) continue;
+
+            seenIds.Add(nodeId);
+            seenMachines.Add(machine);
+            string lanIp = (r.LanIp ?? "").Trim();
+            merged.Add(new ClusterPeerDto
+            {
+                NodeId = nodeId,
+                HostName = machine,
+                LanIp = lanIp,
+                NodeMode = "host",
+                ContributeHostHardware = true,
+                Online = true,
+                Healthy = true,
+                TrainingCapable = true,
+                LinkClass = lanIp.StartsWith("192.168.137.", StringComparison.Ordinal) || lanIp.StartsWith("169.254.", StringComparison.Ordinal)
+                    ? ClusterLinkClass.WiredEthernet
+                    : ClusterLinkClass.WiredEthernet,
+                Gpus = new List<GpuDeviceSpecDto>
+                {
+                    new()
+                    {
+                        Name = string.IsNullOrWhiteSpace(r.GpuName) ? "Host GPU" : r.GpuName.Trim(),
+                        VramTotalMb = Math.Max(0L, r.VramTotalMb),
+                        VramFreeMb = Math.Max(0L, r.VramTotalMb - Math.Max(0L, r.VramUsedMb))
+                    }
+                }
+            });
+        }
+
+        return merged;
     }
 
     private IReadOnlyList<ClusterPeerDto>? TryFetchLiveClusterPeersSync()
@@ -2024,31 +2097,48 @@ public sealed class LanStatsServer : IDisposable
 
                 string trainingWorkDir = EffectiveTrainingWorkDir;
                 var ofloCfg = OfloConfigStore?.Load();
-                bool isClusterTraining = ofloCfg != null
-                    && (ofloCfg.Role == OfloRole.Cluster || ofloCfg.Cluster.Enabled)
-                    && ofloCfg.Cluster.Training.Enabled;
+                bool isClusterRole = ofloCfg != null
+                    && (ofloCfg.Role == OfloRole.Cluster || ofloCfg.Cluster.Enabled);
 
                 ClusterTrainingPoolSummary? clusterPool = null;
                 string? clusterNodesFilePath = null;
-                if (isClusterTraining && ofloCfg != null)
+                bool isClusterTraining = false;
+                string clusterCoordinatorUrl = "";
+
+                if (isClusterRole && ofloCfg != null)
                 {
-                    var livePeers = TryFetchLiveClusterPeersSync();
+                    var livePeers = BuildCombinedClusterPeersForTraining();
                     clusterPool = ClusterTrainingParticipantPlanner.EvaluateParticipants(
                         ofloCfg,
                         localGpuName: _latestGpu.Available ? _latestGpu.Name : null,
                         localVramTotalMb: _latestGpu.Available ? _latestGpu.VramTotalMb : 0,
                         livePeers: livePeers);
 
-                    try
+                    // Auto-engage multi-GPU cluster training whenever >=2 contributing GPUs are online
+                    // in Cluster Mode (e.g. ServerPC RTX PRO 4000 + Host RTX 5080) OR explicitly enabled.
+                    isClusterTraining = ofloCfg.Cluster.Training.Enabled
+                        || clusterPool.IncludedParticipants.Count >= 2;
+
+                    if (isClusterTraining)
                     {
-                        Directory.CreateDirectory(EffectiveTrainingStateDir);
-                        clusterNodesFilePath = Path.Combine(EffectiveTrainingStateDir, "cluster-training-nodes.json");
-                        string nodesJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(clusterPool.IncludedParticipants);
-                        string tmpNodes = clusterNodesFilePath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
-                        File.WriteAllText(tmpNodes, nodesJson, new UTF8Encoding(false));
-                        MoveFileAtomicWithRetry(tmpNodes, clusterNodesFilePath);
+                        try
+                        {
+                            Directory.CreateDirectory(EffectiveTrainingStateDir);
+                            clusterNodesFilePath = Path.Combine(EffectiveTrainingStateDir, "cluster-training-nodes.json");
+                            string nodesJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(clusterPool.IncludedParticipants);
+                            string tmpNodes = clusterNodesFilePath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
+                            File.WriteAllText(tmpNodes, nodesJson, new UTF8Encoding(false));
+                            MoveFileAtomicWithRetry(tmpNodes, clusterNodesFilePath);
+                        }
+                        catch { }
+
+                        bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(ofloCfg);
+                        bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(ofloCfg);
+                        string advertiseIp = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl)
+                            .Select(x => x.Address.ToString())
+                            .FirstOrDefault() ?? "127.0.0.1";
+                        clusterCoordinatorUrl = $"http://{advertiseIp}:11439";
                     }
-                    catch { }
                 }
 
                 var scriptArgs = BuildTrainingScriptArguments(
@@ -2056,7 +2146,7 @@ public sealed class LanStatsServer : IDisposable
                     trainingWorkDir,
                     enableContinuous,
                     ofloCfg,
-                    clusterPool?.IncludedParticipants);
+                    isClusterTraining ? clusterPool?.IncludedParticipants : null);
 
                 var psi = new ProcessStartInfo
                 {
@@ -2073,6 +2163,14 @@ public sealed class LanStatsServer : IDisposable
                 if (!string.IsNullOrWhiteSpace(clusterNodesFilePath))
                 {
                     psi.Environment["OFLO_CLUSTER_NODES_FILE"] = clusterNodesFilePath;
+                }
+                if (isClusterTraining)
+                {
+                    psi.Environment["OFLO_CLUSTER_BIND_HOST"] = "0.0.0.0";
+                    psi.Environment["OFLO_CLUSTER_COORD_PORT"] = "11439";
+                    string? tok = ResolveExpectedHostToken();
+                    if (!string.IsNullOrWhiteSpace(tok))
+                        psi.Environment["OFLO_CLUSTER_TOKEN"] = tok;
                 }
                 var proc = Process.Start(psi);
                 if (proc == null)
@@ -2160,10 +2258,73 @@ public sealed class LanStatsServer : IDisposable
                         ? clusterPool.IncludedParticipants.Select(p => $"{p.HostName} ({p.GpuName})").ToList()
                         : new List<string>(),
                     CombinedVramMb = clusterPool?.CombinedVramMb ?? 0,
-                    ClusterSyncRound = 0
+                    ClusterSyncRound = 0,
+                    ClusterCoordinatorUrl = clusterCoordinatorUrl
                 };
                 WriteTrainingStatusFile(next);
-                return ("200 OK", JsonSerializer.Serialize(new { ok = true, pid = proc.Id, state = "running", continuousEnabled = enableContinuous, autoResume }));
+                return ("200 OK", JsonSerializer.Serialize(new { ok = true, pid = proc.Id, state = "running", continuousEnabled = enableContinuous, autoResume, clusterTrainingActive = isClusterTraining, clusterCoordinatorUrl }));
+            }
+            catch (Exception ex)
+            {
+                return ("500 Internal Server Error", JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
+            }
+        }
+    }
+
+    internal (string HttpStatus, string JsonBody) HandleClusterWorkerStart(
+        string coordinatorUrl,
+        string? authToken = null,
+        IReadOnlyList<ClusterTrainParticipantDto>? activeParticipants = null)
+    {
+        lock (_trainLock)
+        {
+            var lockState = EvaluateTrainingLockState();
+            if (lockState.PidAlive)
+            {
+                return ("409 Conflict", JsonSerializer.Serialize(new { ok = true, alreadyRunning = true, pid = lockState.LivePid }));
+            }
+
+            string trainingScriptPath = EffectiveTrainingScriptPath;
+            if (!File.Exists(trainingScriptPath))
+            {
+                return ("404 Not Found", JsonSerializer.Serialize(new { ok = false, error = $"Worker training script not found: {trainingScriptPath}" }));
+            }
+
+            try
+            {
+                try { if (File.Exists(EffectiveStopFlagPath)) File.Delete(EffectiveStopFlagPath); } catch { }
+                string trainingWorkDir = EffectiveTrainingWorkDir;
+                var ofloCfg = OfloConfigStore?.Load();
+
+                var scriptArgs = BuildTrainingScriptArguments(
+                    trainingScriptPath,
+                    trainingWorkDir,
+                    enableContinuous: true,
+                    ofloCfg,
+                    activeParticipants,
+                    clusterRoleOverride: "worker");
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = scriptArgs,
+                    WorkingDirectory = Directory.Exists(trainingWorkDir) ? trainingWorkDir : Environment.CurrentDirectory,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                if (!string.IsNullOrWhiteSpace(trainingWorkDir))
+                    psi.Environment["OFLO_TRAINING_DIR"] = trainingWorkDir;
+                if (!string.IsNullOrWhiteSpace(coordinatorUrl))
+                    psi.Environment["OFLO_CLUSTER_URL"] = coordinatorUrl.Trim();
+                if (!string.IsNullOrWhiteSpace(authToken))
+                    psi.Environment["OFLO_CLUSTER_TOKEN"] = authToken.Trim();
+
+                var proc = Process.Start(psi);
+                if (proc == null)
+                    return ("500 Internal Server Error", "{\"ok\":false,\"error\":\"Failed to start cluster training worker\"}");
+
+                _launchedTrainPid = proc.Id;
+                return ("200 OK", JsonSerializer.Serialize(new { ok = true, role = "worker", pid = proc.Id, coordinatorUrl }));
             }
             catch (Exception ex)
             {

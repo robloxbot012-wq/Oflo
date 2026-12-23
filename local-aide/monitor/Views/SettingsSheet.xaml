@@ -87,19 +87,13 @@
                                     FontSize="11"
                                     ToolTip="Scroll tabs left"
                                     Click="TabOverflowLeft_Click"/>
-                            <Border Width="22"
-                                    Background="{DynamicResource SurfaceWindow}"
-                                    IsHitTestVisible="False">
-                                <Border.OpacityMask>
-                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-                                        <GradientStop Color="#EB000000" Offset="0"/>
-                                        <GradientStop Color="#00000000" Offset="1"/>
-                                    </LinearGradientBrush>
-                                </Border.OpacityMask>
-                            </Border>
+                            <Border x:Name="TabOverflowLeftFadeEdge"
+                                    Width="22"
+                                    Background="Transparent"
+                                    IsHitTestVisible="False"/>
                         </StackPanel>
 
-                        <!-- Smoothly fading Right Overflow Overlay (zero layout shift) -->
+                        <!-- Smoothly fading Right Overflow Overlay (zero layout shift, GPU-native gradient) -->
                         <StackPanel x:Name="TabOverflowRightOverlay"
                                     Orientation="Horizontal"
                                     HorizontalAlignment="Right"
@@ -109,16 +103,10 @@
                             <StackPanel.RenderTransform>
                                 <TranslateTransform x:Name="TabOverflowRightSlide" X="6"/>
                             </StackPanel.RenderTransform>
-                            <Border Width="26"
-                                    Background="{DynamicResource SurfaceWindow}"
-                                    IsHitTestVisible="False">
-                                <Border.OpacityMask>
-                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-                                        <GradientStop Color="#00000000" Offset="0"/>
-                                        <GradientStop Color="#EB000000" Offset="1"/>
-                                    </LinearGradientBrush>
-                                </Border.OpacityMask>
-                            </Border>
+                            <Border x:Name="TabOverflowRightFadeEdge"
+                                    Width="26"
+                                    Background="Transparent"
+                                    IsHitTestVisible="False"/>
                             <Button x:Name="TabOverflowRightBtn"
                                     Content="MORE ▸"
                                     Style="{DynamicResource AppleSecondaryButton}"
@@ -174,7 +162,7 @@
                                                     Margin="0,0,6,0"
                                                     VerticalAlignment="Center">
                                                 <TextBlock x:Name="AppVersionBadgeText"
-                                                           Text="v2.4.3"
+                                                           Text="v2.4.4"
                                                            Style="{DynamicResource TypeCaption}"
                                                            FontWeight="Bold"
                                                            Foreground="{DynamicResource SignalLocal}"/>

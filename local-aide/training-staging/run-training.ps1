@@ -1432,6 +1432,11 @@ try {
             }
 
             $currentStage = "cluster_train"
+            $bindHostEnv = if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_BIND_HOST)) { $env:OFLO_CLUSTER_BIND_HOST.Trim() } else { "0.0.0.0" }
+            $bindPortEnv = if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_COORD_PORT)) { $env:OFLO_CLUSTER_COORD_PORT.Trim() } else { "11439" }
+            if ([string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl) -and -not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_URL)) {
+                $EffectiveCoordinatorUrl = $env:OFLO_CLUSTER_URL.Trim()
+            }
             $clusterArgs = @(
                 $ClusterTrainerScript,
                 "--config", $ConfigPath,
@@ -1439,6 +1444,8 @@ try {
                 "--sync-strategy", $clusterSyncCanonical,
                 "--sync-every-steps", "$EffectiveSyncEverySteps",
                 "--network-mode", $clusterNetCanonical,
+                "--bind-host", $bindHostEnv,
+                "--bind-port", $bindPortEnv,
                 "--status-file", $StatusPath
             )
             if ($MaxSteps -gt 0) { $clusterArgs += @("--max-steps", "$MaxSteps") }

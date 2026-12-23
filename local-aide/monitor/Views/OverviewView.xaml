@@ -144,12 +144,9 @@
                         </Grid.RowDefinitions>
                         <Grid Grid.Row="0" Margin="0,0,0,10">
                             <TextBlock Text="FAVORITE MODELS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <Button Content="Open Cloud Analytics →"
-                                    Style="{DynamicResource AppleSecondaryButton}"
-                                    Padding="9,3" MinHeight="24" FontSize="11"
-                                    HorizontalAlignment="Right"
-                                    motion:FluidBehaviors.PressScaleEnabled="True"
-                                    Click="OpenCloud_Click"/>
+                            <controls:SegmentedControl x:Name="OverviewWindowSegmented"
+                                                       HorizontalAlignment="Right"
+                                                       VerticalAlignment="Center"/>
                         </Grid>
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                             <StackPanel x:Name="FavoriteModelsPanel"/>

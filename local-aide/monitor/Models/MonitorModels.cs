@@ -186,6 +186,7 @@ public sealed class TrainingStatus
     [JsonPropertyName("syncStrategy")] public string SyncStrategy { get; set; } = "";
     [JsonPropertyName("combinedVramMb")] public long CombinedVramMb { get; set; }
     [JsonPropertyName("clusterSyncRound")] public int ClusterSyncRound { get; set; }
+    [JsonPropertyName("clusterCoordinatorUrl")] public string ClusterCoordinatorUrl { get; set; } = "";
 }
 
 public sealed class AaProbeDeltaModel

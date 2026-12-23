@@ -248,7 +248,7 @@ public partial class CloudView : UserControl
             dailySeries,
             $"{dailySeries.Count}d trend · hover bars for cache & details");
 
-        RenderModelLeaderboard(filteredModels, Math.Max(1L, mainTok), rawModelLookup, pricing);
+        RenderModelLeaderboard(filteredModels, Math.Max(1L, allInTok), rawModelLookup, pricing);
         RenderRightLeaderboard(agg, isAll ? null : _selectedHarnessId, windowSampleRecords, displayedCards);
 
         // Bottom Cloud Efficiency Strip
@@ -543,7 +543,7 @@ public partial class CloudView : UserControl
         string harnessId,
         ModelPricingService pricing)
     {
-        long grandMain = Math.Max(1L, records.Sum(r => r.MainTokens));
+        long grandAllIn = Math.Max(1L, records.Sum(r => r.TotalTokens));
         string harnessName = ModelNormalizer.HarnessDisplayName(harnessId);
 
         return records
@@ -562,24 +562,24 @@ public partial class CloudView : UserControl
                     if (pr.Source != PricingSource.Unavailable)
                         cost = ModelPricingService.EstimateCostUsd(pr.Rate, inTok, cacheTok, outTok);
                 }
-                long main = inTok + outTok;
+                long allIn = inTok + cacheTok + outTok;
                 return new LeaderboardEntry(
                     Key: g.Key,
                     DisplayName: first.CanonicalModelName,
                     Subtitle: $"{harnessName} · {ModelNormalizer.FamilyDisplayName(first.Family)}",
                     Family: first.Family,
                     PrimaryTool: first.Tool,
-                    TotalTokens: inTok + cacheTok + outTok,
+                    TotalTokens: allIn,
                     InputTokens: inTok,
                     CacheReadTokens: cacheTok,
                     OutputTokens: outTok,
                     RequestCount: reqs,
                     EffectiveCostUsd: cost,
-                    SharePct: Math.Clamp(main * 100.0 / grandMain, 0.0, 100.0),
+                    SharePct: Math.Clamp(allIn * 100.0 / grandAllIn, 0.0, 100.0),
                     Provenance: UsageAggregator.RollupProvenance(g.ToList()),
                     HarnessId: harnessId);
             })
-            .OrderByDescending(e => e.MainTokens)
+            .OrderByDescending(e => e.TotalTokens)
             .ThenByDescending(e => e.RequestCount)
             .ToList();
     }
@@ -700,7 +700,7 @@ public partial class CloudView : UserControl
             });
             left.Children.Add(new TextBlock
             {
-                Text = $"{m.Subtitle} · {m.RequestCount:N0} req · In {Formatters.FormatCount(m.InputTokens)} / Out {Formatters.FormatCount(m.OutputTokens)}",
+                Text = $"{m.Subtitle} · {m.RequestCount:N0} req · In {Formatters.FormatCount(m.InputTokens)} · Cache {Formatters.FormatCount(m.CacheReadTokens)} · Out {Formatters.FormatCount(m.OutputTokens)}",
                 Style = (Style)FindResource("TypeCaption"),
                 TextTrimming = TextTrimming.CharacterEllipsis
             });
@@ -712,11 +712,12 @@ public partial class CloudView : UserControl
             badge.Margin = new Thickness(8, 0, 12, 0);
             Grid.SetColumn(badge, 1);
 
-            double pct = totalWindowTokens > 0 ? Math.Clamp(m.MainTokens * 100.0 / totalWindowTokens, 0.0, 100.0) : 0.0;
+            long displayedTokens = m.TotalTokens > 0 ? m.TotalTokens : m.MainTokens;
+            double pct = totalWindowTokens > 0 ? Math.Clamp(displayedTokens * 100.0 / totalWindowTokens, 0.0, 100.0) : 0.0;
             var tokTb = new TextBlock
             {
-                Text = m.MainTokens > 0
-                    ? $"{Formatters.FormatCount(m.MainTokens)} ({pct.ToString("0.0", CultureInfo.InvariantCulture)}%)"
+                Text = displayedTokens > 0
+                    ? $"{Formatters.FormatCount(displayedTokens)} ({pct.ToString("0.0", CultureInfo.InvariantCulture)}%)"
                     : $"{m.RequestCount:N0} ops",
                 Style = (Style)FindResource("TypeBody"),
                 FontWeight = FontWeights.SemiBold,

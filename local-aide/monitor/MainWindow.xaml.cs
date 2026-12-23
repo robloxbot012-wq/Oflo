@@ -111,6 +111,19 @@ public partial class MainWindow : Window
         };
 
         OverviewPanel.NavigateRequested += sec => NavigateTo(sec);
+        OverviewPanel.TimeWindowSelected += win =>
+        {
+            _activeWindow = win;
+            int idx = win switch
+            {
+                TimeWindow.Today => 0,
+                TimeWindow.Days7 => 1,
+                TimeWindow.Days30 => 2,
+                _ => 3
+            };
+            TimeWindowSegmented.SelectIndex(idx, raiseEvent: false);
+            RenderCloudAndGitHub();
+        };
         GitHubPanel.RefreshRequested += async () =>
         {
             if (_githubCollector != null)
