@@ -58,6 +58,7 @@ public partial class MainWindow : Window
         ThemeManager.Instance.RegisterWindow(this, BackdropKind.None);
         ThemeManager.Instance.ThemeChanged += _ => Dispatcher.BeginInvoke(new Action(UpdateThemeToggleLabel));
         UpdateThemeToggleLabel();
+        BrandVersionText.Text = FormatBrandVersionLabel(AutoUpdateService.ResolveCurrentAssemblyVersion());
 
         _navPillY = new SpringChannel(0.0, y => ActiveNavPillTransform.Y = y, SpringSpec.Indicator, 0.05, 0.05);
         _sidebarWidthSpring = new SpringChannel(206.0, w => SidebarColumn.Width = new GridLength(Math.Max(58.0, w)), SpringSpec.UiDefault, 0.2, 0.5);
@@ -364,6 +365,14 @@ public partial class MainWindow : Window
     private void UpdateThemeToggleLabel()
     {
         ThemeQuickToggleBtn.Content = ThemeManager.Instance.IsDark ? "[DARK]" : "[PAPER]";
+    }
+
+    public static string FormatBrandVersionLabel(string? rawVersion)
+    {
+        string normalized = AutoUpdateService.NormalizeSemVer(rawVersion);
+        if (normalized == "0.0.0")
+            normalized = AutoUpdateService.ResolveCurrentAssemblyVersion();
+        return $"[v{normalized}]";
     }
 
     private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await RefreshAllAsync();

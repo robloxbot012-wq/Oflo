@@ -6,12 +6,14 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalAideMonitor.Models;
 
 namespace LocalAideMonitor.Services;
 
@@ -36,7 +38,24 @@ public sealed record AutoUpdateApplyResult(
     bool RestartInitiated,
     string Message,
     string TargetVersion = "",
-    IReadOnlyList<string>? UpdatedTargets = null);
+    IReadOnlyList<string>? UpdatedTargets = null,
+    bool Deferred = false);
+
+public sealed record PeerUpdateSyncResult(
+    bool Ok,
+    bool UpdatePushed,
+    bool RestartInitiated,
+    bool Deferred,
+    string HostVersion,
+    string ServerVersion,
+    string ServerLabel,
+    string Message);
+
+public sealed record LocalUpdateBundleInfo(
+    string ZipPath,
+    string Sha256Hex,
+    long SizeBytes,
+    int FileCount);
 
 public sealed record AutoUpdatePersistedState(
     [property: JsonPropertyName("lastCheckedUtc")] DateTimeOffset? LastCheckedUtc = null,
@@ -71,19 +90,36 @@ public sealed class AutoUpdateService : IDisposable
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
     private readonly SemaphoreSlim _runGate = new(1, 1);
+    private readonly SemaphoreSlim _peerSyncGate = new(1, 1);
     private readonly Func<bool> _isAutoUpdateEnabled;
     private readonly Func<bool> _isBusyDeferring;
     private readonly Action _requestAppShutdown;
     private readonly string _releaseApiUrl;
     private readonly string _currentVersion;
+    private readonly OfloConfigStore? _configStore;
+    private readonly OfloControlClient? _controlClient;
+    private readonly Func<string, CancellationToken, Task<bool>>? _selfTestRunnerOverride;
+    private readonly Action<string, string>? _applierLauncherOverride;
+    private readonly string? _runningExePathOverride;
+    private readonly Lazy<string> _runningExeSha256;
 
+    private string _lastFailedPeerKey = "";
+    private DateTimeOffset? _lastFailedPeerUtc;
     private CancellationTokenSource? _loopCts;
     private bool _disposed;
 
     public string CurrentVersion => _currentVersion;
     public string LastStatusMessage { get; private set; }
+    public string PeerSyncStatusMessage { get; private set; } = "";
+    public string LastSyncedPeerHost { get; private set; } = "";
+    public string LastSyncedPeerVersion { get; private set; } = "";
+    public bool IsUpdating => _runGate.CurrentCount == 0;
+    public bool IsAutoUpdateEnabled => _isAutoUpdateEnabled();
+    public bool IsBusyDeferring => _isBusyDeferring();
+    public string RunningExeSha256 => _runningExeSha256.Value;
     public DateTimeOffset? LastCheckedUtc { get; private set; }
     public event Action<string>? StatusChanged;
+    public event Action<string>? PeerSyncStatusChanged;
 
     public AutoUpdateService(
         string stateDir,
@@ -92,13 +128,24 @@ public sealed class AutoUpdateService : IDisposable
         Action? requestAppShutdown = null,
         HttpClient? httpClient = null,
         string? releaseApiUrl = null,
-        string? currentVersionOverride = null)
+        string? currentVersionOverride = null,
+        OfloConfigStore? configStore = null,
+        OfloControlClient? controlClient = null,
+        Func<string, CancellationToken, Task<bool>>? selfTestRunnerOverride = null,
+        Action<string, string>? applierLauncherOverride = null,
+        string? runningExePathOverride = null)
     {
         _stateDir = stateDir ?? throw new ArgumentNullException(nameof(stateDir));
         _statePath = Path.Combine(_stateDir, "autoupdate-state.json");
         _isAutoUpdateEnabled = isAutoUpdateEnabled ?? (() => true);
         _isBusyDeferring = isBusyDeferring ?? (() => false);
         _requestAppShutdown = requestAppShutdown ?? (() => { });
+        _configStore = configStore;
+        _controlClient = controlClient;
+        _selfTestRunnerOverride = selfTestRunnerOverride;
+        _applierLauncherOverride = applierLauncherOverride;
+        _runningExePathOverride = runningExePathOverride;
+        _runningExeSha256 = new Lazy<string>(() => ComputeFileSha256Safe(_runningExePathOverride ?? Environment.ProcessPath));
         _releaseApiUrl = !string.IsNullOrWhiteSpace(releaseApiUrl)
             ? releaseApiUrl.Trim()
             : (Environment.GetEnvironmentVariable("OFLO_RELEASE_API_URL")?.Trim() is { Length: > 0 } envUrl
@@ -139,7 +186,19 @@ public sealed class AutoUpdateService : IDisposable
                 return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
         }
         catch { }
-        return "2.3.0";
+        return "2.4.0";
+    }
+
+    public static string ComputeFileSha256Safe(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return "";
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var sha = SHA256.Create();
+            return Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
+        }
+        catch { return ""; }
     }
 
     public static bool TryParseSemVer(string? raw, out Version parsed)
@@ -319,7 +378,11 @@ public sealed class AutoUpdateService : IDisposable
                 {
                     if (_isAutoUpdateEnabled())
                     {
-                        await CheckAndApplyUpdateAsync(forceManual: false, ct).ConfigureAwait(false);
+                        var localRes = await CheckAndApplyUpdateAsync(forceManual: false, ct).ConfigureAwait(false);
+                        if (!localRes.RestartInitiated)
+                        {
+                            await SyncPairedServerUpdateAsync(forcePush: false, ct).ConfigureAwait(false);
+                        }
                     }
                 }
                 catch { }
@@ -328,6 +391,23 @@ public sealed class AutoUpdateService : IDisposable
                 catch (OperationCanceledException) { break; }
             }
         }, ct);
+    }
+
+    public void TriggerPeerSyncSoon(int delayMs = 2500)
+    {
+        if (_disposed || _configStore == null || _controlClient == null) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delayMs > 0) await Task.Delay(delayMs).ConfigureAwait(false);
+                if (!_disposed && _isAutoUpdateEnabled())
+                {
+                    await SyncPairedServerUpdateAsync(forcePush: false).ConfigureAwait(false);
+                }
+            }
+            catch { }
+        });
     }
 
     public void Stop()
@@ -413,7 +493,10 @@ public sealed class AutoUpdateService : IDisposable
         }
     }
 
-    public async Task<AutoUpdateApplyResult> CheckAndApplyUpdateAsync(bool forceManual, CancellationToken ct = default)
+    public async Task<AutoUpdateApplyResult> CheckAndApplyUpdateAsync(
+        bool forceManual,
+        CancellationToken ct = default,
+        bool delayShutdownForHttpReply = false)
     {
         if (_disposed) return new AutoUpdateApplyResult(false, false, "Updater disposed.");
         if (!await _runGate.WaitAsync(0, ct).ConfigureAwait(false))
@@ -455,10 +538,10 @@ public sealed class AutoUpdateService : IDisposable
                 string deferred = $"Update v{check.LatestVersion} ready — deferred while active LoRA training is running.";
                 SaveState(prev with { LastCheckedUtc = DateTimeOffset.UtcNow, LastStatus = deferred });
                 UpdateStatus(deferred);
-                return new AutoUpdateApplyResult(true, false, deferred, check.LatestVersion);
+                return new AutoUpdateApplyResult(true, false, deferred, check.LatestVersion, Deferred: true);
             }
 
-            return await DownloadVerifyAndLaunchApplierAsync(check.Asset, prev, ct).ConfigureAwait(false);
+            return await DownloadVerifyAndLaunchApplierAsync(check.Asset, prev, delayShutdownForHttpReply, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -466,9 +549,414 @@ public sealed class AutoUpdateService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Extracts a ZIP archive while strictly preventing Zip Slip path traversal outside <paramref name="extractDir"/>.
+    /// </summary>
+    public static void ExtractZipSafely(string zipPath, string extractDir)
+    {
+        Directory.CreateDirectory(extractDir);
+        string fullRoot = Path.GetFullPath(extractDir);
+        if (!fullRoot.EndsWith(Path.DirectorySeparatorChar))
+            fullRoot += Path.DirectorySeparatorChar;
+
+        using var archive = ZipFile.OpenRead(zipPath);
+        foreach (var entry in archive.Entries)
+        {
+            string rel = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+            if (string.IsNullOrWhiteSpace(rel)) continue;
+
+            string destPath = Path.GetFullPath(Path.Combine(fullRoot, rel));
+            if (!destPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Unsafe archive entry path rejected: {entry.FullName}");
+
+            if (entry.FullName.EndsWith("/", StringComparison.Ordinal) || entry.FullName.EndsWith("\\", StringComparison.Ordinal))
+            {
+                Directory.CreateDirectory(destPath);
+                continue;
+            }
+
+            string? destDir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrWhiteSpace(destDir))
+                Directory.CreateDirectory(destDir);
+            entry.ExtractToFile(destPath, overwrite: true);
+        }
+    }
+
+    /// <summary>
+    /// Verifies and applies a locally staged Oflo ZIP archive pushed directly over LAN/Ethernet from a paired Host PC.
+    /// </summary>
+    public async Task<AutoUpdateApplyResult> ApplyLocalArchiveAsync(
+        string zipPath,
+        string targetVersion,
+        bool forceManual,
+        string sourceLabel = "paired Host PC",
+        bool delayShutdownForHttpReply = false,
+        CancellationToken ct = default)
+    {
+        if (_disposed) return new AutoUpdateApplyResult(false, false, "Updater disposed.");
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
+            return new AutoUpdateApplyResult(false, false, "Staged update archive not found.");
+
+        string normVer = TryParseSemVer(targetVersion, out var parsed)
+            ? $"{parsed.Major}.{parsed.Minor}.{parsed.Build}"
+            : _currentVersion;
+        string tagName = $"v{normVer}";
+
+        if (!await _runGate.WaitAsync(0, ct).ConfigureAwait(false))
+            return new AutoUpdateApplyResult(false, false, "An update is already in progress on this PC.", normVer);
+
+        try
+        {
+            var prev = LoadState();
+
+            if (!forceManual && !IsNewerVersion(normVer, _currentVersion))
+            {
+                string upToDate = $"Server PC is already up to date (v{_currentVersion}).";
+                TryDeleteArchiveWorkDir(zipPath);
+                return new AutoUpdateApplyResult(true, false, upToDate, _currentVersion);
+            }
+
+            if (!forceManual && _isBusyDeferring())
+            {
+                string deferred = $"Update v{normVer} from {sourceLabel} deferred while active LoRA training is running.";
+                SaveState(prev with { LastCheckedUtc = DateTimeOffset.UtcNow, LastStatus = deferred });
+                UpdateStatus(deferred);
+                TryDeleteArchiveWorkDir(zipPath);
+                return new AutoUpdateApplyResult(true, false, deferred, normVer, Deferred: true);
+            }
+
+            string workDir = Path.GetDirectoryName(zipPath)
+                ?? Path.Combine(Path.GetTempPath(), $"oflo-lan-apply-{normVer}-{Guid.NewGuid():N}");
+            string extractDir = Path.Combine(workDir, "extracted");
+            Directory.CreateDirectory(extractDir);
+
+            return await VerifyExtractAndLaunchApplierAsync(
+                workDir: workDir,
+                zipPath: zipPath,
+                extractDir: extractDir,
+                targetVersion: normVer,
+                tagName: tagName,
+                prev: prev,
+                sourceLabel: sourceLabel,
+                delayShutdownForHttpReply: delayShutdownForHttpReply,
+                ct: ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _runGate.Release();
+        }
+    }
+
+    private static void TryDeleteArchiveWorkDir(string zipPath)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(zipPath);
+            if (!string.IsNullOrWhiteSpace(dir)
+                && Directory.Exists(dir)
+                && Path.GetFileName(dir).StartsWith("oflo-", StringComparison.OrdinalIgnoreCase))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            else if (File.Exists(zipPath))
+            {
+                File.Delete(zipPath);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Packages this Host PC's currently installed Oflo binary + Rust cluster binaries + scripts + server-mode
+    /// into a self-contained ZIP archive suitable for direct LAN/Ethernet push to the paired Server PC.
+    /// </summary>
+    public async Task<LocalUpdateBundleInfo> BuildLocalUpdateBundleZipAsync(
+        string outputZipPath,
+        string? runningExePath = null,
+        CancellationToken ct = default)
+    {
+        return await Task.Run(() =>
+        {
+            string? exePath = !string.IsNullOrWhiteSpace(runningExePath)
+                ? runningExePath
+                : (!string.IsNullOrWhiteSpace(_runningExePathOverride) ? _runningExePathOverride : Environment.ProcessPath);
+            if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+                throw new InvalidOperationException("Cannot locate running Oflo.exe to bundle for Server PC update.");
+
+            string exeFull = Path.GetFullPath(exePath);
+            string exeDir = Path.GetDirectoryName(exeFull) ?? "";
+            string? installRoot = DeriveInstallRootFromExe(exeFull) ?? exeDir;
+            string localAideBinDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "local-aide", "bin");
+
+            string? outDir = Path.GetDirectoryName(outputZipPath);
+            if (!string.IsNullOrWhiteSpace(outDir))
+                Directory.CreateDirectory(outDir);
+            if (File.Exists(outputZipPath))
+                File.Delete(outputZipPath);
+
+            int fileCount = 0;
+            var addedEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddFile(ZipArchive archive, string srcPath, string entryName)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!File.Exists(srcPath)) return;
+                string normalizedEntry = entryName.Replace('\\', '/').TrimStart('/');
+                if (!addedEntries.Add(normalizedEntry)) return;
+
+                var entry = archive.CreateEntry(normalizedEntry, CompressionLevel.Fastest);
+                using var es = entry.Open();
+                using var fs = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                fs.CopyTo(es);
+                fileCount++;
+            }
+
+            using (var zipFs = new FileStream(outputZipPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var archive = new ZipArchive(zipFs, ZipArchiveMode.Create, leaveOpen: false))
+            {
+                // 1. Primary Oflo.exe
+                AddFile(archive, exeFull, "Oflo.exe");
+
+                // 2. Icon
+                string? iconPath = new[]
+                {
+                    Path.Combine(exeDir, "app.ico"),
+                    Path.Combine(installRoot, "local-aide", "monitor", "Assets", "app.ico")
+                }.FirstOrDefault(File.Exists);
+                if (!string.IsNullOrWhiteSpace(iconPath))
+                    AddFile(archive, iconPath, "app.ico");
+
+                // 3. Rust binaries
+                string[] rustBins =
+                {
+                    "oflo-mcp.exe", "jstack-router.exe", "jstack-fast.exe",
+                    "oflo-verifyd.exe", "oflo-node.exe", "jstack_graph_engine.dll"
+                };
+                foreach (string bn in rustBins)
+                {
+                    string? src = new[]
+                    {
+                        Path.Combine(installRoot, "rust", "bin", bn),
+                        Path.Combine(localAideBinDir, bn),
+                        Path.Combine(exeDir, bn)
+                    }.FirstOrDefault(File.Exists);
+                    if (!string.IsNullOrWhiteSpace(src))
+                        AddFile(archive, src, $"rust/bin/{bn}");
+                }
+
+                // 4. harnesses.json
+                string harnessesPath = Path.Combine(installRoot, "harnesses.json");
+                if (File.Exists(harnessesPath))
+                    AddFile(archive, harnessesPath, "harnesses.json");
+
+                // 5. Core scripts
+                string[] scriptNames =
+                {
+                    "build-oflo.ps1", "build-oflo-node.ps1", "build-rust.ps1",
+                    "register-startup.ps1", "reset-server-backend.ps1"
+                };
+                foreach (string sn in scriptNames)
+                {
+                    string sp = Path.Combine(installRoot, "scripts", sn);
+                    if (File.Exists(sp))
+                        AddFile(archive, sp, $"scripts/{sn}");
+                }
+
+                // 6. server-mode toolkit (excluding tests/.git)
+                string smDir = Path.Combine(installRoot, "server-mode");
+                if (Directory.Exists(smDir))
+                {
+                    foreach (string f in Directory.EnumerateFiles(smDir, "*", SearchOption.AllDirectories))
+                    {
+                        string rel = Path.GetRelativePath(smDir, f);
+                        if (rel.StartsWith(".git", StringComparison.OrdinalIgnoreCase)
+                            || rel.StartsWith("tests" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        AddFile(archive, f, $"server-mode/{rel}");
+                    }
+                }
+
+                // 7. Cluster training helpers
+                foreach (string tf in new[] { "cluster_trainer.py", "run-training.ps1" })
+                {
+                    string tp = Path.Combine(installRoot, "local-aide", "training-staging", tf);
+                    if (File.Exists(tp))
+                        AddFile(archive, tp, $"local-aide/training-staging/{tf}");
+                }
+            }
+
+            string sha256 = ComputeFileSha256Safe(outputZipPath);
+            long sizeBytes = new FileInfo(outputZipPath).Length;
+            return new LocalUpdateBundleInfo(outputZipPath, sha256, sizeBytes, fileCount);
+        }, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Checks the paired Server PC over LAN/Ethernet and automatically pushes this Host PC's newer Oflo build
+    /// directly to it (zero internet required on Server PC).
+    /// </summary>
+    public async Task<PeerUpdateSyncResult> SyncPairedServerUpdateAsync(bool forcePush = false, CancellationToken ct = default)
+    {
+        if (_disposed)
+            return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, "", "", "Updater disposed.");
+
+        if (_configStore == null || _controlClient == null)
+            return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, "", "", "Peer sync not configured.");
+
+        var cfg = _configStore.Load();
+        bool isRemoteRole = cfg.Role == OfloRole.Client
+            || (cfg.Role == OfloRole.Cluster && !OfloConfigStore.IsClusterServer(cfg));
+        if (!isRemoteRole || cfg.LanHost == null || string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+        {
+            UpdatePeerSyncStatus("");
+            return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, "", "", "No paired Server PC configured.");
+        }
+
+        string hostIp = cfg.LanHost.Ip.Trim();
+        int monitorPort = cfg.LanHost.MonitorPort > 0 ? cfg.LanHost.MonitorPort : LanStatsServer.DefaultPort;
+        string serverLabel = string.IsNullOrWhiteSpace(cfg.LanHost.HostName)
+            ? hostIp
+            : $"{cfg.LanHost.HostName} ({hostIp})";
+
+        var secrets = _configStore.LoadSecrets();
+        if (string.IsNullOrWhiteSpace(secrets.PairedHostToken))
+        {
+            string msg = $"{serverLabel}: paired bearer token missing — re-pair to enable automatic Server PC updates.";
+            UpdatePeerSyncStatus(msg);
+            return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, "", serverLabel, msg);
+        }
+
+        if (!await _peerSyncGate.WaitAsync(0, ct).ConfigureAwait(false))
+        {
+            return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, "", serverLabel, "Server PC update sync already running.");
+        }
+
+        string? tempBundleDir = null;
+        try
+        {
+            var statusRes = await _controlClient.GetServerUpdateStatusAsync(
+                hostIpOverride: hostIp,
+                monitorPortOverride: monitorPort,
+                ct: ct).ConfigureAwait(false);
+
+            if (!statusRes.Ok || statusRes.Data == null)
+            {
+                if (statusRes.StatusCode == 404)
+                {
+                    // Server PC is running a pre-v2.4.0 build without /oflo/update/push yet.
+                    var infoRes = await _controlClient.GetInfoAsync(hostIp, monitorPort, ct).ConfigureAwait(false);
+                    string oldVer = !string.IsNullOrWhiteSpace(infoRes.Data?.AppVersion)
+                        ? infoRes.Data.AppVersion
+                        : "pre-2.4.0";
+                    string legacyMsg = $"{serverLabel} is on {oldVer} (no LAN push endpoint yet) — update Server PC once via GitHub Releases to enable instant Host->Server auto-updates.";
+                    UpdatePeerSyncStatus(legacyMsg);
+                    return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, oldVer, serverLabel, legacyMsg);
+                }
+
+                string offlineMsg = $"{serverLabel} unreachable for update sync ({statusRes.Error}).";
+                UpdatePeerSyncStatus(offlineMsg);
+                return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, "", serverLabel, offlineMsg);
+            }
+
+            var remote = statusRes.Data;
+            string remoteVer = NormalizeSemVer(remote.AppVersion);
+            if (remoteVer == "0.0.0" && !string.IsNullOrWhiteSpace(remote.AppVersion))
+                remoteVer = remote.AppVersion.Trim();
+
+            if (remote.Updating)
+            {
+                string busyMsg = $"{serverLabel} is already applying an update (v{remoteVer}).";
+                UpdatePeerSyncStatus(busyMsg);
+                return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, remoteVer, serverLabel, busyMsg);
+            }
+
+            bool hostIsNewer = IsNewerVersion(_currentVersion, remoteVer);
+            if (!forcePush && !hostIsNewer)
+            {
+                LastSyncedPeerHost = serverLabel;
+                LastSyncedPeerVersion = remoteVer;
+                string syncedMsg = $"{serverLabel} synced on v{remoteVer}";
+                UpdatePeerSyncStatus(syncedMsg);
+                return new PeerUpdateSyncResult(true, false, false, false, _currentVersion, remoteVer, serverLabel, syncedMsg);
+            }
+
+            string failKey = $"{hostIp}|{_currentVersion}";
+            if (!forcePush
+                && string.Equals(_lastFailedPeerKey, failKey, StringComparison.OrdinalIgnoreCase)
+                && _lastFailedPeerUtc.HasValue
+                && DateTimeOffset.UtcNow - _lastFailedPeerUtc.Value < FailedTagCooldown)
+            {
+                string cooledMsg = $"{serverLabel} push of v{_currentVersion} paused after earlier failure — click [ SYNC SERVER PC ] to retry.";
+                UpdatePeerSyncStatus(cooledMsg);
+                return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, remoteVer, serverLabel, cooledMsg);
+            }
+
+            UpdatePeerSyncStatus($"Packaging Oflo v{_currentVersion} for {serverLabel}...");
+            tempBundleDir = Path.Combine(Path.GetTempPath(), $"oflo-peer-bundle-{_currentVersion}-{Guid.NewGuid():N}");
+            string zipPath = Path.Combine(tempBundleDir, DefaultAssetName);
+            var bundle = await BuildLocalUpdateBundleZipAsync(zipPath, ct: ct).ConfigureAwait(false);
+
+            UpdatePeerSyncStatus($"Pushing Oflo v{_currentVersion} ({bundle.SizeBytes / (1024.0 * 1024.0):0.0} MB) to {serverLabel} over LAN...");
+            var pushRes = await _controlClient.PushUpdateArchiveAsync(
+                zipPath: bundle.ZipPath,
+                targetVersion: _currentVersion,
+                sha256Hex: bundle.Sha256Hex,
+                force: forcePush,
+                hostIpOverride: hostIp,
+                monitorPortOverride: monitorPort,
+                ct: ct).ConfigureAwait(false);
+
+            if (!pushRes.Ok || pushRes.Data == null || !pushRes.Data.Ok)
+            {
+                _lastFailedPeerKey = failKey;
+                _lastFailedPeerUtc = DateTimeOffset.UtcNow;
+                string err = !string.IsNullOrWhiteSpace(pushRes.Data?.Message)
+                    ? pushRes.Data.Message
+                    : (!string.IsNullOrWhiteSpace(pushRes.Error) ? pushRes.Error : $"HTTP {pushRes.StatusCode}");
+                string failMsg = $"Server PC update push failed ({serverLabel}): {err}";
+                UpdatePeerSyncStatus(failMsg);
+                return new PeerUpdateSyncResult(false, true, false, false, _currentVersion, remoteVer, serverLabel, failMsg);
+            }
+
+            _lastFailedPeerKey = "";
+            _lastFailedPeerUtc = null;
+            if (pushRes.Data.Deferred)
+            {
+                string defMsg = $"{serverLabel} deferred v{_currentVersion} while LoRA training is active.";
+                UpdatePeerSyncStatus(defMsg);
+                return new PeerUpdateSyncResult(true, true, false, true, _currentVersion, remoteVer, serverLabel, defMsg);
+            }
+
+            LastSyncedPeerHost = serverLabel;
+            LastSyncedPeerVersion = _currentVersion;
+            string okMsg = pushRes.Data.RestartInitiated
+                ? $"Pushed Oflo v{_currentVersion} to {serverLabel} — Server PC is restarting with the update."
+                : (!string.IsNullOrWhiteSpace(pushRes.Data.Message) ? pushRes.Data.Message : $"{serverLabel} synced on v{_currentVersion}.");
+            UpdatePeerSyncStatus(okMsg);
+            return new PeerUpdateSyncResult(true, true, pushRes.Data.RestartInitiated, false, _currentVersion, _currentVersion, serverLabel, okMsg);
+        }
+        catch (Exception ex)
+        {
+            string errMsg = $"Server PC sync error ({serverLabel}): {ex.Message}";
+            UpdatePeerSyncStatus(errMsg);
+            return new PeerUpdateSyncResult(false, false, false, false, _currentVersion, "", serverLabel, errMsg);
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(tempBundleDir))
+            {
+                try { if (Directory.Exists(tempBundleDir)) Directory.Delete(tempBundleDir, recursive: true); } catch { }
+            }
+            _peerSyncGate.Release();
+        }
+    }
+
     private async Task<AutoUpdateApplyResult> DownloadVerifyAndLaunchApplierAsync(
         ReleaseAssetInfo asset,
         AutoUpdatePersistedState prev,
+        bool delayShutdownForHttpReply,
         CancellationToken ct)
     {
         string workDir = Path.Combine(Path.GetTempPath(), $"oflo-autoupdate-{asset.NormalizedVersion}-{Guid.NewGuid():N}");
@@ -491,42 +979,95 @@ public sealed class AutoUpdateService : IDisposable
                 await netStream.CopyToAsync(fileStream, ct).ConfigureAwait(false);
             }
 
-            UpdateStatus($"Verifying Oflo v{asset.NormalizedVersion} (--self-test)...");
-            ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
+            return await VerifyExtractAndLaunchApplierAsync(
+                workDir: workDir,
+                zipPath: zipPath,
+                extractDir: extractDir,
+                targetVersion: asset.NormalizedVersion,
+                tagName: asset.TagName,
+                prev: prev,
+                sourceLabel: "GitHub Releases",
+                delayShutdownForHttpReply: delayShutdownForHttpReply,
+                ct: ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            string err = $"Auto-update to v{asset.NormalizedVersion} failed: {ex.Message}";
+            SaveState(prev with
+            {
+                LastCheckedUtc = DateTimeOffset.UtcNow,
+                LastFailedTag = asset.TagName,
+                LastFailedUtc = DateTimeOffset.UtcNow,
+                LastStatus = err
+            });
+            UpdateStatus(err);
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
+            return new AutoUpdateApplyResult(false, false, err, asset.NormalizedVersion);
+        }
+    }
+
+    private async Task<AutoUpdateApplyResult> VerifyExtractAndLaunchApplierAsync(
+        string workDir,
+        string zipPath,
+        string extractDir,
+        string targetVersion,
+        string tagName,
+        AutoUpdatePersistedState prev,
+        string sourceLabel,
+        bool delayShutdownForHttpReply,
+        CancellationToken ct)
+    {
+        try
+        {
+            UpdateStatus($"Verifying Oflo v{targetVersion} from {sourceLabel} (--self-test)...");
+            ExtractZipSafely(zipPath, extractDir);
 
             string? stagedExe = Directory.EnumerateFiles(extractDir, "Oflo.exe", SearchOption.AllDirectories).FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(stagedExe) || new FileInfo(stagedExe).Length < 1024 * 1024)
-                throw new InvalidOperationException("Downloaded archive did not contain a valid Oflo.exe binary.");
+            long minExeBytes = _selfTestRunnerOverride != null ? 1 : (1024 * 1024);
+            if (string.IsNullOrWhiteSpace(stagedExe) || new FileInfo(stagedExe).Length < minExeBytes)
+                throw new InvalidOperationException("Update archive did not contain a valid Oflo.exe binary.");
 
-            // Isolated self-test BEFORE replacing the running taskbar-pinned binary
-            var selfTestPsi = new ProcessStartInfo
+            if (_selfTestRunnerOverride != null)
             {
-                FileName = stagedExe,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(stagedExe) ?? extractDir
-            };
-            selfTestPsi.ArgumentList.Add("--self-test");
-            using (var stProc = Process.Start(selfTestPsi))
+                bool stOk = await _selfTestRunnerOverride(stagedExe, ct).ConfigureAwait(false);
+                if (!stOk)
+                    throw new InvalidOperationException("Staged Oflo.exe --self-test failed.");
+            }
+            else
             {
-                if (stProc == null) throw new InvalidOperationException("Could not launch downloaded Oflo.exe --self-test.");
+                // Isolated self-test BEFORE replacing the running taskbar-pinned binary
+                var selfTestPsi = new ProcessStartInfo
+                {
+                    FileName = stagedExe,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = Path.GetDirectoryName(stagedExe) ?? extractDir
+                };
+                selfTestPsi.ArgumentList.Add("--self-test");
+                using var stProc = Process.Start(selfTestPsi);
+                if (stProc == null) throw new InvalidOperationException("Could not launch staged Oflo.exe --self-test.");
                 bool exited = await Task.Run(() => stProc.WaitForExit(30_000), ct).ConfigureAwait(false);
                 if (!exited)
                 {
                     try { stProc.Kill(entireProcessTree: true); } catch { }
-                    throw new InvalidOperationException("Downloaded Oflo.exe --self-test timed out.");
+                    throw new InvalidOperationException("Staged Oflo.exe --self-test timed out.");
                 }
                 if (stProc.ExitCode != 0)
-                    throw new InvalidOperationException($"Downloaded Oflo.exe --self-test failed (exit {stProc.ExitCode}).");
+                    throw new InvalidOperationException($"Staged Oflo.exe --self-test failed (exit {stProc.ExitCode}).");
             }
 
-            string? runningExe = Environment.ProcessPath;
+            string? runningExe = !string.IsNullOrWhiteSpace(_runningExePathOverride)
+                ? _runningExePathOverride
+                : Environment.ProcessPath;
             string defaultHomeExe = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 "Offload",
                 "dist",
                 "Oflo.exe");
-            var targets = CollectTargetExePaths(runningExe, DiscoverPinnedOfloShortcutTargets(), defaultHomeExe);
+            var shortcutTargets = _applierLauncherOverride != null
+                ? Array.Empty<string>()
+                : DiscoverPinnedOfloShortcutTargets();
+            var targets = CollectTargetExePaths(runningExe, shortcutTargets, defaultHomeExe);
             if (targets.Count == 0)
                 throw new InvalidOperationException("Could not resolve an Oflo.exe target path to overwrite.");
 
@@ -544,63 +1085,80 @@ public sealed class AutoUpdateService : IDisposable
 
             string scriptPath = Path.Combine(workDir, "apply-oflo-update.ps1");
             string targetsJson = JsonSerializer.Serialize(targets);
-            File.WriteAllText(
-                scriptPath,
-                BuildApplyUpdatePowerShellScript(
-                    Environment.ProcessId,
-                    extractDir,
-                    primaryExe,
-                    primaryRoot,
-                    localAideBinDir,
-                    targetsJson,
-                    asset.NormalizedVersion,
-                    startedMinimized,
-                    workDir),
-                new UTF8Encoding(false));
+            string scriptText = BuildApplyUpdatePowerShellScript(
+                Environment.ProcessId,
+                extractDir,
+                primaryExe,
+                primaryRoot,
+                localAideBinDir,
+                targetsJson,
+                targetVersion,
+                startedMinimized,
+                workDir);
+            File.WriteAllText(scriptPath, scriptText, new UTF8Encoding(false));
 
             SaveState(new AutoUpdatePersistedState(
                 LastCheckedUtc: DateTimeOffset.UtcNow,
-                LastAppliedTag: asset.TagName,
+                LastAppliedTag: tagName,
                 LastFailedTag: "",
                 LastFailedUtc: null,
-                LastStatus: $"Auto-updated taskbar app to v{asset.NormalizedVersion}"));
-            UpdateStatus($"Applying Oflo v{asset.NormalizedVersion} to {targets.Count} pinned target(s) and restarting...");
+                LastStatus: $"Auto-updated taskbar app to v{targetVersion} ({sourceLabel})"));
+            UpdateStatus($"Applying Oflo v{targetVersion} to {targets.Count} pinned target(s) and restarting...");
 
-            var applyPsi = new ProcessStartInfo
+            if (_applierLauncherOverride != null)
             {
-                FileName = "powershell",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            applyPsi.ArgumentList.Add("-NoProfile");
-            applyPsi.ArgumentList.Add("-ExecutionPolicy");
-            applyPsi.ArgumentList.Add("Bypass");
-            applyPsi.ArgumentList.Add("-File");
-            applyPsi.ArgumentList.Add(scriptPath);
-            Process.Start(applyPsi);
+                _applierLauncherOverride(scriptPath, scriptText);
+            }
+            else
+            {
+                var applyPsi = new ProcessStartInfo
+                {
+                    FileName = "powershell",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                applyPsi.ArgumentList.Add("-NoProfile");
+                applyPsi.ArgumentList.Add("-ExecutionPolicy");
+                applyPsi.ArgumentList.Add("Bypass");
+                applyPsi.ArgumentList.Add("-File");
+                applyPsi.ArgumentList.Add(scriptPath);
+                Process.Start(applyPsi);
+            }
 
-            _requestAppShutdown();
+            if (delayShutdownForHttpReply)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await Task.Delay(450).ConfigureAwait(false); } catch { }
+                    try { _requestAppShutdown(); } catch { }
+                });
+            }
+            else
+            {
+                _requestAppShutdown();
+            }
+
             return new AutoUpdateApplyResult(
                 true,
                 true,
-                $"Installing Oflo v{asset.NormalizedVersion} onto taskbar-pinned app and restarting...",
-                asset.NormalizedVersion,
+                $"Installing Oflo v{targetVersion} ({sourceLabel}) onto taskbar-pinned app and restarting...",
+                targetVersion,
                 targets);
         }
         catch (Exception ex)
         {
-            string err = $"Auto-update to v{asset.NormalizedVersion} failed: {ex.Message}";
+            string err = $"Auto-update to v{targetVersion} ({sourceLabel}) failed: {ex.Message}";
             SaveState(prev with
             {
                 LastCheckedUtc = DateTimeOffset.UtcNow,
-                LastFailedTag = asset.TagName,
+                LastFailedTag = tagName,
                 LastFailedUtc = DateTimeOffset.UtcNow,
                 LastStatus = err
             });
             UpdateStatus(err);
             try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
-            return new AutoUpdateApplyResult(false, false, err, asset.NormalizedVersion);
+            return new AutoUpdateApplyResult(false, false, err, targetVersion);
         }
     }
 
@@ -776,12 +1334,19 @@ Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContin
         try { StatusChanged?.Invoke(message); } catch { }
     }
 
+    private void UpdatePeerSyncStatus(string message)
+    {
+        PeerSyncStatusMessage = message;
+        try { PeerSyncStatusChanged?.Invoke(message); } catch { }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         Stop();
         _runGate.Dispose();
+        _peerSyncGate.Dispose();
         if (_ownsHttp) _http.Dispose();
     }
 }

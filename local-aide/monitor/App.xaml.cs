@@ -102,7 +102,9 @@ public partial class App : System.Windows.Application
 
         string? captureDir = ParseArgValue(e.Args, "--capture-ui");
         bool isSelfTest = e.Args.Any(a => a.Equals("--self-test", StringComparison.OrdinalIgnoreCase));
-        _isHeadlessMode = !string.IsNullOrWhiteSpace(captureDir) || isSelfTest;
+        bool isPushServerUpdate = e.Args.Any(a => a.Equals("--push-server-update", StringComparison.OrdinalIgnoreCase));
+        bool isForcePush = e.Args.Any(a => a.Equals("--force", StringComparison.OrdinalIgnoreCase));
+        _isHeadlessMode = !string.IsNullOrWhiteSpace(captureDir) || isSelfTest || isPushServerUpdate;
 
         RegisterGlobalCrashGuards(bootStateDir);
 
@@ -117,6 +119,12 @@ public partial class App : System.Windows.Application
         {
             ThemeManager.Instance.Initialize(this, "dark");
             await RunSelfTestAsync();
+            return;
+        }
+
+        if (isPushServerUpdate)
+        {
+            await RunPushServerUpdateAsync(bootStateDir, forcePush: isForcePush);
             return;
         }
 
@@ -190,6 +198,8 @@ public partial class App : System.Windows.Application
             _poller?.ReloadOfloConfig();
             SyncLanDiscoveryForRole(cfg);
             SyncClusterDaemonForRole(cfg);
+            if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                _autoUpdateService?.TriggerPeerSyncSoon(2500);
         };
         _pairingManager.PairingStateChanged += () =>
         {
@@ -259,12 +269,68 @@ public partial class App : System.Windows.Application
                     || string.Equals(ts.State, "running", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(ts.State, "training", StringComparison.OrdinalIgnoreCase));
             },
-            requestAppShutdown: () => Dispatcher.BeginInvoke(new Action(ExitApp)));
+            requestAppShutdown: () => Dispatcher.BeginInvoke(new Action(ExitApp)),
+            configStore: _ofloStore,
+            controlClient: _controlClient);
+        _poller.ConfigureHostServices(autoUpdateService: _autoUpdateService);
         _autoUpdateService.StartBackgroundLoop();
 
         if (!startMinimized)
         {
             OpenDashboard();
+        }
+    }
+
+    private async Task RunPushServerUpdateAsync(string stateDir, bool forcePush)
+    {
+        int exitCode = 0;
+        string statusPath = Path.Combine(stateDir, "last-server-push.json");
+        try
+        {
+            Directory.CreateDirectory(stateDir);
+            var cfgStore = new OfloConfigStore(stateDir);
+            using var ctrlClient = new OfloControlClient(cfgStore);
+            using var updater = new AutoUpdateService(
+                stateDir: stateDir,
+                configStore: cfgStore,
+                controlClient: ctrlClient);
+
+            var res = await updater.SyncPairedServerUpdateAsync(forcePush: forcePush).ConfigureAwait(false);
+            var payload = new
+            {
+                ok = res.Ok,
+                updatePushed = res.UpdatePushed,
+                restartInitiated = res.RestartInitiated,
+                deferred = res.Deferred,
+                hostVersion = res.HostVersion,
+                serverVersion = res.ServerVersion,
+                serverLabel = res.ServerLabel,
+                message = res.Message,
+                timestampUtc = DateTimeOffset.UtcNow.ToString("o")
+            };
+            File.WriteAllText(statusPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+            exitCode = res.Ok ? 0 : 2;
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                File.WriteAllText(statusPath, JsonSerializer.Serialize(new
+                {
+                    ok = false,
+                    updatePushed = false,
+                    restartInitiated = false,
+                    deferred = false,
+                    message = ex.Message,
+                    timestampUtc = DateTimeOffset.UtcNow.ToString("o")
+                }, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+            }
+            catch { }
+            exitCode = 2;
+        }
+        finally
+        {
+            Dispatcher.Invoke(() => Shutdown(exitCode));
         }
     }
 

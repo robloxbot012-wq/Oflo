@@ -24,6 +24,8 @@ public sealed class LanStatsServer : IDisposable
 {
     public const int DefaultPort = 11435;
     internal const int MaxRequestBytes = 512 * 1024;
+    internal const int MaxHeaderBytes = 32 * 1024;
+    internal const long MaxUpdatePushBytes = 350L * 1024 * 1024;
     internal const int MaxSampleBodyBytes = 64 * 1024;
 
     private readonly TelemetryStore _store;
@@ -72,6 +74,7 @@ public sealed class LanStatsServer : IDisposable
     public LanPairingManager? PairingManager { get; set; }
     public OllamaCatalogService? OllamaCatalog { get; set; }
     public EngineOrchestratorService? EngineOrchestrator { get; set; }
+    public AutoUpdateService? AutoUpdateService { get; set; }
     public Func<OfloConfig, TrainingAdvisorRecommendation>? TrainingAdvisorOverride { get; set; }
     public Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? TrainingApplyOverride { get; set; }
 
@@ -3812,7 +3815,8 @@ public sealed class LanStatsServer : IDisposable
             ActiveModel: activeModel,
             Slots: slots,
             PairingOpen: PairingManager?.IsPairingOpen ?? false,
-            ConfigVersion: cfg?.ConfigVersion ?? 0);
+            ConfigVersion: cfg?.ConfigVersion ?? 0,
+            AppVersion: AutoUpdateService?.CurrentVersion ?? AutoUpdateService.ResolveCurrentAssemblyVersion());
     }
 
     private (bool AllowDirectLinkLocal, bool PeerOnPhysicalWiredNic) ResolveClusterDirectEthernetContext(IPAddress? remoteIp)
@@ -4098,6 +4102,55 @@ public sealed class LanStatsServer : IDisposable
             var currentCfg = OfloConfigStore.Load();
             var savedCfg = OfloConfigStore.Save(currentCfg with { Training = trReq }, projectCompatFiles: true);
             return ("200 OK", JsonSerializer.Serialize(new OfloTrainingConfigResponse(true, "Training configuration saved.", savedCfg)));
+        }
+
+        if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/update/status")
+        {
+            var upd = AutoUpdateService;
+            var status = new OfloUpdateStatusResponse(
+                Ok: true,
+                AppVersion: upd?.CurrentVersion ?? AutoUpdateService.ResolveCurrentAssemblyVersion(),
+                ExeSha256: upd?.RunningExeSha256 ?? "",
+                Updating: upd?.IsUpdating ?? false,
+                Deferred: upd?.IsBusyDeferring ?? false,
+                AutoUpdateEnabled: upd?.IsAutoUpdateEnabled ?? true,
+                LastStatus: upd?.LastStatusMessage ?? "",
+                LastCheckedUtc: upd?.LastCheckedUtc,
+                SupportsLanPush: upd != null);
+            return ("200 OK", JsonSerializer.Serialize(status));
+        }
+
+        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/update/trigger")
+        {
+            var upd = AutoUpdateService;
+            if (upd == null)
+                return ("503 Service Unavailable", JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: "Auto-update service is unavailable on this Server PC.", Error: "auto_update_unavailable")));
+
+            bool force = true;
+            if (!string.IsNullOrWhiteSpace(bodyPart))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(bodyPart);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object
+                        && doc.RootElement.TryGetProperty("force", out var fEl)
+                        && (fEl.ValueKind == JsonValueKind.True || fEl.ValueKind == JsonValueKind.False))
+                    {
+                        force = fEl.GetBoolean();
+                    }
+                }
+                catch { }
+            }
+
+            var res = await upd.CheckAndApplyUpdateAsync(forceManual: force, ct: ct, delayShutdownForHttpReply: true).ConfigureAwait(false);
+            var dto = new OfloUpdateApplyResponse(
+                Ok: res.Ok,
+                RestartInitiated: res.RestartInitiated,
+                Deferred: res.Deferred,
+                TargetVersion: res.TargetVersion,
+                Message: res.Message,
+                Error: res.Ok ? "" : res.Message);
+            return (res.Ok ? "200 OK" : "500 Internal Server Error", JsonSerializer.Serialize(dto));
         }
 
         return ("404 Not Found", "{\"ok\":false,\"error\":\"not found\"}");
@@ -4393,23 +4446,42 @@ public sealed class LanStatsServer : IDisposable
             try
             {
                 using var stream = client.GetStream();
-                var req = await ReadHttpRequestAsync(stream, _cts.Token);
-                if (req.Outcome == HttpReadOutcome.PayloadTooLarge)
+                var headerRead = await ReadHttpHeadersAsync(stream, _cts.Token);
+                if (headerRead.Outcome == HttpReadOutcome.PayloadTooLarge)
                 {
                     await WriteResponseAsync(stream, "413 Payload Too Large", "{\"error\":\"payload too large\"}");
                     return;
                 }
-                if (req.Outcome != HttpReadOutcome.Ok || string.IsNullOrEmpty(req.Method) || string.IsNullOrEmpty(req.Path))
+                if (headerRead.Outcome != HttpReadOutcome.Ok || string.IsNullOrEmpty(headerRead.Method) || string.IsNullOrEmpty(headerRead.Path))
                     return;
 
-                var method = req.Method;
-                var path = req.Path;
-                var bodyPart = req.Body;
+                var method = headerRead.Method;
+                var path = headerRead.Path;
                 var rawRemoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 var remoteIp = RemoteIpResolverOverride != null ? RemoteIpResolverOverride(rawRemoteIp) : rawRemoteIp;
 
                 int queryIdx = path.IndexOf('?');
                 string cleanPath = queryIdx >= 0 ? path[..queryIdx] : path;
+
+                // Streamed authenticated LAN/Ethernet binary update push (Host PC -> Server PC).
+                // Authorizes BEFORE reading body bytes so unauthenticated or non-LAN peers cause zero disk I/O.
+                if (method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                    && cleanPath.Equals("/oflo/update/push", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleUpdatePushStreamAsync(client, stream, remoteIp, headerRead);
+                    return;
+                }
+
+                var req = await ReadRemainingRequestBodyAsync(stream, headerRead, _cts.Token);
+                if (req.Outcome == HttpReadOutcome.PayloadTooLarge)
+                {
+                    await WriteResponseAsync(stream, "413 Payload Too Large", "{\"error\":\"payload too large\"}");
+                    return;
+                }
+                if (req.Outcome != HttpReadOutcome.Ok)
+                    return;
+
+                var bodyPart = req.Body;
 
                 // Authenticated LAN Cluster reverse-proxy (/oflo/cluster/* -> 127.0.0.1:11438).
                 // Supports RFC1918 + loopback plus physical wired-NIC RFC 3927 169.254.0.0/16 when
@@ -4742,6 +4814,301 @@ public sealed class LanStatsServer : IDisposable
 
     private static int FindHeaderTerminator(byte[] buffer, int length)
         => new ReadOnlySpan<byte>(buffer, 0, length).IndexOf(HeaderTerminator);
+
+    internal sealed record HttpHeaderReadResult(
+        HttpReadOutcome Outcome,
+        string Method,
+        string Path,
+        Dictionary<string, string> Headers,
+        long ContentLength,
+        byte[] LeftoverBodyBytes);
+
+    internal static async Task<HttpHeaderReadResult> ReadHttpHeadersAsync(
+        Stream stream,
+        CancellationToken serverCt,
+        TimeSpan? readTimeout = null)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+        timeoutCts.CancelAfter(readTimeout ?? TimeSpan.FromSeconds(5));
+
+        using var ms = new MemoryStream();
+        var buf = new byte[4096];
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        while (true)
+        {
+            int n;
+            try
+            {
+                n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!serverCt.IsCancellationRequested)
+            {
+                return new HttpHeaderReadResult(HttpReadOutcome.TimedOut, "", "", headers, 0, Array.Empty<byte>());
+            }
+
+            if (n <= 0) break;
+
+            ms.Write(buf, 0, n);
+            int headerEndByte = FindHeaderTerminator(ms.GetBuffer(), (int)ms.Length);
+            if (headerEndByte >= 0)
+            {
+                if (headerEndByte > MaxHeaderBytes)
+                    return new HttpHeaderReadResult(HttpReadOutcome.PayloadTooLarge, "", "", headers, 0, Array.Empty<byte>());
+
+                string method = "";
+                string path = "";
+                var headerText = Encoding.UTF8.GetString(ms.GetBuffer(), 0, headerEndByte);
+                var lines = headerText.Split("\r\n");
+                if (lines.Length > 0)
+                {
+                    var firstParts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (firstParts.Length >= 2)
+                    {
+                        method = firstParts[0];
+                        path = firstParts[1];
+                    }
+                }
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int colon = lines[i].IndexOf(':');
+                    if (colon > 0)
+                    {
+                        var k = lines[i][..colon].Trim();
+                        var v = lines[i][(colon + 1)..].Trim();
+                        headers[k] = v;
+                    }
+                }
+
+                long contentLength = 0;
+                if (headers.TryGetValue("Content-Length", out var clStr) && long.TryParse(clStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var cl) && cl > 0)
+                {
+                    contentLength = cl;
+                }
+
+                int bodyStart = headerEndByte + 4;
+                int leftoverLen = Math.Max(0, (int)ms.Length - bodyStart);
+                byte[] leftover = leftoverLen > 0 ? new byte[leftoverLen] : Array.Empty<byte>();
+                if (leftoverLen > 0)
+                    Buffer.BlockCopy(ms.GetBuffer(), bodyStart, leftover, 0, leftoverLen);
+
+                return new HttpHeaderReadResult(HttpReadOutcome.Ok, method, path, headers, contentLength, leftover);
+            }
+
+            if (ms.Length > MaxHeaderBytes)
+                return new HttpHeaderReadResult(HttpReadOutcome.PayloadTooLarge, "", "", headers, 0, Array.Empty<byte>());
+        }
+
+        return new HttpHeaderReadResult(HttpReadOutcome.Empty, "", "", headers, 0, Array.Empty<byte>());
+    }
+
+    internal static async Task<HttpReadResult> ReadRemainingRequestBodyAsync(
+        Stream stream,
+        HttpHeaderReadResult headerRead,
+        CancellationToken serverCt,
+        TimeSpan? readTimeout = null)
+    {
+        if (headerRead.ContentLength > MaxRequestBytes || headerRead.LeftoverBodyBytes.Length > MaxRequestBytes)
+            return new HttpReadResult(HttpReadOutcome.PayloadTooLarge, headerRead.Method, headerRead.Path, headerRead.Headers, "");
+
+        int expectedLen = (int)headerRead.ContentLength;
+        if (expectedLen <= 0)
+        {
+            return new HttpReadResult(HttpReadOutcome.Ok, headerRead.Method, headerRead.Path, headerRead.Headers, "");
+        }
+
+        using var ms = new MemoryStream(Math.Min(expectedLen, MaxRequestBytes));
+        if (headerRead.LeftoverBodyBytes.Length > 0)
+        {
+            int copyLen = Math.Min(expectedLen, headerRead.LeftoverBodyBytes.Length);
+            ms.Write(headerRead.LeftoverBodyBytes, 0, copyLen);
+        }
+
+        if (ms.Length < expectedLen)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            timeoutCts.CancelAfter(readTimeout ?? TimeSpan.FromSeconds(5));
+            var buf = new byte[4096];
+            while (ms.Length < expectedLen)
+            {
+                int remaining = expectedLen - (int)ms.Length;
+                int n;
+                try
+                {
+                    n = await stream.ReadAsync(buf.AsMemory(0, Math.Min(buf.Length, remaining)), timeoutCts.Token);
+                }
+                catch (OperationCanceledException) when (!serverCt.IsCancellationRequested)
+                {
+                    return new HttpReadResult(HttpReadOutcome.TimedOut, headerRead.Method, headerRead.Path, headerRead.Headers, "");
+                }
+                if (n <= 0) break;
+                if (ms.Length + n > MaxRequestBytes)
+                    return new HttpReadResult(HttpReadOutcome.PayloadTooLarge, headerRead.Method, headerRead.Path, headerRead.Headers, "");
+                ms.Write(buf, 0, n);
+            }
+        }
+
+        string body = ms.Length > 0 ? Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length) : "";
+        return new HttpReadResult(HttpReadOutcome.Ok, headerRead.Method, headerRead.Path, headerRead.Headers, body);
+    }
+
+    private async Task HandleUpdatePushStreamAsync(
+        TcpClient client,
+        NetworkStream stream,
+        IPAddress? remoteIp,
+        HttpHeaderReadResult headerRead)
+    {
+        var (allowDirectCluster, onPhysicalWiredNicForCluster) = ResolveClusterDirectEthernetContext(remoteIp);
+        if (!LanAddressPolicy.IsTrustedClusterLanOrLoopback(remoteIp, allowDirectCluster, onPhysicalWiredNicForCluster))
+        {
+            await WriteResponseAsync(stream, "403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+            return;
+        }
+
+        var (ofloAllowed, errStatus, errJson) = AuthorizeStrictOfloRequest(
+            remoteIp,
+            headerRead.Headers,
+            ResolveExpectedHostToken(),
+            allowEthernetDirectLinkLocal: allowDirectCluster,
+            peerOnPhysicalWiredNic: onPhysicalWiredNicForCluster);
+        if (!ofloAllowed)
+        {
+            await WriteResponseAsync(stream, errStatus, errJson);
+            return;
+        }
+
+        if (!IsLoopbackIp(remoteIp) && PairingManager != null && PairingManager.IsRemoteIpRevoked(remoteIp))
+        {
+            await WriteResponseAsync(stream, "401 Unauthorized", "{\"ok\":false,\"error\":\"client_unpaired\"}");
+            return;
+        }
+
+        var updater = AutoUpdateService;
+        if (updater == null)
+        {
+            await WriteResponseAsync(stream, "503 Service Unavailable",
+                JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: "Auto-update service is unavailable on this Server PC.", Error: "auto_update_unavailable")));
+            return;
+        }
+
+        bool force = headerRead.Headers.TryGetValue("X-Oflo-Update-Force", out var forceRaw)
+            && (forceRaw.Equals("1", StringComparison.OrdinalIgnoreCase)
+                || forceRaw.Equals("true", StringComparison.OrdinalIgnoreCase));
+        if (!force && !updater.IsAutoUpdateEnabled)
+        {
+            await WriteResponseAsync(stream, "403 Forbidden",
+                JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: "Auto-update is disabled on this Server PC.", Error: "auto_update_disabled")));
+            return;
+        }
+
+        long contentLength = headerRead.ContentLength;
+        if (contentLength <= 0)
+        {
+            await WriteResponseAsync(stream, "400 Bad Request",
+                JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: "Empty update archive payload.", Error: "empty_update_archive")));
+            return;
+        }
+        if (contentLength > MaxUpdatePushBytes)
+        {
+            await WriteResponseAsync(stream, "413 Payload Too Large",
+                JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: "Update archive exceeds 350 MB limit.", Error: "update_archive_too_large")));
+            return;
+        }
+
+        if (!IsLoopbackIp(remoteIp))
+            PairingManager?.TouchClientLastSeen(remoteIp);
+
+        string targetVersion = headerRead.Headers.TryGetValue("X-Oflo-Update-Version", out var verRaw) ? verRaw.Trim() : "";
+        string expectedSha256 = headerRead.Headers.TryGetValue("X-Oflo-Update-Sha256", out var shaRaw) ? shaRaw.Trim().ToLowerInvariant() : "";
+
+        string workDir = Path.Combine(Path.GetTempPath(), $"oflo-lan-push-{Guid.NewGuid():N}");
+        string zipPath = Path.Combine(workDir, AutoUpdateService.DefaultAssetName);
+        Directory.CreateDirectory(workDir);
+
+        try
+        {
+            client.ReceiveTimeout = 180_000;
+            client.SendTimeout = 15_000;
+            using var transferCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            transferCts.CancelAfter(TimeSpan.FromSeconds(180));
+
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            long totalRead = 0;
+
+            await using (var fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+            {
+                if (headerRead.LeftoverBodyBytes.Length > 0)
+                {
+                    int take = (int)Math.Min(contentLength, headerRead.LeftoverBodyBytes.Length);
+                    await fs.WriteAsync(headerRead.LeftoverBodyBytes.AsMemory(0, take), transferCts.Token);
+                    hasher.AppendData(headerRead.LeftoverBodyBytes, 0, take);
+                    totalRead += take;
+                }
+
+                var buf = new byte[65536];
+                while (totalRead < contentLength)
+                {
+                    int toRead = (int)Math.Min(buf.Length, contentLength - totalRead);
+                    int n = await stream.ReadAsync(buf.AsMemory(0, toRead), transferCts.Token);
+                    if (n <= 0) break;
+                    await fs.WriteAsync(buf.AsMemory(0, n), transferCts.Token);
+                    hasher.AppendData(buf, 0, n);
+                    totalRead += n;
+                }
+                await fs.FlushAsync(transferCts.Token);
+            }
+
+            if (totalRead != contentLength)
+            {
+                try { Directory.Delete(workDir, recursive: true); } catch { }
+                await WriteResponseAsync(stream, "400 Bad Request",
+                    JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: $"Incomplete upload ({totalRead}/{contentLength} bytes).", Error: "incomplete_upload")));
+                return;
+            }
+
+            string actualSha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            if (!string.IsNullOrWhiteSpace(expectedSha256)
+                && !string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                try { Directory.Delete(workDir, recursive: true); } catch { }
+                await WriteResponseAsync(stream, "400 Bad Request",
+                    JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: "Uploaded update archive SHA-256 checksum mismatch.", Error: "sha256_mismatch")));
+                return;
+            }
+
+            string sourceLabel = remoteIp != null ? $"Host PC ({remoteIp})" : "Host PC";
+            var applyRes = await updater.ApplyLocalArchiveAsync(
+                zipPath: zipPath,
+                targetVersion: targetVersion,
+                forceManual: force,
+                sourceLabel: sourceLabel,
+                delayShutdownForHttpReply: true,
+                ct: _cts.Token);
+
+            var dto = new OfloUpdateApplyResponse(
+                Ok: applyRes.Ok,
+                RestartInitiated: applyRes.RestartInitiated,
+                Deferred: applyRes.Deferred,
+                TargetVersion: applyRes.TargetVersion,
+                Message: applyRes.Message,
+                Error: applyRes.Ok ? "" : applyRes.Message);
+            string httpStatus = applyRes.Ok ? "200 OK" : "400 Bad Request";
+            await WriteResponseAsync(stream, httpStatus, JsonSerializer.Serialize(dto));
+            await stream.FlushAsync(_cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
+            await WriteResponseAsync(stream, "408 Request Timeout",
+                JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: "Update archive upload timed out.", Error: "upload_timeout")));
+        }
+        catch (Exception ex)
+        {
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
+            await WriteResponseAsync(stream, "500 Internal Server Error",
+                JsonSerializer.Serialize(new OfloUpdateApplyResponse(false, false, Message: ex.Message, Error: "update_push_failed")));
+        }
+    }
 
     internal static async Task<HttpReadResult> ReadHttpRequestAsync(
         Stream stream,

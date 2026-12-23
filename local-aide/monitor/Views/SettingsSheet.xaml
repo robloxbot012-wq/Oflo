@@ -174,11 +174,22 @@
                                                     Margin="0,0,6,0"
                                                     VerticalAlignment="Center">
                                                 <TextBlock x:Name="AppVersionBadgeText"
-                                                           Text="v2.3.0"
+                                                           Text="v2.4.0"
                                                            Style="{DynamicResource TypeCaption}"
                                                            FontWeight="Bold"
                                                            Foreground="{DynamicResource SignalLocal}"/>
                                             </Border>
+                                            <Button x:Name="SyncServerUpdateBtn"
+                                                    Content="[ SYNC SERVER PC ]"
+                                                    Style="{DynamicResource AppleSecondaryButton}"
+                                                    Padding="9,3"
+                                                    MinHeight="24"
+                                                    FontSize="10"
+                                                    Margin="0,0,6,0"
+                                                    Visibility="Collapsed"
+                                                    ToolTip="Push this Host PC's current Oflo build directly to the paired Server PC over LAN/Ethernet"
+                                                    motion:FluidBehaviors.PressScaleEnabled="True"
+                                                    Click="SyncServerUpdate_Click"/>
                                             <Button x:Name="CheckUpdateNowBtn"
                                                     Content="[ CHECK &amp; UPDATE NOW ]"
                                                     Style="{DynamicResource ApplePrimaryButton}"
@@ -189,9 +200,9 @@
                                                     Click="CheckUpdateNow_Click"/>
                                         </StackPanel>
                                         <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
-                                            <TextBlock Text="[ AUTOMATIC UPDATES — TASKBAR APP ]" Style="{DynamicResource TypeCaption}"/>
+                                            <TextBlock Text="[ AUTOMATIC UPDATES — HOST &amp; SERVER PC ]" Style="{DynamicResource TypeCaption}"/>
                                             <TextBlock x:Name="AutoUpdateStatusText"
-                                                       Text="Auto-updates your taskbar-pinned Oflo.exe automatically whenever a new release is pushed."
+                                                       Text="Auto-updates your taskbar-pinned Oflo.exe and automatically pushes updates to your paired Server PC over LAN/Ethernet."
                                                        Style="{DynamicResource TypeCallout}"
                                                        FontSize="11"
                                                        Margin="0,2,0,0"
@@ -199,12 +210,20 @@
                                         </StackPanel>
                                     </DockPanel>
                                     <CheckBox x:Name="AutoUpdateEnabledBox"
-                                              Content="Automatically download, verify (--self-test), and overwrite taskbar-pinned Oflo on new releases"
+                                              Content="Automatically update taskbar-pinned Oflo and sync updates to paired Server PC over LAN/Ethernet"
                                               IsChecked="True"
                                               Foreground="{DynamicResource TextPrimary}"
                                               FontFamily="{StaticResource MonoFontFamily}"
                                               FontSize="11"
-                                              ToolTip="Checks GitHub Releases on launch and every 15 minutes (defers automatically during active LoRA training)"/>
+                                              ToolTip="Checks GitHub Releases on launch &amp; every 15 minutes, and automatically pushes newer builds from Host PC to paired Server PC (defers during active LoRA training)"/>
+                                    <TextBlock x:Name="ServerUpdateSyncStatusText"
+                                               Text=""
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TextTertiary}"
+                                               FontSize="10"
+                                               Margin="0,6,0,0"
+                                               TextWrapping="Wrap"
+                                               Visibility="Collapsed"/>
                                 </StackPanel>
                             </Border>
 

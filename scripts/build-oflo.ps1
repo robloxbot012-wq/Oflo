@@ -3,7 +3,8 @@
 param(
     [switch]$StageOnly,
     [switch]$SkipRustBuild,
-    [switch]$SkipStartupRegistration
+    [switch]$SkipStartupRegistration,
+    [switch]$SkipServerPush
 )
 
 $ErrorActionPreference = 'Stop'
@@ -199,3 +200,38 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ Comma
 Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
 $deployedMb = [Math]::Round((Get-Item -LiteralPath $DistExe).Length / 1MB, 2)
 Write-Host "Done! Hybrid WPF Oflo.exe ($deployedMb MB) deployed to dist\Oflo.exe and local-aide\monitor\dist\Oflo.exe and launched." -ForegroundColor Green
+
+if (-not $SkipServerPush) {
+    $cfgPath = Join-Path $StateDir 'oflo-config.json'
+    $hasPairedServer = $false
+    if (Test-Path -LiteralPath $cfgPath) {
+        try {
+            $cfgObj = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+            if ($cfgObj.lanHost -and $cfgObj.lanHost.ip -and (($cfgObj.role -eq 'Client') -or ($cfgObj.role -eq 'Cluster' -and $cfgObj.cluster.nodeMode -ne 'server'))) {
+                $hasPairedServer = $true
+            }
+        } catch { }
+    }
+    if ($hasPairedServer) {
+        Write-Host '[5/5] Auto-pushing fresh Oflo build to paired Server PC over LAN/Ethernet...' -ForegroundColor Cyan
+        $pushStatusPath = Join-Path $StateDir 'last-server-push.json'
+        if (Test-Path -LiteralPath $pushStatusPath) {
+            Remove-Item -LiteralPath $pushStatusPath -Force -ErrorAction SilentlyContinue
+        }
+        $pushProc = Start-Process -FilePath $DistExe -ArgumentList @('--push-server-update', '--force') -WorkingDirectory $DistDir -Wait -PassThru
+        if (Test-Path -LiteralPath $pushStatusPath) {
+            try {
+                $pushRes = Get-Content -LiteralPath $pushStatusPath -Raw | ConvertFrom-Json
+                if ($pushRes.ok) {
+                    Write-Host ("[Server PC Sync] " + $pushRes.message) -ForegroundColor Green
+                } else {
+                    Write-Warning ("[Server PC Sync] " + $pushRes.message)
+                }
+            } catch {
+                Write-Warning "[Server PC Sync] Finished with exit code $($pushProc.ExitCode)."
+            }
+        } elseif ($pushProc.ExitCode -ne 0) {
+            Write-Warning "[Server PC Sync] Could not push update immediately (exit $($pushProc.ExitCode)); Host Oflo will retry automatically in the background."
+        }
+    }
+}

@@ -33,6 +33,7 @@ public sealed class StatsPoller : IDisposable
     private LanPairingManager? _pairingManager;
     private OllamaCatalogService? _ollamaCatalog;
     private EngineOrchestratorService? _engineOrchestrator;
+    private AutoUpdateService? _autoUpdateService;
     private Func<OfloConfig, TrainingAdvisorRecommendation>? _trainingAdvisorOverride;
     private Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? _trainingApplyOverride;
     private static readonly string PrefsPath = Path.Combine(
@@ -97,13 +98,15 @@ public sealed class StatsPoller : IDisposable
         OllamaCatalogService? ollamaCatalog = null,
         EngineOrchestratorService? engineOrchestrator = null,
         Func<OfloConfig, TrainingAdvisorRecommendation>? trainingAdvisorOverride = null,
-        Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? trainingApplyOverride = null)
+        Func<TrainingSelectionConfig, (bool Ok, string Message, OfloConfig Config)>? trainingApplyOverride = null,
+        AutoUpdateService? autoUpdateService = null)
     {
         if (pairingManager != null) _pairingManager = pairingManager;
         if (ollamaCatalog != null) _ollamaCatalog = ollamaCatalog;
         if (engineOrchestrator != null) _engineOrchestrator = engineOrchestrator;
         if (trainingAdvisorOverride != null) _trainingAdvisorOverride = trainingAdvisorOverride;
         if (trainingApplyOverride != null) _trainingApplyOverride = trainingApplyOverride;
+        if (autoUpdateService != null) _autoUpdateService = autoUpdateService;
 
         ApplyHostServicesToServer(_hostServer);
     }
@@ -120,6 +123,7 @@ public sealed class StatsPoller : IDisposable
         if (_engineOrchestrator != null) srv.EngineOrchestrator = _engineOrchestrator;
         if (_trainingAdvisorOverride != null) srv.TrainingAdvisorOverride = _trainingAdvisorOverride;
         if (_trainingApplyOverride != null) srv.TrainingApplyOverride = _trainingApplyOverride;
+        if (_autoUpdateService != null) srv.AutoUpdateService = _autoUpdateService;
     }
 
     public async Task<SavedLossHistory> SyncLossHistoryAsync()

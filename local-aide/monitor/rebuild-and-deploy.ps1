@@ -2,7 +2,8 @@
 param(
     [switch]$StageOnly,
     [switch]$SkipRustBuild,
-    [switch]$SkipStartupRegistration
+    [switch]$SkipStartupRegistration,
+    [switch]$SkipServerPush
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,7 +17,7 @@ if (-not (Test-Path -LiteralPath $BuildScript)) {
 }
 
 Write-Host '[rebuild-and-deploy] Forwarding to scripts\build-oflo.ps1...' -ForegroundColor Cyan
-& $BuildScript -StageOnly:$StageOnly -SkipRustBuild:$SkipRustBuild -SkipStartupRegistration:$SkipStartupRegistration
+& $BuildScript -StageOnly:$StageOnly -SkipRustBuild:$SkipRustBuild -SkipStartupRegistration:$SkipStartupRegistration -SkipServerPush:$SkipServerPush
 if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

@@ -23,6 +23,7 @@ public partial class NodeMainWindow : Window
     public NodeMainWindow(NodeSupervisorClient client, bool autoPoll = true)
     {
         InitializeComponent();
+        NodeBrandVersionText.Text = $"[v{NodeAutoUpdateService.ResolveCurrentVersion()}]";
         _client = client;
         _latestStatus = NodeApplianceStatus.CreateDefaultStandby(_client.BaseUrl);
         ApplyStatusSnapshot(_latestStatus);

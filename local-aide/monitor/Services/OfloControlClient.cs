@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -25,7 +26,29 @@ public sealed record OfloHostInfo(
     [property: JsonPropertyName("activeModel")] string ActiveModel,
     [property: JsonPropertyName("slots")] int Slots,
     [property: JsonPropertyName("pairingOpen")] bool PairingOpen,
-    [property: JsonPropertyName("configVersion")] long ConfigVersion
+    [property: JsonPropertyName("configVersion")] long ConfigVersion,
+    [property: JsonPropertyName("appVersion")] string AppVersion = ""
+);
+
+public sealed record OfloUpdateStatusResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("appVersion")] string AppVersion,
+    [property: JsonPropertyName("exeSha256")] string ExeSha256 = "",
+    [property: JsonPropertyName("updating")] bool Updating = false,
+    [property: JsonPropertyName("deferred")] bool Deferred = false,
+    [property: JsonPropertyName("autoUpdateEnabled")] bool AutoUpdateEnabled = true,
+    [property: JsonPropertyName("lastStatus")] string LastStatus = "",
+    [property: JsonPropertyName("lastCheckedUtc")] DateTimeOffset? LastCheckedUtc = null,
+    [property: JsonPropertyName("supportsLanPush")] bool SupportsLanPush = true
+);
+
+public sealed record OfloUpdateApplyResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("restartInitiated")] bool RestartInitiated,
+    [property: JsonPropertyName("deferred")] bool Deferred = false,
+    [property: JsonPropertyName("targetVersion")] string TargetVersion = "",
+    [property: JsonPropertyName("message")] string Message = "",
+    [property: JsonPropertyName("error")] string Error = ""
 );
 
 public sealed record OfloRevokeResponse(
@@ -108,6 +131,7 @@ public sealed class OfloControlClient : IDisposable
 
     private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan EngineApplyTimeout = TimeSpan.FromSeconds(125);
+    private static readonly TimeSpan UpdatePushTimeout = TimeSpan.FromSeconds(180);
 
     private readonly OfloConfigStore? _configStore;
     private readonly HttpClient _http;
@@ -153,7 +177,7 @@ public sealed class OfloControlClient : IDisposable
         };
         return new HttpClient(handler, disposeHandler: true)
         {
-            Timeout = TimeSpan.FromSeconds(135)
+            Timeout = TimeSpan.FromSeconds(240)
         };
     }
 
@@ -1178,6 +1202,131 @@ public sealed class OfloControlClient : IDisposable
         catch (Exception ex)
         {
             return OfloApiResult<T>.Fail(0, ex.Message);
+        }
+    }
+
+    public Task<OfloApiResult<OfloUpdateStatusResponse>> GetServerUpdateStatusAsync(
+        string? hostIpOverride = null,
+        int? monitorPortOverride = null,
+        string? bearerTokenOverride = null,
+        bool? allowEthernetDirectLinkLocal = null,
+        CancellationToken ct = default)
+    {
+        return SendJsonCoreAsync<OfloUpdateStatusResponse>(
+            HttpMethod.Get,
+            "/oflo/update/status",
+            bodyObj: null,
+            includeBearer: true,
+            hostIpOverride,
+            monitorPortOverride,
+            bearerTokenOverride,
+            allowEthernetDirectLinkLocal ?? ShouldAllowClusterWiredLinkLocalForRemoteCalls(),
+            DefaultRequestTimeout,
+            ct);
+    }
+
+    public Task<OfloApiResult<OfloUpdateApplyResponse>> TriggerServerUpdateCheckAsync(
+        bool force = true,
+        string? hostIpOverride = null,
+        int? monitorPortOverride = null,
+        string? bearerTokenOverride = null,
+        bool? allowEthernetDirectLinkLocal = null,
+        CancellationToken ct = default)
+    {
+        return SendJsonCoreAsync<OfloUpdateApplyResponse>(
+            HttpMethod.Post,
+            "/oflo/update/trigger",
+            bodyObj: new { force },
+            includeBearer: true,
+            hostIpOverride,
+            monitorPortOverride,
+            bearerTokenOverride,
+            allowEthernetDirectLinkLocal ?? ShouldAllowClusterWiredLinkLocalForRemoteCalls(),
+            TimeSpan.FromSeconds(60),
+            ct);
+    }
+
+    public async Task<OfloApiResult<OfloUpdateApplyResponse>> PushUpdateArchiveAsync(
+        string zipPath,
+        string targetVersion,
+        string sha256Hex,
+        bool force = false,
+        string? hostIpOverride = null,
+        int? monitorPortOverride = null,
+        string? bearerTokenOverride = null,
+        bool? allowEthernetDirectLinkLocal = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(400, "Update archive file does not exist.");
+
+        if (!TryResolveTarget(
+                hostIpOverride,
+                monitorPortOverride,
+                bearerTokenOverride,
+                allowEthernetDirectLinkLocal ?? ShouldAllowClusterWiredLinkLocalForRemoteCalls(),
+                out var baseUri,
+                out _,
+                out _,
+                out var token,
+                out var policyError))
+        {
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(403, policyError);
+        }
+
+        if (string.IsNullOrWhiteSpace(token))
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(401, "Paired Server PC bearer token is missing.");
+
+        var fi = new FileInfo(zipPath);
+        if (fi.Length <= 0)
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(400, "Update archive file is empty.");
+
+        using var fileStream = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        using var content = new StreamContent(fileStream, 81920);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
+        content.Headers.ContentLength = fi.Length;
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri!, "/oflo/update/push"))
+        {
+            Content = content
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Headers.TryAddWithoutValidation("X-Oflo-Update-Version", targetVersion ?? "");
+        if (!string.IsNullOrWhiteSpace(sha256Hex))
+            req.Headers.TryAddWithoutValidation("X-Oflo-Update-Sha256", sha256Hex.Trim());
+        req.Headers.TryAddWithoutValidation("X-Oflo-Update-Force", force ? "1" : "0");
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(UpdatePushTimeout);
+
+        try
+        {
+            using var resp = await _http.SendAsync(req, timeoutCts.Token);
+            int statusCode = (int)resp.StatusCode;
+            string rawBody = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                string errMsg = ExtractErrorMessage(rawBody, $"HTTP {statusCode} ({resp.ReasonPhrase})");
+                return OfloApiResult<OfloUpdateApplyResponse>.Fail(statusCode, errMsg);
+            }
+
+            if (string.IsNullOrWhiteSpace(rawBody))
+                return OfloApiResult<OfloUpdateApplyResponse>.Fail(statusCode, "Empty response body from Server PC.");
+
+            var data = JsonSerializer.Deserialize<OfloUpdateApplyResponse>(rawBody, JsonOpts);
+            if (data == null)
+                return OfloApiResult<OfloUpdateApplyResponse>.Fail(statusCode, "Failed to deserialize Server PC update response.");
+
+            return OfloApiResult<OfloUpdateApplyResponse>.Success(data, statusCode);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(408, $"Update push to {baseUri}/oflo/update/push timed out.");
+        }
+        catch (Exception ex)
+        {
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(0, ex.Message);
         }
     }
 

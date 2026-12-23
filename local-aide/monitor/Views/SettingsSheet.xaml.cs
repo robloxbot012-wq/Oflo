@@ -944,7 +944,36 @@ public partial class SettingsSheet : UserControl
             AppVersionBadgeText.Text = $"v{ver}";
         if (AutoUpdateStatusText != null)
             AutoUpdateStatusText.Text = updater?.LastStatusMessage
-                ?? $"Running Oflo v{ver} · Auto-updates taskbar-pinned app automatically.";
+                ?? $"Running Oflo v{ver} · Auto-updates taskbar-pinned app & paired Server PC automatically.";
+
+        var cfg = _ofloConfigStore?.Load();
+        bool hasPairedServer = cfg != null
+            && (cfg.Role == OfloRole.Client || (cfg.Role == OfloRole.Cluster && !OfloConfigStore.IsClusterServer(cfg)))
+            && cfg.LanHost != null
+            && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+
+        if (SyncServerUpdateBtn != null)
+            SyncServerUpdateBtn.Visibility = hasPairedServer ? Visibility.Visible : Visibility.Collapsed;
+
+        if (ServerUpdateSyncStatusText != null)
+        {
+            if (hasPairedServer)
+            {
+                string serverLabel = string.IsNullOrWhiteSpace(cfg!.LanHost!.HostName)
+                    ? cfg.LanHost.Ip
+                    : $"{cfg.LanHost.HostName} ({cfg.LanHost.Ip})";
+                string peerMsg = !string.IsNullOrWhiteSpace(updater?.PeerSyncStatusMessage)
+                    ? updater!.PeerSyncStatusMessage
+                    : $"Paired Server PC: {serverLabel} — automatically synced over LAN/Ethernet whenever Host PC updates.";
+                ServerUpdateSyncStatusText.Text = $"[SERVER PC] {peerMsg}";
+                ServerUpdateSyncStatusText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ServerUpdateSyncStatusText.Text = "";
+                ServerUpdateSyncStatusText.Visibility = Visibility.Collapsed;
+            }
+        }
     }
 
     private async void CheckUpdateNow_Click(object sender, RoutedEventArgs e)
@@ -958,6 +987,7 @@ public partial class SettingsSheet : UserControl
         }
 
         CheckUpdateNowBtn.IsEnabled = false;
+        if (SyncServerUpdateBtn != null) SyncServerUpdateBtn.IsEnabled = false;
         if (AutoUpdateStatusText != null)
             AutoUpdateStatusText.Text = $"Checking GitHub Releases (current v{updater.CurrentVersion})...";
         FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
@@ -965,9 +995,20 @@ public partial class SettingsSheet : UserControl
         try
         {
             var res = await updater.CheckAndApplyUpdateAsync(forceManual: true, CancellationToken.None);
+            string feedback = res.Message;
+            bool ok = res.Ok;
+            if (!res.RestartInitiated && SyncServerUpdateBtn?.Visibility == Visibility.Visible)
+            {
+                var peerRes = await updater.SyncPairedServerUpdateAsync(forcePush: false, CancellationToken.None);
+                if (!string.IsNullOrWhiteSpace(peerRes.Message) && !peerRes.Message.Contains("No paired", StringComparison.OrdinalIgnoreCase))
+                {
+                    feedback = $"{res.Message} · {peerRes.Message}";
+                    ok = res.Ok && peerRes.Ok;
+                }
+            }
             RefreshAutoUpdateStatus();
-            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, res.Ok ? "SignalLocal" : "SignalWarning");
-            FeedbackText.Text = res.Message;
+            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, ok ? "SignalLocal" : "SignalWarning");
+            FeedbackText.Text = feedback;
         }
         catch (Exception ex)
         {
@@ -976,6 +1017,45 @@ public partial class SettingsSheet : UserControl
         }
         finally
         {
+            CheckUpdateNowBtn.IsEnabled = true;
+            if (SyncServerUpdateBtn != null) SyncServerUpdateBtn.IsEnabled = true;
+        }
+    }
+
+    private async void SyncServerUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        var updater = App.Instance?.AutoUpdateService;
+        if (updater == null)
+        {
+            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+            FeedbackText.Text = "Auto-update service is unavailable in this session.";
+            return;
+        }
+
+        if (SyncServerUpdateBtn != null) SyncServerUpdateBtn.IsEnabled = false;
+        CheckUpdateNowBtn.IsEnabled = false;
+        if (ServerUpdateSyncStatusText != null)
+        {
+            ServerUpdateSyncStatusText.Text = $"[SERVER PC] Packaging and pushing Oflo v{updater.CurrentVersion} over LAN/Ethernet...";
+            ServerUpdateSyncStatusText.Visibility = Visibility.Visible;
+        }
+        FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+        FeedbackText.Text = $"Pushing Oflo v{updater.CurrentVersion} to paired Server PC over LAN/Ethernet...";
+        try
+        {
+            var res = await updater.SyncPairedServerUpdateAsync(forcePush: true, CancellationToken.None);
+            RefreshAutoUpdateStatus();
+            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, res.Ok ? "SignalLocal" : "SignalWarning");
+            FeedbackText.Text = res.Message;
+        }
+        catch (Exception ex)
+        {
+            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
+            FeedbackText.Text = $"Server PC update sync failed: {ex.Message}";
+        }
+        finally
+        {
+            if (SyncServerUpdateBtn != null) SyncServerUpdateBtn.IsEnabled = true;
             CheckUpdateNowBtn.IsEnabled = true;
         }
     }

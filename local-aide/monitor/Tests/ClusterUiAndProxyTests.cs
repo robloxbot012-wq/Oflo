@@ -2037,6 +2037,172 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal(24467 + 16303, pooledSrv!.VramTotalMb);
     }
 
+    [Fact]
+    public async Task HostToServerLanPushUpdate_EnforcesAuthAndChecksum_StreamsZip_AndFormatsVersionBadge()
+    {
+        // 1. Top-left brand version badge formats cleanly in brackets
+        Assert.Equal("[v2.4.0]", LocalAideMonitor.MainWindow.FormatBrandVersionLabel("2.4.0"));
+        Assert.Equal("[v2.4.2]", LocalAideMonitor.MainWindow.FormatBrandVersionLabel("v2.4.2"));
+
+        string rootDir = Path.Combine(Path.GetTempPath(), $"oflo-lan-push-test-{Guid.NewGuid():N}");
+        string serverStateDir = Path.Combine(rootDir, "server-state");
+        string hostStateDir = Path.Combine(rootDir, "host-state");
+        string hostDistDir = Path.Combine(rootDir, "host-install", "dist");
+        string hostRustDir = Path.Combine(rootDir, "host-install", "rust", "bin");
+        string serverDistDir = Path.Combine(rootDir, "server-install", "dist");
+        Directory.CreateDirectory(serverStateDir);
+        Directory.CreateDirectory(hostStateDir);
+        Directory.CreateDirectory(hostDistDir);
+        Directory.CreateDirectory(hostRustDir);
+        Directory.CreateDirectory(serverDistDir);
+
+        string fakeHostExe = Path.Combine(hostDistDir, "Oflo.exe");
+        string fakeServerExe = Path.Combine(serverDistDir, "Oflo.exe");
+        await File.WriteAllBytesAsync(fakeHostExe, Encoding.UTF8.GetBytes("FAKE-OFLO-HOST-BINARY-V240"));
+        await File.WriteAllBytesAsync(fakeServerExe, Encoding.UTF8.GetBytes("FAKE-OFLO-SERVER-BINARY-V232"));
+        await File.WriteAllBytesAsync(Path.Combine(hostRustDir, "oflo-mcp.exe"), Encoding.UTF8.GetBytes("FAKE-MCP"));
+
+        try
+        {
+            var serverCfgStore = new OfloConfigStore(serverStateDir);
+            serverCfgStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "ServerPC",
+                Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Server }
+            }, projectCompatFiles: false);
+            string serverToken = serverCfgStore.EnsureHostAuthToken();
+
+            bool selfTestCalled = false;
+            bool applierLaunched = false;
+            string capturedScript = "";
+            bool serverShutdownCalled = false;
+
+            using var serverUpdater = new AutoUpdateService(
+                stateDir: serverStateDir,
+                isAutoUpdateEnabled: () => true,
+                isBusyDeferring: () => false,
+                requestAppShutdown: () => serverShutdownCalled = true,
+                currentVersionOverride: "2.3.2",
+                selfTestRunnerOverride: (exe, _) =>
+                {
+                    selfTestCalled = File.Exists(exe);
+                    return Task.FromResult(true);
+                },
+                applierLauncherOverride: (_, scriptText) =>
+                {
+                    applierLaunched = true;
+                    capturedScript = scriptText;
+                },
+                runningExePathOverride: fakeServerExe);
+
+            var serverStore = new TelemetryStore(serverStateDir);
+            using var lanServer = new LanStatsServer(
+                serverStore,
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: serverCfgStore)
+            {
+                AutoUpdateService = serverUpdater,
+                RemoteIpResolverOverride = _ => IPAddress.Parse("192.168.137.50")
+            };
+            lanServer.Start();
+            Assert.True(lanServer.IsRunning);
+            int port = lanServer.BoundPort;
+
+            // 2. GET /oflo/info reports server AppVersion
+            using var rawHttp = new HttpClient();
+            var infoJson = await rawHttp.GetStringAsync($"http://127.0.0.1:{port}/oflo/info");
+            var info = JsonSerializer.Deserialize<OfloHostInfo>(infoJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            Assert.NotNull(info);
+            Assert.Equal("2.3.2", info!.AppVersion);
+
+            // 3. Unauthenticated GET /oflo/update/status and POST /oflo/update/push are rejected (401)
+            using (var unauthStatus = await rawHttp.GetAsync($"http://127.0.0.1:{port}/oflo/update/status"))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, unauthStatus.StatusCode);
+            }
+            using (var unauthPush = await rawHttp.PostAsync($"http://127.0.0.1:{port}/oflo/update/push", new ByteArrayContent(new byte[] { 1, 2, 3 })))
+            {
+                Assert.Equal(HttpStatusCode.Unauthorized, unauthPush.StatusCode);
+            }
+
+            // 4. SHA-256 mismatch is rejected before extraction (400)
+            using (var badShaReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/oflo/update/push"))
+            {
+                badShaReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", serverToken);
+                badShaReq.Headers.TryAddWithoutValidation("X-Oflo-Update-Version", "2.4.0");
+                badShaReq.Headers.TryAddWithoutValidation("X-Oflo-Update-Sha256", "0000000000000000000000000000000000000000000000000000000000000000");
+                badShaReq.Content = new ByteArrayContent(Encoding.UTF8.GetBytes("not-matching-zip"));
+                using var badShaResp = await rawHttp.SendAsync(badShaReq);
+                Assert.Equal(HttpStatusCode.BadRequest, badShaResp.StatusCode);
+                string badBody = await badShaResp.Content.ReadAsStringAsync();
+                Assert.Contains("sha256_mismatch", badBody, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // 5. Zip Slip archive is rejected cleanly
+            string slipZipPath = Path.Combine(rootDir, "slip.zip");
+            using (var z = System.IO.Compression.ZipFile.Open(slipZipPath, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var entry = z.CreateEntry("../escape.txt");
+                using var sw = new StreamWriter(entry.Open());
+                sw.Write("evil");
+            }
+            Assert.Throws<InvalidOperationException>(() => AutoUpdateService.ExtractZipSafely(slipZipPath, Path.Combine(rootDir, "slip-out")));
+
+            // 6. End-to-end Host -> Server automatic LAN push (Host v2.4.0 -> Server v2.3.2)
+            var hostCfgStore = new OfloConfigStore(hostStateDir);
+            hostCfgStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "HostPC",
+                LanHost = new LanHostBinding("192.168.137.1", "ServerPC", 11434, port, DateTimeOffset.UtcNow),
+                Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host }
+            }, projectCompatFiles: false);
+            var hostSecrets = hostCfgStore.LoadSecrets();
+            hostSecrets.PairedHostToken = serverToken;
+            hostCfgStore.SaveSecrets(hostSecrets);
+
+            using var rerouteHttp = new HttpClient(new LoopbackRerouteHandler(port));
+            using var hostCtrl = new OfloControlClient(hostCfgStore, rerouteHttp);
+            using var hostUpdater = new AutoUpdateService(
+                stateDir: hostStateDir,
+                currentVersionOverride: "2.4.0",
+                configStore: hostCfgStore,
+                controlClient: hostCtrl,
+                runningExePathOverride: fakeHostExe);
+
+            var syncRes = await hostUpdater.SyncPairedServerUpdateAsync(forcePush: false);
+            Assert.True(syncRes.Ok, syncRes.Message);
+            Assert.True(syncRes.UpdatePushed);
+            Assert.True(syncRes.RestartInitiated);
+            Assert.False(syncRes.Deferred);
+            Assert.True(selfTestCalled);
+            Assert.True(applierLaunched);
+            Assert.Contains("2.4.0", capturedScript);
+
+            // Delayed shutdown fires cleanly after HTTP reply flushes
+            await Task.Delay(700);
+            Assert.True(serverShutdownCalled);
+
+            // 7. When Host & Server are on the same version (2.3.2), non-forced sync is a clean no-op
+            using var hostUpdaterSameVer = new AutoUpdateService(
+                stateDir: hostStateDir,
+                currentVersionOverride: "2.3.2",
+                configStore: hostCfgStore,
+                controlClient: hostCtrl,
+                runningExePathOverride: fakeHostExe);
+            var noopRes = await hostUpdaterSameVer.SyncPairedServerUpdateAsync(forcePush: false);
+            Assert.True(noopRes.Ok, noopRes.Message);
+            Assert.False(noopRes.UpdatePushed);
+            Assert.Contains("synced on v2.3.2", noopRes.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { if (Directory.Exists(rootDir)) Directory.Delete(rootDir, recursive: true); } catch { }
+        }
+    }
+
     private sealed class CaptureAuthJsonHandler : HttpMessageHandler
     {
         private readonly string _json;
