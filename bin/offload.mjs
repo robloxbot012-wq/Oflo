@@ -7,6 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -1480,6 +1481,8 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir, pinnedT
       "build-rust.ps1",
       "register-startup.ps1",
       "reset-server-backend.ps1",
+      "install-dependencies.ps1",
+      "package-github-release.ps1",
     ]) {
       const src = byName.get(scriptName.toLowerCase()) || join(PACKAGE_ROOT, "scripts", scriptName);
       if (existsSync(src)) {
@@ -1488,12 +1491,41 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir, pinnedT
       }
     }
 
+    for (const rootAsset of ["Install-Oflo-Dependencies.bat", "DEPENDENCIES.md"]) {
+      const src = byName.get(rootAsset.toLowerCase()) || join(PACKAGE_ROOT, rootAsset);
+      if (existsSync(src)) {
+        copyFileSync(src, join(installDir, rootAsset));
+      }
+    }
+
     if (extractedServerModeDir) {
       copyCleanServerModeDir(extractedServerModeDir, join(installDir, "server-mode"));
     }
 
+    // Copy full bundled dependency subtrees when present in the release archive
+    for (const relSubdir of [
+      join("local-aide", "engine"),
+      join("local-aide", "scripts"),
+      join("local-aide", "training-staging"),
+      "graphify",
+    ]) {
+      const stagedSub = join(stageDir, relSubdir);
+      if (existsSync(stagedSub)) {
+        const destSub = join(installDir, relSubdir);
+        mkdirSync(destSub, { recursive: true });
+        cpSync(stagedSub, destSub, { recursive: true, force: true });
+      }
+    }
+
     const trainingStagingTarget = join(installDir, "local-aide", "training-staging");
-    for (const trainFile of ["cluster_trainer.py", "run-training.ps1"]) {
+    for (const trainFile of [
+      "cluster_trainer.py",
+      "continuous_trainer.py",
+      "train_lora.py",
+      "run-training.ps1",
+      "setup-venv.ps1",
+      "requirements-training.txt",
+    ]) {
       const src = byName.get(trainFile);
       if (src) {
         mkdirSync(trainingStagingTarget, { recursive: true });

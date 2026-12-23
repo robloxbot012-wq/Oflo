@@ -1,0 +1,32 @@
+# Oflo Local LoRA & Multi-GPU DiLoCo Cluster Training + Graphify Dependencies
+# Verified on Windows 11 x64 + Python 3.12 + NVIDIA Blackwell (RTX 5080 / RTX PRO 4000) & Ada/Ampere GPUs.
+#
+# Install via:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File local-aide\training-staging\setup-venv.ps1
+# Or full machine bootstrap:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-dependencies.ps1
+
+# Core PyTorch CUDA 12.8 stack (installed from https://download.pytorch.org/whl/cu128 by setup-venv.ps1)
+# torch==2.11.0+cu128
+# torchvision==0.26.0+cu128
+
+# HuggingFace + PEFT + SFT/GRPO/DPO LoRA training stack
+transformers>=4.49.0
+peft>=0.14.0
+trl>=0.15.0
+accelerate>=1.3.0
+bitsandbytes>=0.45.0
+datasets>=3.2.0,<5.0.0
+safetensors>=0.4.5
+huggingface_hub>=0.28.0
+hf_transfer>=0.1.8
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+tiktoken>=0.8.0
+gguf>=0.17.0
+numpy>=1.26.0
+psutil>=6.0.0
+scipy>=1.13.0
+
+# Windows Triton kernels for 4-bit QLoRA / bitsandbytes / torch.compile (optional on CPU-only PCs)
+triton-windows>=3.8.0; platform_system == "Windows"

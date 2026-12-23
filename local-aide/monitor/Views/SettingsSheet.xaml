@@ -162,7 +162,7 @@
                                                     Margin="0,0,6,0"
                                                     VerticalAlignment="Center">
                                                 <TextBlock x:Name="AppVersionBadgeText"
-                                                           Text="v2.4.8"
+                                                           Text="v2.4.9"
                                                            Style="{DynamicResource TypeCaption}"
                                                            FontWeight="Bold"
                                                            Foreground="{DynamicResource SignalLocal}"/>

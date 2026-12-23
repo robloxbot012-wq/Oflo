@@ -31,7 +31,7 @@ offload route medium     # Recommended balanced default
 offload route aggressive # Max local offload (all non-hard tasks local)
 ```
 
-> **Zero-dependency installer (`bin/offload.mjs`):** Fetches the prebuilt `offload-win-x64.zip` asset from the latest GitHub Release (falling back to building from source if `--from-source` is passed), initializes `oflo-config.json` without overwriting existing LAN pairing or harness config, verifies `oflo-mcp.exe --self-test`, registers startup (optional `--no-startup`), and launches `Oflo.exe`. Preview any install safely with `--dry-run`.
+> **Zero-dependency installer (`bin/offload.mjs`):** Fetches the self-contained `offload-win-x64.zip` asset from the latest GitHub Release (bundling `Oflo.exe`, all 5 native Rust binaries + `jstack_graph_engine.dll`, `server-mode/`, `local-aide/engine/`, full `local-aide/training-staging/`, `graphify/`, `harnesses.json`, and the 1-click `Install-Oflo-Dependencies.bat` bootstrapper for Visual C++, Node.js, Git, Ollama, `llama.cpp`, and Python 3.12 CUDA training `.venv`). See [`DEPENDENCIES.md`](DEPENDENCIES.md) for the complete inventory. Preview any install safely with `--dry-run`.
 
 ---
 

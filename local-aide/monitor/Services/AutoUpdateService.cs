@@ -801,17 +801,24 @@ public sealed class AutoUpdateService : IDisposable
                 if (File.Exists(harnessesPath))
                     AddFile(archive, harnessesPath, "harnesses.json");
 
-                // 5. Core scripts
+                // 5. Core scripts & 1-click dependency installer
                 string[] scriptNames =
                 {
                     "build-oflo.ps1", "build-oflo-node.ps1", "build-rust.ps1",
-                    "register-startup.ps1", "reset-server-backend.ps1"
+                    "register-startup.ps1", "reset-server-backend.ps1",
+                    "install-dependencies.ps1", "package-github-release.ps1"
                 };
                 foreach (string sn in scriptNames)
                 {
                     string sp = Path.Combine(installRoot, "scripts", sn);
                     if (File.Exists(sp))
                         AddFile(archive, sp, $"scripts/{sn}");
+                }
+                foreach (string rootDoc in new[] { "Install-Oflo-Dependencies.bat", "DEPENDENCIES.md" })
+                {
+                    string rp = Path.Combine(installRoot, rootDoc);
+                    if (File.Exists(rp))
+                        AddFile(archive, rp, rootDoc);
                 }
 
                 // 6. server-mode toolkit (excluding tests/.git)
@@ -828,12 +835,32 @@ public sealed class AutoUpdateService : IDisposable
                     }
                 }
 
-                // 7. Cluster & continuous training helpers
-                foreach (string tf in new[] { "cluster_trainer.py", "continuous_trainer.py", "train_lora.py", "run-training.ps1" })
+                // 7. Engine orchestrator + local-aide runtime scripts + full training-staging pipeline
+                string engDir = Path.Combine(installRoot, "local-aide", "engine");
+                if (Directory.Exists(engDir))
                 {
-                    string tp = Path.Combine(installRoot, "local-aide", "training-staging", tf);
-                    if (File.Exists(tp))
-                        AddFile(archive, tp, $"local-aide/training-staging/{tf}");
+                    foreach (string f in Directory.EnumerateFiles(engDir, "*", SearchOption.AllDirectories))
+                    {
+                        string rel = Path.GetRelativePath(engDir, f);
+                        AddFile(archive, f, $"local-aide/engine/{rel}");
+                    }
+                }
+                string tsDir = Path.Combine(installRoot, "local-aide", "training-staging");
+                if (Directory.Exists(tsDir))
+                {
+                    foreach (string f in Directory.EnumerateFiles(tsDir, "*", SearchOption.AllDirectories))
+                    {
+                        string rel = Path.GetRelativePath(tsDir, f);
+                        if (rel.StartsWith(".venv", StringComparison.OrdinalIgnoreCase)
+                            || rel.StartsWith("__pycache__", StringComparison.OrdinalIgnoreCase)
+                            || rel.StartsWith("tests" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                            || rel.StartsWith("logs" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                            || rel.StartsWith("state" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                            || rel.StartsWith("reports" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                            || f.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        AddFile(archive, f, $"local-aide/training-staging/{rel}");
+                    }
                 }
             }
 
@@ -1370,9 +1397,13 @@ foreach ($bn in $rustBinNames) {{
 $harnesses = Get-ChildItem -LiteralPath $extractDir -Filter 'harnesses.json' -Recurse -File | Select-Object -First 1
 if ($harnesses) {{ [void](Copy-WithRetry $harnesses.FullName (Join-Path $primaryRoot 'harnesses.json')) }}
 
-foreach ($sn in @('build-oflo.ps1','build-oflo-node.ps1','build-rust.ps1','register-startup.ps1','reset-server-backend.ps1')) {{
+foreach ($sn in @('build-oflo.ps1','build-oflo-node.ps1','build-rust.ps1','register-startup.ps1','reset-server-backend.ps1','install-dependencies.ps1','package-github-release.ps1')) {{
     $sf = Get-ChildItem -LiteralPath $extractDir -Filter $sn -Recurse -File | Select-Object -First 1
     if ($sf) {{ [void](Copy-WithRetry $sf.FullName (Join-Path $primaryRoot (Join-Path 'scripts' $sn))) }}
+}}
+foreach ($rd in @('Install-Oflo-Dependencies.bat','DEPENDENCIES.md')) {{
+    $rf = Get-ChildItem -LiteralPath $extractDir -Filter $rd -Recurse -File | Select-Object -First 1
+    if ($rf) {{ [void](Copy-WithRetry $rf.FullName (Join-Path $primaryRoot $rd)) }}
 }}
 
 $smEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'server-mode.ps1' -Recurse -File | Select-Object -First 1
@@ -1385,7 +1416,26 @@ if ($smEntry) {{
     }}
 }}
 
-foreach ($tf in @('cluster_trainer.py','continuous_trainer.py','train_lora.py','run-training.ps1')) {{
+$engEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'switch-engine.mjs' -Recurse -File | Select-Object -First 1
+if ($engEntry) {{
+    $engDstDir = Join-Path $primaryRoot 'local-aide\engine'
+    New-Item -ItemType Directory -Path $engDstDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $engEntry.DirectoryName | ForEach-Object {{
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $engDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+}}
+
+$tsEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'cluster_trainer.py' -Recurse -File | Select-Object -First 1
+if ($tsEntry) {{
+    $tsSrcDir = $tsEntry.DirectoryName
+    $tsDstDir = Join-Path $primaryRoot 'local-aide\training-staging'
+    New-Item -ItemType Directory -Path $tsDstDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $tsSrcDir | Where-Object {{ $_.Name -notin @('.venv','__pycache__','tests','logs','state','reports') }} | ForEach-Object {{
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tsDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+}}
+
+foreach ($tf in @('cluster_trainer.py','continuous_trainer.py','train_lora.py','run-training.ps1','dataset_stream.py','status_writer.py','adapter_state.py','setup-venv.ps1','requirements-training.txt')) {{
     $tSrc = Get-ChildItem -LiteralPath $extractDir -Filter $tf -Recurse -File | Select-Object -First 1
     if ($tSrc) {{
         [void](Copy-WithRetry $tSrc.FullName (Join-Path $primaryRoot (Join-Path 'local-aide\training-staging' $tf)))
