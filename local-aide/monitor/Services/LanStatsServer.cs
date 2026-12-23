@@ -3721,7 +3721,9 @@ public sealed class LanStatsServer : IDisposable
     internal OfloHostInfo BuildOfloHostInfo()
     {
         var cfg = OfloConfigStore?.Load();
-        string[] lanIps = LanAddressPolicy.GetLocalRfc1918Interfaces()
+        bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(cfg);
+        bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(cfg);
+        string[] lanIps = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl)
             .Select(x => x.Address.ToString())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -3748,8 +3750,7 @@ public sealed class LanStatsServer : IDisposable
     private (bool AllowDirectLinkLocal, bool PeerOnPhysicalWiredNic) ResolveClusterDirectEthernetContext(IPAddress? remoteIp)
     {
         var cfg = OfloConfigStore?.Load();
-        bool isClusterHost = cfg != null && cfg.Role == OfloRole.Cluster;
-        bool allowDirect = isClusterHost && (cfg!.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+        bool allowDirect = OfloConfigStore.AllowsWiredLinkLocal(cfg);
         bool wired = !LanAddressPolicy.IsApipaLinkLocal(remoteIp)
             || (PhysicalWiredNicCheckOverride != null
                 ? PhysicalWiredNicCheckOverride(remoteIp)

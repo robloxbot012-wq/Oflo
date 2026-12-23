@@ -172,8 +172,7 @@ public sealed class OfloControlClient : IDisposable
     {
         if (_configStore == null) return false;
         var cfg = _configStore.Load();
-        return OfloConfigStore.IsClusterConsumerHost(cfg)
-            && (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+        return OfloConfigStore.AllowsWiredLinkLocal(cfg);
     }
 
     private bool TryResolveTarget(
@@ -753,7 +752,9 @@ public sealed class OfloControlClient : IDisposable
     private bool ResolveClusterEthernetDirectAllowed()
     {
         if (_configStore == null) return true;
-        return (_configStore.Load().Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+        var cfg = _configStore.Load();
+        return OfloConfigStore.AllowsWiredLinkLocal(cfg)
+            || (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
     }
 
     public Task<OfloApiResult<ClusterStatusSnapshot>> GetClusterStatusAsync(

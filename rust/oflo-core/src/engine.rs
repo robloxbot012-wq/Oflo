@@ -1256,11 +1256,18 @@ pub fn run_doctor_with_options(
         ),
         EngineTargetMode::RemotePaired => {
             if let Some(ref lh) = config.lan_host {
-                match lan_policy::validate_manual_lan_ip(&lh.ip) {
+                let allow_ll = crate::config::allows_wired_link_local(config);
+                let check = if allow_ll {
+                    lan_policy::validate_cluster_peer_ip(&lh.ip, true)
+                } else {
+                    lan_policy::validate_manual_lan_ip(&lh.ip)
+                };
+                match check {
                     Ok(ip) => (
                         DoctorStatus::Ok,
                         format!(
-                            "Paired to RFC1918 LAN Host {} ({}:{} / :{}).",
+                            "Paired to {} {} ({}:{} / :{}).",
+                            if allow_ll && ip.starts_with("169.254.") { "Ethernet Direct Host" } else { "RFC1918 LAN Host" },
                             lh.host_name, ip, lh.router_port, lh.monitor_port
                         ),
                     ),

@@ -64,7 +64,8 @@ public sealed class LanDiscoveryService : IDisposable
         IPAddress? senderIp,
         DateTimeOffset nowUtc,
         out DiscoveredLanHost? host,
-        bool allowLoopbackForTest = false)
+        bool allowLoopbackForTest = false,
+        bool allowWiredLinkLocal = false)
     {
         host = null;
         if (datagram == null || datagram.Length == 0 || datagram.Length > MaxDatagramBytes)
@@ -79,6 +80,7 @@ public sealed class LanDiscoveryService : IDisposable
             return false;
 
         bool senderAllowed = LanAddressPolicy.IsRfc1918Lan(senderIp)
+            || (allowWiredLinkLocal && LanAddressPolicy.IsApipaLinkLocal(senderIp))
             || (allowLoopbackForTest && LanAddressPolicy.IsLoopback(senderIp));
         if (!senderAllowed)
             return false;
@@ -111,6 +113,7 @@ public sealed class LanDiscoveryService : IDisposable
             if (LanAddressPolicy.IsTailscaleCgnat(advertisedIp))
                 return false;
             bool advertisedAllowed = LanAddressPolicy.IsRfc1918Lan(advertisedIp)
+                || (allowWiredLinkLocal && LanAddressPolicy.IsApipaLinkLocal(advertisedIp))
                 || (allowLoopbackForTest && LanAddressPolicy.IsLoopback(advertisedIp));
             if (!advertisedAllowed)
                 return false;
@@ -138,7 +141,11 @@ public sealed class LanDiscoveryService : IDisposable
         return true;
     }
 
-    internal static bool IsValidProbeDatagram(byte[] datagram, IPAddress? senderIp, bool allowLoopbackForTest = false)
+    internal static bool IsValidProbeDatagram(
+        byte[] datagram,
+        IPAddress? senderIp,
+        bool allowLoopbackForTest = false,
+        bool allowWiredLinkLocal = false)
     {
         if (datagram == null || datagram.Length == 0 || datagram.Length > 512)
             return false;
@@ -151,6 +158,7 @@ public sealed class LanDiscoveryService : IDisposable
             return false;
 
         bool allowed = LanAddressPolicy.IsRfc1918Lan(senderIp)
+            || (allowWiredLinkLocal && LanAddressPolicy.IsApipaLinkLocal(senderIp))
             || (allowLoopbackForTest && LanAddressPolicy.IsLoopback(senderIp));
         if (!allowed)
             return false;
@@ -169,7 +177,9 @@ public sealed class LanDiscoveryService : IDisposable
         }
     }
 
-    public void StartHostBeacon(Func<string, LanBeaconPacket> packetFactory)
+    public void StartHostBeacon(
+        Func<string, LanBeaconPacket> packetFactory,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)>? linkPolicyProvider = null)
     {
         if (packetFactory == null) throw new ArgumentNullException(nameof(packetFactory));
 
@@ -179,8 +189,9 @@ public sealed class LanDiscoveryService : IDisposable
             StopHostBeaconUnsafe();
             _hostCts = new CancellationTokenSource();
             var ct = _hostCts.Token;
-            _ = Task.Run(() => HostBroadcastLoopAsync(packetFactory, ct), ct);
-            _ = Task.Run(() => HostProbeResponderLoopAsync(packetFactory, ct), ct);
+            var policy = linkPolicyProvider ?? (() => (false, false));
+            _ = Task.Run(() => HostBroadcastLoopAsync(packetFactory, policy, ct), ct);
+            _ = Task.Run(() => HostProbeResponderLoopAsync(packetFactory, policy, ct), ct);
         }
     }
 
@@ -192,41 +203,54 @@ public sealed class LanDiscoveryService : IDisposable
     {
         if (configStore == null) throw new ArgumentNullException(nameof(configStore));
 
-        StartHostBeacon(lanIp =>
-        {
-            var cfg = configStore.Load();
-            string gpuName = "";
-            int vramTotalMb = 0;
-            string activeModel = cfg.ActiveModel.Tag;
-            int slots = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
-            bool pairingOpen = false;
+        StartHostBeacon(
+            lanIp =>
+            {
+                var cfg = configStore.Load();
+                string gpuName = "";
+                int vramTotalMb = 0;
+                string activeModel = cfg.ActiveModel.Tag;
+                int slots = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
+                bool pairingOpen = false;
 
-            if (liveStateProvider != null)
+                if (liveStateProvider != null)
+                {
+                    try
+                    {
+                        var live = liveStateProvider();
+                        if (!string.IsNullOrWhiteSpace(live.GpuName)) gpuName = live.GpuName;
+                        if (live.VramTotalMb > 0) vramTotalMb = live.VramTotalMb;
+                        if (!string.IsNullOrWhiteSpace(live.ActiveModel)) activeModel = live.ActiveModel;
+                        if (live.Slots > 0) slots = Math.Clamp(live.Slots, 1, 8);
+                        pairingOpen = live.PairingOpen;
+                    }
+                    catch { }
+                }
+
+                return new LanBeaconPacket(
+                    Proto: BeaconProtocol,
+                    HostName: string.IsNullOrWhiteSpace(cfg.MachineName) ? Environment.MachineName : cfg.MachineName,
+                    LanIp: lanIp,
+                    RouterPort: routerPort,
+                    MonitorPort: monitorPort,
+                    GpuName: gpuName,
+                    VramTotalMb: vramTotalMb,
+                    ActiveModel: activeModel,
+                    Slots: slots,
+                    PairingOpen: pairingOpen);
+            },
+            linkPolicyProvider: () =>
             {
                 try
                 {
-                    var live = liveStateProvider();
-                    if (!string.IsNullOrWhiteSpace(live.GpuName)) gpuName = live.GpuName;
-                    if (live.VramTotalMb > 0) vramTotalMb = live.VramTotalMb;
-                    if (!string.IsNullOrWhiteSpace(live.ActiveModel)) activeModel = live.ActiveModel;
-                    if (live.Slots > 0) slots = Math.Clamp(live.Slots, 1, 8);
-                    pairingOpen = live.PairingOpen;
+                    var cfg = configStore.Load();
+                    return (OfloConfigStore.AllowsWiredLinkLocal(cfg), OfloConfigStore.IsEthernetOnlyMode(cfg));
                 }
-                catch { }
-            }
-
-            return new LanBeaconPacket(
-                Proto: BeaconProtocol,
-                HostName: string.IsNullOrWhiteSpace(cfg.MachineName) ? Environment.MachineName : cfg.MachineName,
-                LanIp: lanIp,
-                RouterPort: routerPort,
-                MonitorPort: monitorPort,
-                GpuName: gpuName,
-                VramTotalMb: vramTotalMb,
-                ActiveModel: activeModel,
-                Slots: slots,
-                PairingOpen: pairingOpen);
-        });
+                catch
+                {
+                    return (false, false);
+                }
+            });
     }
 
     public void StopHostBeacon()
@@ -237,7 +261,7 @@ public sealed class LanDiscoveryService : IDisposable
         }
     }
 
-    public void StartClientListener()
+    public void StartClientListener(Func<(bool AllowWiredLinkLocal, bool EthernetOnly)>? linkPolicyProvider = null)
     {
         lock (_lifecycleLock)
         {
@@ -245,7 +269,8 @@ public sealed class LanDiscoveryService : IDisposable
             StopClientListenerUnsafe();
             _clientCts = new CancellationTokenSource();
             var ct = _clientCts.Token;
-            _ = Task.Run(() => ClientListenLoopAsync(ct), ct);
+            var policy = linkPolicyProvider ?? (() => (false, false));
+            _ = Task.Run(() => ClientListenLoopAsync(policy, ct), ct);
         }
     }
 
@@ -275,12 +300,15 @@ public sealed class LanDiscoveryService : IDisposable
     }
 
     /// <summary>
-    /// Actively probes all local RFC1918 subnets on UDP :11437 and collects both direct probe replies
-    /// and periodic host beacons during the scan window. Strictly ignores Tailscale and public IPs.
+    /// Actively probes local private LAN and/or physical wired Ethernet (including 169.254.0.0/16 direct cable)
+    /// interfaces on UDP :11437 and collects both direct probe replies and periodic host beacons during the scan
+    /// window. Strictly ignores Tailscale CGNAT (100.64.0.0/10) and public IPs.
     /// </summary>
     public async Task<IReadOnlyList<DiscoveredLanHost>> ScanAsync(
         TimeSpan? timeout = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool allowWiredLinkLocal = false,
+        bool ethernetOnly = false)
     {
         var window = timeout ?? TimeSpan.FromMilliseconds(2200);
         if (window < TimeSpan.FromMilliseconds(250)) window = TimeSpan.FromMilliseconds(250);
@@ -292,28 +320,53 @@ public sealed class LanDiscoveryService : IDisposable
         var probeSockets = new List<UdpClient>();
         UdpClient? passiveListener = null;
 
+        bool includeLl = allowWiredLinkLocal || ethernetOnly;
+        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly, includeLl);
+        var scanFound = new ConcurrentDictionary<string, DiscoveredLanHost>(StringComparer.OrdinalIgnoreCase);
+
+        void RecordHost(DiscoveredLanHost host)
+        {
+            if (ethernetOnly && IPAddress.TryParse(host.LanIp, out var ip) && !LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
+                return;
+            _discovered[host.LanIp] = host;
+            scanFound[host.LanIp] = host;
+        }
+
         try
         {
             // 1. Best-effort passive listener on _port to catch periodic broadcasts
             passiveListener = TryCreateSharedListener(_port);
             if (passiveListener != null)
             {
-                tasks.Add(ReceiveBeaconsUntilCancelledAsync(passiveListener, scanCts.Token));
+                tasks.Add(ReceiveBeaconsUntilCancelledAsync(
+                    passiveListener,
+                    () => (includeLl, ethernetOnly),
+                    RecordHost,
+                    scanCts.Token));
             }
 
-            // 2. Active probe per local RFC1918 interface so hosts reply immediately via unicast
-            var ifaces = LanAddressPolicy.GetLocalRfc1918Interfaces();
-            foreach (var (localIp, broadcastIp) in ifaces)
+            // 2. Active probe per matching local interface (bound to localIp so direct Ethernet cables route cleanly)
+            foreach (var iface in ifaces)
             {
                 try
                 {
-                    var probe = new UdpClient(new IPEndPoint(localIp, 0));
+                    var probe = new UdpClient(new IPEndPoint(iface.Address, 0));
                     probe.EnableBroadcast = true;
                     probeSockets.Add(probe);
 
-                    var targetEp = new IPEndPoint(broadcastIp, _port);
-                    await probe.SendAsync(ProbePayload, ProbePayload.Length, targetEp);
-                    tasks.Add(ReceiveBeaconsUntilCancelledAsync(probe, scanCts.Token));
+                    await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(iface.Broadcast, _port));
+                    // On Windows direct Ethernet (169.254.0.0/16) or switched links, also emit a NIC-bound
+                    // 255.255.255.255 probe so hosts listening on INADDR_ANY reply immediately.
+                    if (iface.LinkClass == ClusterLinkClass.WiredEthernet && !iface.Broadcast.Equals(IPAddress.Broadcast))
+                    {
+                        try { await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(IPAddress.Broadcast, _port)); }
+                        catch { }
+                    }
+                    tasks.Add(ReceiveBeaconsUntilCancelledAsync(
+                        probe,
+                        () => (includeLl, ethernetOnly),
+                        RecordHost,
+                        scanCts.Token));
                 }
                 catch { }
             }
@@ -339,23 +392,35 @@ public sealed class LanDiscoveryService : IDisposable
         }
 
         var snapshot = GetDiscoveredHosts();
+        if (ethernetOnly)
+        {
+            var filtered = snapshot
+                .Where(h => IPAddress.TryParse(h.LanIp, out var ip) && LanAddressPolicy.IsPeerOnWiredInterfaces(ip, ifaces))
+                .ToList();
+            HostsChanged?.Invoke(filtered);
+            return filtered;
+        }
         HostsChanged?.Invoke(snapshot);
         return snapshot;
     }
 
-    private async Task HostBroadcastLoopAsync(Func<string, LanBeaconPacket> packetFactory, CancellationToken ct)
+    private async Task HostBroadcastLoopAsync(
+        Func<string, LanBeaconPacket> packetFactory,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                var ifaces = LanAddressPolicy.GetLocalRfc1918Interfaces();
-                foreach (var (localIp, broadcastIp) in ifaces)
+                var (allowLl, ethOnly) = linkPolicyProvider();
+                var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl || ethOnly);
+                foreach (var iface in ifaces)
                 {
                     if (ct.IsCancellationRequested) break;
                     try
                     {
-                        string ipStr = localIp.ToString();
+                        string ipStr = iface.Address.ToString();
                         var pkt = packetFactory(ipStr) with
                         {
                             Proto = BeaconProtocol,
@@ -364,9 +429,14 @@ public sealed class LanDiscoveryService : IDisposable
                         byte[] payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(pkt));
                         if (payload.Length > MaxDatagramBytes) continue;
 
-                        using var sender = new UdpClient(new IPEndPoint(localIp, 0));
+                        using var sender = new UdpClient(new IPEndPoint(iface.Address, 0));
                         sender.EnableBroadcast = true;
-                        await sender.SendAsync(payload, payload.Length, new IPEndPoint(broadcastIp, _port));
+                        await sender.SendAsync(payload, payload.Length, new IPEndPoint(iface.Broadcast, _port));
+                        if (iface.LinkClass == ClusterLinkClass.WiredEthernet && !iface.Broadcast.Equals(IPAddress.Broadcast))
+                        {
+                            try { await sender.SendAsync(payload, payload.Length, new IPEndPoint(IPAddress.Broadcast, _port)); }
+                            catch { }
+                        }
                     }
                     catch { }
                 }
@@ -378,7 +448,10 @@ public sealed class LanDiscoveryService : IDisposable
         }
     }
 
-    private async Task HostProbeResponderLoopAsync(Func<string, LanBeaconPacket> packetFactory, CancellationToken ct)
+    private async Task HostProbeResponderLoopAsync(
+        Func<string, LanBeaconPacket> packetFactory,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        CancellationToken ct)
     {
         using var listener = TryCreateSharedListener(_port);
         if (listener == null) return;
@@ -389,10 +462,19 @@ public sealed class LanDiscoveryService : IDisposable
             {
                 var result = await listener.ReceiveAsync(ct);
                 var remoteIp = result.RemoteEndPoint.Address;
-                if (!IsValidProbeDatagram(result.Buffer, remoteIp))
+                var (allowLl, ethOnly) = linkPolicyProvider();
+                bool includeLl = allowLl || ethOnly;
+                if (!IsValidProbeDatagram(result.Buffer, remoteIp, allowLoopbackForTest: false, allowWiredLinkLocal: includeLl))
                     continue;
 
-                string replyLanIp = SelectMatchingLocalLanIp(remoteIp);
+                if (ethOnly)
+                {
+                    var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true);
+                    if (!LanAddressPolicy.IsPeerOnWiredInterfaces(remoteIp, wired))
+                        continue;
+                }
+
+                string replyLanIp = SelectMatchingLocalLanIp(remoteIp, allowWiredLinkLocal: includeLl, ethernetOnly: ethOnly);
                 if (string.IsNullOrEmpty(replyLanIp))
                     continue;
 
@@ -419,25 +501,51 @@ public sealed class LanDiscoveryService : IDisposable
         }
     }
 
-    private async Task ClientListenLoopAsync(CancellationToken ct)
+    private async Task ClientListenLoopAsync(
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        CancellationToken ct)
     {
         using var listener = TryCreateSharedListener(_port);
         if (listener == null) return;
-        await ReceiveBeaconsUntilCancelledAsync(listener, ct);
+        await ReceiveBeaconsUntilCancelledAsync(listener, linkPolicyProvider, null, ct);
     }
 
-    private async Task ReceiveBeaconsUntilCancelledAsync(UdpClient socket, CancellationToken ct)
+    private async Task ReceiveBeaconsUntilCancelledAsync(
+        UdpClient socket,
+        Func<(bool AllowWiredLinkLocal, bool EthernetOnly)> linkPolicyProvider,
+        Action<DiscoveredLanHost>? onHost,
+        CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 var result = await socket.ReceiveAsync(ct);
-                if (TryParseBeaconDatagram(result.Buffer, result.RemoteEndPoint.Address, DateTimeOffset.UtcNow, out var host)
+                var (allowLl, ethOnly) = linkPolicyProvider();
+                if (TryParseBeaconDatagram(
+                        result.Buffer,
+                        result.RemoteEndPoint.Address,
+                        DateTimeOffset.UtcNow,
+                        out var host,
+                        allowLoopbackForTest: false,
+                        allowWiredLinkLocal: allowLl || ethOnly)
                     && host != null)
                 {
-                    _discovered[host.LanIp] = host;
-                    HostsChanged?.Invoke(GetDiscoveredHosts());
+                    if (onHost != null)
+                    {
+                        onHost(host);
+                    }
+                    else
+                    {
+                        if (ethOnly && IPAddress.TryParse(host.LanIp, out var ip))
+                        {
+                            var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true);
+                            if (!LanAddressPolicy.IsPeerOnWiredInterfaces(ip, wired))
+                                continue;
+                        }
+                        _discovered[host.LanIp] = host;
+                        HostsChanged?.Invoke(GetDiscoveredHosts());
+                    }
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -468,9 +576,15 @@ public sealed class LanDiscoveryService : IDisposable
         }
     }
 
-    internal static string SelectMatchingLocalLanIp(IPAddress? remoteIp)
+    internal static string SelectMatchingLocalLanIp(
+        IPAddress? remoteIp,
+        bool allowWiredLinkLocal = false,
+        bool ethernetOnly = false)
     {
-        var ifaces = LanAddressPolicy.GetLocalRfc1918Interfaces();
+        bool includeLl = allowWiredLinkLocal || ethernetOnly || LanAddressPolicy.IsApipaLinkLocal(remoteIp);
+        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly, includeLl);
+        if (ifaces.Count == 0 && ethernetOnly)
+            ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: false, includeWiredLinkLocal: includeLl);
         if (ifaces.Count == 0) return "";
 
         if (remoteIp != null)
@@ -479,17 +593,25 @@ public sealed class LanDiscoveryService : IDisposable
             if (remoteIp.AddressFamily == AddressFamily.InterNetwork)
             {
                 var rb = remoteIp.GetAddressBytes();
-                foreach (var (addr, _) in ifaces)
+                if (LanAddressPolicy.IsApipaLinkLocal(remoteIp))
                 {
-                    var ab = addr.GetAddressBytes();
-                    if (ab[0] == rb[0] && ab[1] == rb[1] && ab[2] == rb[2])
-                        return addr.ToString();
+                    foreach (var iface in ifaces)
+                    {
+                        if (iface.IsLinkLocal && iface.LinkClass == ClusterLinkClass.WiredEthernet)
+                            return iface.Address.ToString();
+                    }
                 }
-                foreach (var (addr, _) in ifaces)
+                foreach (var iface in ifaces)
                 {
-                    var ab = addr.GetAddressBytes();
+                    var ab = iface.Address.GetAddressBytes();
+                    if (ab[0] == rb[0] && ab[1] == rb[1] && ab[2] == rb[2])
+                        return iface.Address.ToString();
+                }
+                foreach (var iface in ifaces)
+                {
+                    var ab = iface.Address.GetAddressBytes();
                     if (ab[0] == rb[0] && ab[1] == rb[1])
-                        return addr.ToString();
+                        return iface.Address.ToString();
                 }
             }
         }

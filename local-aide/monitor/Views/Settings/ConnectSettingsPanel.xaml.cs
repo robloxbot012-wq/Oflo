@@ -49,7 +49,6 @@ public partial class ConnectSettingsPanel : UserControl
 
     public event Action<OfloConfig>? ConfigUpdated;
     public event Action? GoToServerTabRequested;
-    public event Action? GoToClusterTabRequested;
 
     public ConnectSettingsPanel()
     {
@@ -161,21 +160,110 @@ public partial class ConnectSettingsPanel : UserControl
 
         string status = role switch
         {
-            OfloRole.Host => "Set this PC as GPU SERVER. Generate a 6-digit PIN to pair a Client PC.",
-            OfloRole.Client => "Set this PC as CLIENT PC. Scan LAN or enter your GPU Server IP + 6-digit PIN.",
-            OfloRole.Cluster => "Enabled LAN CLUSTER mode (Auto-first). Open the CLUSTER tab to manage peers, Ethernet sync, and fastest-drive routing.",
+            OfloRole.Host => "Set this PC as GPU SERVER. Choose LAN or Ethernet and generate a 6-digit PIN to pair a Client PC.",
+            OfloRole.Client => "Set this PC as CLIENT PC. Choose LAN or Ethernet, scan for your GPU Server, or enter its IP + 6-digit PIN.",
+            OfloRole.Cluster => "LAN CLUSTER active automatically — configure Server/Host role, LAN or Ethernet pairing, and hardware settings in the CLUSTER tab.",
             _ => "Set this PC as THIS PC ONLY. Running all local AI models and training on 127.0.0.1."
         };
         SetStatus(status, isError: false);
         ConfigUpdated?.Invoke(updated);
     }
 
+    private void NetworkLinkModeBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
+        var mode = string.Equals(tag, "Ethernet", StringComparison.OrdinalIgnoreCase)
+            ? ClusterNetworkLinkMode.Ethernet
+            : ClusterNetworkLinkMode.Lan;
+
+        var cur = _configStore.Load();
+        if (cur.NetworkLinkMode == mode)
+        {
+            ApplyLinkModeVisuals(cur);
+            RefreshLocalLanIps();
+            return;
+        }
+
+        var updated = _configStore.Save(cur with { NetworkLinkMode = mode });
+        ApplyRoleVisibility(updated);
+        RefreshLocalLanIps();
+        RefreshClientPairingBanner(updated);
+        SetStatus(
+            mode == ClusterNetworkLinkMode.Ethernet
+                ? "Switched to ETHERNET mode — binds discovery and pairing to physical wired Ethernet (direct cable 169.254.x.x or wired switch)."
+                : "Switched to LAN mode — uses private RFC1918 Wi-Fi & wired LAN (192.168.x.x / 10.x.x.x).",
+            isError: false);
+        ConfigUpdated?.Invoke(updated);
+    }
+
+    private void ApplyLinkModeVisuals(OfloConfig cfg)
+    {
+        bool isEth = cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+
+        if (HostLinkLanBtn != null && HostLinkEthBtn != null)
+        {
+            StyleRoleCard(HostLinkLanBtn, HostLinkLanBadge, HostLinkLanBadgeText, HostLinkLanTitle, HostLinkLanSubtitle, !isEth);
+            StyleRoleCard(HostLinkEthBtn, HostLinkEthBadge, HostLinkEthBadgeText, HostLinkEthTitle, HostLinkEthSubtitle, isEth);
+        }
+        if (ClientLinkLanBtn != null && ClientLinkEthBtn != null)
+        {
+            StyleRoleCard(ClientLinkLanBtn, ClientLinkLanBadge, ClientLinkLanBadgeText, ClientLinkLanTitle, ClientLinkLanSubtitle, !isEth);
+            StyleRoleCard(ClientLinkEthBtn, ClientLinkEthBadge, ClientLinkEthBadgeText, ClientLinkEthTitle, ClientLinkEthSubtitle, isEth);
+        }
+
+        if (LocalLanIpsLabel != null)
+            LocalLanIpsLabel.Text = isEth ? "GPU SERVER ETHERNET IPS" : "GPU SERVER LAN IPS";
+        if (HostStep1Text != null)
+            HostStep1Text.Text = isEth
+                ? "1. Plug in your Ethernet cable (direct or switch) and note the GPU Server Ethernet IP below"
+                : "1. Note this GPU Server LAN IP below";
+
+        if (ScanLanBtn != null)
+            ScanLanBtn.Content = isEth ? "[ SCAN ETHERNET FOR GPU SERVER ]" : "[ SCAN LAN FOR GPU SERVER ]";
+        if (ClientStep1Text != null)
+            ClientStep1Text.Text = isEth
+                ? "1. Plug in Ethernet cable, click [ SCAN ETHERNET FOR GPU SERVER ], or type its Ethernet IP (169.254.x.x or wired IP) below"
+                : "1. Click [ SCAN LAN FOR GPU SERVER ] or type its LAN IP below";
+        if (DiscoveredHostsHeaderText != null)
+            DiscoveredHostsHeaderText.Text = isEth
+                ? "DISCOVERED GPU SERVERS OVER ETHERNET (UDP :11437)"
+                : "DISCOVERED GPU SERVERS (UDP :11437)";
+        if (ManualIpLabel != null)
+            ManualIpLabel.Text = isEth
+                ? "GPU Server Ethernet IP (169.254.x.x or wired IP)"
+                : "GPU Server LAN IP (e.g. 192.168.1.50)";
+
+        if (ClientEthernetNicBanner != null && ClientEthernetNicText != null)
+        {
+            ClientEthernetNicBanner.Visibility = isEth ? Visibility.Visible : Visibility.Collapsed;
+            if (isEth)
+            {
+                var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true);
+                if (wired.Count > 0)
+                {
+                    string summary = string.Join(" · ", wired.Select(i =>
+                    {
+                        string spd = i.SpeedMbps >= 1000 ? $"{i.SpeedMbps / 1000.0:0.#} Gbps" : (i.SpeedMbps > 0 ? $"{i.SpeedMbps} Mbps" : "Wired");
+                        return $"{i.NicName} ({spd}) {i.Address}{(i.IsLinkLocal ? " Direct Cable" : "")}";
+                    }));
+                    ClientEthernetNicText.Text = $"ETHERNET READY · {summary}";
+                    ClientEthernetNicText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+                    ClientEthernetNicBanner.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+                }
+                else
+                {
+                    ClientEthernetNicText.Text = "NO ACTIVE ETHERNET NIC DETECTED — Plug in an Ethernet cable (direct PC-to-PC or via switch) to pair over Ethernet.";
+                    ClientEthernetNicText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+                    ClientEthernetNicBanner.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+                }
+            }
+        }
+    }
+
     private void ApplyRoleVisibility(OfloConfig cfg)
     {
         HostCard.Visibility = cfg.Role == OfloRole.Host ? Visibility.Visible : Visibility.Collapsed;
         ClientCard.Visibility = cfg.Role == OfloRole.Client ? Visibility.Visible : Visibility.Collapsed;
-        if (ClusterCard != null)
-            ClusterCard.Visibility = cfg.Role == OfloRole.Cluster ? Visibility.Visible : Visibility.Collapsed;
         StandaloneCard.Visibility = cfg.Role == OfloRole.Standalone ? Visibility.Visible : Visibility.Collapsed;
         bool showServerTabLink = SettingsSheet.ShouldShowServerTab(cfg);
         if (GoToServerTabBtn != null)
@@ -187,6 +275,8 @@ public partial class ConnectSettingsPanel : UserControl
         if (RoleClusterCardBtn != null)
             StyleRoleCard(RoleClusterCardBtn, RoleClusterBadge, RoleClusterBadgeText, RoleClusterTitle, RoleClusterSubtitle, cfg.Role == OfloRole.Cluster);
 
+        ApplyLinkModeVisuals(cfg);
+
         if (cfg.Role == OfloRole.Cluster)
         {
             var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
@@ -196,18 +286,19 @@ public partial class ConnectSettingsPanel : UserControl
                 : (cluster.ContributeHostHardware ? "LAN CLUSTER · HOST (POOL ON)" : "LAN CLUSTER · HOST (CONSUME ONLY)");
             RoleStatusBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
             RoleStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-            UpdateClusterQuickCard(cfg, cluster);
         }
         else if (cfg.Role == OfloRole.Host)
         {
-            RoleStatusBadgeText.Text = "GPU SERVER · :11435";
+            string linkTag = cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet ? "ETHERNET" : "LAN";
+            RoleStatusBadgeText.Text = $"GPU SERVER · {linkTag} · :11435";
             RoleStatusBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
             RoleStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
         }
         else if (cfg.Role == OfloRole.Client)
         {
             bool paired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
-            RoleStatusBadgeText.Text = paired ? $"CLIENT PC -> {cfg.LanHost!.Ip}" : "CLIENT PC · UNPAIRED";
+            string linkTag = cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet ? "ETH" : "LAN";
+            RoleStatusBadgeText.Text = paired ? $"CLIENT PC ({linkTag}) -> {cfg.LanHost!.Ip}" : $"CLIENT PC · {linkTag} · UNPAIRED";
             RoleStatusBadge.SetResourceReference(Border.BorderBrushProperty, paired ? "SignalLocal" : "SignalWarning");
             RoleStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, paired ? "SignalLocal" : "SignalWarning");
         }
@@ -216,348 +307,6 @@ public partial class ConnectSettingsPanel : UserControl
             RoleStatusBadgeText.Text = "THIS PC ONLY";
             RoleStatusBadge.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
             RoleStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
-        }
-    }
-
-    private void UpdateClusterQuickCard(OfloConfig cfg, ClusterConfigDto cluster)
-    {
-        bool isServer = cluster.EffectiveIsServer();
-
-        if (ClusterRoleStatusBadge != null && ClusterRoleStatusBadgeText != null)
-        {
-            ClusterRoleStatusBadgeText.Text = isServer
-                ? "CLUSTER ROLE: SERVER"
-                : (cluster.ContributeHostHardware ? "CLUSTER ROLE: HOST · POOL ON" : "CLUSTER ROLE: HOST · CONSUME ONLY");
-            string tone = isServer || cluster.ContributeHostHardware ? "SignalLocal" : "SignalWarning";
-            string tint = isServer || cluster.ContributeHostHardware ? "TintLocalBg" : "TintWarningBg";
-            ClusterRoleStatusBadge.SetResourceReference(Border.BackgroundProperty, tint);
-            ClusterRoleStatusBadge.SetResourceReference(Border.BorderBrushProperty, tone);
-            ClusterRoleStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, tone);
-        }
-
-        if (ClusterQuickSummaryText != null)
-        {
-            ClusterQuickSummaryText.Text = isServer
-                ? "This PC is the Main AI Server. Generate a 6-digit PIN below for Host PCs or OfloNodes to connect. Switch Server/Host role or Ethernet settings in CLUSTER."
-                : (cluster.ContributeHostHardware
-                    ? "This PC is a Cluster Host (Contributing GPU & RAM). Connect to your Main Server PC below, or manage Role/Contribute/Ethernet in CLUSTER."
-                    : "This PC is a Cluster Host (Consume Only — showing ONLY Server PC + cluster-only GPUs). Connect to your Main Server PC below, or change in CLUSTER.");
-        }
-
-        if (ClusterWorkerJoinGrid != null)
-            ClusterWorkerJoinGrid.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
-        if (ClusterCoordPinBar != null)
-            ClusterCoordPinBar.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
-
-        if (ClusterPairedServerBanner != null && ClusterPairedServerText != null)
-        {
-            if (!isServer && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
-            {
-                ClusterPairedServerBanner.Visibility = Visibility.Visible;
-                ClusterPairedServerText.Text = $"CONNECTED TO MAIN SERVER PC: {cfg.LanHost.HostName} ({cfg.LanHost.Ip}:{cfg.LanHost.MonitorPort})";
-                if (string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text))
-                    ClusterCoordIpBox.Text = cfg.LanHost.Ip;
-            }
-            else
-            {
-                ClusterPairedServerBanner.Visibility = Visibility.Collapsed;
-            }
-        }
-
-        var ifaces = LanAddressPolicy.GetLocalClusterInterfaces();
-        string ifaceText = ifaces.Count > 0
-            ? string.Join(" · ", ifaces.Take(2).Select(i => $"{i.NicName} {i.Address} ({(i.LinkClass == ClusterLinkClass.WiredEthernet ? "Wired" : "Wi-Fi")})"))
-            : "127.0.0.1 loopback only";
-        if (ClusterQuickNicText != null)
-        {
-            string linkLabel = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet ? "ETHERNET" : "LAN";
-            ClusterQuickNicText.Text = $"Link Mode: {linkLabel} · {cluster.TransportMode.ToDisplayLabel()} · {ifaceText}";
-        }
-        if (ClusterLocalIpsBox != null)
-        {
-            if (_localLanIpsOverride != null)
-            {
-                var custom = _localLanIpsOverride();
-                ClusterLocalIpsBox.Text = custom.Length > 0
-                    ? string.Join("   ·   ", custom.Select(ip => $"{ip}:11435"))
-                    : "No active LAN/Ethernet interface found (127.0.0.1 loopback only)";
-            }
-            else
-            {
-                ClusterLocalIpsBox.Text = ifaces.Count > 0
-                    ? string.Join("   ·   ", ifaces.Select(i => $"{i.Address}:11435 ({(i.LinkClass == ClusterLinkClass.WiredEthernet ? "Wired" : "Wi-Fi")})"))
-                    : "No active LAN/Ethernet interface found (127.0.0.1 loopback only)";
-            }
-        }
-    }
-
-    private void OpenClusterSettings_Click(object sender, RoutedEventArgs e)
-    {
-        GoToClusterTabRequested?.Invoke();
-    }
-
-    private async void ClusterScanLan_Click(object sender, RoutedEventArgs e)
-    {
-        if (ClusterScanLanBtn == null) return;
-        ClusterScanLanBtn.IsEnabled = false;
-        SetStatus("Scanning private LAN for Main Server PCs (UDP :11437)...", isError: false);
-        try
-        {
-            IReadOnlyList<DiscoveredLanHost> hosts;
-            if (_scanLanHostsAsync != null)
-            {
-                hosts = await _scanLanHostsAsync(CancellationToken.None);
-            }
-            else if (_discoveryService != null)
-            {
-                hosts = await _discoveryService.ScanAsync(TimeSpan.FromMilliseconds(2000), CancellationToken.None);
-            }
-            else
-            {
-                using var ephemeral = new LanDiscoveryService();
-                hosts = await ephemeral.ScanAsync(TimeSpan.FromMilliseconds(2000), CancellationToken.None);
-            }
-
-            RenderClusterDiscoveredServers(hosts);
-            SetStatus(
-                hosts.Count > 0
-                    ? $"Found {hosts.Count} Main Server PC(s) on LAN. Click one to fill its IP, enter the 6-digit PIN, and click [ CONNECT ]."
-                    : "No UDP :11437 beacons heard. Enter your Main Server PC LAN or Direct Ethernet (169.254.x.x) IP manually below.",
-                isError: false);
-        }
-        catch (Exception ex)
-        {
-            SetStatus($"LAN scan error: {ex.Message}", isError: true);
-        }
-        finally
-        {
-            ClusterScanLanBtn.IsEnabled = true;
-        }
-    }
-
-    private void RenderClusterDiscoveredServers(IReadOnlyList<DiscoveredLanHost> hosts)
-    {
-        if (ClusterDiscoveredServersPanel == null || ClusterDiscoveredServersBorder == null) return;
-        ClusterDiscoveredServersPanel.Children.Clear();
-        if (hosts.Count == 0)
-        {
-            ClusterDiscoveredServersBorder.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        ClusterDiscoveredServersBorder.Visibility = Visibility.Visible;
-        foreach (var h in hosts)
-        {
-            Action selectServer = () =>
-            {
-                ClusterCoordIpBox.Text = h.LanIp;
-                ClusterCoordPinBox.Focus();
-                ClusterCoordPinBox.SelectAll();
-                SetStatus($"Selected Main Server PC {h.HostName} ({h.LanIp}). Enter its 6-digit PIN and click [ CONNECT ].", isError: false);
-            };
-
-            var card = new Border
-            {
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(8, 5, 8, 5),
-                Margin = new Thickness(0, 0, 0, 4),
-                Cursor = Cursors.Hand
-            };
-            card.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
-            card.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
-            card.MouseEnter += (_, _) => card.SetResourceReference(Border.BorderBrushProperty, "BorderActive");
-            card.MouseLeave += (_, _) => card.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
-            card.MouseLeftButtonUp += (_, args) =>
-            {
-                if (args.Handled) return;
-                selectServer();
-                args.Handled = true;
-            };
-
-            var dock = new DockPanel();
-            var selectBtn = new Button
-            {
-                Content = "[ SELECT ]",
-                Padding = new Thickness(8, 2, 8, 2),
-                MinHeight = 22,
-                FontSize = 10,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            selectBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
-            selectBtn.Click += (_, args) =>
-            {
-                selectServer();
-                args.Handled = true;
-            };
-            DockPanel.SetDock(selectBtn, Dock.Right);
-            dock.Children.Add(selectBtn);
-
-            var info = new StackPanel();
-            string openTag = h.PairingOpen ? "  [ PAIRING OPEN ]" : "";
-            var title = new TextBlock { Text = $"{h.HostName}  ·  {h.LanIp}:{h.RouterPort}{openTag}", FontSize = 11.5 };
-            title.SetResourceReference(StyleProperty, "TypeHeadline");
-            if (h.PairingOpen)
-                title.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-            info.Children.Add(title);
-
-            string gpuInfo = !string.IsNullOrWhiteSpace(h.GpuName)
-                ? $"{h.GpuName} ({h.VramTotalMb / 1024.0:0.#} GB)"
-                : "GPU telemetry pending";
-            var sub = new TextBlock { Text = gpuInfo, FontSize = 10 };
-            sub.SetResourceReference(StyleProperty, "TypeCaption");
-            info.Children.Add(sub);
-
-            dock.Children.Add(info);
-            card.Child = dock;
-            ClusterDiscoveredServersPanel.Children.Add(card);
-        }
-    }
-
-    private void UnpairClusterHost_Click(object sender, RoutedEventArgs e)
-    {
-        if (_configStore == null) return;
-        var cur = _configStore.Load();
-        var updated = _configStore.Save(cur with { LanHost = null }, projectCompatFiles: true);
-        var sec = _configStore.LoadSecrets();
-        if (!string.IsNullOrWhiteSpace(sec.PairedHostToken))
-        {
-            sec.PairedHostToken = "";
-            _configStore.SaveSecrets(sec);
-        }
-        RefreshFromConfig();
-        SetStatus("Unpaired from Main Server PC. Enter a Server IP + 6-digit PIN to reconnect.", isError: false);
-        ConfigUpdated?.Invoke(updated);
-    }
-
-    private async void ClusterJoinNow_Click(object sender, RoutedEventArgs e)
-    {
-        if (_configStore == null) return;
-        ClearClientError();
-        var cur = _configStore.Load();
-        bool allowDirect = (cur.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
-        if (!LanAddressPolicy.TryValidateClusterLanIp(ClusterCoordIpBox.Text, allowDirect, out string normIp, out string err))
-        {
-            SetStatus(err, isError: true);
-            return;
-        }
-
-        string pin = new string((ClusterCoordPinBox.Text ?? "").Where(char.IsDigit).ToArray());
-        if (pin.Length != 6)
-        {
-            SetStatus("Enter the exact 6-digit pairing PIN displayed on your Main Server PC.", isError: true);
-            return;
-        }
-
-        ClusterJoinNowBtn.IsEnabled = false;
-        SetStatus($"Connecting to Main Server PC {normIp}:11435...", isError: false);
-        try
-        {
-            bool ok;
-            string message;
-            PairClaimResponse? response;
-            bool persistedAlready = false;
-
-            if (_claimPairAsync != null)
-            {
-                (ok, message, response) = await _claimPairAsync(normIp, 11435, pin, CancellationToken.None);
-            }
-            else if (_controlClient != null)
-            {
-                var apiRes = await _controlClient.ClaimPairAsync(
-                    normIp,
-                    pin,
-                    Environment.MachineName,
-                    11435,
-                    persistToStore: true,
-                    ct: CancellationToken.None,
-                    allowEthernetDirectLinkLocal: allowDirect,
-                    preserveClusterRole: true);
-                ok = apiRes.Ok;
-                message = apiRes.Ok ? $"Connected to Main Server PC {apiRes.Data?.HostName ?? normIp}." : apiRes.Error;
-                response = apiRes.Data;
-                persistedAlready = apiRes.Ok;
-            }
-            else
-            {
-                using var client = new OfloControlClient(_configStore);
-                var apiRes = await client.ClaimPairAsync(
-                    normIp,
-                    pin,
-                    Environment.MachineName,
-                    11435,
-                    persistToStore: true,
-                    ct: CancellationToken.None,
-                    allowEthernetDirectLinkLocal: allowDirect,
-                    preserveClusterRole: true);
-                ok = apiRes.Ok;
-                message = apiRes.Ok ? $"Connected to Main Server PC {apiRes.Data?.HostName ?? normIp}." : apiRes.Error;
-                response = apiRes.Data;
-                persistedAlready = apiRes.Ok;
-            }
-
-            if (!ok)
-            {
-                SetStatus(message, isError: true);
-                return;
-            }
-
-            ClusterCoordPinBox.Text = "";
-            var updated = _configStore.Load();
-            if (!persistedAlready && response != null)
-            {
-                var sec = _configStore.LoadSecrets();
-                sec.PairedHostToken = response.Token;
-                _configStore.SaveSecrets(sec);
-
-                var binding = new LanHostBinding(
-                    normIp,
-                    string.IsNullOrWhiteSpace(response.HostName) ? normIp : response.HostName,
-                    response.RouterPort > 0 ? response.RouterPort : 11434,
-                    response.MonitorPort > 0 ? response.MonitorPort : 11435,
-                    response.PairedAtUtc == default ? DateTimeOffset.UtcNow : response.PairedAtUtc);
-
-                var nextCluster = (updated.Cluster ?? ClusterConfigDto.Default) with
-                {
-                    Enabled = true,
-                    NodeMode = ClusterMachineRole.Host
-                };
-                var localWithBinding = updated with
-                {
-                    Role = OfloRole.Cluster,
-                    Cluster = nextCluster,
-                    LanHost = binding,
-                    LastKnownLanHost = binding
-                };
-                updated = _configStore.Save(
-                    response.Config != null
-                        ? OfloConfigStore.MergeRemoteHostConfig(localWithBinding, response.Config)
-                        : localWithBinding);
-            }
-
-            var poller = App.Instance?.StatsPoller;
-            if (poller != null)
-            {
-                poller.ReloadOfloConfig();
-                try { await poller.NotifyHostContributionChangedAsync(updated); } catch { }
-                try { await poller.RequestSyncAsync(forceRefresh: true); } catch { }
-            }
-
-            RefreshFromConfig();
-            ConfigUpdated?.Invoke(updated);
-            SetStatus(
-                string.IsNullOrWhiteSpace(message)
-                    ? $"Connected to Main Server PC {normIp} as Cluster Host — Server metrics & unified model catalog synced."
-                    : message,
-                isError: false);
-        }
-        catch (Exception ex)
-        {
-            SetStatus($"Cluster connect failed: {ex.Message}", isError: true);
-        }
-        finally
-        {
-            ClusterJoinNowBtn.IsEnabled = true;
         }
     }
 
@@ -585,14 +334,36 @@ public partial class ConnectSettingsPanel : UserControl
 
     private void RefreshLocalLanIps()
     {
+        var cfg = _configStore?.Load() ?? OfloConfig.Default;
+        bool isEth = cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+
         if (_localLanIpsOverride != null)
         {
             var custom = _localLanIpsOverride();
             LocalLanIpsBox.Text = custom.Length > 0
                 ? string.Join("   ·   ", custom.Select(ip => $"{ip}:11435"))
-                : "No active RFC1918 LAN interface found (127.0.0.1 loopback only)";
+                : (isEth
+                    ? "No active wired Ethernet interface found — plug in an Ethernet cable"
+                    : "No active RFC1918 LAN interface found (127.0.0.1 loopback only)");
             return;
         }
+
+        if (isEth)
+        {
+            var wired = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly: true, includeWiredLinkLocal: true);
+            if (wired.Count == 0)
+            {
+                LocalLanIpsBox.Text = "No active wired Ethernet interface found — plug in an Ethernet cable (direct PC-to-PC or switch)";
+                return;
+            }
+            LocalLanIpsBox.Text = string.Join("   ·   ", wired.Select(i =>
+            {
+                string spd = i.SpeedMbps >= 1000 ? $"{i.SpeedMbps / 1000.0:0.#} Gbps" : (i.SpeedMbps > 0 ? $"{i.SpeedMbps} Mbps" : "Wired");
+                return $"{i.Address}:11435 ({i.NicName} · {spd}{(i.IsLinkLocal ? " · Direct" : "")})";
+            }));
+            return;
+        }
+
         var ifaces = LanAddressPolicy.GetLocalRfc1918Interfaces();
         if (ifaces.Count == 0)
         {
@@ -721,10 +492,7 @@ public partial class ConnectSettingsPanel : UserControl
         string modeHint = isCluster ? "LAN CLUSTER (SERVER)" : "GPU SERVER";
 
         ClearClientError();
-        if (isCluster && ClusterCoordIpBox != null)
-            ClusterCoordIpBox.Text = last.Ip;
-        else
-            ManualIpBox.Text = last.Ip;
+        ManualIpBox.Text = last.Ip;
 
         ReconnectLastHostBtn.IsEnabled = false;
         SetStatus($"Probing last known {serverNoun} {last.HostName} ({last.Ip}:{last.MonitorPort})...", isError: false);
@@ -780,9 +548,8 @@ public partial class ConnectSettingsPanel : UserControl
 
                 // Probe public /oflo/info so the user gets immediate reachability feedback
                 var infoRes = await client.GetInfoAsync(last.Ip, last.MonitorPort, CancellationToken.None);
-                var pinBox = isCluster && ClusterCoordPinBox != null ? ClusterCoordPinBox : PairPinBox;
-                pinBox.Focus();
-                pinBox.SelectAll();
+                PairPinBox.Focus();
+                PairPinBox.SelectAll();
                 if (infoRes.Ok && infoRes.Data != null)
                 {
                     string pinPrompt = infoRes.Data.PairingOpen
@@ -835,12 +602,6 @@ public partial class ConnectSettingsPanel : UserControl
                 ? $"{pinDigits.Substring(0, 3)} {pinDigits.Substring(3, 3)}"
                 : pinDigits;
             PinValueBox.Text = formattedPin;
-            if (ClusterCoordPinSummaryText != null)
-            {
-                string ipHint = resp.LanIps != null && resp.LanIps.Length > 0 ? $" · IP: {resp.LanIps[0]}" : "";
-                ClusterCoordPinSummaryText.Text = $"ACTIVE CLUSTER PIN: {formattedPin}{ipHint} (5 min TTL, single-use)";
-                ClusterCoordPinSummaryText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-            }
             _activePinExpiresUtc = resp.ExpiresAtUtc;
             if (resp.LanIps != null && resp.LanIps.Length > 0)
             {
@@ -848,7 +609,12 @@ public partial class ConnectSettingsPanel : UserControl
             }
             _pinTimer.Start();
             UpdatePinCountdown();
-            SetStatus("Pairing window open on private LAN (5 min TTL, max 5 attempts). Enter IP + PIN on your Client PC.", isError: false);
+            bool isEth = (_configStore?.Load().NetworkLinkMode ?? ClusterNetworkLinkMode.Lan) == ClusterNetworkLinkMode.Ethernet;
+            SetStatus(
+                isEth
+                    ? "Pairing window open over physical Ethernet (5 min TTL, max 5 attempts). Enter Ethernet IP + PIN on your Client PC."
+                    : "Pairing window open on private LAN (5 min TTL, max 5 attempts). Enter IP + PIN on your Client PC.",
+                isError: false);
         }
         catch (Exception ex)
         {
@@ -920,8 +686,14 @@ public partial class ConnectSettingsPanel : UserControl
 
     private async void ScanLan_Click(object sender, RoutedEventArgs e)
     {
+        var curCfg = _configStore?.Load() ?? OfloConfig.Default;
+        bool isEth = curCfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
         ScanLanBtn.IsEnabled = false;
-        SetStatus("Scanning private RFC1918 LAN for Oflo GPU Servers (UDP :11437)...", isError: false);
+        SetStatus(
+            isEth
+                ? "Scanning physical wired Ethernet (169.254.x.x direct cable & switch) for Oflo GPU Servers (UDP :11437)..."
+                : "Scanning private RFC1918 LAN for Oflo GPU Servers (UDP :11437)...",
+            isError: false);
         try
         {
             IReadOnlyList<DiscoveredLanHost> hosts;
@@ -931,24 +703,34 @@ public partial class ConnectSettingsPanel : UserControl
             }
             else if (_discoveryService != null)
             {
-                hosts = await _discoveryService.ScanAsync(TimeSpan.FromMilliseconds(2000), CancellationToken.None);
+                hosts = await _discoveryService.ScanAsync(
+                    TimeSpan.FromMilliseconds(2000),
+                    CancellationToken.None,
+                    allowWiredLinkLocal: isEth,
+                    ethernetOnly: isEth);
             }
             else
             {
                 using var ephemeral = new LanDiscoveryService();
-                hosts = await ephemeral.ScanAsync(TimeSpan.FromMilliseconds(2000), CancellationToken.None);
+                hosts = await ephemeral.ScanAsync(
+                    TimeSpan.FromMilliseconds(2000),
+                    CancellationToken.None,
+                    allowWiredLinkLocal: isEth,
+                    ethernetOnly: isEth);
             }
 
             RenderDiscoveredHosts(hosts);
             SetStatus(
                 hosts.Count > 0
-                    ? $"Found {hosts.Count} GPU Server(s) on your LAN. Click one to auto-fill its IP."
-                    : "No UDP :11437 beacons heard. Enter your GPU Server RFC1918 LAN IP manually below.",
+                    ? $"Found {hosts.Count} GPU Server(s) over {(isEth ? "Ethernet" : "LAN")}. Click one to auto-fill its IP."
+                    : (isEth
+                        ? "No UDP :11437 beacons heard over Ethernet. Verify both PCs are set to ETHERNET and enter the GPU Server Ethernet IP (169.254.x.x or wired IP) below."
+                        : "No UDP :11437 beacons heard. Enter your GPU Server RFC1918 LAN IP manually below."),
                 isError: false);
         }
         catch (Exception ex)
         {
-            SetStatus($"LAN scan error: {ex.Message}", isError: true);
+            SetStatus($"{(isEth ? "Ethernet" : "LAN")} scan error: {ex.Message}", isError: true);
         }
         finally
         {
@@ -1069,7 +851,11 @@ public partial class ConnectSettingsPanel : UserControl
     private async void ClientConnect_Click(object sender, RoutedEventArgs e)
     {
         ClearClientError();
-        if (!LanAddressPolicy.TryValidateManualLanIp(ManualIpBox.Text, out string normalizedIp, out string ipError))
+        bool isEth = (_configStore?.Load().NetworkLinkMode ?? ClusterNetworkLinkMode.Lan) == ClusterNetworkLinkMode.Ethernet;
+        bool validIp = isEth
+            ? LanAddressPolicy.TryValidateClusterLanIp(ManualIpBox.Text, allowEthernetDirectLinkLocal: true, out string normalizedIp, out string ipError)
+            : LanAddressPolicy.TryValidateManualLanIp(ManualIpBox.Text, out normalizedIp, out ipError);
+        if (!validIp)
         {
             ShowClientError(ipError);
             return;
@@ -1083,7 +869,7 @@ public partial class ConnectSettingsPanel : UserControl
         }
 
         ClientConnectBtn.IsEnabled = false;
-        SetStatus($"Connecting to GPU Server {normalizedIp}:11435...", isError: false);
+        SetStatus($"Connecting to GPU Server {normalizedIp}:11435{(isEth ? " over Ethernet" : "")}...", isError: false);
         try
         {
             bool ok;
@@ -1097,7 +883,14 @@ public partial class ConnectSettingsPanel : UserControl
             }
             else if (_controlClient != null)
             {
-                var apiRes = await _controlClient.ClaimPairAsync(normalizedIp, pin, Environment.MachineName, 11435, persistToStore: true, CancellationToken.None);
+                var apiRes = await _controlClient.ClaimPairAsync(
+                    normalizedIp,
+                    pin,
+                    Environment.MachineName,
+                    11435,
+                    persistToStore: true,
+                    ct: CancellationToken.None,
+                    allowEthernetDirectLinkLocal: isEth);
                 ok = apiRes.Ok;
                 message = apiRes.Ok ? $"Connected to GPU Server {apiRes.Data?.HostName ?? normalizedIp}." : apiRes.Error;
                 response = apiRes.Data;
@@ -1106,7 +899,14 @@ public partial class ConnectSettingsPanel : UserControl
             else if (_configStore != null)
             {
                 using var client = new OfloControlClient(_configStore);
-                var apiRes = await client.ClaimPairAsync(normalizedIp, pin, Environment.MachineName, 11435, persistToStore: true, CancellationToken.None);
+                var apiRes = await client.ClaimPairAsync(
+                    normalizedIp,
+                    pin,
+                    Environment.MachineName,
+                    11435,
+                    persistToStore: true,
+                    ct: CancellationToken.None,
+                    allowEthernetDirectLinkLocal: isEth);
                 ok = apiRes.Ok;
                 message = apiRes.Ok ? $"Connected to GPU Server {apiRes.Data?.HostName ?? normalizedIp}." : apiRes.Error;
                 response = apiRes.Data;
@@ -1114,7 +914,7 @@ public partial class ConnectSettingsPanel : UserControl
             }
             else
             {
-                (ok, message, response) = await DefaultClaimPairAsync(normalizedIp, 11435, pin, CancellationToken.None);
+                (ok, message, response) = await DefaultClaimPairAsync(normalizedIp, 11435, pin, CancellationToken.None, isEth);
             }
 
             if (!ok)
@@ -1223,9 +1023,13 @@ public partial class ConnectSettingsPanel : UserControl
         string lanIp,
         int monitorPort,
         string pin,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool allowEthernetDirect = false)
     {
-        if (!LanAddressPolicy.TryValidateManualLanIp(lanIp, out string safeIp, out string err))
+        bool valid = allowEthernetDirect
+            ? LanAddressPolicy.TryValidateClusterLanIp(lanIp, allowEthernetDirectLinkLocal: true, out string safeIp, out string err)
+            : LanAddressPolicy.TryValidateManualLanIp(lanIp, out safeIp, out err);
+        if (!valid)
             return (false, err, null);
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(6) };

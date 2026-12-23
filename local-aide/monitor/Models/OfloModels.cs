@@ -152,6 +152,7 @@ public sealed record OfloConfig
     [JsonPropertyName("schemaVersion")] public int SchemaVersion { get; init; } = 2;
     [JsonPropertyName("configVersion")] public long ConfigVersion { get; init; } = 1;
     [JsonPropertyName("role")] public OfloRole Role { get; init; } = OfloRole.Standalone;
+    [JsonPropertyName("networkLinkMode")] public ClusterNetworkLinkMode NetworkLinkMode { get; init; } = ClusterNetworkLinkMode.Lan;
     [JsonPropertyName("machineName")] public string MachineName { get; init; } = Environment.MachineName;
     [JsonPropertyName("lanHost")] public LanHostBinding? LanHost { get; init; }
     [JsonPropertyName("lastKnownLanHost")] public LanHostBinding? LastKnownLanHost { get; init; }

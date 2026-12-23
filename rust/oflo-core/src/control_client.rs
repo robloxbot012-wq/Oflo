@@ -8,7 +8,7 @@ use crate::cluster::supervisor::{
     ClusterActionResponse, ClusterPlanRequest, ClusterRebalanceRequest, ClusterRoleUpdateRequest,
     ClusterStatusSnapshot, WorkerLeaseRequest, WorkerLeaseResponse,
 };
-use crate::config::{is_cluster_consumer_host, merge_remote_host_config, OfloConfigStore};
+use crate::config::{allows_wired_link_local, merge_remote_host_config, OfloConfigStore};
 use crate::lan_policy;
 use crate::models::{
     EngineApplyResult, LanHostBinding, ModelPullState, OfloApplyModelRequest,
@@ -81,8 +81,7 @@ impl OfloControlClient {
 
         if let Some(ref store) = self.config_store {
             let cfg = store.load();
-            allow_wired_link_local = is_cluster_consumer_host(&cfg)
-                && cfg.cluster.transport_mode.allows_wired_link_local();
+            allow_wired_link_local = allows_wired_link_local(&cfg);
             if raw_ip.as_deref().unwrap_or("").trim().is_empty() {
                 if let Some(ref lh) = cfg.lan_host {
                     raw_ip = Some(lh.ip.clone());
@@ -158,7 +157,16 @@ impl OfloControlClient {
         monitor_port: u16,
         persist_to_store: bool,
     ) -> OfloApiResult<PairClaimResponse> {
-        let norm_ip = match lan_policy::validate_manual_lan_ip(host_ip) {
+        let allow_ll = self
+            .config_store
+            .as_ref()
+            .map(|s| allows_wired_link_local(&s.load()))
+            .unwrap_or(false);
+        let norm_ip = match if allow_ll {
+            lan_policy::validate_cluster_peer_ip(host_ip, true)
+        } else {
+            lan_policy::validate_manual_lan_ip(host_ip)
+        } {
             Ok(ip) => ip,
             Err(err) => return OfloApiResult::fail(403, err),
         };

@@ -109,7 +109,6 @@ public partial class SettingsSheet : UserControl
         };
 
         ConnectTabPanel.GoToServerTabRequested += () => SelectTab("server");
-        ConnectTabPanel.GoToClusterTabRequested += () => SelectTab("cluster");
 
         HarnessesTabPanel.HarnessesChanged += () =>
         {
@@ -166,8 +165,16 @@ public partial class SettingsSheet : UserControl
         EngineTabPanel.GoToConnectRequested += () => SelectTab("connect");
         EngineTabPanel.ReconnectLastHostRequested += _ =>
         {
-            SelectTab("connect");
-            ConnectTabPanel.TriggerReconnectLastHost();
+            if (_ofloConfigStore != null && _ofloConfigStore.Load().Role == OfloRole.Cluster)
+            {
+                SelectTab("cluster");
+                ClusterTabPanel.TriggerReconnectLastHost();
+            }
+            else
+            {
+                SelectTab("connect");
+                ConnectTabPanel.TriggerReconnectLastHost();
+            }
         };
 
         Unloaded += (_, _) => StopTabScrollAnimation();
@@ -510,7 +517,9 @@ public partial class SettingsSheet : UserControl
         ClusterTabPanel.Configure(
             configStore: _ofloConfigStore,
             controlClient: _controlClient,
-            daemonService: _clusterDaemonService);
+            daemonService: _clusterDaemonService,
+            discoveryService: _discoveryService,
+            pairingManager: _pairingManager);
         RebuildTabStrip(_ofloConfigStore.Load(), force: true);
         _ofloPanelsWired = true;
     }

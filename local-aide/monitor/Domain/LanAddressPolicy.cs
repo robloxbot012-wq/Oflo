@@ -214,6 +214,76 @@ public static class LanAddressPolicy
         return results;
     }
 
+    /// <summary>
+    /// Returns local discovery/pairing interfaces filtered by link mode:
+    /// - <paramref name="ethernetOnly"/> = true: ONLY physical wired Ethernet NICs (wired RFC1918 switch +
+    ///   direct Ethernet-to-Ethernet 169.254.0.0/16 when <paramref name="includeWiredLinkLocal"/> is true).
+    /// - <paramref name="ethernetOnly"/> = false: private RFC1918 LAN NICs (wired + Wi-Fi) plus wired
+    ///   169.254.0.0/16 when <paramref name="includeWiredLinkLocal"/> is true.
+    /// </summary>
+    public static IReadOnlyList<LocalClusterInterfaceInfo> GetDiscoveryInterfaces(
+        bool ethernetOnly,
+        bool includeWiredLinkLocal)
+    {
+        var all = GetLocalClusterInterfaces();
+        var filtered = new List<LocalClusterInterfaceInfo>(all.Count);
+        foreach (var info in all)
+        {
+            if (ethernetOnly && info.LinkClass != ClusterLinkClass.WiredEthernet)
+                continue;
+            if (info.IsLinkLocal && (!includeWiredLinkLocal || info.LinkClass != ClusterLinkClass.WiredEthernet))
+                continue;
+            filtered.Add(info);
+        }
+        return filtered;
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="peerIp"/> belongs to any of the supplied local interfaces' subnets
+    /// (or is a 169.254.0.0/16 link-local peer when a wired link-local NIC is present).
+    /// </summary>
+    public static bool IsPeerOnWiredInterfaces(
+        IPAddress? peerIp,
+        IReadOnlyList<LocalClusterInterfaceInfo> wiredInterfaces)
+    {
+        if (peerIp == null || wiredInterfaces == null || wiredInterfaces.Count == 0)
+            return false;
+        if (peerIp.IsIPv4MappedToIPv6) peerIp = peerIp.MapToIPv4();
+        if (peerIp.AddressFamily != AddressFamily.InterNetwork) return false;
+        if (IsTailscaleCgnat(peerIp)) return false;
+
+        var pb = peerIp.GetAddressBytes();
+        if (IsApipaLinkLocal(peerIp))
+        {
+            foreach (var iface in wiredInterfaces)
+            {
+                if (iface.LinkClass == ClusterLinkClass.WiredEthernet && iface.IsLinkLocal)
+                    return true;
+            }
+            return false;
+        }
+
+        foreach (var iface in wiredInterfaces)
+        {
+            if (iface.LinkClass != ClusterLinkClass.WiredEthernet) continue;
+            var ab = iface.Address.GetAddressBytes();
+            var bb = iface.Broadcast.GetAddressBytes();
+            bool match = true;
+            for (int i = 0; i < 4; i++)
+            {
+                byte hostMask = (byte)(ab[i] ^ bb[i]);
+                byte netMask = (byte)~hostMask;
+                if ((pb[i] & netMask) != (ab[i] & netMask))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+
     public static bool TryValidateManualLanIp(string? raw, out string normalizedIp, out string error)
     {
         normalizedIp = "";

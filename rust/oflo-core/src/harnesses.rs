@@ -1180,7 +1180,13 @@ pub fn resolve_host_endpoint(cfg: &OfloConfig) -> (String, u16, String) {
         .unwrap_or(11434);
     if cfg.role != OfloRole::Standalone {
         if let Some(ref lh) = cfg.lan_host {
-            if let Ok(lan_ip) = lan_policy::validate_manual_lan_ip(&lh.ip) {
+            let allow_ll = crate::config::allows_wired_link_local(cfg);
+            let validated = if allow_ll {
+                lan_policy::validate_cluster_peer_ip(&lh.ip, true)
+            } else {
+                lan_policy::validate_manual_lan_ip(&lh.ip)
+            };
+            if let Ok(lan_ip) = validated {
                 if lan_ip != "127.0.0.1" {
                     return (lan_ip.clone(), router_port, format!("{lan_ip},127.0.0.1"));
                 }

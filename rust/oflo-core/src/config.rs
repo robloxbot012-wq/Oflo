@@ -765,8 +765,7 @@ impl OfloConfigStore {
                 cfg.cluster.training.outer_momentum.clamp(0.0, 0.999);
         }
 
-        let allow_cluster_ll = (cfg.role == OfloRole::Cluster || cfg.cluster.enabled)
-            && cfg.cluster.transport_mode.allows_wired_link_local();
+        let allow_cluster_ll = allows_wired_link_local(&cfg);
         let is_valid_host_ip = |ip: &str| {
             if allow_cluster_ll {
                 lan_policy::validate_cluster_peer_ip(ip, true).is_ok()
@@ -912,6 +911,18 @@ pub fn uses_remote_server_engine(cfg: &OfloConfig) -> bool {
     cfg.role == OfloRole::Client || is_cluster_consumer_host(cfg)
 }
 
+/// Returns true when the current Oflo role + link configuration permits physical wired
+/// Ethernet-to-Ethernet RFC 3927 link-local (`169.254.0.0/16`) peer addresses.
+pub fn allows_wired_link_local(cfg: &OfloConfig) -> bool {
+    match cfg.role {
+        OfloRole::Cluster => cfg.cluster.transport_mode.allows_wired_link_local(),
+        OfloRole::Host | OfloRole::Client => {
+            cfg.network_link_mode == ClusterNetworkLinkMode::Ethernet
+        }
+        OfloRole::Standalone => false,
+    }
+}
+
 /// Bug 2 fix: Determines whether engine/model operations execute locally, remotely on a paired Host,
 /// or are gated because the machine is an unpaired Client or unpaired Cluster Host PC.
 pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
@@ -921,7 +932,7 @@ pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
             if cfg.cluster.effective_node_mode().is_server() {
                 EngineTargetMode::Local
             } else if let Some(lh) = &cfg.lan_host {
-                let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+                let allow_ll = allows_wired_link_local(cfg);
                 if lan_policy::validate_cluster_peer_ip(&lh.ip, allow_ll).is_ok() {
                     EngineTargetMode::RemotePaired
                 } else {
@@ -932,10 +943,20 @@ pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
             }
         }
         OfloRole::Client => match &cfg.lan_host {
-            Some(lh) if lan_policy::validate_manual_lan_ip(&lh.ip).is_ok() => {
-                EngineTargetMode::RemotePaired
+            Some(lh) => {
+                let allow_ll = allows_wired_link_local(cfg);
+                let ok = if allow_ll {
+                    lan_policy::validate_cluster_peer_ip(&lh.ip, true).is_ok()
+                } else {
+                    lan_policy::validate_manual_lan_ip(&lh.ip).is_ok()
+                };
+                if ok {
+                    EngineTargetMode::RemotePaired
+                } else {
+                    EngineTargetMode::ClientUnpaired
+                }
             }
-            _ => EngineTargetMode::ClientUnpaired,
+            None => EngineTargetMode::ClientUnpaired,
         },
     }
 }
@@ -1506,6 +1527,47 @@ mod cluster_config_tests {
         assert_eq!(
             merged.cluster.transport_mode,
             ClusterTransportMode::EthernetDirect
+        );
+    }
+
+    #[test]
+    fn host_and_client_ethernet_mode_permits_wired_link_local_and_rejects_when_lan() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OfloConfigStore::new(dir.path(), None);
+
+        let eth_binding = LanHostBinding {
+            ip: "169.254.22.10".into(),
+            host_name: "GPU-SERVER-ETH".into(),
+            router_port: 11434,
+            monitor_port: 11435,
+            paired_at_utc: Utc::now(),
+        };
+
+        let mut client_eth = OfloConfig::default();
+        client_eth.role = OfloRole::Client;
+        client_eth.network_link_mode = ClusterNetworkLinkMode::Ethernet;
+        client_eth.lan_host = Some(eth_binding.clone());
+        let saved_eth = store.save(client_eth, false).unwrap();
+        assert!(allows_wired_link_local(&saved_eth.config));
+        assert_eq!(
+            saved_eth.config.lan_host.as_ref().map(|h| h.ip.as_str()),
+            Some("169.254.22.10")
+        );
+        assert_eq!(
+            resolve_engine_target_mode(&saved_eth.config),
+            EngineTargetMode::RemotePaired
+        );
+
+        let mut client_lan = OfloConfig::default();
+        client_lan.role = OfloRole::Client;
+        client_lan.network_link_mode = ClusterNetworkLinkMode::Lan;
+        client_lan.lan_host = Some(eth_binding);
+        let saved_lan = store.save(client_lan, false).unwrap();
+        assert!(!allows_wired_link_local(&saved_lan.config));
+        assert!(saved_lan.config.lan_host.is_none());
+        assert_eq!(
+            resolve_engine_target_mode(&saved_lan.config),
+            EngineTargetMode::ClientUnpaired
         );
     }
 }

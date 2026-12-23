@@ -419,7 +419,8 @@ public sealed class HarnessRegistryService
         if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
             return new OpenAiEndpointTestResult(false, 0, $"Invalid URL: '{trimmed}'.", Array.Empty<string>());
 
-        if (!LanAddressPolicy.TryValidateManualLanIp(uri.Host, out _, out string ipErr))
+        bool allowDirect = LanAddressPolicy.HasLocalPhysicalWiredLinkLocalNic();
+        if (!LanAddressPolicy.TryValidateClusterLanIp(uri.Host, allowEthernetDirectLinkLocal: allowDirect, out _, out string ipErr))
             return new OpenAiEndpointTestResult(false, 0, ipErr, Array.Empty<string>());
 
         string modelsUrl = trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
@@ -482,9 +483,12 @@ public sealed class HarnessRegistryService
             ? cfg.LanHost.RouterPort
             : 11434;
 
+        bool allowDirect = OfloConfigStore.AllowsWiredLinkLocal(cfg);
         if (cfg.Role != OfloRole.Standalone
             && cfg.LanHost != null
-            && LanAddressPolicy.TryValidateManualLanIp(cfg.LanHost.Ip, out string lanIp, out _)
+            && (allowDirect
+                ? LanAddressPolicy.TryValidateClusterLanIp(cfg.LanHost.Ip, allowEthernetDirectLinkLocal: true, out string lanIp, out _)
+                : LanAddressPolicy.TryValidateManualLanIp(cfg.LanHost.Ip, out lanIp, out _))
             && !string.Equals(lanIp, "127.0.0.1", StringComparison.Ordinal))
         {
             return (lanIp, routerPort, $"{lanIp},127.0.0.1");

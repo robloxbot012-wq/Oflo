@@ -227,19 +227,47 @@ public sealed class OfloConfigStore
     public static bool UsesRemoteServerEngine(OfloConfig? cfg)
         => cfg != null && (cfg.Role == OfloRole.Client || IsClusterConsumerHost(cfg));
 
+    public static bool AllowsWiredLinkLocal(OfloConfig? cfg)
+    {
+        if (cfg == null) return false;
+        if (cfg.Role == OfloRole.Cluster)
+        {
+            var c = cfg.Cluster ?? ClusterConfigDto.Default;
+            return c.TransportMode.AllowsWiredLinkLocal();
+        }
+        if (cfg.Role == OfloRole.Host || cfg.Role == OfloRole.Client)
+        {
+            return cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        }
+        return false;
+    }
+
+    public static bool IsEthernetOnlyMode(OfloConfig? cfg)
+    {
+        if (cfg == null) return false;
+        if (cfg.Role == OfloRole.Cluster)
+            return (cfg.Cluster ?? ClusterConfigDto.Default).NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        if (cfg.Role == OfloRole.Host || cfg.Role == OfloRole.Client)
+            return cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        return false;
+    }
+
     public static EngineTargetMode ResolveEngineTargetMode(OfloConfig? cfg)
     {
         if (cfg == null) return EngineTargetMode.LocalEngine;
         if (cfg.Role == OfloRole.Client)
         {
+            bool allowDirect = AllowsWiredLinkLocal(cfg);
             return cfg.LanHost != null
-                   && LanAddressPolicy.TryValidateManualLanIp(cfg.LanHost.Ip, out _, out _)
+                   && (allowDirect
+                       ? LanAddressPolicy.TryValidateClusterLanIp(cfg.LanHost.Ip, allowEthernetDirectLinkLocal: true, out _, out _)
+                       : LanAddressPolicy.TryValidateManualLanIp(cfg.LanHost.Ip, out _, out _))
                 ? EngineTargetMode.ClientPaired
                 : EngineTargetMode.ClientUnpaired;
         }
         if (IsClusterConsumerHost(cfg))
         {
-            bool allowDirect = (cfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+            bool allowDirect = AllowsWiredLinkLocal(cfg);
             return cfg.LanHost != null
                    && LanAddressPolicy.TryValidateClusterLanIp(cfg.LanHost.Ip, allowDirect, out _, out _)
                 ? EngineTargetMode.ClientPaired
@@ -296,7 +324,8 @@ public sealed class OfloConfigStore
                 Enabled = localCluster.Enabled,
                 NodeMode = localCluster.NodeMode,
                 ContributeHostHardware = localCluster.ContributeHostHardware,
-                TransportMode = localCluster.TransportMode
+                TransportMode = localCluster.TransportMode,
+                NetworkLinkMode = localCluster.NetworkLinkMode
             }
             : baseCluster;
 
@@ -487,8 +516,8 @@ public sealed class OfloConfigStore
         int clampedResolved = Math.Clamp(cfg.Slots.ResolvedCount, 1, 8);
         var rawClusterEarly = cfg.Cluster ?? ClusterConfigDto.Default;
         bool allowDirectLinkLocalForLanHost =
-            cfg.Role == OfloRole.Cluster
-            && rawClusterEarly.TransportMode.AllowsWiredLinkLocal();
+            (cfg.Role == OfloRole.Cluster && rawClusterEarly.TransportMode.AllowsWiredLinkLocal())
+            || ((cfg.Role == OfloRole.Host || cfg.Role == OfloRole.Client) && cfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet);
         var cleanHost = cfg.LanHost;
         if (cleanHost != null)
         {
@@ -611,7 +640,7 @@ public sealed class OfloConfigStore
     /// Extracts existing valid RFC1918 (non-loopback) LAN hosts from a JSON array so LanRouteGuard
     /// never clobbers an already-working LAN route when a Client is unpaired.
     /// </summary>
-    private static List<string> ExtractExistingRfc1918Hosts(JsonNode? hostsNode)
+    private static List<string> ExtractExistingRfc1918Hosts(JsonNode? hostsNode, bool allowWiredLinkLocal = false)
     {
         var preserved = new List<string>();
         if (hostsNode is not JsonArray arr) return preserved;
@@ -620,7 +649,10 @@ public sealed class OfloConfigStore
         {
             string? raw = item?.GetValue<string>();
             if (string.IsNullOrWhiteSpace(raw)) continue;
-            if (LanAddressPolicy.TryValidateManualLanIp(raw, out string norm, out _)
+            bool valid = allowWiredLinkLocal
+                ? LanAddressPolicy.TryValidateClusterLanIp(raw, allowEthernetDirectLinkLocal: true, out string norm, out _)
+                : LanAddressPolicy.TryValidateManualLanIp(raw, out norm, out _);
+            if (valid
                 && !string.Equals(norm, "127.0.0.1", StringComparison.Ordinal)
                 && seen.Add(norm))
             {
@@ -664,7 +696,7 @@ public sealed class OfloConfigStore
             if (isUnpairedClient)
             {
                 // LanRouteGuard: preserve any existing RFC1918 LAN hosts untouched
-                var existingRfc1918 = ExtractExistingRfc1918Hosts(obj["hosts"]);
+                var existingRfc1918 = ExtractExistingRfc1918Hosts(obj["hosts"], AllowsWiredLinkLocal(cfg));
                 if (existingRfc1918.Count > 0)
                 {
                     var preservedArr = new JsonArray();
@@ -722,7 +754,7 @@ public sealed class OfloConfigStore
                 if (isUnpairedClient)
                 {
                     // LanRouteGuard: preserve existing RFC1918 lanHosts untouched
-                    var existingRfc1918 = ExtractExistingRfc1918Hosts(la["lanHosts"]);
+                    var existingRfc1918 = ExtractExistingRfc1918Hosts(la["lanHosts"], AllowsWiredLinkLocal(cfg));
                     if (existingRfc1918.Count > 0)
                     {
                         var preservedArr = new JsonArray();

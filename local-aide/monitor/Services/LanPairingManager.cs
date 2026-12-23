@@ -476,15 +476,26 @@ public sealed class LanPairingManager
         return aBytes.Length == bBytes.Length && CryptographicOperations.FixedTimeEquals(aBytes, bBytes);
     }
 
-    private static string[] GetLocalLanIps()
+    private string[] GetLocalLanIps()
     {
-        return LanAddressPolicy.GetLocalRfc1918Interfaces()
+        var cfg = _configStore.Load();
+        bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(cfg);
+        bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(cfg);
+        var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl);
+        if (ifaces.Count == 0 && !ethOnly)
+        {
+            return LanAddressPolicy.GetLocalRfc1918Interfaces()
+                .Select(x => x.Address.ToString())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+        return ifaces
             .Select(x => x.Address.ToString())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
     }
 
-    private static string ResolveHostLanIpForClient(IPAddress clientIp)
+    private string ResolveHostLanIpForClient(IPAddress clientIp)
     {
         if (LanAddressPolicy.IsLoopback(clientIp))
         {
@@ -492,7 +503,10 @@ public sealed class LanPairingManager
             return lanIps.Length > 0 ? lanIps[0] : "127.0.0.1";
         }
 
-        string matched = LanDiscoveryService.SelectMatchingLocalLanIp(clientIp);
+        var cfg = _configStore.Load();
+        bool allowLl = LanAddressPolicy.IsApipaLinkLocal(clientIp) || OfloConfigStore.AllowsWiredLinkLocal(cfg);
+        bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(cfg);
+        string matched = LanDiscoveryService.SelectMatchingLocalLanIp(clientIp, allowWiredLinkLocal: allowLl, ethernetOnly: ethOnly);
         return string.IsNullOrWhiteSpace(matched) ? "127.0.0.1" : matched;
     }
 }

@@ -2,10 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Services;
@@ -20,9 +24,18 @@ public sealed record WifiBackboneDecision(
 
 public partial class ClusterSettingsPanel : UserControl
 {
+    private static readonly JsonSerializerOptions PairJsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
     private OfloConfigStore? _configStore;
     private OfloControlClient? _controlClient;
     private ClusterDaemonService? _daemonService;
+    private LanDiscoveryService? _discoveryService;
+    private LanPairingManager? _pairingManager;
+    private readonly DispatcherTimer _pinTimer;
+    private DateTimeOffset? _activePinExpiresUtc;
     private bool _suppressUiEvents = true;
     private bool _hasPendingLocalEdits;
     private ClusterMachineRole _nodeMode = ClusterMachineRole.Server;
@@ -42,17 +55,24 @@ public partial class ClusterSettingsPanel : UserControl
         _suppressUiEvents = true;
         InitializeComponent();
         SelectTransportModeInCombo(ClusterTransportMode.Auto);
+        _pinTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _pinTimer.Tick += (_, _) => UpdateClusterPinCountdown();
+        Unloaded += (_, _) => StopTimers();
         _suppressUiEvents = false;
     }
 
     public void Configure(
         OfloConfigStore configStore,
         OfloControlClient? controlClient = null,
-        ClusterDaemonService? daemonService = null)
+        ClusterDaemonService? daemonService = null,
+        LanDiscoveryService? discoveryService = null,
+        LanPairingManager? pairingManager = null)
     {
         _configStore = configStore;
         _controlClient = controlClient;
         _daemonService = daemonService;
+        _discoveryService = discoveryService;
+        _pairingManager = pairingManager;
         RefreshView();
     }
 
@@ -202,11 +222,28 @@ public partial class ClusterSettingsPanel : UserControl
         }
 
         RefreshLocalNicReadout(cluster.TransportMode);
+        RefreshClusterPairCard(cfg, cluster);
         PopulateLocalDrivesFallback(cluster, cfg.ActiveModel?.SizeBytes ?? 0);
-        _ = PollLiveClusterStatusAsync();
+        _ = EnsureActiveAndPollStatusAsync();
     }
 
-    public void StopTimers() { }
+    public void StopTimers()
+    {
+        _pinTimer.Stop();
+    }
+
+    public void TriggerReconnectLastHost()
+    {
+        if (_configStore == null) return;
+        var cfg = _configStore.Load();
+        var last = cfg.LastKnownLanHost;
+        if (last != null && !string.IsNullOrWhiteSpace(last.Ip) && ClusterCoordIpBox != null)
+        {
+            ClusterCoordIpBox.Text = last.Ip;
+            ClusterCoordPinBox?.Focus();
+            SetFeedback($"Pre-filled last Main Server PC ({last.Ip}). Enter a 6-digit PIN from the Main Server and click [ CONNECT ].", isError: false);
+        }
+    }
 
     /// <summary>
     /// Flushes any pending local Cluster settings edits synchronously when [ DONE ] or scrim closes
@@ -342,6 +379,513 @@ public partial class ClusterSettingsPanel : UserControl
         }
     }
 
+    private void RefreshClusterPairCard(OfloConfig cfg, ClusterConfigDto cluster)
+    {
+        bool isServer = cluster.EffectiveIsServer();
+        bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+
+        if (ClusterPairHeaderText != null)
+            ClusterPairHeaderText.Text = isEth
+                ? "[ 3. CONNECT & PAIR — ETHERNET ]"
+                : "[ 3. CONNECT & PAIR — LAN ]";
+        if (ClusterPairSubtitleText != null)
+            ClusterPairSubtitleText.Text = isEth
+                ? "Direct Ethernet-to-Ethernet cable (169.254.0.0/16) or wired Ethernet switch pairing. Keeps Wi-Fi free for internet."
+                : "Private RFC1918 LAN pairing across wired Ethernet & Wi-Fi (Auto prefers wired Ethernet Backbone).";
+        if (ClusterPairModeBadgeText != null)
+            ClusterPairModeBadgeText.Text = isEth ? "ETHERNET MODE" : "LAN MODE";
+
+        if (ClusterServerPairPanel != null)
+            ClusterServerPairPanel.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
+        if (ClusterHostPairPanel != null)
+            ClusterHostPairPanel.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
+
+        if (ClusterLocalIpsLabel != null)
+            ClusterLocalIpsLabel.Text = isEth ? "MAIN SERVER ETHERNET IPS" : "MAIN SERVER LAN IPS";
+
+        var discoveryIfaces = LanAddressPolicy.GetDiscoveryInterfaces(
+            ethernetOnly: isEth,
+            includeWiredLinkLocal: isEth || cluster.TransportMode.AllowsWiredLinkLocal());
+
+        if (ClusterLocalIpsBox != null)
+        {
+            if (discoveryIfaces.Count > 0)
+            {
+                ClusterLocalIpsBox.Text = string.Join("   ·   ", discoveryIfaces.Select(i =>
+                {
+                    string spd = i.SpeedMbps >= 1000 ? $"{i.SpeedMbps / 1000.0:0.#} Gbps" : (i.SpeedMbps > 0 ? $"{i.SpeedMbps} Mbps" : (i.LinkClass == ClusterLinkClass.WiredEthernet ? "Wired" : "Wi-Fi"));
+                    string tag = i.LinkClass == ClusterLinkClass.WiredEthernet
+                        ? (i.IsLinkLocal ? $"{i.NicName} · {spd} · Direct Cable" : $"{i.NicName} · {spd}")
+                        : $"{i.NicName} · Wi-Fi";
+                    return $"{i.Address}:11435 ({tag})";
+                }));
+            }
+            else
+            {
+                ClusterLocalIpsBox.Text = isEth
+                    ? "No active wired Ethernet NIC detected — plug in an Ethernet cable (direct PC-to-PC or switch)"
+                    : "No active LAN / Ethernet interface found (127.0.0.1 loopback only)";
+            }
+        }
+
+        if (isServer)
+        {
+            RefreshClusterActivePin();
+            RefreshClusterPairedClientsList();
+        }
+
+        if (ClusterPairedServerBanner != null && ClusterPairedServerText != null)
+        {
+            if (!isServer && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            {
+                ClusterPairedServerBanner.Visibility = Visibility.Visible;
+                ClusterPairedServerText.Text = $"CONNECTED TO MAIN SERVER PC: {cfg.LanHost.HostName} ({cfg.LanHost.Ip}:{cfg.LanHost.MonitorPort})";
+                if (string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text))
+                    ClusterCoordIpBox.Text = cfg.LanHost.Ip;
+            }
+            else
+            {
+                ClusterPairedServerBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        if (ClusterHostEthernetBanner != null && ClusterHostEthernetText != null)
+        {
+            ClusterHostEthernetBanner.Visibility = (!isServer && isEth) ? Visibility.Visible : Visibility.Collapsed;
+            if (!isServer && isEth)
+            {
+                if (discoveryIfaces.Count > 0)
+                {
+                    string summary = string.Join(" · ", discoveryIfaces.Select(i =>
+                    {
+                        string spd = i.SpeedMbps >= 1000 ? $"{i.SpeedMbps / 1000.0:0.#} Gbps" : (i.SpeedMbps > 0 ? $"{i.SpeedMbps} Mbps" : "Wired");
+                        return $"{i.NicName} ({spd}) {i.Address}{(i.IsLinkLocal ? " Direct Cable" : "")}";
+                    }));
+                    ClusterHostEthernetText.Text = $"ETHERNET READY · {summary}";
+                    ClusterHostEthernetText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+                    ClusterHostEthernetBanner.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+                }
+                else
+                {
+                    ClusterHostEthernetText.Text = "NO ACTIVE ETHERNET NIC DETECTED — Plug in an Ethernet cable (direct PC-to-PC or wired switch) to scan and pair over Ethernet.";
+                    ClusterHostEthernetText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+                    ClusterHostEthernetBanner.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+                }
+            }
+        }
+
+        if (ClusterScanBtn != null)
+            ClusterScanBtn.Content = isEth ? "[ SCAN ETHERNET FOR MAIN SERVER ]" : "[ SCAN LAN FOR MAIN SERVER ]";
+        if (ClusterScanHeaderText != null)
+            ClusterScanHeaderText.Text = isEth
+                ? "DISCOVER MAIN SERVER PC OVER ETHERNET (DIRECT CABLE 169.254.X.X OR SWITCH · UDP :11437)"
+                : "DISCOVER MAIN SERVER PC ON LAN (UDP :11437)";
+        if (ClusterManualIpLabel != null)
+            ClusterManualIpLabel.Text = isEth
+                ? "Main Server Ethernet IP (169.254.x.x or wired IP)"
+                : "Main Server LAN IP (e.g. 192.168.1.50)";
+    }
+
+    private void RefreshClusterActivePin()
+    {
+        if (_pairingManager == null || ClusterPinValueBox == null) return;
+        var info = _pairingManager.GetActivePinInfo();
+        if (info.Active && info.ExpiresAtUtc != null && !string.IsNullOrWhiteSpace(info.Pin))
+        {
+            string digits = info.Pin.Trim();
+            ClusterPinValueBox.Text = digits.Length == 6
+                ? $"{digits.Substring(0, 3)} {digits.Substring(3, 3)}"
+                : digits;
+            _activePinExpiresUtc = info.ExpiresAtUtc;
+            _pinTimer.Start();
+            UpdateClusterPinCountdown();
+        }
+    }
+
+    private void UpdateClusterPinCountdown()
+    {
+        if (_activePinExpiresUtc == null)
+        {
+            _pinTimer.Stop();
+            return;
+        }
+        TimeSpan rem = _activePinExpiresUtc.Value - DateTimeOffset.UtcNow;
+        if (rem <= TimeSpan.Zero)
+        {
+            _activePinExpiresUtc = null;
+            _pinTimer.Stop();
+            if (ClusterPinValueBox != null) ClusterPinValueBox.Text = "EXPIRED";
+            if (ClusterPinCountdownText != null)
+                ClusterPinCountdownText.Text = "PIN expired. Click [ GENERATE 6-DIGIT PIN ] to issue a new code.";
+            return;
+        }
+        if (ClusterPinCountdownText != null)
+            ClusterPinCountdownText.Text = $"EXPIRES IN {(int)rem.TotalMinutes:00}:{rem.Seconds:00} · SINGLE-USE · MAX 5 ATTEMPTS";
+    }
+
+    private void RefreshClusterPairedClientsList()
+    {
+        if (ClusterPairedClientsPanel == null) return;
+        ClusterPairedClientsPanel.Children.Clear();
+        var clients = _pairingManager?.GetPairedClients() ?? Array.Empty<PairedClientRecord>();
+        if (clients.Count == 0)
+        {
+            var empty = new TextBlock
+            {
+                Text = "No paired Cluster Host PCs recorded yet.",
+                FontSize = 11
+            };
+            empty.SetResourceReference(StyleProperty, "TypeCallout");
+            ClusterPairedClientsPanel.Children.Add(empty);
+            return;
+        }
+
+        foreach (var c in clients)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+            var stamp = new TextBlock
+            {
+                Text = c.PairedAtUtc.ToLocalTime().ToString("MMM d HH:mm"),
+                FontSize = 10,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            stamp.SetResourceReference(StyleProperty, "TypeCaption");
+            DockPanel.SetDock(stamp, Dock.Right);
+            row.Children.Add(stamp);
+
+            var label = new TextBlock
+            {
+                Text = $"{c.ClientName}  ·  {c.RemoteIp}",
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            label.SetResourceReference(StyleProperty, "TypeBody");
+            row.Children.Add(label);
+            ClusterPairedClientsPanel.Children.Add(row);
+        }
+    }
+
+    private async void ClusterGeneratePin_Click(object sender, RoutedEventArgs e)
+    {
+        if (ClusterGeneratePinBtn == null) return;
+        ClusterGeneratePinBtn.IsEnabled = false;
+        SetFeedback("Generating 6-digit single-use pairing PIN for this Main Server PC...", isError: false);
+        try
+        {
+            PairStartResponse resp;
+            if (_pairingManager != null)
+            {
+                resp = _pairingManager.StartPairing();
+            }
+            else
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                using var httpResp = await http.PostAsync("http://127.0.0.1:11435/pair/start", new StringContent(""), CancellationToken.None);
+                string body = await httpResp.Content.ReadAsStringAsync();
+                if (!httpResp.IsSuccessStatusCode)
+                    throw new InvalidOperationException($"HTTP {(int)httpResp.StatusCode}: {body}");
+                resp = JsonSerializer.Deserialize<PairStartResponse>(body, PairJsonOpts)
+                    ?? throw new InvalidOperationException("Main Server returned an empty pairing response.");
+            }
+
+            string pinDigits = (resp.Pin ?? "").Trim();
+            string formattedPin = pinDigits.Length == 6
+                ? $"{pinDigits.Substring(0, 3)} {pinDigits.Substring(3, 3)}"
+                : pinDigits;
+            if (ClusterPinValueBox != null) ClusterPinValueBox.Text = formattedPin;
+            _activePinExpiresUtc = resp.ExpiresAtUtc;
+            _pinTimer.Start();
+            UpdateClusterPinCountdown();
+
+            var cfg = _configStore?.Load() ?? OfloConfig.Default;
+            bool isEth = (cfg.Cluster ?? ClusterConfigDto.Default).NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+            RefreshClusterPairCard(cfg, cfg.Cluster ?? ClusterConfigDto.Default);
+            SetFeedback(
+                isEth
+                    ? $"Pairing PIN {formattedPin} open over physical Ethernet (5 min TTL). Enter Ethernet IP + PIN on your Host PC."
+                    : $"Pairing PIN {formattedPin} open on private LAN (5 min TTL). Enter IP + PIN on your Host PC.",
+                isError: false);
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Failed to generate pairing PIN: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            ClusterGeneratePinBtn.IsEnabled = true;
+        }
+    }
+
+    private async void ClusterRevokeClients_Click(object sender, RoutedEventArgs e)
+    {
+        if (ClusterRevokeClientsBtn == null) return;
+        ClusterRevokeClientsBtn.IsEnabled = false;
+        try
+        {
+            string message;
+            if (_pairingManager != null)
+            {
+                int count = _pairingManager.RevokeAllClients();
+                message = $"Revoked {count} paired Cluster PC(s) and rotated 256-bit Bearer token.";
+            }
+            else
+            {
+                try
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+                    await http.PostAsync("http://127.0.0.1:11435/oflo/pair/revoke", new StringContent(""), CancellationToken.None);
+                }
+                catch { }
+                _configStore?.RotateHostAuthToken();
+                message = "Revoked paired Cluster PCs and rotated 256-bit Bearer token.";
+            }
+
+            _activePinExpiresUtc = null;
+            _pinTimer.Stop();
+            if (ClusterPinValueBox != null) ClusterPinValueBox.Text = "--- ---";
+            if (ClusterPinCountdownText != null)
+                ClusterPinCountdownText.Text = "All paired Cluster PCs revoked. Generate a new PIN to re-pair.";
+            RefreshClusterPairedClientsList();
+            SetFeedback(message, isError: false);
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Revoke failed: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            ClusterRevokeClientsBtn.IsEnabled = true;
+        }
+    }
+
+    private async void ClusterScan_Click(object sender, RoutedEventArgs e)
+    {
+        if (ClusterScanBtn == null) return;
+        var cfg = _configStore?.Load() ?? OfloConfig.Default;
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        bool allowLl = isEth || cluster.TransportMode.AllowsWiredLinkLocal();
+
+        ClusterScanBtn.IsEnabled = false;
+        SetFeedback(
+            isEth
+                ? "Scanning physical wired Ethernet (direct cable 169.254.x.x & wired switch) for Main Server PC (UDP :11437)..."
+                : "Scanning private LAN for Main Server PCs (UDP :11437)...",
+            isError: false);
+        try
+        {
+            IReadOnlyList<DiscoveredLanHost> hosts;
+            if (_discoveryService != null)
+            {
+                hosts = await _discoveryService.ScanAsync(
+                    TimeSpan.FromMilliseconds(2200),
+                    CancellationToken.None,
+                    allowWiredLinkLocal: allowLl,
+                    ethernetOnly: isEth);
+            }
+            else
+            {
+                using var ephemeral = new LanDiscoveryService();
+                hosts = await ephemeral.ScanAsync(
+                    TimeSpan.FromMilliseconds(2200),
+                    CancellationToken.None,
+                    allowWiredLinkLocal: allowLl,
+                    ethernetOnly: isEth);
+            }
+
+            RenderClusterDiscoveredServers(hosts);
+            SetFeedback(
+                hosts.Count > 0
+                    ? $"Found {hosts.Count} Main Server PC(s) over {(isEth ? "Ethernet" : "LAN")}. Click one to fill its IP, enter the 6-digit PIN, and click [ CONNECT ]."
+                    : (isEth
+                        ? "No UDP :11437 beacons heard over Ethernet. Ensure the Main Server PC is set to CLUSTER -> SERVER -> ETHERNET, or enter its Ethernet IP (169.254.x.x or wired IP) below."
+                        : "No UDP :11437 beacons heard. Enter your Main Server PC LAN IP manually below."),
+                isError: false);
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"{(isEth ? "Ethernet" : "LAN")} scan error: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            ClusterScanBtn.IsEnabled = true;
+        }
+    }
+
+    private void RenderClusterDiscoveredServers(IReadOnlyList<DiscoveredLanHost> hosts)
+    {
+        if (ClusterDiscoveredServersPanel == null || ClusterDiscoveredServersBorder == null) return;
+        ClusterDiscoveredServersPanel.Children.Clear();
+        if (hosts.Count == 0)
+        {
+            ClusterDiscoveredServersBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ClusterDiscoveredServersBorder.Visibility = Visibility.Visible;
+        foreach (var h in hosts)
+        {
+            Action selectServer = () =>
+            {
+                ClusterCoordIpBox.Text = h.LanIp;
+                ClusterCoordPinBox.Focus();
+                ClusterCoordPinBox.SelectAll();
+                SetFeedback($"Selected Main Server PC {h.HostName} ({h.LanIp}). Enter its 6-digit PIN and click [ CONNECT ].", isError: false);
+            };
+
+            var card = new Border
+            {
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(0),
+                Padding = new Thickness(8, 5, 8, 5),
+                Margin = new Thickness(0, 0, 0, 4),
+                Cursor = Cursors.Hand
+            };
+            card.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
+            card.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            card.MouseEnter += (_, _) => card.SetResourceReference(Border.BorderBrushProperty, "BorderActive");
+            card.MouseLeave += (_, _) => card.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            card.MouseLeftButtonUp += (_, args) =>
+            {
+                if (args.Handled) return;
+                selectServer();
+                args.Handled = true;
+            };
+
+            var dock = new DockPanel();
+            var selectBtn = new Button
+            {
+                Content = "[ SELECT ]",
+                Padding = new Thickness(8, 2, 8, 2),
+                MinHeight = 22,
+                FontSize = 10,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            selectBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
+            selectBtn.Click += (_, args) =>
+            {
+                selectServer();
+                args.Handled = true;
+            };
+            DockPanel.SetDock(selectBtn, Dock.Right);
+            dock.Children.Add(selectBtn);
+
+            var info = new StackPanel();
+            string openTag = h.PairingOpen ? "  [ PAIRING OPEN ]" : "";
+            var title = new TextBlock { Text = $"{h.HostName}  ·  {h.LanIp}:{h.RouterPort}{openTag}", FontSize = 11.5 };
+            title.SetResourceReference(StyleProperty, "TypeHeadline");
+            if (h.PairingOpen)
+                title.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+            info.Children.Add(title);
+
+            string gpuInfo = !string.IsNullOrWhiteSpace(h.GpuName)
+                ? $"{h.GpuName} ({h.VramTotalMb / 1024.0:0.#} GB)"
+                : "GPU telemetry pending";
+            var sub = new TextBlock { Text = gpuInfo, FontSize = 10 };
+            sub.SetResourceReference(StyleProperty, "TypeCaption");
+            info.Children.Add(sub);
+
+            dock.Children.Add(info);
+            card.Child = dock;
+            ClusterDiscoveredServersPanel.Children.Add(card);
+        }
+    }
+
+    private void UnpairClusterHost_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null) return;
+        var cur = _configStore.Load();
+        var updated = _configStore.Save(cur with { LanHost = null }, projectCompatFiles: true);
+        var sec = _configStore.LoadSecrets();
+        if (!string.IsNullOrWhiteSpace(sec.PairedHostToken))
+        {
+            sec.PairedHostToken = "";
+            _configStore.SaveSecrets(sec);
+        }
+        RefreshView();
+        SetFeedback("Unpaired from Main Server PC. Scan or enter a Server IP + 6-digit PIN to reconnect.", isError: false);
+        ConfigUpdated?.Invoke(updated);
+    }
+
+    private async void ClusterJoinNow_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null || ClusterJoinNowBtn == null) return;
+        var cur = _configStore.Load();
+        var cluster = cur.Cluster ?? ClusterConfigDto.Default;
+        bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        bool allowDirect = isEth || cluster.TransportMode.AllowsWiredLinkLocal();
+        if (!LanAddressPolicy.TryValidateClusterLanIp(ClusterCoordIpBox.Text, allowDirect, out string normIp, out string err))
+        {
+            SetFeedback(err, isError: true);
+            return;
+        }
+
+        string pin = new string((ClusterCoordPinBox.Text ?? "").Where(char.IsDigit).ToArray());
+        if (pin.Length != 6)
+        {
+            SetFeedback("Enter the exact 6-digit pairing PIN displayed on your Main Server PC.", isError: true);
+            return;
+        }
+
+        ClusterJoinNowBtn.IsEnabled = false;
+        SetFeedback($"Connecting to Main Server PC {normIp}:11435{(isEth ? " over Ethernet" : "")}...", isError: false);
+        try
+        {
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
+                var apiRes = await client.ClaimPairAsync(
+                    normIp,
+                    pin,
+                    Environment.MachineName,
+                    11435,
+                    persistToStore: true,
+                    ct: CancellationToken.None,
+                    allowEthernetDirectLinkLocal: allowDirect,
+                    preserveClusterRole: true);
+                if (!apiRes.Ok)
+                {
+                    SetFeedback(apiRes.Error, isError: true);
+                    return;
+                }
+
+                ClusterCoordPinBox.Text = "";
+                var updated = _configStore.Load();
+                if (_daemonService != null)
+                {
+                    _ = Task.Run(() => _daemonService.EnsureClusterActiveAsync(updated));
+                }
+
+                var poller = App.Instance?.StatsPoller;
+                if (poller != null)
+                {
+                    poller.ReloadOfloConfig();
+                    try { await poller.NotifyHostContributionChangedAsync(updated); } catch { }
+                    try { await poller.RequestSyncAsync(forceRefresh: true); } catch { }
+                }
+
+                RefreshView();
+                ConfigUpdated?.Invoke(updated);
+                SetFeedback(
+                    $"Connected to Main Server PC {apiRes.Data?.HostName ?? normIp} ({normIp}) — unified models, metrics, and cluster pool synced automatically.",
+                    isError: false);
+            }
+            finally
+            {
+                owned?.Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Cluster connect failed: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            ClusterJoinNowBtn.IsEnabled = true;
+        }
+    }
+
     private void UpdateClusterTrainingSummaryPill(OfloConfig cfg, ClusterConfigDto cluster)
     {
         if (ClusterTrainingSummaryPill == null || ClusterTrainingSummaryPillText == null) return;
@@ -395,9 +939,12 @@ public partial class ClusterSettingsPanel : UserControl
             {
                 UpdateRoleAndLinkToggleVisuals(saved.Cluster);
                 UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
+                RefreshClusterPairCard(saved, saved.Cluster);
             }
             finally { _suppressUiEvents = false; }
             PushHostContributionAndRefreshPoller(saved);
+            if (_daemonService != null)
+                _ = Task.Run(() => _daemonService.EnsureClusterActiveAsync(saved));
             ConfigUpdated?.Invoke(saved);
             SetFeedback(
                 _nodeMode == ClusterMachineRole.Server
@@ -456,7 +1003,11 @@ public partial class ClusterSettingsPanel : UserControl
         if (saved != null)
         {
             _suppressUiEvents = true;
-            try { UpdateRoleAndLinkToggleVisuals(saved.Cluster); }
+            try
+            {
+                UpdateRoleAndLinkToggleVisuals(saved.Cluster);
+                RefreshClusterPairCard(saved, saved.Cluster);
+            }
             finally { _suppressUiEvents = false; }
             ConfigUpdated?.Invoke(saved);
             SetFeedback($"Cluster link mode set to {targetLink.ToDisplayLabel()}.", isError: false);
@@ -617,6 +1168,17 @@ public partial class ClusterSettingsPanel : UserControl
         }
     }
 
+    private async Task EnsureActiveAndPollStatusAsync()
+    {
+        if (_configStore == null) return;
+        var cfg = _configStore.Load();
+        if (_daemonService != null && (cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true))
+        {
+            try { await _daemonService.EnsureClusterActiveAsync(cfg); } catch { }
+        }
+        await PollLiveClusterStatusAsync();
+    }
+
     private async Task PollLiveClusterStatusAsync()
     {
         if (_configStore == null) return;
@@ -647,12 +1209,12 @@ public partial class ClusterSettingsPanel : UserControl
 
     private void RenderOfflineStatus(string detail)
     {
-        ClusterStatusPillText.Text = "DAEMON STANDBY";
-        ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
-        ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+        ClusterStatusPillText.Text = "STARTING...";
+        ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "AccentPrimary");
+        ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "AccentPrimary");
         RooflineBottleneckText.Text = string.IsNullOrWhiteSpace(detail)
-            ? "Cluster daemon (:11438) offline — click [ START CLUSTER ] to launch."
-            : $"Cluster daemon (:11438) standby ({detail}).";
+            ? "Cluster daemon (:11438) starting automatically..."
+            : $"Cluster daemon (:11438) reconnecting automatically ({detail}).";
     }
 
     public void RenderLiveStatus(ClusterStatusSnapshot status)
@@ -919,7 +1481,11 @@ public partial class ClusterSettingsPanel : UserControl
         if (saved != null)
         {
             _suppressUiEvents = true;
-            try { UpdateRoleAndLinkToggleVisuals(saved.Cluster); }
+            try
+            {
+                UpdateRoleAndLinkToggleVisuals(saved.Cluster);
+                RefreshClusterPairCard(saved, saved.Cluster);
+            }
             finally { _suppressUiEvents = false; }
             ConfigUpdated?.Invoke(saved);
         }
@@ -969,8 +1535,8 @@ public partial class ClusterSettingsPanel : UserControl
         try
         {
             RefreshView();
-            await PollLiveClusterStatusAsync();
-            SetFeedback("Refreshed LAN Cluster status, NICs, and fastest-drive telemetry.", isError: false);
+            await EnsureActiveAndPollStatusAsync();
+            SetFeedback("Refreshed LAN Cluster status, NICs, pairing state, and fastest-drive telemetry.", isError: false);
         }
         finally
         {
@@ -978,58 +1544,18 @@ public partial class ClusterSettingsPanel : UserControl
         }
     }
 
-    private async void StartCluster_Click(object sender, RoutedEventArgs e)
+    private async void RebalanceCluster_Click(object sender, RoutedEventArgs e)
     {
         if (_configStore == null) return;
-        StartClusterBtn.IsEnabled = false;
-        SetFeedback("Starting LAN Cluster daemon and applying Halda placement plan...", isError: false);
+        RebalanceClusterBtn.IsEnabled = false;
+        SetFeedback("Recomputing Halda contiguous layer placement and rebalancing cluster pool...", isError: false);
         try
         {
             TryCommitPendingLocalChanges();
             var cfg = _configStore.Load();
             if (_daemonService != null)
-            {
-                var (daemonOk, daemonMsg) = await _daemonService.EnsureStartedAsync(cfg);
-                if (!daemonOk)
-                {
-                    SetFeedback(daemonMsg, isError: true);
-                    return;
-                }
-            }
+                await _daemonService.EnsureClusterActiveAsync(cfg);
 
-            OfloControlClient? owned = null;
-            try
-            {
-                var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
-                var res = await client.StartClusterAsync();
-                if (res.Ok && res.Data != null)
-                {
-                    if (res.Data.Status != null) RenderLiveStatus(res.Data.Status);
-                    SetFeedback(string.IsNullOrWhiteSpace(res.Data.Message) ? "LAN Cluster started." : res.Data.Message, isError: false);
-                }
-                else
-                {
-                    SetFeedback($"Cluster start failed: {res.Error}", isError: true);
-                }
-            }
-            finally
-            {
-                owned?.Dispose();
-            }
-        }
-        finally
-        {
-            StartClusterBtn.IsEnabled = true;
-        }
-    }
-
-    private async void RebalanceCluster_Click(object sender, RoutedEventArgs e)
-    {
-        if (_configStore == null) return;
-        RebalanceClusterBtn.IsEnabled = false;
-        SetFeedback("Recomputing Halda contiguous layer placement and rebalancing cluster...", isError: false);
-        try
-        {
             OfloControlClient? owned = null;
             try
             {
@@ -1038,7 +1564,7 @@ public partial class ClusterSettingsPanel : UserControl
                 if (res.Ok && res.Data != null)
                 {
                     if (res.Data.Status != null) RenderLiveStatus(res.Data.Status);
-                    SetFeedback(string.IsNullOrWhiteSpace(res.Data.Message) ? "Cluster rebalanced." : res.Data.Message, isError: false);
+                    SetFeedback(string.IsNullOrWhiteSpace(res.Data.Message) ? "Cluster pool rebalanced." : res.Data.Message, isError: false);
                 }
                 else
                 {
@@ -1053,32 +1579,6 @@ public partial class ClusterSettingsPanel : UserControl
         finally
         {
             RebalanceClusterBtn.IsEnabled = true;
-        }
-    }
-
-    private async void StopCluster_Click(object sender, RoutedEventArgs e)
-    {
-        if (_configStore == null) return;
-        StopClusterBtn.IsEnabled = false;
-        SetFeedback("Stopping LAN Cluster workers and releasing leases...", isError: false);
-        try
-        {
-            OfloControlClient? owned = null;
-            try
-            {
-                var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
-                var res = await client.StopClusterAsync();
-                SetFeedback(res.Ok ? "LAN Cluster stopped cleanly." : $"Stop cluster: {res.Error}", isError: !res.Ok);
-                await PollLiveClusterStatusAsync();
-            }
-            finally
-            {
-                owned?.Dispose();
-            }
-        }
-        finally
-        {
-            StopClusterBtn.IsEnabled = true;
         }
     }
 

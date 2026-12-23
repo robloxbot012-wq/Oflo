@@ -650,6 +650,8 @@ pub struct OfloConfig {
     pub config_version: u64,
     #[serde(default)]
     pub role: OfloRole,
+    #[serde(default)]
+    pub network_link_mode: crate::cluster::models::ClusterNetworkLinkMode,
     #[serde(default = "default_machine_name")]
     pub machine_name: String,
     #[serde(default)]
@@ -700,6 +702,7 @@ impl Default for OfloConfig {
             schema_version: 2,
             config_version: 1,
             role: OfloRole::Standalone,
+            network_link_mode: crate::cluster::models::ClusterNetworkLinkMode::Lan,
             machine_name: default_machine_name(),
             lan_host: None,
             last_known_lan_host: None,

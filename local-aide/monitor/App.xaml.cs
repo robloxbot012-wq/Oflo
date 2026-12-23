@@ -352,7 +352,7 @@ public partial class App : System.Windows.Application
         if (_clusterDaemonService == null) return;
         if (cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true)
         {
-            _ = Task.Run(() => _clusterDaemonService.EnsureStartedAsync(cfg));
+            _ = Task.Run(() => _clusterDaemonService.EnsureClusterActiveAsync(cfg));
         }
         else
         {
@@ -365,7 +365,7 @@ public partial class App : System.Windows.Application
         if (_lanDiscovery == null || _ofloStore == null) return;
         try
         {
-            if (cfg.Role == OfloRole.Host || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true)))
+            if (cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg))
             {
                 _lanDiscovery.StopClientListener();
                 if (!_lanDiscovery.IsHostBeaconing)
@@ -383,12 +383,16 @@ public partial class App : System.Windows.Application
                     });
                 }
             }
-            else if (cfg.Role == OfloRole.Client)
+            else if (cfg.Role == OfloRole.Client || OfloConfigStore.IsClusterConsumerHost(cfg))
             {
                 _lanDiscovery.StopHostBeacon();
                 if (!_lanDiscovery.IsClientListening)
                 {
-                    _lanDiscovery.StartClientListener();
+                    _lanDiscovery.StartClientListener(() =>
+                    {
+                        var cur = _ofloStore.Load();
+                        return (OfloConfigStore.AllowsWiredLinkLocal(cur), OfloConfigStore.IsEthernetOnlyMode(cur));
+                    });
                 }
             }
             else

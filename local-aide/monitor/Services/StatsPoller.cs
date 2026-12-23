@@ -416,8 +416,7 @@ public sealed class StatsPoller : IDisposable
 
             var ofloCfg = _ofloStore.Load();
             bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(ofloCfg);
-            bool allowDirect = isClusterHost
-                && (ofloCfg.Cluster ?? ClusterConfigDto.Default).TransportMode.AllowsWiredLinkLocal();
+            bool allowDirect = OfloConfigStore.AllowsWiredLinkLocal(ofloCfg);
 
             void AddLan(string? raw, bool allowClusterDirect)
             {

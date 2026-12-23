@@ -1403,7 +1403,7 @@ public sealed class ClusterUiAndProxyTests
         var serverFields = typeof(ServerSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
         var clusterFields = typeof(ClusterSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
 
-        // 1. ConnectSettingsPanel MUST NOT own Cluster Role (Server/Host) switches or Contribute Host GPU toggles
+        // 1. ConnectSettingsPanel MUST NOT own Cluster Role, Contribute, or LAN CLUSTER Connect & Pair blocks
         Assert.DoesNotContain("ClusterMainServerBtn", connectFields);
         Assert.DoesNotContain("ClusterWorkerNodeBtn", connectFields);
         Assert.DoesNotContain("ClusterModeServerBtn", connectFields);
@@ -1412,13 +1412,19 @@ public sealed class ClusterUiAndProxyTests
         Assert.DoesNotContain("ClusterContributeHostBox", connectFields);
         Assert.DoesNotContain("ClusterContributeBox", connectFields);
         Assert.DoesNotContain("ClusterContributeToggleBtn", connectFields);
-        // ConnectSettingsPanel DOES keep clean Cluster Connect/Pair + Open Cluster Settings navigation
-        Assert.Contains("ClusterRoleStatusBadge", connectFields);
-        Assert.Contains("OpenClusterSettingsBtn", connectFields);
-        Assert.Contains("ClusterCoordIpBox", connectFields);
-        Assert.Contains("ClusterCoordPinBox", connectFields);
-        Assert.Contains("ClusterJoinNowBtn", connectFields);
-        Assert.Contains("ClusterScanLanBtn", connectFields);
+        Assert.DoesNotContain("ClusterCard", connectFields);
+        Assert.DoesNotContain("ClusterRoleStatusBadge", connectFields);
+        Assert.DoesNotContain("OpenClusterSettingsBtn", connectFields);
+        Assert.DoesNotContain("ClusterCoordIpBox", connectFields);
+        Assert.DoesNotContain("ClusterCoordPinBox", connectFields);
+        Assert.DoesNotContain("ClusterJoinNowBtn", connectFields);
+        Assert.DoesNotContain("ClusterScanLanBtn", connectFields);
+
+        // ConnectSettingsPanel DOES own LAN | Ethernet switches on GPU Server & Client PC cards
+        Assert.Contains("HostLinkLanBtn", connectFields);
+        Assert.Contains("HostLinkEthBtn", connectFields);
+        Assert.Contains("ClientLinkLanBtn", connectFields);
+        Assert.Contains("ClientLinkEthBtn", connectFields);
 
         // 2. ServerSettingsPanel MUST NOT own Network Link (LAN/Ethernet) or Cluster Role / Contribute controls
         Assert.DoesNotContain("NetworkLinkCard", serverFields);
@@ -1435,19 +1441,109 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains("ApplyServerModeBtn", serverFields);
         Assert.Contains("RestoreDesktopBtn", serverFields);
 
-        // 3. ClusterSettingsPanel IS the single unified home for ALL cluster controls
+        // 3. ClusterSettingsPanel IS the single unified home for ALL cluster controls (including LAN/Ethernet Connect & Pair)
+        //    and auto-activates without manual Start/Stop gate buttons
         Assert.Contains("ClusterRoleServerBtn", clusterFields);
         Assert.Contains("ClusterRoleHostBtn", clusterFields);
         Assert.Contains("ClusterContributeHostBox", clusterFields);
         Assert.Contains("ClusterLinkLanBtn", clusterFields);
         Assert.Contains("ClusterLinkEthBtn", clusterFields);
         Assert.Contains("TransportModeCombo", clusterFields);
+        Assert.Contains("ClusterPairCard", clusterFields);
+        Assert.Contains("ClusterCoordIpBox", clusterFields);
+        Assert.Contains("ClusterCoordPinBox", clusterFields);
+        Assert.Contains("ClusterJoinNowBtn", clusterFields);
+        Assert.Contains("ClusterScanBtn", clusterFields);
+        Assert.Contains("ClusterGeneratePinBtn", clusterFields);
         Assert.Contains("AutoFastestDriveBox", clusterFields);
         Assert.Contains("AutoHaldaBox", clusterFields);
         Assert.Contains("AutoNetcodeBox", clusterFields);
         Assert.Contains("AutoBinaryRelayBox", clusterFields);
         Assert.Contains("PeerListPanel", clusterFields);
-        Assert.Contains("StartClusterBtn", clusterFields);
+        Assert.Contains("RebalanceClusterBtn", clusterFields);
+        Assert.DoesNotContain("StartClusterBtn", clusterFields);
+        Assert.DoesNotContain("StopClusterBtn", clusterFields);
+    }
+
+    [Fact]
+    public void EthernetLinkMode_WorksForHostClientAndClusterDiscoveryAndConfig()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"oflo-eth-mode-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new OfloConfigStore(tempDir);
+
+            // 1. Client PC in Ethernet mode preserves 169.254.x.x LanHost and resolves ClientPaired + Harness endpoint
+            var ethBinding = new LanHostBinding("169.254.44.10", "GPU-SERVER-ETH", 11434, 11435, DateTimeOffset.UtcNow);
+            var clientEth = store.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Client,
+                NetworkLinkMode = ClusterNetworkLinkMode.Ethernet,
+                LanHost = ethBinding
+            }, projectCompatFiles: false);
+
+            Assert.True(OfloConfigStore.AllowsWiredLinkLocal(clientEth));
+            Assert.True(OfloConfigStore.IsEthernetOnlyMode(clientEth));
+            Assert.NotNull(clientEth.LanHost);
+            Assert.Equal("169.254.44.10", clientEth.LanHost!.Ip);
+            Assert.Equal(EngineTargetMode.ClientPaired, OfloConfigStore.ResolveEngineTargetMode(clientEth));
+            var (epIp, _, _) = HarnessRegistryService.ResolveHostEndpoint(clientEth);
+            Assert.Equal("169.254.44.10", epIp);
+
+            // 2. Client PC in standard LAN mode rejects 169.254.x.x link-local (strict RFC1918)
+            var clientLan = store.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Client,
+                NetworkLinkMode = ClusterNetworkLinkMode.Lan,
+                LanHost = ethBinding
+            }, projectCompatFiles: false);
+            Assert.False(OfloConfigStore.AllowsWiredLinkLocal(clientLan));
+            Assert.Null(clientLan.LanHost);
+
+            // 3. GPU Server in Ethernet mode permits wired link-local
+            var hostEth = store.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Host,
+                NetworkLinkMode = ClusterNetworkLinkMode.Ethernet
+            }, projectCompatFiles: false);
+            Assert.True(OfloConfigStore.AllowsWiredLinkLocal(hostEth));
+            Assert.True(OfloConfigStore.IsEthernetOnlyMode(hostEth));
+
+            // 4. LanDiscoveryService parses 169.254.x.x beacons & probes ONLY when allowWiredLinkLocal=true,
+            //    and ALWAYS rejects Tailscale CGNAT 100.64.x.x even in Ethernet mode!
+            var beaconJson = JsonSerializer.Serialize(new LanBeaconPacket(
+                LanDiscoveryService.BeaconProtocol, "SERVER-ETH", "169.254.44.10", 11434, 11435, "RTX 5080", 16384, "qwen", 4, true));
+            var beaconBytes = Encoding.UTF8.GetBytes(beaconJson);
+            var ethSender = IPAddress.Parse("169.254.44.10");
+
+            Assert.False(LanDiscoveryService.TryParseBeaconDatagram(beaconBytes, ethSender, DateTimeOffset.UtcNow, out _, allowWiredLinkLocal: false));
+            Assert.True(LanDiscoveryService.TryParseBeaconDatagram(beaconBytes, ethSender, DateTimeOffset.UtcNow, out var parsedEth, allowWiredLinkLocal: true));
+            Assert.Equal("169.254.44.10", parsedEth!.LanIp);
+
+            var probeBytes = Encoding.UTF8.GetBytes("{\"proto\":\"oflo-probe-v1\"}");
+            Assert.False(LanDiscoveryService.IsValidProbeDatagram(probeBytes, ethSender, allowWiredLinkLocal: false));
+            Assert.True(LanDiscoveryService.IsValidProbeDatagram(probeBytes, ethSender, allowWiredLinkLocal: true));
+
+            var tsSender = IPAddress.Parse("100.64.12.34");
+            Assert.False(LanDiscoveryService.TryParseBeaconDatagram(beaconBytes, tsSender, DateTimeOffset.UtcNow, out _, allowWiredLinkLocal: true));
+            Assert.False(LanDiscoveryService.IsValidProbeDatagram(probeBytes, tsSender, allowWiredLinkLocal: true));
+
+            // 5. Ethernet-only interface subnet filter accepts wired direct 169.254.x.x & wired switch subnet, rejects Wi-Fi subnet
+            var wiredIfaces = new List<LocalClusterInterfaceInfo>
+            {
+                new(IPAddress.Parse("169.254.44.2"), IPAddress.Parse("169.254.255.255"), "Ethernet", ClusterLinkClass.WiredEthernet, 2500, true),
+                new(IPAddress.Parse("192.168.50.2"), IPAddress.Parse("192.168.50.255"), "Ethernet 2", ClusterLinkClass.WiredEthernet, 1000, false)
+            };
+            Assert.True(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("169.254.44.10"), wiredIfaces));
+            Assert.True(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("192.168.50.99"), wiredIfaces));
+            Assert.False(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("192.168.1.50"), wiredIfaces));
+            Assert.False(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("100.64.1.1"), wiredIfaces));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
     }
 
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
