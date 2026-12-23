@@ -37,6 +37,7 @@ public partial class MainWindow : Window
     private TimeWindow _activeWindow = TimeWindow.Days7;
     private bool _sidebarCollapsed;
     private bool _manualSidebarOverride;
+    private bool _allowRealClose;
 
     private CloudDashboardSnapshot _lastCloudSnap = CloudDashboardSnapshot.Empty;
     private GitHubSnapshot _lastGitHubSnap = GitHubSnapshot.Empty;
@@ -254,8 +255,15 @@ public partial class MainWindow : Window
         }
     }
 
+    internal void AllowRealClose() => _allowRealClose = true;
+
     protected override void OnClosing(CancelEventArgs e)
     {
+        if (_allowRealClose)
+        {
+            base.OnClosing(e);
+            return;
+        }
         e.Cancel = true;
         Hide();
     }

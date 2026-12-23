@@ -21,9 +21,9 @@
   "clusterNodeMode": "server",
   "clusterTraining": {
     "enabled": false,
-    "nodeMode": "server",
+    "nodeMode": "host",
     "contributeHostHardware": true,
-    "networkLinkMode": "lan",
+    "networkLinkMode": "ethernet",
     "syncStrategy": "diLoCo",
     "syncEverySteps": 8,
     "outerLr": 0.7,

@@ -162,7 +162,7 @@ public sealed class AutoUpdateService : IDisposable
         }
         else
         {
-            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
             _ownsHttp = true;
         }
 
@@ -420,6 +420,44 @@ public sealed class AutoUpdateService : IDisposable
         }
     }
 
+    internal static string? TryDeriveGitHubWebLatestUrl(string? apiUrl)
+    {
+        if (string.IsNullOrWhiteSpace(apiUrl)) return null;
+        var m = Regex.Match(
+            apiUrl.Trim(),
+            @"^https://api\.github\.com/repos/([^/]+/[^/]+)/releases/latest/?$",
+            RegexOptions.IgnoreCase);
+        return m.Success ? $"https://github.com/{m.Groups[1].Value}/releases/latest" : null;
+    }
+
+    internal async Task<ReleaseAssetInfo?> TryResolveReleaseViaWebRedirectAsync(CancellationToken ct)
+    {
+        string? webLatestUrl = TryDeriveGitHubWebLatestUrl(_releaseApiUrl);
+        if (string.IsNullOrWhiteSpace(webLatestUrl)) return null;
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, webLatestUrl);
+            req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            string finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? "";
+            var tagMatch = Regex.Match(finalUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
+            if (!tagMatch.Success) return null;
+
+            string tag = Uri.UnescapeDataString(tagMatch.Groups[1].Value).Trim();
+            string latestNorm = NormalizeSemVer(tag);
+            if (latestNorm == "0.0.0") return null;
+
+            string repoBase = webLatestUrl[..webLatestUrl.IndexOf("/releases/latest", StringComparison.OrdinalIgnoreCase)];
+            string dlUrl = $"{repoBase}/releases/download/{Uri.EscapeDataString(tag)}/{DefaultAssetName}";
+            return new ReleaseAssetInfo(tag, latestNorm, DefaultAssetName, dlUrl, 0, finalUrl);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<AutoUpdateCheckResult> CheckLatestReleaseAsync(CancellationToken ct = default)
     {
         try
@@ -431,6 +469,18 @@ public sealed class AutoUpdateService : IDisposable
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
+                // Fallback to rate-limit-free github.com/releases/latest redirect (handles HTTP 403/429 API limits)
+                var fallbackAsset = await TryResolveReleaseViaWebRedirectAsync(ct).ConfigureAwait(false);
+                if (fallbackAsset != null)
+                {
+                    LastCheckedUtc = DateTimeOffset.UtcNow;
+                    bool fallbackNewer = IsNewerVersion(fallbackAsset.NormalizedVersion, _currentVersion);
+                    string fallbackMsg = fallbackNewer
+                        ? $"Update available: v{fallbackAsset.NormalizedVersion} (running v{_currentVersion})."
+                        : $"Up to date (v{_currentVersion}).";
+                    return new AutoUpdateCheckResult(true, fallbackNewer, _currentVersion, fallbackAsset.NormalizedVersion, fallbackMsg, fallbackAsset);
+                }
+
                 return new AutoUpdateCheckResult(
                     false,
                     false,
@@ -966,18 +1016,37 @@ public sealed class AutoUpdateService : IDisposable
 
         try
         {
-            UpdateStatus($"Downloading Oflo v{asset.NormalizedVersion} ({asset.SizeBytes / (1024.0 * 1024.0):0.0} MB)...");
-            using (var req = new HttpRequestMessage(HttpMethod.Get, asset.DownloadUrl))
+            string sizeHint = asset.SizeBytes > 0 ? $" ({asset.SizeBytes / (1024.0 * 1024.0):0.0} MB)" : "";
+            Exception? lastDownloadErr = null;
+            for (int attempt = 1; attempt <= 3; attempt++)
             {
-                req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
-                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                if (!resp.IsSuccessStatusCode)
-                    throw new InvalidOperationException($"Download returned HTTP {(int)resp.StatusCode}.");
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    UpdateStatus(attempt == 1
+                        ? $"Downloading Oflo v{asset.NormalizedVersion}{sizeHint}..."
+                        : $"Downloading Oflo v{asset.NormalizedVersion}{sizeHint} (retry {attempt}/3)...");
+                    using var req = new HttpRequestMessage(HttpMethod.Get, asset.DownloadUrl);
+                    req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+                    using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    if (!resp.IsSuccessStatusCode)
+                        throw new InvalidOperationException($"Download returned HTTP {(int)resp.StatusCode}.");
 
-                await using var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                await using var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
-                await netStream.CopyToAsync(fileStream, ct).ConfigureAwait(false);
+                    await using var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    await using var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
+                    await netStream.CopyToAsync(fileStream, ct).ConfigureAwait(false);
+                    await fileStream.FlushAsync(ct).ConfigureAwait(false);
+                    lastDownloadErr = null;
+                    break;
+                }
+                catch (Exception ex) when (attempt < 3 && !ct.IsCancellationRequested)
+                {
+                    lastDownloadErr = ex;
+                    await Task.Delay(1500 * attempt, ct).ConfigureAwait(false);
+                }
             }
+            if (lastDownloadErr != null)
+                throw lastDownloadErr;
 
             return await VerifyExtractAndLaunchApplierAsync(
                 workDir: workDir,
@@ -1019,7 +1088,7 @@ public sealed class AutoUpdateService : IDisposable
     {
         try
         {
-            UpdateStatus($"Verifying Oflo v{targetVersion} from {sourceLabel} (--self-test)...");
+            UpdateStatus($"Verifying Oflo v{targetVersion} from {sourceLabel}...");
             ExtractZipSafely(zipPath, extractDir);
 
             string? stagedExe = Directory.EnumerateFiles(extractDir, "Oflo.exe", SearchOption.AllDirectories).FirstOrDefault();
@@ -1031,29 +1100,20 @@ public sealed class AutoUpdateService : IDisposable
             {
                 bool stOk = await _selfTestRunnerOverride(stagedExe, ct).ConfigureAwait(false);
                 if (!stOk)
-                    throw new InvalidOperationException("Staged Oflo.exe --self-test failed.");
+                    throw new InvalidOperationException("Staged Oflo.exe verification failed.");
             }
             else
             {
-                // Isolated self-test BEFORE replacing the running taskbar-pinned binary
-                var selfTestPsi = new ProcessStartInfo
+                // Run fast, 100% headless --verify-update first (avoids WPF window creation on headless/RDP
+                // Server PCs and handles Defender cold-start scans cleanly with a 90s timeout + stderr capture).
+                // Automatically falls back to --self-test if verifying a pre-v2.4.1 archive.
+                string verifyFlag = IsNewerVersion(targetVersion, "2.4.0") ? "--verify-update" : "--self-test";
+                var (ok, exitCode, detail) = await RunStagedVerificationAsync(stagedExe, verifyFlag, extractDir, timeoutMs: 90_000, ct).ConfigureAwait(false);
+                if (!ok)
                 {
-                    FileName = stagedExe,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WorkingDirectory = Path.GetDirectoryName(stagedExe) ?? extractDir
-                };
-                selfTestPsi.ArgumentList.Add("--self-test");
-                using var stProc = Process.Start(selfTestPsi);
-                if (stProc == null) throw new InvalidOperationException("Could not launch staged Oflo.exe --self-test.");
-                bool exited = await Task.Run(() => stProc.WaitForExit(30_000), ct).ConfigureAwait(false);
-                if (!exited)
-                {
-                    try { stProc.Kill(entireProcessTree: true); } catch { }
-                    throw new InvalidOperationException("Staged Oflo.exe --self-test timed out.");
+                    string extra = string.IsNullOrWhiteSpace(detail) ? "" : $": {detail}";
+                    throw new InvalidOperationException($"Staged Oflo.exe {verifyFlag} failed (exit {exitCode}){extra}");
                 }
-                if (stProc.ExitCode != 0)
-                    throw new InvalidOperationException($"Staged Oflo.exe --self-test failed (exit {stProc.ExitCode}).");
             }
 
             string? runningExe = !string.IsNullOrWhiteSpace(_runningExePathOverride)
@@ -1162,6 +1222,50 @@ public sealed class AutoUpdateService : IDisposable
         }
     }
 
+    private static async Task<(bool Ok, int ExitCode, string Detail)> RunStagedVerificationAsync(
+        string stagedExe,
+        string flag,
+        string extractDir,
+        int timeoutMs,
+        CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = stagedExe,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            WorkingDirectory = Path.GetDirectoryName(stagedExe) ?? extractDir
+        };
+        psi.ArgumentList.Add(flag);
+
+        using var proc = Process.Start(psi);
+        if (proc == null)
+            return (false, -1, $"Could not launch staged Oflo.exe {flag}.");
+
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+
+        bool exited = await Task.Run(() => proc.WaitForExit(timeoutMs), ct).ConfigureAwait(false);
+        if (!exited)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            return (false, -2, $"timed out after {timeoutMs / 1000}s (antivirus scan or busy disk)");
+        }
+
+        string stderr = "";
+        try { stderr = (await stderrTask.ConfigureAwait(false)).Trim(); } catch { }
+        try { _ = await stdoutTask.ConfigureAwait(false); } catch { }
+
+        if (proc.ExitCode == 0)
+            return (true, 0, "");
+
+        string firstLine = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        if (firstLine.Length > 240) firstLine = firstLine[..240];
+        return (false, proc.ExitCode, firstLine);
+    }
+
     internal static string BuildApplyUpdatePowerShellScript(
         int parentPid,
         string extractDir,
@@ -1185,8 +1289,20 @@ $localAideBinDir = {Q(localAideBinDir)}
 $newVersion = {Q(newVersion)}
 $cleanupDir = {Q(cleanupDir)}
 $targets = @((ConvertFrom-Json {Q(targetsJson)}))
+$stateDir = Join-Path $env:USERPROFILE 'local-aide\state'
+$logPath = Join-Path $stateDir 'autoupdate-apply.log'
+try {{ New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }} catch {{ }}
 
-# 1. Wait cleanly for the running Oflo.exe process to exit
+function Write-ApplyLog([string]$msg) {{
+    try {{
+        $line = ""[$([DateTimeOffset]::UtcNow.ToString('o'))] $msg""
+        Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+    }} catch {{ }}
+}}
+
+Write-ApplyLog ""Starting apply to v$newVersion (parentPid=$parentPid, primaryExe=$primaryExe, targets=$($targets.Count))""
+
+# 1. Wait cleanly for the running Oflo.exe process to exit, then force-stop any lingering instances
 for ($i = 0; $i -lt 30; $i++) {{
     if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 300
@@ -1194,14 +1310,30 @@ for ($i = 0; $i -lt 30; $i++) {{
 foreach ($p in @('Oflo','LocalAideMonitor','jstack-router','oflo-verifyd','oflo-node')) {{
     Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }}
-Start-Sleep -Milliseconds 600
+Start-Sleep -Milliseconds 700
 
-function Copy-WithRetry([string]$src, [string]$dst) {{
+function Copy-WithRetry([string]$src, [string]$dst, [switch]$KillOfloOnLock) {{
     $parent = Split-Path -Parent $dst
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}
-    for ($a = 1; $a -le 10; $a++) {{
-        try {{ Copy-Item -LiteralPath $src -Destination $dst -Force; return $true }}
-        catch {{ Start-Sleep -Milliseconds 400 }}
+    $tmpDst = ""$dst.updating.$([Guid]::NewGuid().ToString('N').Substring(0,8))""
+    for ($a = 1; $a -le 20; $a++) {{
+        try {{
+            Copy-Item -LiteralPath $src -Destination $tmpDst -Force
+            Move-Item -LiteralPath $tmpDst -Destination $dst -Force
+            return $true
+        }}
+        catch {{
+            try {{ if (Test-Path -LiteralPath $tmpDst) {{ Remove-Item -LiteralPath $tmpDst -Force -ErrorAction SilentlyContinue }} }} catch {{ }}
+            if ($KillOfloOnLock -and ($a % 4 -eq 0)) {{
+                foreach ($pn in @('Oflo','LocalAideMonitor')) {{
+                    Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                }}
+            }}
+            if ($a -eq 20) {{
+                Write-ApplyLog ""Copy failed after 20 attempts: $src -> $dst ($($_.Exception.Message))""
+            }}
+            Start-Sleep -Milliseconds 500
+        }}
     }}
     return $false
 }}
@@ -1209,15 +1341,18 @@ function Copy-WithRetry([string]$src, [string]$dst) {{
 $stagedExe = Get-ChildItem -LiteralPath $extractDir -Filter 'Oflo.exe' -Recurse -File | Select-Object -First 1
 $stagedIcon = Get-ChildItem -LiteralPath $extractDir -Filter 'app.ico' -Recurse -File | Select-Object -First 1
 
-# 2. Overwrite EVERY pinned/installed Oflo.exe target and sibling app.ico
+# 2. Atomically overwrite EVERY pinned/installed Oflo.exe target and sibling app.ico
 if ($stagedExe) {{
     foreach ($t in $targets) {{
         if ([string]::IsNullOrWhiteSpace($t)) {{ continue }}
-        [void](Copy-WithRetry $stagedExe.FullName $t)
+        $ok = Copy-WithRetry $stagedExe.FullName $t -KillOfloOnLock
+        Write-ApplyLog ""Replaced Oflo.exe target $t : ok=$ok""
         if ($stagedIcon) {{
             [void](Copy-WithRetry $stagedIcon.FullName (Join-Path (Split-Path -Parent $t) 'app.ico'))
         }}
     }}
+}} else {{
+    Write-ApplyLog ""ERROR: No Oflo.exe found under $extractDir""
 }}
 
 # 3. Update all Rust cluster/router/MCP binaries in primary install root + ~/local-aide/bin
@@ -1286,19 +1421,28 @@ try {{
     }}
 }} catch {{ }}
 
-# 6. Relaunch updated taskbar-pinned Oflo.exe
+# 6. Relaunch updated taskbar-pinned Oflo.exe cleanly detached
 $relaunchArgs = {relaunchArgs}
 if (Test-Path -LiteralPath $primaryExe) {{
-    if ($relaunchArgs) {{
-        Start-Process -FilePath $primaryExe -ArgumentList $relaunchArgs -WorkingDirectory $primaryDir
-    }} else {{
-        Start-Process -FilePath $primaryExe -WorkingDirectory $primaryDir
+    $cmdLine = if ($relaunchArgs) {{ '""' + $primaryExe + '"" ' + $relaunchArgs }} else {{ '""' + $primaryExe + '""' }}
+    try {{
+        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $primaryDir }}
+        if ($null -eq $cim -or $cim.ReturnValue -ne 0) {{ throw ""Win32_Process Create returned $($cim.ReturnValue)"" }}
+        Write-ApplyLog ""Relaunched via Win32_Process: $cmdLine (pid=$($cim.ProcessId))""
+    }} catch {{
+        if ($relaunchArgs) {{
+            Start-Process -FilePath $primaryExe -ArgumentList $relaunchArgs -WorkingDirectory $primaryDir
+        }} else {{
+            Start-Process -FilePath $primaryExe -WorkingDirectory $primaryDir
+        }}
+        Write-ApplyLog ""Relaunched via Start-Process: $cmdLine""
     }}
 }}
 
 # 7. Clean up temp staging folder
 Start-Sleep -Seconds 2
 Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
+Write-ApplyLog ""Apply complete for v$newVersion""
 ";
     }
 

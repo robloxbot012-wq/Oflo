@@ -102,9 +102,10 @@ public partial class App : System.Windows.Application
 
         string? captureDir = ParseArgValue(e.Args, "--capture-ui");
         bool isSelfTest = e.Args.Any(a => a.Equals("--self-test", StringComparison.OrdinalIgnoreCase));
+        bool isVerifyUpdate = e.Args.Any(a => a.Equals("--verify-update", StringComparison.OrdinalIgnoreCase));
         bool isPushServerUpdate = e.Args.Any(a => a.Equals("--push-server-update", StringComparison.OrdinalIgnoreCase));
         bool isForcePush = e.Args.Any(a => a.Equals("--force", StringComparison.OrdinalIgnoreCase));
-        _isHeadlessMode = !string.IsNullOrWhiteSpace(captureDir) || isSelfTest || isPushServerUpdate;
+        _isHeadlessMode = !string.IsNullOrWhiteSpace(captureDir) || isSelfTest || isVerifyUpdate || isPushServerUpdate;
 
         RegisterGlobalCrashGuards(bootStateDir);
 
@@ -112,6 +113,12 @@ public partial class App : System.Windows.Application
         {
             ThemeManager.Instance.Initialize(this, "dark");
             await RunCaptureUiAsync(captureDir);
+            return;
+        }
+
+        if (isVerifyUpdate)
+        {
+            await RunVerifyUpdateAsync();
             return;
         }
 
@@ -498,6 +505,64 @@ public partial class App : System.Windows.Application
         return null;
     }
 
+    /// <summary>
+    /// Fast, 100% headless update verification (--verify-update) run by AutoUpdateService before
+    /// replacing a running Oflo.exe. Validates single-file extraction, native Rust ABI, config/routing,
+    /// and LanStatsServer on an ephemeral port (port 0) with zero WPF window creation so it never hangs
+    /// or fails on headless, locked, or RDP-disconnected Server PCs.
+    /// </summary>
+    private async Task RunVerifyUpdateAsync()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"oflo-verifyupd-{Guid.NewGuid():N}");
+        string stateDir = Path.Combine(tempRoot, "state");
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            var ofloStore = new OfloConfigStore(stateDir);
+            var store = new TelemetryStore(stateDir);
+            using var srv = new LanStatsServer(
+                store,
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: ofloStore);
+            srv.Start();
+            if (!srv.IsRunning || srv.BoundPort <= 0)
+            {
+                Console.Error.WriteLine("Oflo --verify-update failed: LanStatsServer did not bind ephemeral port.");
+                Environment.Exit(2);
+                return;
+            }
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            var infoJson = await http.GetStringAsync($"http://127.0.0.1:{srv.BoundPort}/oflo/info");
+            if (!infoJson.Contains("\"appVersion\":", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Error.WriteLine("Oflo --verify-update failed: /oflo/info missing appVersion.");
+                Environment.Exit(3);
+                return;
+            }
+
+            NativeGraphEngine.EnsureInitialized();
+            if (!NativeGraphEngine.IsAvailable || NativeGraphEngine.AbiVersion != NativeGraphEngine.ExpectedAbiVersion)
+            {
+                Console.Error.WriteLine($"Oflo --verify-update failed: native engine unavailable ({NativeGraphEngine.LastLoadError}).");
+                Environment.Exit(6);
+                return;
+            }
+
+            Environment.Exit(0);
+        }
+        catch (Exception ex)
+        {
+            try { Console.Error.WriteLine($"Oflo --verify-update exception: {ex}"); } catch { }
+            Environment.Exit(1);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
     private async Task RunSelfTestAsync()
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), $"oflo-selftest-{Guid.NewGuid():N}");
@@ -517,7 +582,7 @@ public partial class App : System.Windows.Application
             var store = new TelemetryStore(stateDir);
             using var srv = new LanStatsServer(
                 store,
-                port: 11439,
+                port: 0,
                 enableBackgroundServices: false,
                 ofloConfigStore: ofloStore,
                 pairingManager: pairingMgr,
@@ -527,20 +592,21 @@ public partial class App : System.Windows.Application
             srv.TrainingApplyOverride = trainOrch.ApplySelectionLocal;
             srv.Start();
             await Task.Delay(250);
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-            var json = await http.GetStringAsync("http://127.0.0.1:11439/stats");
+            int stPort = srv.BoundPort;
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            var json = await http.GetStringAsync($"http://127.0.0.1:{stPort}/stats");
             if (!json.Contains("\"maxSlots\":"))
             {
                 Environment.Exit(2);
                 return;
             }
-            var lhJson = await http.GetStringAsync("http://127.0.0.1:11439/train/loss-history");
+            var lhJson = await http.GetStringAsync($"http://127.0.0.1:{stPort}/train/loss-history");
             if (!lhJson.Contains("\"sessions\""))
             {
                 Environment.Exit(3);
                 return;
             }
-            var smJson = await http.GetStringAsync("http://127.0.0.1:11439/server-mode/status");
+            var smJson = await http.GetStringAsync($"http://127.0.0.1:{stPort}/server-mode/status");
             var smSnap = ServerModeController.ParseStateJson(smJson);
             if (smSnap.ParsedPhase == ServerModePhase.Unknown)
             {
@@ -2009,6 +2075,13 @@ public partial class App : System.Windows.Application
             try { pop.Close(); } catch { }
         }
         _popOutWindows.Clear();
+        try { _miniBar?.Close(); } catch { }
+        try
+        {
+            _mainWindow?.AllowRealClose();
+            _mainWindow?.Close();
+        }
+        catch { }
         _autoUpdateService?.Dispose();
         _clusterDaemonService?.Dispose();
         _lanDiscovery?.Dispose();
@@ -2024,6 +2097,7 @@ public partial class App : System.Windows.Application
         _showEvent?.Dispose();
         try { _mutex?.ReleaseMutex(); } catch { }
         _mutex?.Dispose();
-        Shutdown(0);
+        try { Shutdown(0); } catch { }
+        Environment.Exit(0);
     }
 }

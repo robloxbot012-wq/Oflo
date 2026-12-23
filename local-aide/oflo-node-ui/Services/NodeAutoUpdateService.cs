@@ -36,7 +36,7 @@ public sealed class NodeAutoUpdateService : IDisposable
         _currentVersion = !string.IsNullOrWhiteSpace(currentVersionOverride)
             ? currentVersionOverride.Trim()
             : ResolveCurrentVersion();
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
     }
 
     public static string ResolveCurrentVersion()
@@ -99,32 +99,57 @@ public sealed class NodeAutoUpdateService : IDisposable
             ? envUrl
             : DefaultReleaseApiUrl;
 
-        using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
-        req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
-        req.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
-
-        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode) return false;
-
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        var root = doc.RootElement;
-        string tag = root.TryGetProperty("tag_name", out var tEl) ? (tEl.GetString() ?? "") : "";
-        if (!IsNewerVersion(tag, _currentVersion)) return false;
-
+        string tag = "";
         string? downloadUrl = null;
-        if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+        try
         {
-            foreach (var a in assets.EnumerateArray())
+            using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+            req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
+            req.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
+
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
             {
-                string name = a.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
-                if (name.Equals(DefaultAssetName, StringComparison.OrdinalIgnoreCase))
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                var root = doc.RootElement;
+                tag = root.TryGetProperty("tag_name", out var tEl) ? (tEl.GetString() ?? "") : "";
+                if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
                 {
-                    downloadUrl = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
-                    break;
+                    foreach (var a in assets.EnumerateArray())
+                    {
+                        string name = a.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+                        if (name.Equals(DefaultAssetName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            downloadUrl = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        if (string.IsNullOrWhiteSpace(downloadUrl)) return false;
+        catch { }
+
+        if (string.IsNullOrWhiteSpace(downloadUrl))
+        {
+            var repoMatch = Regex.Match(apiUrl, @"^https://api\.github\.com/repos/([^/]+/[^/]+)/releases/latest/?$", RegexOptions.IgnoreCase);
+            if (repoMatch.Success)
+            {
+                string slug = repoMatch.Groups[1].Value;
+                using var webReq = new HttpRequestMessage(HttpMethod.Get, $"https://github.com/{slug}/releases/latest");
+                webReq.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
+                using var webResp = await _http.SendAsync(webReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                string finalUrl = webResp.RequestMessage?.RequestUri?.ToString() ?? "";
+                var tagMatch = Regex.Match(finalUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
+                if (tagMatch.Success)
+                {
+                    tag = Uri.UnescapeDataString(tagMatch.Groups[1].Value).Trim();
+                    downloadUrl = $"https://github.com/{slug}/releases/download/{Uri.EscapeDataString(tag)}/{DefaultAssetName}";
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(downloadUrl) || !IsNewerVersion(tag, _currentVersion))
+            return false;
 
         string latestVer = TryParseSemVer(tag, out var parsed) ? $"{parsed.Major}.{parsed.Minor}.{parsed.Build}" : tag.TrimStart('v');
         string workDir = Path.Combine(Path.GetTempPath(), $"oflonode-autoupdate-{latestVer}-{Guid.NewGuid():N}");
@@ -159,7 +184,7 @@ public sealed class NodeAutoUpdateService : IDisposable
             stPsi.ArgumentList.Add("--self-test");
             using (var st = Process.Start(stPsi))
             {
-                if (st == null || !st.WaitForExit(30_000) || st.ExitCode != 0)
+                if (st == null || !st.WaitForExit(90_000) || st.ExitCode != 0)
                     return false;
             }
 

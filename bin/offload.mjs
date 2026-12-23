@@ -1101,6 +1101,31 @@ function buildInstallPlan(opts, action = "install") {
   };
 }
 
+async function fetchLatestReleaseViaWebRedirect(assetName) {
+  const m = String(RELEASE_API_URL || "").match(/^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)\/releases\/latest\/?$/i);
+  if (!m) return null;
+  const repoSlug = m[1];
+  try {
+    const resp = await fetch(`https://github.com/${repoSlug}/releases/latest`, {
+      headers: { "User-Agent": `offload-ai/${VERSION}` },
+      redirect: "follow",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const finalUrl = String(resp.url || "");
+    const tagMatch = finalUrl.match(/\/releases\/tag\/([^/?#]+)/i);
+    if (!tagMatch) return null;
+    const tagName = decodeURIComponent(tagMatch[1]);
+    return {
+      tagName,
+      assetName,
+      downloadUrl: `https://github.com/${repoSlug}/releases/download/${encodeURIComponent(tagName)}/${assetName}`,
+      sizeBytes: 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchLatestReleaseAsset(assetName = RELEASE_ASSET_NAME) {
   const headers = {
     Accept: "application/vnd.github+json",
@@ -1109,27 +1134,30 @@ async function fetchLatestReleaseAsset(assetName = RELEASE_ASSET_NAME) {
   if (process.env.GITHUB_TOKEN?.trim()) {
     headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN.trim()}`;
   }
-  const resp = await fetch(RELEASE_API_URL, {
-    headers,
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!resp.ok) {
-    return null;
+  try {
+    const resp = await fetch(RELEASE_API_URL, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (resp.ok) {
+      const release = await resp.json();
+      const assets = Array.isArray(release?.assets) ? release.assets : [];
+      const match = assets.find(
+        (a) => typeof a?.name === "string" && a.name.toLowerCase() === assetName.toLowerCase()
+      );
+      if (match && typeof match.browser_download_url === "string") {
+        return {
+          tagName: String(release.tag_name || "latest"),
+          assetName: match.name,
+          downloadUrl: match.browser_download_url,
+          sizeBytes: Number(match.size) || 0,
+        };
+      }
+    }
+  } catch {
+    // Fall through to rate-limit-free redirect lookup below.
   }
-  const release = await resp.json();
-  const assets = Array.isArray(release?.assets) ? release.assets : [];
-  const match = assets.find(
-    (a) => typeof a?.name === "string" && a.name.toLowerCase() === assetName.toLowerCase()
-  );
-  if (!match || typeof match.browser_download_url !== "string") {
-    return null;
-  }
-  return {
-    tagName: String(release.tag_name || "latest"),
-    assetName: match.name,
-    downloadUrl: match.browser_download_url,
-    sizeBytes: Number(match.size) || 0,
-  };
+  return fetchLatestReleaseViaWebRedirect(assetName);
 }
 
 function copyDirectoryRecursive(srcDir, destDir) {
@@ -1204,7 +1232,7 @@ async function installNodeFromReleaseZip(asset, installDir) {
     const resp = await fetch(asset.downloadUrl, {
       headers: { "User-Agent": `offload-ai/${VERSION}` },
       redirect: "follow",
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(300_000),
     });
     if (!resp.ok) {
       throw new Error(`Node release download failed (${resp.status} ${resp.statusText})`);
@@ -1354,7 +1382,7 @@ async function installFromReleaseZip(asset, installDir, localAideBinDir, pinnedT
     const resp = await fetch(asset.downloadUrl, {
       headers: { "User-Agent": `offload-ai/${VERSION}` },
       redirect: "follow",
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(300_000),
     });
     if (!resp.ok) {
       throw new Error(`Release download failed (${resp.status} ${resp.statusText})`);

@@ -2196,10 +2196,60 @@ public sealed class ClusterUiAndProxyTests
             Assert.True(noopRes.Ok, noopRes.Message);
             Assert.False(noopRes.UpdatePushed);
             Assert.Contains("synced on v2.3.2", noopRes.Message, StringComparison.OrdinalIgnoreCase);
+
+            // 8. GitHub API 403 rate-limit automatically falls back to rate-limit-free github.com/releases/latest redirect
+            Assert.Equal(
+                "https://github.com/robloxbot012-wq/Oflo/releases/latest",
+                AutoUpdateService.TryDeriveGitHubWebLatestUrl(AutoUpdateService.DefaultReleaseApiUrl));
+            using var rateLimitHttp = new HttpClient(new RateLimitThenRedirectHandler("v2.4.1"));
+            using var fallbackUpdater = new AutoUpdateService(
+                stateDir: hostStateDir,
+                httpClient: rateLimitHttp,
+                releaseApiUrl: AutoUpdateService.DefaultReleaseApiUrl,
+                currentVersionOverride: "2.3.2");
+            var fbCheck = await fallbackUpdater.CheckLatestReleaseAsync();
+            Assert.True(fbCheck.Ok, fbCheck.Message);
+            Assert.True(fbCheck.UpdateAvailable);
+            Assert.Equal("2.4.1", fbCheck.LatestVersion);
+            Assert.NotNull(fbCheck.Asset);
+            Assert.Equal(
+                "https://github.com/robloxbot012-wq/Oflo/releases/download/v2.4.1/offload-win-x64.zip",
+                fbCheck.Asset!.DownloadUrl);
+
+            string hardenedPs = AutoUpdateService.BuildApplyUpdatePowerShellScript(
+                1234, @"C:\Temp\ext", fakeServerExe, @"C:\Users\alice\Offload", @"C:\Users\alice\local-aide\bin",
+                JsonSerializer.Serialize(new[] { fakeServerExe }), "2.4.1", false, @"C:\Temp\work");
+            Assert.Contains("autoupdate-apply.log", hardenedPs);
+            Assert.Contains("Move-Item", hardenedPs);
+            Assert.Contains("Win32_Process", hardenedPs);
         }
         finally
         {
             try { if (Directory.Exists(rootDir)) Directory.Delete(rootDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class RateLimitThenRedirectHandler : HttpMessageHandler
+    {
+        private readonly string _tag;
+        public RateLimitThenRedirectHandler(string tag) => _tag = tag;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri?.ToString() ?? "";
+            if (url.Contains("api.github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent("{\"message\":\"API rate limit exceeded\"}", Encoding.UTF8, "application/json")
+                });
+            }
+            var redirectedReq = new HttpRequestMessage(HttpMethod.Get, $"https://github.com/robloxbot012-wq/Oflo/releases/tag/{_tag}");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = redirectedReq,
+                Content = new StringContent("<html></html>", Encoding.UTF8, "text/html")
+            });
         }
     }
 
