@@ -182,6 +182,7 @@ impl OllamaCatalogService {
             .unwrap_or_else(|| self.config_store.resolve_default_ollama_models_dir(Some(&cfg)));
 
         let manifests_root = models_root.join("manifests");
+        let manifests_v2_root = models_root.join("manifests-v2");
         let blobs_root = models_root.join("blobs");
 
         let effective_vram = if gpu_total_vram_mb > 0 {
@@ -193,14 +194,18 @@ impl OllamaCatalogService {
         let mut by_tag: std::collections::BTreeMap<String, OllamaModelDescriptor> =
             std::collections::BTreeMap::new();
 
-        if manifests_root.is_dir() {
-            let mut files = Vec::new();
-            collect_files_recursive(&manifests_root, &mut files);
-            for manifest_path in files {
-                if let Some(desc) =
-                    parse_manifest_file(&manifests_root, &blobs_root, &manifest_path, effective_vram)
-                {
-                    by_tag.insert(desc.tag.to_ascii_lowercase(), desc);
+        for root_dir in [&manifests_root, &manifests_v2_root] {
+            if root_dir.is_dir() {
+                let mut files = Vec::new();
+                collect_files_recursive(root_dir, &mut files);
+                for manifest_path in files {
+                    if let Some(desc) =
+                        parse_manifest_file(root_dir, &blobs_root, &manifest_path, effective_vram)
+                    {
+                        if !is_invalid_model_tag(&desc.tag) {
+                            by_tag.insert(desc.tag.to_ascii_lowercase(), desc);
+                        }
+                    }
                 }
             }
         }
@@ -209,6 +214,9 @@ impl OllamaCatalogService {
         let allow_cache = models_dir_override.is_none() || self.cache_path_override.is_some();
         if allow_cache {
             for cached in self.load_catalog_cache() {
+                if is_invalid_model_tag(&cached.tag) {
+                    continue;
+                }
                 let key = cached.tag.to_ascii_lowercase();
                 by_tag.entry(key).or_insert(cached);
             }
@@ -238,6 +246,7 @@ impl OllamaCatalogService {
             .unwrap_or_else(|| self.config_store.resolve_default_ollama_models_dir(Some(&cfg)));
 
         let manifests_root = models_root.join("manifests");
+        let manifests_v2_root = models_root.join("manifests-v2");
         let blobs_root = models_root.join("blobs");
         let effective_vram = if gpu_total_vram_mb > 0 {
             gpu_total_vram_mb
@@ -247,14 +256,18 @@ impl OllamaCatalogService {
 
         let mut by_tag: std::collections::BTreeMap<String, OllamaModelDescriptor> =
             std::collections::BTreeMap::new();
-        if manifests_root.is_dir() {
-            let mut files = Vec::new();
-            collect_files_recursive(&manifests_root, &mut files);
-            for manifest_path in files {
-                if let Some(desc) =
-                    parse_manifest_file(&manifests_root, &blobs_root, &manifest_path, effective_vram)
-                {
-                    by_tag.insert(desc.tag.to_ascii_lowercase(), desc);
+        for root_dir in [&manifests_root, &manifests_v2_root] {
+            if root_dir.is_dir() {
+                let mut files = Vec::new();
+                collect_files_recursive(root_dir, &mut files);
+                for manifest_path in files {
+                    if let Some(desc) =
+                        parse_manifest_file(root_dir, &blobs_root, &manifest_path, effective_vram)
+                    {
+                        if !is_invalid_model_tag(&desc.tag) {
+                            by_tag.insert(desc.tag.to_ascii_lowercase(), desc);
+                        }
+                    }
                 }
             }
         }
@@ -727,6 +740,18 @@ pub fn resolve_validated_ollama_exe() -> Option<PathBuf> {
     None
 }
 
+pub fn is_invalid_model_tag(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.contains('\\') || t.starts_with('/') {
+        return true;
+    }
+    let bytes = t.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    t.to_ascii_lowercase().ends_with(".gguf")
+}
+
 pub fn normalize_tag_from_relative_manifest_path(rel_path: &str) -> String {
     let clean = rel_path.trim().replace('\\', "/");
     let parts: Vec<&str> = clean
@@ -741,13 +766,15 @@ pub fn normalize_tag_from_relative_manifest_path(rel_path: &str) -> String {
     if tag.is_empty() {
         return String::new();
     }
+    let is_default_registry = parts[0].eq_ignore_ascii_case("registry.ollama.ai")
+        || parts[0].eq_ignore_ascii_case("ollama.com");
     if parts.len() >= 4
-        && parts[0].eq_ignore_ascii_case("registry.ollama.ai")
+        && is_default_registry
         && parts[1].eq_ignore_ascii_case("library")
     {
         return format!("{}:{tag}", parts[2..parts.len() - 1].join("/"));
     }
-    if parts.len() >= 4 && parts[0].eq_ignore_ascii_case("registry.ollama.ai") {
+    if parts.len() >= 4 && is_default_registry {
         return format!("{}:{tag}", parts[1..parts.len() - 1].join("/"));
     }
     let name = parts[..parts.len() - 1].join("/");
@@ -792,7 +819,7 @@ fn parse_ollama_tags_payload(json: &str) -> Option<Vec<RawTagEntry>> {
             .get("digest")
             .and_then(Value::as_str)
             .is_some_and(|d| !d.trim().is_empty());
-        if name.is_empty() || (!has_size && !has_digest) {
+        if name.is_empty() || is_invalid_model_tag(&name) || (!has_size && !has_digest) {
             continue;
         }
         valid_count += 1;

@@ -203,9 +203,15 @@ public sealed class TrainingOrchestratorService
     {
         var cfg = configOverride ?? _configStore.Load();
         string fallbackTag = ResolveFallbackModelTag(cfg);
-        var modelInfo = TrainingAdvisorModelInfo.FromActiveModel(cfg.ActiveModel, fallbackTag);
+        string trainingTag = (cfg.Training?.BaseModelTag ?? "").Trim();
+        bool matchesActive = !string.IsNullOrWhiteSpace(cfg.ActiveModel?.Tag)
+            && (string.IsNullOrWhiteSpace(trainingTag)
+                || string.Equals(cfg.ActiveModel!.Tag.Trim(), trainingTag, StringComparison.OrdinalIgnoreCase));
+        var modelInfo = matchesActive
+            ? TrainingAdvisorModelInfo.FromActiveModel(cfg.ActiveModel, fallbackTag)
+            : TrainingAdvisorModelInfo.FromActiveModel(null, string.IsNullOrWhiteSpace(trainingTag) ? fallbackTag : trainingTag);
 
-        var datasets = NormalizeDatasets(datasetsOverride ?? cfg.Training.Datasets);
+        var datasets = NormalizeDatasets(datasetsOverride ?? cfg.Training?.Datasets);
         double gpuVramGb = ResolveGpuVramGb(gpuVramGbOverride);
 
         string digest = ResolveActiveDigest(cfg);

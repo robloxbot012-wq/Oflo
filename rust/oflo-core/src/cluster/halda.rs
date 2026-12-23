@@ -1,7 +1,8 @@
 use crate::cluster::models::{
-    ClusterConfig, ClusterNodeRole, ClusterPeerOverride, DriveSelectionResult, ElasticCapability,
-    FastestDrivePolicy, LinkClass, MoEModelProfile, NodeHardwareProfile, NodePlacementAssignment,
-    PlacementPlan, StorageDriveProfile, TensorOverrideRule,
+    ClusterConfig, ClusterMachineRole, ClusterNodeRole, ClusterPeerOverride,
+    ClusterTrainParticipant, ClusterTrainSyncStrategy, ClusterTrainingPlan, DriveSelectionResult,
+    ElasticCapability, FastestDrivePolicy, LinkClass, MoEModelProfile, NodeHardwareProfile,
+    NodePlacementAssignment, PlacementPlan, StorageDriveProfile, TensorOverrideRule,
 };
 use crate::cluster::roofline::{
     estimate_roofline_for_stages, evaluate_stage, RooflineParams, DEFAULT_LOCALITY_ETA,
@@ -260,6 +261,18 @@ fn solve_exact_dp_layer_split(
     ranges
 }
 
+fn is_host_hardware_excluded(node: &NodeHardwareProfile, config: &ClusterConfig) -> bool {
+    if !node.contributes_hardware() {
+        return true;
+    }
+    if let Some(ov) = find_peer_override(config, node) {
+        if ov.contribute_host_hardware == Some(false) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pure-Rust exact-DP Halda heterogeneous placement solver.
 ///
 /// Enforces:
@@ -268,7 +281,10 @@ fn solve_exact_dp_layer_split(
 /// 2. Zero intra-layer LAN split: contiguous disjoint layer ranges spanning `0..total_layers`.
 /// 3. Fastest-drive selection on Main Server (Coordinator) PC with low-space advisory.
 /// 4. Straggler pruning maximizing predicted `netcode_async_tps`.
-/// 5. Ready-to-run `--rpc`, `--split-mode layer`, `--tensor-split`, and `-ot` CLI flags
+/// 5. Host hardware opt-out guard: any node marked `ClusterMachineRole::Host` with
+///    `contribute_host_hardware == false` is strictly excluded from Coordinator, Backbone,
+///    and ElasticHelper GPU/RAM pools (never assigned layers or draft work).
+/// 6. Ready-to-run `--rpc`, `--split-mode layer`, `--tensor-split`, and `-ot` CLI flags
 ///    including `-ot ".*engram.*=CPU"` for Engram models.
 pub fn solve_placement(
     model: &MoEModelProfile,
@@ -279,19 +295,44 @@ pub fn solve_placement(
     let t0 = Instant::now();
     let mut advisories = Vec::new();
 
-    // 1. Identify Coordinator (stage 0) and partition remaining nodes
+    // 1. Identify Coordinator (stage 0) among online, hardware-contributing nodes
     let mut coordinator_opt: Option<&NodeHardwareProfile> = nodes
         .iter()
-        .find(|n| n.online && n.is_coordinator);
+        .find(|n| n.online && n.is_coordinator && !is_host_hardware_excluded(n, config));
     if coordinator_opt.is_none() {
-        coordinator_opt = nodes.iter().find(|n| n.online);
+        coordinator_opt = nodes
+            .iter()
+            .find(|n| n.online && !is_host_hardware_excluded(n, config));
     }
 
     let Some(coordinator) = coordinator_opt else {
+        let mut offline_assignments = Vec::new();
+        for n in nodes {
+            let reason = if !n.online {
+                "Node offline".to_string()
+            } else if is_host_hardware_excluded(n, config) {
+                "Host hardware contribution disabled".to_string()
+            } else {
+                "Unavailable".to_string()
+            };
+            offline_assignments.push(NodePlacementAssignment {
+                node_id: n.node_id.clone(),
+                host_name: n.host_name.clone(),
+                lan_ip: n.lan_ip.clone(),
+                link_class: n.link_class,
+                role: ClusterNodeRole::Offline { reason },
+                vram_assigned_bytes: 0,
+                ram_assigned_bytes: 0,
+                rpc_endpoint: None,
+            });
+        }
         return PlacementPlan {
             plan_id: Uuid::new_v4().to_string(),
             model_id: model.model_id.clone(),
-            advisories: vec!["No online nodes available for cluster placement.".to_string()],
+            assignments: offline_assignments,
+            advisories: vec![
+                "No online hardware-contributing nodes available for cluster placement.".to_string(),
+            ],
             solve_time_us: t0.elapsed().as_micros() as u64,
             ..PlacementPlan::default()
         };
@@ -317,6 +358,13 @@ pub fn solve_placement(
         }
         if !node.online {
             offline_nodes.push((node, "Node offline".to_string()));
+            continue;
+        }
+        if is_host_hardware_excluded(node, config) {
+            offline_nodes.push((
+                node,
+                "Host hardware contribution disabled (consume-only mode)".to_string(),
+            ));
             continue;
         }
         let ov = find_peer_override(config, node);
@@ -665,6 +713,205 @@ pub fn rebalance_after_node_drop(
     plan
 }
 
+/// Computes weighted dataset shard percentages across Server GPU + contributing Host GPU(s)
+/// + active dedicated `OfloNode` GPUs to train ONE selected model together.
+///
+/// Strictly enforces:
+/// - Any `Host` node with `contribute_host_hardware == false` is excluded (0% shard).
+/// - When `include_contributing_host == false`, non-dedicated `Host` nodes are excluded.
+/// - Weighted shard percentages across all included GPU participants sum to exactly `100.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_cluster_training_shards(
+    base_model: &str,
+    method: &str,
+    nodes: &[NodeHardwareProfile],
+    config: &ClusterConfig,
+    req_strategy: Option<ClusterTrainSyncStrategy>,
+    req_sync_every_steps: Option<u32>,
+    req_total_rounds: Option<u32>,
+    req_include_contributing_host: Option<bool>,
+) -> ClusterTrainingPlan {
+    let sync_strategy = req_strategy.unwrap_or(config.training.sync_strategy);
+    let sync_every_steps = req_sync_every_steps
+        .unwrap_or(config.training.sync_every_steps)
+        .clamp(1, 512);
+    let total_rounds = req_total_rounds.unwrap_or(10).clamp(1, 10_000);
+    let include_contributing_host =
+        req_include_contributing_host.unwrap_or(config.training.include_contributing_host);
+    let mut advisories = Vec::new();
+
+    let mut scored_included: Vec<(f64, ClusterTrainParticipant)> = Vec::new();
+    let mut excluded_nodes: Vec<ClusterTrainParticipant> = Vec::new();
+
+    for node in nodes {
+        let eff_mode = node.effective_node_mode();
+        let is_dedicated_node = !node.is_coordinator
+            && (node.node_id.to_ascii_lowercase().contains("node")
+                || node.host_name.to_ascii_lowercase().contains("node")
+                || node.node_id.to_ascii_lowercase().starts_with("backbone"));
+        let gpu_count = node.gpus.len() as u32;
+        let vram_total_mb = node.total_vram_mb();
+        let gpu_name = node
+            .gpus
+            .first()
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let est_fp16_tflops: f64 = node
+            .gpus
+            .iter()
+            .map(|g| {
+                if g.compute_tflops_fp16 > 0.0 {
+                    g.compute_tflops_fp16
+                } else {
+                    (g.vram_total_mb as f64 / 1024.0) * 3.5
+                }
+            })
+            .sum();
+
+        let make_participant = |included: bool, reason: Option<String>, status: &str| {
+            ClusterTrainParticipant {
+                node_id: node.node_id.clone(),
+                host_name: node.host_name.clone(),
+                lan_ip: node.lan_ip.clone(),
+                node_mode: eff_mode,
+                contribute_host_hardware: node.contribute_host_hardware,
+                is_dedicated_node,
+                link_class: node.link_class,
+                gpu_name: gpu_name.clone(),
+                gpu_count,
+                vram_total_mb,
+                est_fp16_tflops: (est_fp16_tflops * 10.0).round() / 10.0,
+                shard_percent: 0.0,
+                shard_index: 0,
+                included,
+                excluded_reason: reason,
+                last_completed_round: 0,
+                status: status.to_string(),
+            }
+        };
+
+        if !node.online {
+            excluded_nodes.push(make_participant(
+                false,
+                Some("Node offline".to_string()),
+                "offline",
+            ));
+            continue;
+        }
+        if is_host_hardware_excluded(node, config) {
+            excluded_nodes.push(make_participant(
+                false,
+                Some("Host hardware contribution disabled".to_string()),
+                "excluded",
+            ));
+            continue;
+        }
+        if eff_mode == ClusterMachineRole::Host
+            && !is_dedicated_node
+            && !include_contributing_host
+        {
+            excluded_nodes.push(make_participant(
+                false,
+                Some("Excluded by cluster training includeContributingHost=false".to_string()),
+                "excluded",
+            ));
+            continue;
+        }
+        if let Some(ov) = find_peer_override(config, node) {
+            if ov
+                .preferred_role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("disabled") || r.eq_ignore_ascii_case("offline"))
+            {
+                excluded_nodes.push(make_participant(
+                    false,
+                    Some("Disabled by peer override".to_string()),
+                    "excluded",
+                ));
+                continue;
+            }
+        }
+        if gpu_count == 0 || vram_total_mb == 0 {
+            excluded_nodes.push(make_participant(
+                false,
+                Some("No training-capable GPU detected".to_string()),
+                "excluded",
+            ));
+            continue;
+        }
+
+        if sync_strategy == ClusterTrainSyncStrategy::SyncDdpGloo
+            && node.link_class == LinkClass::Wifi
+            && !node.is_coordinator
+        {
+            advisories.push(format!(
+                "Node '{}' ({}) is on Wi-Fi while SyncDdpGloo is selected; DiLoCo is recommended to avoid Wi-Fi step stalls.",
+                node.host_name, node.lan_ip
+            ));
+        }
+
+        let vram_gb = (vram_total_mb as f64) / 1024.0;
+        let bw_gbps = node.raw_gpu_bw_gbps().max(100.0);
+        let score = (est_fp16_tflops.max(1.0) * 0.6) + (vram_gb.max(1.0) * 2.5) + (bw_gbps * 0.05);
+        scored_included.push((score, make_participant(true, None, "ready")));
+    }
+
+    // Deterministic ordering: Coordinator/Server first, then highest compute weight, then node_id
+    scored_included.sort_by(|(sa, pa), (sb, pb)| {
+        pb.node_mode
+            .is_server()
+            .cmp(&pa.node_mode.is_server())
+            .then_with(|| sb.partial_cmp(sa).unwrap_or(Ordering::Equal))
+            .then_with(|| pa.node_id.cmp(&pb.node_id))
+    });
+
+    let total_score: f64 = scored_included.iter().map(|(s, _)| *s).sum();
+    let mut participants: Vec<ClusterTrainParticipant> = Vec::with_capacity(scored_included.len());
+    let mut assigned_pct_sum = 0.0_f64;
+    let count = scored_included.len();
+
+    for (idx, (score, mut p)) in scored_included.into_iter().enumerate() {
+        p.shard_index = idx;
+        let pct = if idx + 1 == count {
+            ((100.0 - assigned_pct_sum) * 100.0).round() / 100.0
+        } else if total_score > 0.0 {
+            (((score / total_score) * 100.0) * 100.0).round() / 100.0
+        } else {
+            ((100.0 / (count as f64)) * 100.0).round() / 100.0
+        };
+        assigned_pct_sum += pct;
+        p.shard_percent = pct.max(0.0);
+        participants.push(p);
+    }
+
+    if participants.is_empty() {
+        advisories.push(
+            "No eligible GPU participants available for cluster training (verify Server/Host contribution toggle and GPU availability)."
+                .to_string(),
+        );
+    }
+
+    let active_gpu_count: u32 = participants.iter().map(|p| p.gpu_count).sum();
+    let combined_vram_mb: u64 = participants.iter().map(|p| p.vram_total_mb).sum();
+
+    ClusterTrainingPlan {
+        plan_id: Uuid::new_v4().to_string(),
+        base_model: base_model.trim().to_string(),
+        method: method.trim().to_ascii_lowercase(),
+        sync_strategy,
+        sync_every_steps,
+        total_rounds,
+        outer_lr: config.training.outer_lr,
+        outer_momentum: config.training.outer_momentum,
+        network_link_mode: config.network_link_mode,
+        active_gpu_count,
+        combined_vram_mb,
+        participants,
+        excluded_nodes,
+        advisories,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +940,12 @@ mod tests {
             host_name: id.into(),
             lan_ip: ip.into(),
             is_coordinator: is_coord,
+            node_mode: if is_coord {
+                ClusterMachineRole::Server
+            } else {
+                ClusterMachineRole::Host
+            },
+            contribute_host_hardware: true,
             link_class: link,
             link_speed_mbps: if link == LinkClass::WiredEthernet {
                 2500
@@ -917,6 +1170,7 @@ mod tests {
             lan_ip: "192.168.1.33".into(),
             preferred_role: Some("backbone".into()),
             manual_wifi_override: true,
+            contribute_host_hardware: None,
         });
 
         let plan = solve_placement(&model, &[coord, wifi_gpu], &cfg, RooflineParams::default());
@@ -1023,5 +1277,139 @@ mod tests {
         assert!(rebalanced.assignments.iter().any(|a| {
             a.node_id == "bb-1" && matches!(a.role, ClusterNodeRole::Offline { .. })
         }));
+    }
+
+    #[test]
+    fn halda_excludes_non_contributing_host_from_backbone_helper_and_training_shards() {
+        let model = preset_glm_4_5_air_106b_iq4_xs();
+        let server = make_test_node(
+            "server-main",
+            "192.168.1.10",
+            true,
+            LinkClass::WiredEthernet,
+            24_576,
+            65_536,
+            1008.0,
+            0.0,
+            true,
+        );
+        let mut host_pc = make_test_node(
+            "workstation-host",
+            "192.168.1.20",
+            false,
+            LinkClass::WiredEthernet,
+            16_384,
+            65_536,
+            736.0,
+            0.5,
+            true,
+        );
+        host_pc.node_mode = ClusterMachineRole::Host;
+        host_pc.contribute_host_hardware = false;
+
+        let oflo_node = make_test_node(
+            "oflo-node-1",
+            "192.168.1.30",
+            false,
+            LinkClass::WiredEthernet,
+            12_288,
+            32_768,
+            504.0,
+            0.6,
+            true,
+        );
+
+        let cfg = ClusterConfig::default();
+
+        // 1. Halda inference placement: non-contributing Host MUST NOT get Backbone or ElasticHelper!
+        let plan_excluded = solve_placement(
+            &model,
+            &[server.clone(), host_pc.clone(), oflo_node.clone()],
+            &cfg,
+            RooflineParams::default(),
+        );
+        let host_assign = plan_excluded
+            .assignments
+            .iter()
+            .find(|a| a.node_id == "workstation-host")
+            .expect("host assignment present");
+        assert!(
+            matches!(host_assign.role, ClusterNodeRole::Offline { .. }),
+            "Non-contributing Host must be Offline, got {:?}",
+            host_assign.role
+        );
+        assert_eq!(host_assign.vram_assigned_bytes, 0);
+        assert_eq!(host_assign.ram_assigned_bytes, 0);
+        assert!(host_assign.rpc_endpoint.is_none());
+        assert!(!plan_excluded
+            .rpc_endpoints
+            .iter()
+            .any(|ep| ep.starts_with("192.168.1.20")));
+
+        // 2. Training shard plan: non-contributing Host MUST be excluded!
+        let train_excl = plan_cluster_training_shards(
+            "qwen3-coder:30b",
+            "sft",
+            &[server.clone(), host_pc.clone(), oflo_node.clone()],
+            &cfg,
+            Some(ClusterTrainSyncStrategy::DiLoCo),
+            Some(8),
+            Some(5),
+            None,
+        );
+        assert_eq!(train_excl.participants.len(), 2);
+        assert!(train_excl
+            .participants
+            .iter()
+            .all(|p| p.node_id != "workstation-host"));
+        assert!(train_excl
+            .excluded_nodes
+            .iter()
+            .any(|p| p.node_id == "workstation-host" && !p.included));
+        assert_eq!(train_excl.active_gpu_count, 2);
+        assert_eq!(train_excl.combined_vram_mb, 24_576 + 12_288);
+        let excl_sum: f64 = train_excl.participants.iter().map(|p| p.shard_percent).sum();
+        assert!((excl_sum - 100.0).abs() < 0.05);
+
+        // 3. Flip contribute_host_hardware = true -> Host INCLUDED in BOTH inference & training!
+        let mut host_contrib = host_pc;
+        host_contrib.contribute_host_hardware = true;
+
+        let plan_included = solve_placement(
+            &model,
+            &[server.clone(), host_contrib.clone(), oflo_node.clone()],
+            &cfg,
+            RooflineParams::default(),
+        );
+        let host_assign_inc = plan_included
+            .assignments
+            .iter()
+            .find(|a| a.node_id == "workstation-host")
+            .expect("host assignment present");
+        assert!(
+            !matches!(host_assign_inc.role, ClusterNodeRole::Offline { .. }),
+            "Contributing Host must enter Backbone or ElasticHelper, got {:?}",
+            host_assign_inc.role
+        );
+
+        let train_inc = plan_cluster_training_shards(
+            "qwen3-coder:30b",
+            "sft",
+            &[server, host_contrib, oflo_node],
+            &cfg,
+            Some(ClusterTrainSyncStrategy::DiLoCo),
+            Some(8),
+            Some(5),
+            None,
+        );
+        assert_eq!(train_inc.participants.len(), 3);
+        assert!(train_inc
+            .participants
+            .iter()
+            .any(|p| p.node_id == "workstation-host" && p.included && p.shard_percent > 0.0));
+        assert_eq!(train_inc.active_gpu_count, 3);
+        assert_eq!(train_inc.combined_vram_mb, 24_576 + 16_384 + 12_288);
+        let inc_sum: f64 = train_inc.participants.iter().map(|p| p.shard_percent).sum();
+        assert!((inc_sum - 100.0).abs() < 0.05);
     }
 }

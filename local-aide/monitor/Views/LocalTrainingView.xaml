@@ -279,13 +279,20 @@
                         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
                             <TextBlock Text="METHOD &amp; DATA PACKS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
                             <TextBlock Text="•" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextTertiary}" Margin="7,0,7,0" VerticalAlignment="Center"/>
-                            <ComboBox x:Name="BaseModelComboBox"
-                                      Style="{StaticResource TerminalComboBoxStyle}"
-                                      MinWidth="210"
-                                      MaxWidth="320"
-                                      VerticalAlignment="Center"
-                                      ToolTip="Select base model for training (persists across Local Training &amp; Settings)"
-                                      SelectionChanged="BaseModelComboBox_SelectionChanged"/>
+                            <Border Background="{DynamicResource SurfaceControl}"
+                                    BorderBrush="{DynamicResource BorderStrong}"
+                                    BorderThickness="1"
+                                    CornerRadius="0"
+                                    Padding="7,2"
+                                    VerticalAlignment="Center"
+                                    ToolTip="Automatically follows your active model (change in Settings -&gt; Model &amp; Slots or Training)">
+                                <TextBlock x:Name="ActiveTrainingModelText"
+                                           Text="auto"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="10.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextPrimary}"/>
+                            </Border>
                         </StackPanel>
 
                         <Border Grid.Column="2"
@@ -333,6 +340,57 @@
                             </StackPanel>
                         </Border>
                     </Grid>
+
+                    <!-- Sub-row A2: Compact Cluster Training Pool Status Pill (shown when Cluster Training is enabled or active) -->
+                    <Border x:Name="ClusterTrainingPoolPill"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource TintLocalBg}"
+                            BorderBrush="{DynamicResource SignalLocal}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="9,4"
+                            Margin="0,0,0,6">
+                        <DockPanel>
+                            <Border x:Name="ClusterPoolStrategyBadge"
+                                    DockPanel.Dock="Right"
+                                    Background="{DynamicResource SurfaceWindow}"
+                                    BorderBrush="{DynamicResource SignalLocal}"
+                                    BorderThickness="1"
+                                    CornerRadius="0"
+                                    Padding="7,1"
+                                    VerticalAlignment="Center"
+                                    Margin="10,0,0,0">
+                                <TextBlock x:Name="ClusterPoolStrategyText"
+                                           Text="DiLoCo · READY"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="10"
+                                           FontWeight="Bold"
+                                           Foreground="{DynamicResource SignalLocal}"/>
+                            </Border>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Rectangle x:Name="ClusterPoolDot"
+                                           Width="6"
+                                           Height="6"
+                                           Fill="{DynamicResource SignalLocal}"
+                                           Margin="0,0,7,0"
+                                           VerticalAlignment="Center"/>
+                                <TextBlock Text="CLUSTER TRAINING POOL:"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="10.5"
+                                           FontWeight="Bold"
+                                           Foreground="{DynamicResource SignalLocal}"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,7,0"/>
+                                <TextBox x:Name="ClusterPoolSummaryText"
+                                         Style="{DynamicResource SelectableReadOnlyText}"
+                                         Text="Pooling active cluster GPUs..."
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="10.5"
+                                         Foreground="{DynamicResource TextPrimary}"
+                                         VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
 
                     <!-- Sub-row B: AUTO + Dataset Pack Toggle Chips + Mix Summary -->
                     <Grid>

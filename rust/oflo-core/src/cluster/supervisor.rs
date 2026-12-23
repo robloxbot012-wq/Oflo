@@ -1,14 +1,19 @@
-use crate::cluster::halda::{rebalance_after_node_drop, solve_placement};
+use crate::cluster::halda::{
+    plan_cluster_training_shards, rebalance_after_node_drop, solve_placement,
+};
 use crate::cluster::models::{
-    ClusterNodeRole, ClusterPeerOverride, ClusterTransportMode, DriveSelectionResult,
-    GpuDeviceSpec, LinkClass, MoEModelProfile, NetcodeTelemetry, NodeHardwareProfile,
-    PlacementPlan, SessionPhase, StorageDriveProfile, WorkerLease, DEFAULT_CLUSTER_DAEMON_PORT,
-    DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT,
+    ClusterMachineRole, ClusterNetworkLinkMode, ClusterNodeRole, ClusterPeerOverride,
+    ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
+    ClusterTrainDeltaUploadResponse, ClusterTrainingActionResponse, ClusterTrainingPlan,
+    ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, ClusterTransportMode,
+    DriveSelectionResult, GpuDeviceSpec, LinkClass, MoEModelProfile, NetcodeTelemetry,
+    NodeHardwareProfile, PlacementPlan, SessionPhase, StorageDriveProfile, WorkerLease,
+    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT,
 };
 use crate::cluster::profiler::{probe_local_node_hardware, GOODPUT_PROBE_BYTES};
 use crate::cluster::roofline::{find_preset, preset_qwen3_30b_a3b_iq4_xs, RooflineParams};
 use crate::cluster::rpc_guard::RpcGuardHandle;
-use crate::cluster::staging::{ArtifactRelayStore, PINNED_LLAMA_BUILD_REV};
+use crate::cluster::staging::{is_valid_sha256_hex, ArtifactRelayStore, PINNED_LLAMA_BUILD_REV};
 use crate::config::OfloConfigStore;
 use crate::control_client::OfloControlClient;
 use crate::gguf;
@@ -19,22 +24,224 @@ use crate::models::{OfloConfig, ServerModeActionKind};
 use crate::server_mode::ServerModeController;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use uuid::Uuid;
+
+const MAX_CLUSTER_DELTA_BYTES: usize = 64 * 1024 * 1024;
+
+// ============================================================================
+// Pure-Rust RFC 4648 Base64 Codec (Zero Extra Crate Dependencies)
+// ============================================================================
+
+const B64_ENCODE_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ENCODE_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ENCODE_TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ENCODE_TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_decode_char(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, String> {
+    let filtered: Vec<u8> = raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    if filtered.len() % 4 != 0 {
+        return Err("Base64 length must be a multiple of 4.".to_string());
+    }
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    for (idx, chunk) in filtered.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == filtered.len();
+        let a = b64_decode_char(chunk[0])
+            .ok_or_else(|| "Invalid Base64 character in payload.".to_string())?;
+        let b = b64_decode_char(chunk[1])
+            .ok_or_else(|| "Invalid Base64 character in payload.".to_string())?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("Invalid Base64 padding.".to_string());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err("Invalid Base64 padding.".to_string());
+            }
+            let c = b64_decode_char(chunk[2])
+                .ok_or_else(|| "Invalid Base64 character in payload.".to_string())?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = b64_decode_char(chunk[2])
+                .ok_or_else(|| "Invalid Base64 character in payload.".to_string())?;
+            let d = b64_decode_char(chunk[3])
+                .ok_or_else(|| "Invalid Base64 character in payload.".to_string())?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("bin")
+    ));
+    fs::write(&tmp, bytes)?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn sanitize_node_id_for_filename(node_id: &str) -> String {
+    let clean: String = node_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "peer".to_string()
+    } else {
+        clean.chars().take(64).collect()
+    }
+}
+
+/// Combines uploaded round deltas into a single deterministic synchronized checkpoint payload.
+/// - Single delta: returns the verified delta bytes directly.
+/// - Multiple JSON tensor deltas (`{"tensors": {name: [f64...]}}`): computes exact sample-weighted average.
+/// - Multiple arbitrary binary deltas (e.g., safetensors/archive blobs): packages a deterministic canonical
+///   length-prefixed bundle ordered by `node_id` so SHA-256 verification is 100% reproducible.
+fn build_merged_round_checkpoint_bytes(deltas: &[(String, u64, Vec<u8>)]) -> Vec<u8> {
+    if deltas.len() == 1 {
+        return deltas[0].2.clone();
+    }
+
+    // Attempt sample-weighted JSON tensor averaging when all deltas are JSON {"tensors": {...}} objects
+    let mut parsed_tensors: Vec<(u64, BTreeMap<String, Vec<f64>>)> = Vec::with_capacity(deltas.len());
+    let mut all_json_tensors = !deltas.is_empty();
+    for (_, sample_count, bytes) in deltas {
+        let ok = serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .and_then(|v| v.get("tensors").and_then(Value::as_object).cloned())
+            .and_then(|obj| {
+                let mut map = BTreeMap::new();
+                for (k, v) in obj {
+                    let arr = v.as_array()?;
+                    let mut vals = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        vals.push(item.as_f64()?);
+                    }
+                    map.insert(k, vals);
+                }
+                Some(map)
+            });
+        match ok {
+            Some(map) if !map.is_empty() => parsed_tensors.push((*sample_count, map)),
+            _ => {
+                all_json_tensors = false;
+                break;
+            }
+        }
+    }
+
+    if all_json_tensors {
+        let total_samples: f64 = parsed_tensors.iter().map(|(n, _)| *n as f64).sum::<f64>().max(1.0);
+        let mut merged_tensors: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for (n, tmap) in &parsed_tensors {
+            let weight = (*n as f64) / total_samples;
+            for (k, vals) in tmap {
+                let entry = merged_tensors
+                    .entry(k.clone())
+                    .or_insert_with(|| vec![0.0; vals.len()]);
+                if entry.len() == vals.len() {
+                    for (acc, v) in entry.iter_mut().zip(vals.iter()) {
+                        *acc += *v * weight;
+                    }
+                }
+            }
+        }
+        let payload = json!({
+            "format": "oflo-diloco-merged-v1",
+            "contributors": deltas.iter().map(|(id, n, _)| json!({"nodeId": id, "sampleCount": n})).collect::<Vec<_>>(),
+            "totalSampleCount": deltas.iter().map(|(_, n, _)| *n).sum::<u64>(),
+            "tensors": merged_tensors,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            return bytes;
+        }
+    }
+
+    // Deterministic canonical binary bundle (magic + count + per-contributor frames)
+    let mut out = Vec::new();
+    out.extend_from_slice(b"OFLO-MERGE-V1\0");
+    out.extend_from_slice(&(deltas.len() as u32).to_le_bytes());
+    for (node_id, sample_count, bytes) in deltas {
+        let id_bytes = node_id.as_bytes();
+        out.extend_from_slice(&(id_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(id_bytes);
+        out.extend_from_slice(&sample_count.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    out
+}
 
 // ============================================================================
 // Zero-Zombie Child Process Guard (Windows Job Objects / Unix PR_SET_PDEATHSIG)
@@ -172,6 +379,10 @@ pub struct ClusterPeerSummary {
     pub host_name: String,
     pub lan_ip: String,
     pub is_coordinator: bool,
+    #[serde(default)]
+    pub node_mode: ClusterMachineRole,
+    #[serde(default = "default_true_bool")]
+    pub contribute_host_hardware: bool,
     pub link_class: LinkClass,
     pub link_speed_mbps: u64,
     pub rtt_ms_p50: f64,
@@ -198,6 +409,12 @@ pub struct ClusterStatusSnapshot {
     pub daemon_online: bool,
     pub cluster_epoch: u64,
     pub is_coordinator: bool,
+    #[serde(default)]
+    pub node_mode: ClusterMachineRole,
+    #[serde(default = "default_true_bool")]
+    pub contribute_host_hardware: bool,
+    #[serde(default)]
+    pub network_link_mode: ClusterNetworkLinkMode,
     pub transport_mode: ClusterTransportMode,
     pub active_nic_name: String,
     pub active_nic_ip: String,
@@ -207,6 +424,8 @@ pub struct ClusterStatusSnapshot {
     pub drive_selection: Option<DriveSelectionResult>,
     pub active_plan: Option<PlacementPlan>,
     pub telemetry: Option<NetcodeTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training: Option<ClusterTrainingStatusSnapshot>,
     pub warnings: Vec<String>,
     pub message: String,
 }
@@ -407,6 +626,16 @@ pub struct NodeApplianceStatusDto {
     pub drives: Vec<NodeStorageDriveDto>,
     pub active_lease: Option<NodeActiveLeaseDto>,
     pub server_mode: NodeServerModeStatusDto,
+    #[serde(default = "default_true_bool")]
+    pub training_capable: bool,
+    #[serde(default)]
+    pub training_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_role: Option<String>,
+    #[serde(default)]
+    pub training_round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_base_model: Option<String>,
     pub status_message: String,
     pub updated_utc: String,
 }
@@ -481,12 +710,47 @@ struct ActiveWorkerRuntime {
     rpc_guard: Option<RpcGuardHandle>,
 }
 
+struct StoredRoundDelta {
+    sample_count: u64,
+    file_path: PathBuf,
+}
+
+struct StoredRoundCheckpoint {
+    round: u32,
+    sha256: String,
+    file_path: PathBuf,
+    byte_length: usize,
+    contributor_node_ids: Vec<String>,
+    total_sample_count: u64,
+}
+
+struct ActiveClusterTrainingRuntime {
+    status: ClusterTrainingStatusSnapshot,
+    active_plan: Option<ClusterTrainingPlan>,
+    round_deltas: BTreeMap<u32, BTreeMap<String, StoredRoundDelta>>,
+    round_checkpoints: BTreeMap<u32, StoredRoundCheckpoint>,
+    worker_child: Option<ZeroZombieChildGuard>,
+}
+
+impl Default for ActiveClusterTrainingRuntime {
+    fn default() -> Self {
+        Self {
+            status: ClusterTrainingStatusSnapshot::default(),
+            active_plan: None,
+            round_deltas: BTreeMap::new(),
+            round_checkpoints: BTreeMap::new(),
+            worker_child: None,
+        }
+    }
+}
+
 pub struct ClusterSupervisorState {
     pub node_id: String,
     pub config_store: Arc<OfloConfigStore>,
     pub pairing: Arc<LanPairingManager>,
     pub server_mode: Arc<ServerModeController>,
     pub artifact_relay: ArtifactRelayStore,
+    pub training_capable: bool,
     pub bound_port: Mutex<u16>,
     pub local_profile: Mutex<NodeHardwareProfile>,
     pub peers: Mutex<BTreeMap<String, NodeHardwareProfile>>,
@@ -495,6 +759,7 @@ pub struct ClusterSupervisorState {
     pub active_plan: Mutex<Option<PlacementPlan>>,
     pub telemetry: Mutex<Option<NetcodeTelemetry>>,
     worker_runtime: Mutex<Option<ActiveWorkerRuntime>>,
+    cluster_training: Mutex<ActiveClusterTrainingRuntime>,
     paired_coordinator: Mutex<NodeCoordinatorInfoDto>,
     /// Injectable override for deterministic unit tests (testing physical wired 169.254/16 vs Wi-Fi).
     pub wired_link_local_nic_override: Option<bool>,
@@ -518,19 +783,22 @@ impl ClusterSupervisorState {
                 .collect::<String>()
                 .to_ascii_lowercase()
         );
-        let local_profile = probe_local_node_hardware(
+        let eff_role = cfg.cluster.effective_node_mode();
+        let mut local_profile = probe_local_node_hardware(
             if node_id.len() > 5 {
                 node_id.clone()
             } else {
                 "node-local".to_string()
             },
             cfg.machine_name.clone(),
-            cfg.cluster.is_coordinator,
+            eff_role.is_server(),
             cfg.cluster.transport_mode,
             cfg.cluster.preferred_nic_name.as_deref(),
             PINNED_LLAMA_BUILD_REV,
             false,
         );
+        local_profile.node_mode = eff_role;
+        local_profile.contribute_host_hardware = cfg.cluster.contribute_host_hardware;
 
         Self {
             node_id: local_profile.node_id.clone(),
@@ -538,6 +806,7 @@ impl ClusterSupervisorState {
             pairing,
             server_mode,
             artifact_relay: ArtifactRelayStore::new(&engine_dir),
+            training_capable: true,
             bound_port: Mutex::new(DEFAULT_CLUSTER_DAEMON_PORT),
             local_profile: Mutex::new(local_profile),
             peers: Mutex::new(BTreeMap::new()),
@@ -546,6 +815,7 @@ impl ClusterSupervisorState {
             active_plan: Mutex::new(None),
             telemetry: Mutex::new(None),
             worker_runtime: Mutex::new(None),
+            cluster_training: Mutex::new(ActiveClusterTrainingRuntime::default()),
             paired_coordinator: Mutex::new(NodeCoordinatorInfoDto {
                 port: DEFAULT_CLUSTER_DAEMON_PORT,
                 auto_rejoin: true,
@@ -554,6 +824,106 @@ impl ClusterSupervisorState {
             wired_link_local_nic_override: None,
             training_lock_override: None,
         }
+    }
+
+    pub fn is_cluster_training_active(&self) -> bool {
+        self.cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .active
+    }
+
+    pub fn cluster_training_dir(&self) -> PathBuf {
+        self.config_store.state_dir().join("cluster-training")
+    }
+
+    pub fn cluster_training_status_snapshot(&self) -> ClusterTrainingStatusSnapshot {
+        self.cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
+    }
+
+    /// Attaches a `ZeroZombieChildGuard` to the active cluster training run so `/oflo/cluster/train/stop`
+    /// and daemon shutdown immediately reap the entire child process tree.
+    pub fn attach_training_child(&self, child: ZeroZombieChildGuard) -> Result<(), String> {
+        let mut guard = self
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.status.active {
+            return Err("No active cluster training run to attach worker child to.".to_string());
+        }
+        if let Some(mut old) = guard.worker_child.take() {
+            old.terminate_now();
+        }
+        guard.worker_child = Some(child);
+        Ok(())
+    }
+
+    pub fn stop_cluster_training(&self) -> (bool, ClusterTrainingStatusSnapshot) {
+        let mut guard = self
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let was_active = guard.status.active;
+        if let Some(mut child) = guard.worker_child.take() {
+            child.terminate_now();
+        }
+        guard.status.active = false;
+        guard.status.updated_utc = Some(Utc::now().to_rfc3339());
+        for p in &mut guard.status.participants {
+            if p.status == "running" || p.status == "training" || p.status == "ready" {
+                p.status = "stopped".to_string();
+            }
+        }
+        let plan_path = self.cluster_training_dir().join("active-plan.json");
+        if plan_path.exists() {
+            let _ = fs::remove_file(&plan_path);
+        }
+        (was_active, guard.status.clone())
+    }
+
+    pub fn compute_training_plan(&self, req: &ClusterTrainingPlanRequest) -> ClusterTrainingPlan {
+        let cfg = self.config_store.load();
+        let nodes = req
+            .nodes
+            .clone()
+            .unwrap_or_else(|| self.collect_all_nodes());
+        let base_model = req
+            .base_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let t = cfg.training.base_model_tag.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
+            .or_else(|| {
+                let t = cfg.active_model.tag.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
+            .unwrap_or_else(|| "default-cluster-model".to_string());
+        let method = req
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.training.method.as_key());
+
+        plan_cluster_training_shards(
+            &base_model,
+            method,
+            &nodes,
+            &cfg.cluster,
+            req.sync_strategy,
+            req.sync_every_steps,
+            req.total_rounds,
+            req.include_contributing_host,
+        )
     }
 
     pub fn has_physical_wired_link_local_nic(&self) -> bool {
@@ -568,6 +938,15 @@ impl ClusterSupervisorState {
     pub fn evaluate_training_lock(&self) -> TrainingLockState {
         if let Some(ref f) = self.training_lock_override {
             return f();
+        }
+        if self.is_cluster_training_active() {
+            return TrainingLockState {
+                active_locked: true,
+                pid_alive: true,
+                live_pid: std::process::id(),
+                paused_for_query: false,
+                reason: "cluster_training_active".to_string(),
+            };
         }
         let cfg = self.config_store.load();
         let state_dir = self.config_store.resolve_training_dir(Some(&cfg)).join("state");
@@ -706,11 +1085,17 @@ impl ClusterSupervisorState {
     }
 
     pub fn collect_all_nodes(&self) -> Vec<NodeHardwareProfile> {
-        let local = self
+        let cfg = self.config_store.load();
+        let eff_mode = cfg.cluster.effective_node_mode();
+        let mut local = self
             .local_profile
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        local.is_coordinator = eff_mode.is_server();
+        local.node_mode = eff_mode;
+        local.contribute_host_hardware = cfg.cluster.contribute_host_hardware;
+
         let peers_map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let mut nodes = Vec::with_capacity(1 + peers_map.len());
         nodes.push(local);
@@ -828,6 +1213,8 @@ impl ClusterSupervisorState {
                     host_name: n.host_name.clone(),
                     lan_ip: n.lan_ip.clone(),
                     is_coordinator: n.is_coordinator,
+                    node_mode: n.effective_node_mode(),
+                    contribute_host_hardware: n.contribute_host_hardware,
                     link_class: n.link_class,
                     link_speed_mbps: n.link_speed_mbps,
                     rtt_ms_p50: n.estimated_rtt_ms(),
@@ -859,11 +1246,21 @@ impl ClusterSupervisorState {
             .unwrap_or_default();
         let drive_selection = plan.as_ref().map(|p| p.drive_selection.clone());
 
+        let train_snap = self.cluster_training_status_snapshot();
+        let train_opt = if train_snap.active || !train_snap.base_model.is_empty() || train_snap.current_round > 0 {
+            Some(train_snap)
+        } else {
+            None
+        };
+
         ClusterStatusSnapshot {
             active,
             daemon_online: true,
             cluster_epoch: epoch,
-            is_coordinator: cfg.cluster.is_coordinator,
+            is_coordinator: cfg.cluster.effective_node_mode().is_server(),
+            node_mode: cfg.cluster.effective_node_mode(),
+            contribute_host_hardware: cfg.cluster.contribute_host_hardware,
+            network_link_mode: cfg.cluster.network_link_mode,
             transport_mode: cfg.cluster.transport_mode,
             active_nic_name: nic_name,
             active_nic_ip: nic_ip,
@@ -873,6 +1270,7 @@ impl ClusterSupervisorState {
             drive_selection,
             active_plan: plan,
             telemetry,
+            training: train_opt,
             warnings,
             message: if active {
                 format!("LAN Cluster active (epoch #{epoch}).")
@@ -958,6 +1356,44 @@ impl ClusterSupervisorState {
             .map(|i| i.adapter_name.clone())
             .unwrap_or_else(|| "loopback".to_string());
 
+        let train_snap = self.cluster_training_status_snapshot();
+        let lease_is_training = active_lease
+            .as_ref()
+            .is_some_and(|l| l.role.to_ascii_lowercase().contains("train"));
+        let training_active = train_snap.active || lease_is_training;
+        let training_role = if train_snap.active {
+            Some(
+                train_snap
+                    .participants
+                    .iter()
+                    .find(|p| p.node_id == local.node_id)
+                    .map(|p| {
+                        if p.is_dedicated_node {
+                            "node".to_string()
+                        } else {
+                            p.node_mode.as_str().to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| cfg.cluster.effective_node_mode().as_str().to_string()),
+            )
+        } else if lease_is_training {
+            Some("node".to_string())
+        } else {
+            None
+        };
+        let training_base_model = if training_active {
+            if !train_snap.base_model.is_empty() {
+                Some(train_snap.base_model.clone())
+            } else {
+                active_lease
+                    .as_ref()
+                    .map(|l| l.model_tag.clone())
+                    .filter(|s| !s.is_empty())
+            }
+        } else {
+            None
+        };
+
         let ram_used_mb = local.ram_total_mb.saturating_sub(local.ram_free_mb) as f64;
         NodeApplianceStatusDto {
             schema_version: 1,
@@ -1002,6 +1438,11 @@ impl ClusterSupervisorState {
                 last_sweep_utc: sm.last_updated_utc,
                 recent_swept_processes: Vec::new(),
             },
+            training_capable: self.training_capable,
+            training_active,
+            training_role,
+            training_round: train_snap.current_round,
+            training_base_model,
             status_message: "OfloNode cluster appliance daemon online.".to_string(),
             updated_utc: Utc::now().to_rfc3339(),
         }
@@ -1130,6 +1571,25 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
         .route("/oflo/cluster/role", post(handle_cluster_role))
         .route("/oflo/cluster/worker/lease", post(handle_worker_lease))
         .route("/oflo/cluster/worker/stop", post(handle_worker_stop))
+        // Multi-GPU / Multi-PC Cluster Training control plane routes
+        .route(
+            "/oflo/cluster/train/status",
+            get(handle_cluster_train_status),
+        )
+        .route("/oflo/cluster/train/plan", post(handle_cluster_train_plan))
+        .route(
+            "/oflo/cluster/train/start",
+            post(handle_cluster_train_start),
+        )
+        .route("/oflo/cluster/train/stop", post(handle_cluster_train_stop))
+        .route(
+            "/oflo/cluster/train/upload-delta",
+            post(handle_cluster_train_upload_delta),
+        )
+        .route(
+            "/oflo/cluster/train/checkpoint/{round}",
+            get(handle_cluster_train_checkpoint),
+        )
         .route(
             "/oflo/cluster/artifacts/{sha256}",
             get(handle_artifact_relay),
@@ -1185,6 +1645,7 @@ pub async fn start_cluster_daemon(
             .await;
         reaper_task.abort();
         let _ = state.stop_worker_runtime().await;
+        let _ = state.stop_cluster_training();
     });
 
     Ok((local_addr, tx, handle))
@@ -1200,11 +1661,16 @@ async fn handle_cluster_profile(
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    let profile = st
+    let cfg = st.config_store.load();
+    let eff_mode = cfg.cluster.effective_node_mode();
+    let mut profile = st
         .local_profile
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    profile.is_coordinator = eff_mode.is_server();
+    profile.node_mode = eff_mode;
+    profile.contribute_host_hardware = cfg.cluster.contribute_host_hardware;
     Json(profile).into_response()
 }
 
@@ -1442,6 +1908,7 @@ async fn handle_cluster_role(
         lan_ip: req.lan_ip.clone(),
         preferred_role: Some(role_norm),
         manual_wifi_override: req.manual_wifi_override,
+        contribute_host_hardware: None,
     });
     if let Err(e) = st.config_store.save(cfg, false) {
         return (
@@ -1590,6 +2057,453 @@ async fn handle_worker_stop(
         "message": if stopped { "Worker lease stopped and child reaped." } else { "No active worker lease." }
     }))
     .into_response()
+}
+
+// --- Multi-GPU / Multi-PC Cluster Training Control Plane Handlers ---
+
+async fn handle_cluster_train_status(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    Json(st.cluster_training_status_snapshot()).into_response()
+}
+
+async fn handle_cluster_train_plan(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    body: Option<Json<ClusterTrainingPlanRequest>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let plan = st.compute_training_plan(&req);
+    Json(plan).into_response()
+}
+
+async fn handle_cluster_train_start(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    body: Option<Json<ClusterTrainingPlanRequest>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+
+    if st.is_cluster_training_active() {
+        return (
+            StatusCode::CONFLICT,
+            Json(ClusterTrainingActionResponse {
+                ok: false,
+                message: "Cluster training is already active.".to_string(),
+                status: Some(st.cluster_training_status_snapshot()),
+                plan: None,
+            }),
+        )
+            .into_response();
+    }
+
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let plan = st.compute_training_plan(&req);
+    if plan.active_gpu_count == 0 || plan.participants.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ClusterTrainingActionResponse {
+                ok: false,
+                message: "Cannot start cluster training: at least 1 active contributing GPU is required."
+                    .to_string(),
+                status: Some(st.cluster_training_status_snapshot()),
+                plan: Some(plan),
+            }),
+        )
+            .into_response();
+    }
+
+    // Pause active cluster inference cleanly so pooled GPUs dedicate VRAM to training
+    *st.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    *st.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let _ = st.stop_worker_runtime().await;
+
+    let mut running_participants = plan.participants.clone();
+    for p in &mut running_participants {
+        p.status = "running".to_string();
+    }
+
+    let now_iso = Utc::now().to_rfc3339();
+    let status_snap = ClusterTrainingStatusSnapshot {
+        active: true,
+        base_model: plan.base_model.clone(),
+        method: plan.method.clone(),
+        sync_strategy: plan.sync_strategy,
+        current_round: 0,
+        total_rounds: plan.total_rounds,
+        sync_every_steps: plan.sync_every_steps,
+        participants: running_participants,
+        combined_vram_mb: plan.combined_vram_mb,
+        merged_adapter_path: None,
+        last_error: None,
+        updated_utc: Some(now_iso),
+    };
+
+    // Persist shard dispatch plan atomically for Python/PowerShell trainers
+    let plan_dir = st.cluster_training_dir();
+    if let Ok(plan_json) = serde_json::to_vec_pretty(&plan) {
+        let _ = write_bytes_atomic(&plan_dir.join("active-plan.json"), &plan_json);
+    }
+
+    {
+        let mut guard = st
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.status = status_snap.clone();
+        guard.active_plan = Some(plan.clone());
+        guard.round_deltas.clear();
+        guard.round_checkpoints.clear();
+    }
+
+    Json(ClusterTrainingActionResponse {
+        ok: true,
+        message: format!(
+            "Cluster training started for '{}' ({:?}, {} GPU(s), {} MB pooled VRAM, sync every {} steps).",
+            plan.base_model,
+            plan.sync_strategy,
+            plan.active_gpu_count,
+            plan.combined_vram_mb,
+            plan.sync_every_steps
+        ),
+        status: Some(status_snap),
+        plan: Some(plan),
+    })
+    .into_response()
+}
+
+async fn handle_cluster_train_stop(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let (was_active, snap) = st.stop_cluster_training();
+    Json(ClusterTrainingActionResponse {
+        ok: true,
+        message: if was_active {
+            "Cluster training stopped cleanly and worker children reaped.".to_string()
+        } else {
+            "Cluster training was already idle.".to_string()
+        },
+        status: Some(snap),
+        plan: None,
+    })
+    .into_response()
+}
+
+async fn handle_cluster_train_upload_delta(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<ClusterTrainDeltaUploadRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+
+    let node_id = req.node_id.trim().to_string();
+    if req.round == 0 || node_id.is_empty() || req.sample_count == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "invalid_delta_metadata",
+                "detail": "round (>0), nodeId (non-empty), and sampleCount (>0) are required."
+            })),
+        )
+            .into_response();
+    }
+
+    let expected_sha = req
+        .sha256
+        .trim()
+        .trim_start_matches("sha256:")
+        .to_ascii_lowercase();
+    if !is_valid_sha256_hex(&expected_sha) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "invalid_sha256_format",
+                "detail": "sha256 must be a valid 64-character hexadecimal digest."
+            })),
+        )
+            .into_response();
+    }
+
+    let decoded = match decode_base64(&req.payload_base64) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "empty_delta_payload",
+                    "detail": "payloadBase64 decoded to 0 bytes."
+                })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "invalid_base64",
+                    "detail": err
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if decoded.len() > MAX_CLUSTER_DELTA_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "ok": false,
+                "error": "delta_payload_too_large",
+                "maxBytes": MAX_CLUSTER_DELTA_BYTES
+            })),
+        )
+            .into_response();
+    }
+
+    let actual_sha = hex::encode(Sha256::digest(&decoded));
+    if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "sha256_mismatch",
+                "detail": "Uploaded LoRA delta failed SHA-256 integrity verification.",
+                "expectedSha256": expected_sha,
+                "actualSha256": actual_sha
+            })),
+        )
+            .into_response();
+    }
+
+    let round_dir = st
+        .cluster_training_dir()
+        .join(format!("round-{}", req.round));
+    let safe_node = sanitize_node_id_for_filename(&node_id);
+    let delta_path = round_dir.join(format!("delta-{safe_node}.bin"));
+    if let Err(e) = write_bytes_atomic(&delta_path, &decoded) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Failed persisting round delta: {e}") })),
+        )
+            .into_response();
+    }
+
+    let bytes_stored = decoded.len();
+    let deltas_received_for_round = {
+        let mut guard = st
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let round_map = guard.round_deltas.entry(req.round).or_default();
+        round_map.insert(
+            node_id.clone(),
+            StoredRoundDelta {
+                sample_count: req.sample_count,
+                file_path: delta_path,
+            },
+        );
+
+        let mut contributor_frames: Vec<(String, u64, Vec<u8>)> = Vec::with_capacity(round_map.len());
+        let mut contributor_ids: Vec<String> = Vec::with_capacity(round_map.len());
+        let mut total_samples: u64 = 0;
+        for (nid, meta) in round_map.iter() {
+            if let Ok(raw) = fs::read(&meta.file_path) {
+                contributor_frames.push((nid.clone(), meta.sample_count, raw));
+                contributor_ids.push(nid.clone());
+                total_samples = total_samples.saturating_add(meta.sample_count);
+            }
+        }
+        let received_count = round_map.len();
+
+        let merged_bytes = build_merged_round_checkpoint_bytes(&contributor_frames);
+        let merged_sha = hex::encode(Sha256::digest(&merged_bytes));
+        let cp_path = round_dir.join("merged-checkpoint.bin");
+        if let Err(e) = write_bytes_atomic(&cp_path, &merged_bytes) {
+            guard.status.last_error = Some(format!("Failed writing merged checkpoint: {e}"));
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Failed persisting merged checkpoint: {e}") })),
+            )
+                .into_response();
+        }
+
+        let cp_path_str = cp_path.to_string_lossy().to_string();
+        guard.round_checkpoints.insert(
+            req.round,
+            StoredRoundCheckpoint {
+                round: req.round,
+                sha256: merged_sha,
+                file_path: cp_path,
+                byte_length: merged_bytes.len(),
+                contributor_node_ids: contributor_ids,
+                total_sample_count: total_samples,
+            },
+        );
+
+        guard.status.current_round = guard.status.current_round.max(req.round);
+        guard.status.merged_adapter_path = Some(cp_path_str);
+        guard.status.last_error = None;
+        guard.status.updated_utc = Some(Utc::now().to_rfc3339());
+        for p in &mut guard.status.participants {
+            if p.node_id == node_id {
+                p.last_completed_round = p.last_completed_round.max(req.round);
+                p.status = "synced".to_string();
+            }
+        }
+        received_count
+    };
+
+    Json(ClusterTrainDeltaUploadResponse {
+        ok: true,
+        round: req.round,
+        node_id,
+        sample_count: req.sample_count,
+        sha256: actual_sha,
+        bytes_stored,
+        deltas_received_for_round,
+        message: format!(
+            "Verified and stored LoRA delta for round {} ({} bytes).",
+            req.round, bytes_stored
+        ),
+    })
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct CheckpointQuery {
+    #[serde(default)]
+    raw: Option<String>,
+}
+
+async fn handle_cluster_train_checkpoint(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(round): AxumPath<u32>,
+    Query(q): Query<CheckpointQuery>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+
+    let cp_opt = {
+        let guard = st
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.round_checkpoints.get(&round).map(|c| {
+            (
+                c.round,
+                c.sha256.clone(),
+                c.file_path.clone(),
+                c.byte_length,
+                c.contributor_node_ids.clone(),
+                c.total_sample_count,
+            )
+        })
+    };
+
+    let Some((cp_round, expected_sha, file_path, _byte_len, contributors, total_samples)) = cp_opt
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "error": "checkpoint_not_found",
+                "round": round
+            })),
+        )
+            .into_response();
+    };
+
+    let bytes = match fs::read(&file_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Failed reading checkpoint: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": "checkpoint_integrity_failed",
+                "round": cp_round
+            })),
+        )
+            .into_response();
+    }
+
+    let want_raw = q
+        .raw
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("application/octet-stream"));
+
+    if want_raw {
+        let mut resp = (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "immutable"),
+            ],
+            Body::from(bytes),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&actual_sha) {
+            resp.headers_mut().insert("X-Oflo-Sha256", val);
+        }
+        return resp;
+    }
+
+    let dto = ClusterTrainCheckpointResponse {
+        ok: true,
+        round: cp_round,
+        sha256: actual_sha.clone(),
+        byte_length: bytes.len(),
+        payload_base64: encode_base64(&bytes),
+        contributor_node_ids: contributors,
+        total_sample_count: total_samples,
+        merged_adapter_path: Some(file_path.to_string_lossy().to_string()),
+    };
+    let mut resp = (StatusCode::OK, Json(dto)).into_response();
+    if let Ok(val) = HeaderValue::from_str(&actual_sha) {
+        resp.headers_mut().insert("X-Oflo-Sha256", val);
+    }
+    resp
 }
 
 async fn handle_artifact_relay(
@@ -1793,7 +2707,7 @@ async fn handle_node_transport(
     }
     let mode = parse_transport_mode_loose(&req.transport_mode);
     let mut cfg = st.config_store.load();
-    cfg.cluster.transport_mode = mode;
+    cfg.cluster.set_transport_mode(mode);
     let _ = st.config_store.save(cfg, false);
     Json(NodeCommandResultDto {
         ok: true,
@@ -2320,5 +3234,474 @@ mod tests {
         let _ = node_handle.await;
         let _ = coord_tx.send(());
         let _ = coord_handle.await;
+    }
+
+    #[test]
+    fn base64_codec_round_trips_all_padding_lengths_and_rejects_corrupt_input() {
+        for len in [0usize, 1, 2, 3, 4, 5, 17, 63, 64, 255] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            let enc = encode_base64(&src);
+            let dec = decode_base64(&enc).expect("valid base64");
+            assert_eq!(dec, src, "Mismatch at len {len}");
+        }
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("@@@@").is_err());
+        assert!(decode_base64("====").is_err());
+    }
+
+    #[tokio::test]
+    async fn cluster_train_http_lifecycle_delta_sha256_tamper_checkpoint_stop_and_lan_server_mount()
+    {
+        use crate::cluster::models::{ClusterTrainSyncStrategy, StorageBusType};
+        use crate::lan_server::{start_lan_server, LanServerState};
+        use crate::ollama::OllamaCatalogService;
+        use crate::telemetry::TelemetryStore;
+        use std::process::Stdio;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let _ = store.ensure_host_auth_token();
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let sm = Arc::new(ServerModeController::new(None, Some(state_dir.clone())));
+
+        let lan_state = Arc::new(LanServerState::new(
+            Arc::new(TelemetryStore::new(&state_dir, None)),
+            Arc::clone(&store),
+            Arc::clone(&pairing),
+            Arc::new(OllamaCatalogService::new(Arc::clone(&store))),
+            Arc::clone(&sm),
+        ));
+        let sup = Arc::clone(&lan_state.cluster_supervisor);
+
+        // Configure Server PC local profile with a 24GB GPU
+        {
+            let mut local = sup.local_profile.lock().unwrap();
+            local.node_id = "server-main".into();
+            local.host_name = "SERVER-PC".into();
+            local.lan_ip = "192.168.1.10".into();
+            local.is_coordinator = true;
+            local.node_mode = ClusterMachineRole::Server;
+            local.contribute_host_hardware = true;
+            local.link_class = LinkClass::WiredEthernet;
+            local.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 4090".into(),
+                vram_total_mb: 24_576,
+                vram_free_mb: 23_000,
+                mem_bw_gbps: 1008.0,
+                compute_tflops_fp16: 165.0,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                bw_provenance: "measured".into(),
+            }];
+            local.storage_drives = vec![StorageDriveProfile {
+                drive_root: "C:\\".into(),
+                volume_label: "NVME".into(),
+                bus_type: StorageBusType::Nvme,
+                seq_read_mbps: 7000.0,
+                rand4k_iops: 900_000.0,
+                total_bytes: 2_000_000_000_000,
+                free_bytes: 1_000_000_000_000,
+                is_selected_fastest: true,
+                provenance: "measured".into(),
+            }];
+        }
+
+        // Register a non-contributing Host PC + a contributing OfloNode PC
+        sup.register_peer(NodeHardwareProfile {
+            node_id: "host-workstation".into(),
+            host_name: "HOST-WORKSTATION".into(),
+            lan_ip: "192.168.1.20".into(),
+            is_coordinator: false,
+            node_mode: ClusterMachineRole::Host,
+            contribute_host_hardware: false,
+            link_class: LinkClass::WiredEthernet,
+            link_speed_mbps: 2500,
+            gpus: vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 4080".into(),
+                vram_total_mb: 16_384,
+                vram_free_mb: 15_000,
+                mem_bw_gbps: 716.0,
+                compute_tflops_fp16: 97.0,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                bw_provenance: "measured".into(),
+            }],
+            ram_total_mb: 65_536,
+            ram_free_mb: 48_000,
+            online: true,
+            ..NodeHardwareProfile::default()
+        });
+        sup.register_peer(NodeHardwareProfile {
+            node_id: "oflo-node-rig".into(),
+            host_name: "OFLO-NODE-1".into(),
+            lan_ip: "192.168.1.30".into(),
+            is_coordinator: false,
+            node_mode: ClusterMachineRole::Host,
+            contribute_host_hardware: true,
+            link_class: LinkClass::WiredEthernet,
+            link_speed_mbps: 2500,
+            gpus: vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 4070".into(),
+                vram_total_mb: 12_288,
+                vram_free_mb: 11_500,
+                mem_bw_gbps: 504.0,
+                compute_tflops_fp16: 58.0,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                bw_provenance: "measured".into(),
+            }],
+            ram_total_mb: 32_768,
+            ram_free_mb: 24_000,
+            online: true,
+            ..NodeHardwareProfile::default()
+        });
+
+        // Start live LAN server (:11435 mock) which mounts /oflo/cluster/train/* via build_cluster_router
+        let (lan_addr, lan_tx, lan_handle) = start_lan_server(Arc::clone(&lan_state), 0)
+            .await
+            .unwrap();
+        let client = OfloControlClient::new(Some(Arc::clone(&store)));
+
+        // 1. Plan: non-contributing Host MUST be excluded; Server + OfloNode included
+        let plan_res = client
+            .post_cluster_train_plan(
+                &ClusterTrainingPlanRequest {
+                    base_model: Some("qwen3-coder:30b".into()),
+                    method: Some("sft".into()),
+                    sync_strategy: Some(ClusterTrainSyncStrategy::DiLoCo),
+                    sync_every_steps: Some(8),
+                    total_rounds: Some(4),
+                    include_contributing_host: Some(true),
+                    nodes: None,
+                },
+                "127.0.0.1",
+                Some(lan_addr.port()),
+                None,
+                true,
+            )
+            .await;
+        assert!(plan_res.ok, "plan failed: {}", plan_res.error);
+        let plan = plan_res.data.unwrap();
+        assert_eq!(plan.participants.len(), 2);
+        assert!(plan.participants.iter().all(|p| p.node_id != "host-workstation"));
+        assert!(plan.excluded_nodes.iter().any(|p| p.node_id == "host-workstation"));
+        assert_eq!(plan.combined_vram_mb, 24_576 + 12_288);
+
+        // 1b. Toggle Host contribute_host_hardware = true -> Host IS included in /oflo/cluster/train/plan!
+        sup.peers
+            .lock()
+            .unwrap()
+            .get_mut("host-workstation")
+            .unwrap()
+            .contribute_host_hardware = true;
+        let plan_inc = client
+            .post_cluster_train_plan(
+                &ClusterTrainingPlanRequest {
+                    base_model: Some("qwen3-coder:30b".into()),
+                    method: Some("sft".into()),
+                    sync_strategy: Some(ClusterTrainSyncStrategy::DiLoCo),
+                    sync_every_steps: Some(8),
+                    total_rounds: Some(4),
+                    include_contributing_host: Some(true),
+                    nodes: None,
+                },
+                "127.0.0.1",
+                Some(lan_addr.port()),
+                None,
+                true,
+            )
+            .await
+            .data
+            .unwrap();
+        assert_eq!(plan_inc.participants.len(), 3);
+        assert!(plan_inc
+            .participants
+            .iter()
+            .any(|p| p.node_id == "host-workstation" && p.shard_percent > 0.0));
+        assert_eq!(plan_inc.combined_vram_mb, 24_576 + 16_384 + 12_288);
+
+        // Reset Host back to non-contributing for the training run check below
+        sup.peers
+            .lock()
+            .unwrap()
+            .get_mut("host-workstation")
+            .unwrap()
+            .contribute_host_hardware = false;
+
+        // 2. Activate cluster inference first, then verify /oflo/cluster/train/start pauses inference cleanly
+        *sup.active.lock().unwrap() = true;
+        let start_res = client
+            .post_cluster_train_start(
+                &ClusterTrainingPlanRequest {
+                    base_model: Some("qwen3-coder:30b".into()),
+                    method: Some("sft".into()),
+                    sync_strategy: Some(ClusterTrainSyncStrategy::DiLoCo),
+                    sync_every_steps: Some(8),
+                    total_rounds: Some(4),
+                    include_contributing_host: Some(true),
+                    nodes: None,
+                },
+                "127.0.0.1",
+                Some(lan_addr.port()),
+                None,
+                true,
+            )
+            .await;
+        assert!(start_res.ok, "start failed: {}", start_res.error);
+        assert!(
+            !*sup.active.lock().unwrap(),
+            "Cluster inference must be paused when cluster training starts"
+        );
+        let st_running = client
+            .get_cluster_train_status("127.0.0.1", Some(lan_addr.port()), None, true)
+            .await
+            .data
+            .unwrap();
+        assert!(st_running.active);
+        assert_eq!(st_running.base_model, "qwen3-coder:30b");
+        assert_eq!(st_running.participants.len(), 2);
+
+        // Verify /oflo/node/status reflects trainingCapable: true and active training participation
+        let node_status = sup.build_node_appliance_status();
+        assert!(node_status.training_capable);
+        assert!(node_status.training_active);
+        assert_eq!(
+            node_status.training_base_model.as_deref(),
+            Some("qwen3-coder:30b")
+        );
+
+        // 3. Upload valid delta #1 (JSON tensor delta) + tamper-rejected delta -> 400 + valid delta #2
+        let d1_bytes = br#"{"tensors":{"lora_A":[1.0,2.0],"lora_B":[3.0,4.0]}}"#;
+        let d1_sha = hex::encode(Sha256::digest(d1_bytes));
+        let d1_b64 = encode_base64(d1_bytes);
+
+        // Tampered SHA-256 must be strictly rejected with HTTP 400!
+        let bad_sha = "0".repeat(64);
+        let tamper_res = client
+            .post_cluster_train_upload_delta(
+                &ClusterTrainDeltaUploadRequest {
+                    round: 1,
+                    node_id: "server-main".into(),
+                    sample_count: 100,
+                    sha256: bad_sha,
+                    payload_base64: d1_b64.clone(),
+                },
+                "127.0.0.1",
+                Some(lan_addr.port()),
+                None,
+                true,
+            )
+            .await;
+        assert!(!tamper_res.ok);
+        assert_eq!(tamper_res.status_code, 400);
+
+        let up1 = client
+            .post_cluster_train_upload_delta(
+                &ClusterTrainDeltaUploadRequest {
+                    round: 1,
+                    node_id: "server-main".into(),
+                    sample_count: 300,
+                    sha256: d1_sha,
+                    payload_base64: d1_b64,
+                },
+                "127.0.0.1",
+                Some(lan_addr.port()),
+                None,
+                true,
+            )
+            .await;
+        assert!(up1.ok, "delta 1 failed: {}", up1.error);
+
+        let d2_bytes = br#"{"tensors":{"lora_A":[5.0,6.0],"lora_B":[7.0,8.0]}}"#;
+        let d2_sha = hex::encode(Sha256::digest(d2_bytes));
+        let up2 = client
+            .post_cluster_train_upload_delta(
+                &ClusterTrainDeltaUploadRequest {
+                    round: 1,
+                    node_id: "oflo-node-rig".into(),
+                    sample_count: 100,
+                    sha256: d2_sha,
+                    payload_base64: encode_base64(d2_bytes),
+                },
+                "127.0.0.1",
+                Some(lan_addr.port()),
+                None,
+                true,
+            )
+            .await;
+        assert!(up2.ok, "delta 2 failed: {}", up2.error);
+        assert_eq!(up2.data.unwrap().deltas_received_for_round, 2);
+
+        // 4. Fetch merged checkpoint for round 1 and verify SHA-256 + weighted tensor average (0.75 * d1 + 0.25 * d2)
+        let cp_res = client
+            .get_cluster_train_checkpoint(1, "127.0.0.1", Some(lan_addr.port()), None, true)
+            .await;
+        assert!(cp_res.ok, "checkpoint fetch failed: {}", cp_res.error);
+        let cp = cp_res.data.unwrap();
+        assert_eq!(cp.round, 1);
+        assert_eq!(cp.total_sample_count, 400);
+        assert_eq!(cp.contributor_node_ids.len(), 2);
+        let cp_bytes = decode_base64(&cp.payload_base64).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&cp_bytes)), cp.sha256);
+        let cp_json: Value = serde_json::from_slice(&cp_bytes).unwrap();
+        let lora_a = cp_json["tensors"]["lora_A"].as_array().unwrap();
+        assert!((lora_a[0].as_f64().unwrap() - 2.0).abs() < 1e-6); // 0.75*1 + 0.25*5 = 2.0
+        assert!((lora_a[1].as_f64().unwrap() - 3.0).abs() < 1e-6); // 0.75*2 + 0.25*6 = 3.0
+
+        // Missing checkpoint round returns 404
+        let cp_missing = client
+            .get_cluster_train_checkpoint(99, "127.0.0.1", Some(lan_addr.port()), None, true)
+            .await;
+        assert!(!cp_missing.ok);
+        assert_eq!(cp_missing.status_code, 404);
+
+        // 5. Attach a live child process and verify /oflo/cluster/train/stop reaps it via ZeroZombieChildGuard!
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("powershell.exe");
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = ZeroZombieChildGuard::spawn(cmd).unwrap();
+        let train_pid = child.pid();
+        assert!(is_process_alive(train_pid));
+        sup.attach_training_child(child).unwrap();
+
+        let stop_res = client
+            .post_cluster_train_stop("127.0.0.1", Some(lan_addr.port()), None, true)
+            .await;
+        assert!(stop_res.ok, "stop failed: {}", stop_res.error);
+        assert!(!stop_res.data.unwrap().status.unwrap().active);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !is_process_alive(train_pid),
+            "Training worker PID {train_pid} must be reaped by ZeroZombieChildGuard on stop!"
+        );
+
+        // 6. Client-side Tailscale IP rejection returns 403 before touching the network
+        let ts_res = client
+            .get_cluster_train_status("100.64.0.99", Some(lan_addr.port()), None, true)
+            .await;
+        assert!(!ts_res.ok);
+        assert_eq!(ts_res.status_code, 403);
+
+        // 7. Handler-level RFC1918 / wired 169.254.0.0/16 / Tailscale 403 / unauth 401 checks on /oflo/cluster/train/*
+        let host_token = store.ensure_host_auth_token().unwrap();
+        let empty_hdrs = HeaderMap::new();
+        let mut valid_hdrs = HeaderMap::new();
+        valid_hdrs.insert(
+            "authorization",
+            format!("Bearer {host_token}").parse().unwrap(),
+        );
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert("authorization", "Bearer wrong-token".parse().unwrap());
+
+        let sup_wired = make_test_supervisor(&tmp, Some(true), false);
+        let ts_addr = SocketAddr::new("100.64.0.1".parse().unwrap(), 51000);
+        let pub_addr = SocketAddr::new("8.8.8.8".parse().unwrap(), 51001);
+        let rfc_addr = SocketAddr::new("192.168.1.42".parse().unwrap(), 51002);
+        let ll_addr = SocketAddr::new("169.254.42.9".parse().unwrap(), 51003);
+
+        // Tailscale & public IP -> 403 even with valid Bearer token
+        assert_eq!(
+            handle_cluster_train_status(
+                ConnectInfo(ts_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup_wired)),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_cluster_train_plan(
+                ConnectInfo(pub_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup_wired)),
+                None,
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // RFC1918 without Bearer token or with wrong Bearer token -> 401 Unauthorized
+        assert_eq!(
+            handle_cluster_train_status(
+                ConnectInfo(rfc_addr),
+                empty_hdrs.clone(),
+                State(Arc::clone(&sup_wired)),
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            handle_cluster_train_stop(
+                ConnectInfo(rfc_addr),
+                bad_hdrs,
+                State(Arc::clone(&sup_wired)),
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // RFC1918 and wired 169.254.0.0/16 with valid Bearer token -> 200 OK
+        assert_eq!(
+            handle_cluster_train_status(
+                ConnectInfo(rfc_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup_wired)),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            handle_cluster_train_status(
+                ConnectInfo(ll_addr),
+                valid_hdrs.clone(),
+                State(Arc::clone(&sup_wired)),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        // 169.254.0.0/16 WITHOUT physical wired link-local NIC -> 403 Forbidden
+        let sup_no_wired_ll = make_test_supervisor(&tmp, Some(false), false);
+        assert_eq!(
+            handle_cluster_train_status(
+                ConnectInfo(ll_addr),
+                valid_hdrs,
+                State(sup_no_wired_ll),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let _ = lan_tx.send(());
+        let _ = lan_handle.await;
     }
 }

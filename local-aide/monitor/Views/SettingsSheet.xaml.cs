@@ -129,17 +129,25 @@ public partial class SettingsSheet : UserControl
 
         TrainingTabPanel.ConfigUpdated += cfg =>
         {
+            ClusterTabPanel.RefreshView();
             OfloConfigChanged?.Invoke(cfg);
         };
 
         ServerTabPanel.ConfigUpdated += cfg =>
         {
+            RebuildTabStrip(cfg, force: false);
+            ConnectTabPanel.RefreshFromConfig();
+            ClusterTabPanel.RefreshView();
+            TrainingTabPanel.RefreshFromConfig();
             OfloConfigChanged?.Invoke(cfg);
         };
 
         ClusterTabPanel.ConfigUpdated += cfg =>
         {
             RebuildTabStrip(cfg, force: false);
+            ConnectTabPanel.RefreshFromConfig();
+            ServerTabPanel.RefreshView();
+            TrainingTabPanel.RefreshFromConfig();
             OfloConfigChanged?.Invoke(cfg);
         };
 
@@ -163,9 +171,9 @@ public partial class SettingsSheet : UserControl
 
     public static bool ShouldShowServerTab(OfloConfig cfg)
     {
-        return cfg.Role == OfloRole.Host
-            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true))
-            || (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip));
+        return cfg.Role == OfloRole.Standalone
+            || cfg.Role == OfloRole.Host
+            || cfg.Role == OfloRole.Cluster;
     }
 
     public static bool ShouldShowClusterTab(OfloConfig cfg)
@@ -891,6 +899,7 @@ public partial class SettingsSheet : UserControl
     {
         TrainingTabPanel.TryCommitPendingLocalChanges();
         EngineTabPanel.TryCommitPendingLocalChanges();
+        ServerTabPanel.TryCommitPendingLocalChanges();
         ClusterTabPanel.TryCommitPendingLocalChanges();
 
         if (_settingsStore != null)

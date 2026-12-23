@@ -21,6 +21,12 @@ public sealed class CamelCaseEnumConverter<T> : JsonConverter<T> where T : struc
             string compact = raw.Replace("_", "").Replace("-", "");
             if (Enum.TryParse<T>(compact, ignoreCase: true, out var compactParsed))
                 return compactParsed;
+            if (typeof(T) == typeof(ClusterTrainSyncStrategy)
+                && (compact.Equals("ddp", StringComparison.OrdinalIgnoreCase)
+                    || compact.Equals("syncddp", StringComparison.OrdinalIgnoreCase)))
+            {
+                return (T)(object)ClusterTrainSyncStrategy.SyncDdpGloo;
+            }
         }
         else if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int num))
         {
@@ -41,6 +47,70 @@ public sealed class CamelCaseEnumConverter<T> : JsonConverter<T> where T : struc
         string camel = char.ToLowerInvariant(name[0]) + name.Substring(1);
         writer.WriteStringValue(camel);
     }
+}
+
+[JsonConverter(typeof(CamelCaseEnumConverter<ClusterMachineRole>))]
+public enum ClusterMachineRole
+{
+    Server,
+    Host
+}
+
+[JsonConverter(typeof(CamelCaseEnumConverter<ClusterNetworkLinkMode>))]
+public enum ClusterNetworkLinkMode
+{
+    Lan,
+    Ethernet
+}
+
+[JsonConverter(typeof(CamelCaseEnumConverter<ClusterTrainSyncStrategy>))]
+public enum ClusterTrainSyncStrategy
+{
+    DiLoCo,
+    SyncDdpGloo
+}
+
+public static class ClusterEnumExtensions
+{
+    public static ClusterNetworkLinkMode ToNetworkLinkMode(this ClusterTransportMode mode) => mode switch
+    {
+        ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch => ClusterNetworkLinkMode.Ethernet,
+        _ => ClusterNetworkLinkMode.Lan
+    };
+
+    public static ClusterTransportMode ToTransportMode(this ClusterNetworkLinkMode linkMode, ClusterTransportMode? current = null) => linkMode switch
+    {
+        ClusterNetworkLinkMode.Ethernet => current is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch
+            ? current.Value
+            : ClusterTransportMode.EthernetDirect,
+        _ => current is ClusterTransportMode.Auto or ClusterTransportMode.MixedLan
+            ? current.Value
+            : ClusterTransportMode.Auto
+    };
+
+    public static string ToDisplayLabel(this ClusterNetworkLinkMode mode) => mode switch
+    {
+        ClusterNetworkLinkMode.Ethernet => "Ethernet (Direct Cable 169.254.x.x / Wired Switch)",
+        _ => "LAN (Mixed LAN · Wi-Fi + Wired)"
+    };
+
+    public static string ToCliArg(this ClusterNetworkLinkMode mode) => mode switch
+    {
+        ClusterNetworkLinkMode.Ethernet => "Ethernet",
+        _ => "Lan"
+    };
+
+    public static string ToCliArg(this ClusterTrainSyncStrategy strategy) => strategy switch
+    {
+        ClusterTrainSyncStrategy.SyncDdpGloo => "SyncDdpGloo",
+        _ => "DiLoCo"
+    };
+
+    public static string ToDisplayLabel(this ClusterTrainSyncStrategy strategy) => strategy switch
+    {
+        ClusterTrainSyncStrategy.SyncDdpGloo => "Sync DDP (Gloo)",
+        _ => "DiLoCo Async LoRA"
+    };
 }
 
 [JsonConverter(typeof(CamelCaseEnumConverter<ClusterLinkClass>))]
@@ -183,6 +253,9 @@ public sealed record ClusterPeerDto
     [JsonPropertyName("hostName")] public string HostName { get; init; } = "";
     [JsonPropertyName("lanIp")] public string LanIp { get; init; } = "";
     [JsonPropertyName("isCoordinator")] public bool IsCoordinator { get; init; }
+    [JsonPropertyName("nodeMode")] public string NodeMode { get; init; } = "";
+    [JsonPropertyName("contributeHostHardware")] public bool ContributeHostHardware { get; init; } = true;
+    [JsonPropertyName("trainingCapable")] public bool TrainingCapable { get; init; } = true;
     [JsonPropertyName("linkClass")] public ClusterLinkClass LinkClass { get; init; } = ClusterLinkClass.Unknown;
     [JsonPropertyName("linkSpeedMbps")] public long LinkSpeedMbps { get; init; }
     [JsonPropertyName("rttMsP50")] public double RttMsP50 { get; init; }
@@ -212,6 +285,17 @@ public sealed record ClusterPeerDto
             return sum;
         }
     }
+
+    [JsonIgnore]
+    public bool IsEffectiveCoordinator =>
+        IsCoordinator || string.Equals(NodeMode, "server", StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsHostNode =>
+        string.Equals(NodeMode, "host", StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsContributingToPool => !(IsHostNode && !ContributeHostHardware);
 }
 
 public sealed record TensorOverrideRuleDto
@@ -293,6 +377,21 @@ public sealed record ClusterPeerOverrideDto
     [JsonPropertyName("lanIp")] public string LanIp { get; init; } = "";
     [JsonPropertyName("preferredRole")] public string? PreferredRole { get; init; }
     [JsonPropertyName("manualWifiOverride")] public bool ManualWifiOverride { get; init; }
+    [JsonPropertyName("contributeHostHardware")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContributeHostHardware { get; init; }
+}
+
+public sealed record ClusterTrainingConfigDto
+{
+    [JsonPropertyName("enabled")] public bool Enabled { get; init; } = false;
+    [JsonPropertyName("syncStrategy")] public ClusterTrainSyncStrategy SyncStrategy { get; init; } = ClusterTrainSyncStrategy.DiLoCo;
+    [JsonPropertyName("syncEverySteps")] public int SyncEverySteps { get; init; } = 8;
+    [JsonPropertyName("outerLr")] public double OuterLr { get; init; } = 0.7;
+    [JsonPropertyName("outerMomentum")] public double OuterMomentum { get; init; } = 0.9;
+    [JsonPropertyName("includeContributingHost")] public bool IncludeContributingHost { get; init; } = true;
+
+    public static ClusterTrainingConfigDto Default { get; } = new();
 }
 
 /// <summary>
@@ -308,9 +407,60 @@ public sealed record ClusterConfigDto
     public const int DefaultVerifydPort = 11441;
     public const long DefaultLeaseTtlMs = 15_000;
 
+    private ClusterMachineRole _nodeMode = ClusterMachineRole.Server;
+    private bool _isCoordinator = true;
+    private ClusterTransportMode _transportMode = ClusterTransportMode.Auto;
+    private ClusterNetworkLinkMode _networkLinkMode = ClusterNetworkLinkMode.Lan;
+
     [JsonPropertyName("enabled")] public bool Enabled { get; init; } = false;
-    [JsonPropertyName("isCoordinator")] public bool IsCoordinator { get; init; } = true;
-    [JsonPropertyName("transportMode")] public ClusterTransportMode TransportMode { get; init; } = ClusterTransportMode.Auto;
+
+    [JsonPropertyName("isCoordinator")]
+    public bool IsCoordinator
+    {
+        get => _isCoordinator;
+        init
+        {
+            _isCoordinator = value;
+            _nodeMode = value ? ClusterMachineRole.Server : ClusterMachineRole.Host;
+        }
+    }
+
+    [JsonPropertyName("nodeMode")]
+    public ClusterMachineRole NodeMode
+    {
+        get => _nodeMode;
+        init
+        {
+            _nodeMode = value;
+            _isCoordinator = value == ClusterMachineRole.Server;
+        }
+    }
+
+    [JsonPropertyName("contributeHostHardware")] public bool ContributeHostHardware { get; init; } = true;
+
+    [JsonPropertyName("networkLinkMode")]
+    public ClusterNetworkLinkMode NetworkLinkMode
+    {
+        get => _networkLinkMode;
+        init
+        {
+            _networkLinkMode = value;
+            _transportMode = value.ToTransportMode(_transportMode);
+        }
+    }
+
+    [JsonPropertyName("transportMode")]
+    public ClusterTransportMode TransportMode
+    {
+        get => _transportMode;
+        init
+        {
+            _transportMode = value;
+            _networkLinkMode = value.ToNetworkLinkMode();
+        }
+    }
+
+    [JsonPropertyName("training")] public ClusterTrainingConfigDto Training { get; init; } = ClusterTrainingConfigDto.Default;
     [JsonPropertyName("preferredNicName")] public string? PreferredNicName { get; init; }
     [JsonPropertyName("fastestDrivePolicy")] public FastestDrivePolicyDto FastestDrivePolicy { get; init; } = FastestDrivePolicyDto.AutoPolicy;
     [JsonPropertyName("autoRoleAssignment")] public bool AutoRoleAssignment { get; init; } = true;
@@ -370,4 +520,337 @@ public sealed record ClusterActionResponse
     [JsonPropertyName("message")] public string Message { get; init; } = "";
     [JsonPropertyName("status")] public ClusterStatusSnapshot? Status { get; init; }
     [JsonPropertyName("plan")] public PlacementPlanDto? Plan { get; init; }
+}
+
+public sealed record ClusterTrainParticipantDto
+{
+    [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
+    [JsonPropertyName("hostName")] public string HostName { get; init; } = "";
+    [JsonPropertyName("lanIp")] public string LanIp { get; init; } = "";
+    [JsonPropertyName("nodeMode")] public string NodeMode { get; init; } = "server";
+    [JsonPropertyName("contributeHostHardware")] public bool ContributeHostHardware { get; init; } = true;
+    [JsonPropertyName("isDedicatedNode")] public bool IsDedicatedNode { get; init; }
+    [JsonPropertyName("linkClass")] public ClusterLinkClass LinkClass { get; init; } = ClusterLinkClass.Unknown;
+    [JsonPropertyName("gpuName")] public string GpuName { get; init; } = "";
+    [JsonPropertyName("gpuCount")] public int GpuCount { get; init; } = 1;
+    [JsonPropertyName("vramTotalMb")] public long VramTotalMb { get; init; }
+    [JsonPropertyName("estFp16Tflops")] public double EstFp16Tflops { get; init; }
+    [JsonPropertyName("shardPercent")] public double ShardPercent { get; init; }
+    [JsonPropertyName("shardIndex")] public int ShardIndex { get; init; }
+    [JsonPropertyName("included")] public bool Included { get; init; } = true;
+    [JsonPropertyName("excludedReason")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExcludedReason { get; init; }
+    [JsonPropertyName("lastCompletedRound")] public int LastCompletedRound { get; init; }
+    [JsonPropertyName("status")] public string Status { get; init; } = "ready";
+
+    // Convenience non-serialized aliases for WPF bindings & tests
+    [JsonIgnore] public double ShardWeight => Math.Round(ShardPercent / 100.0, 4);
+    [JsonIgnore] public double ShardPct => ShardPercent;
+    [JsonIgnore] public string? ExcludeReason => ExcludedReason;
+}
+
+public sealed record ClusterTrainingStatusSnapshot
+{
+    [JsonPropertyName("active")] public bool Active { get; init; }
+    [JsonPropertyName("baseModel")] public string BaseModel { get; init; } = "";
+    [JsonPropertyName("method")] public string Method { get; init; } = "sft";
+    [JsonPropertyName("syncStrategy")] public ClusterTrainSyncStrategy SyncStrategy { get; init; } = ClusterTrainSyncStrategy.DiLoCo;
+    [JsonPropertyName("currentRound")] public int CurrentRound { get; init; }
+    [JsonPropertyName("totalRounds")] public int TotalRounds { get; init; }
+    [JsonPropertyName("syncEverySteps")] public int SyncEverySteps { get; init; } = 8;
+    [JsonPropertyName("participants")] public List<ClusterTrainParticipantDto> Participants { get; init; } = new();
+    [JsonPropertyName("combinedVramMb")] public long CombinedVramMb { get; init; }
+    [JsonPropertyName("mergedAdapterPath")] public string? MergedAdapterPath { get; init; }
+    [JsonPropertyName("lastError")] public string? LastError { get; init; }
+    [JsonPropertyName("updatedUtc")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? UpdatedUtc { get; init; }
+}
+
+public sealed record ClusterTrainingPlanRequest
+{
+    [JsonPropertyName("baseModel")] public string? BaseModel { get; init; }
+    [JsonPropertyName("method")] public string? Method { get; init; }
+    [JsonPropertyName("syncStrategy")] public ClusterTrainSyncStrategy? SyncStrategy { get; init; }
+    [JsonPropertyName("syncEverySteps")] public int? SyncEverySteps { get; init; }
+    [JsonPropertyName("totalRounds")] public int? TotalRounds { get; init; }
+    [JsonPropertyName("includeContributingHost")] public bool? IncludeContributingHost { get; init; }
+}
+
+public sealed record ClusterTrainingPlanResponse
+{
+    [JsonPropertyName("planId")] public string PlanId { get; init; } = "";
+    [JsonPropertyName("baseModel")] public string BaseModel { get; init; } = "";
+    [JsonPropertyName("method")] public string Method { get; init; } = "sft";
+    [JsonPropertyName("syncStrategy")] public ClusterTrainSyncStrategy SyncStrategy { get; init; } = ClusterTrainSyncStrategy.DiLoCo;
+    [JsonPropertyName("syncEverySteps")] public int SyncEverySteps { get; init; } = 8;
+    [JsonPropertyName("totalRounds")] public int TotalRounds { get; init; }
+    [JsonPropertyName("outerLr")] public double OuterLr { get; init; } = 0.7;
+    [JsonPropertyName("outerMomentum")] public double OuterMomentum { get; init; } = 0.9;
+    [JsonPropertyName("networkLinkMode")] public ClusterNetworkLinkMode NetworkLinkMode { get; init; } = ClusterNetworkLinkMode.Lan;
+    [JsonPropertyName("activeGpuCount")] public int ActiveGpuCount { get; init; }
+    [JsonPropertyName("combinedVramMb")] public long CombinedVramMb { get; init; }
+    [JsonPropertyName("participants")] public List<ClusterTrainParticipantDto> Participants { get; init; } = new();
+    [JsonPropertyName("excludedNodes")] public List<ClusterTrainParticipantDto> ExcludedNodes { get; init; } = new();
+    [JsonPropertyName("advisories")] public List<string> Advisories { get; init; } = new();
+}
+
+public sealed record ClusterTrainingActionResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; init; }
+    [JsonPropertyName("message")] public string Message { get; init; } = "";
+    [JsonPropertyName("status")] public ClusterTrainingStatusSnapshot? Status { get; init; }
+    [JsonPropertyName("plan")] public ClusterTrainingPlanResponse? Plan { get; init; }
+}
+
+public sealed record ClusterTrainingPoolSummary(
+    IReadOnlyList<ClusterTrainParticipantDto> AllParticipants,
+    IReadOnlyList<ClusterTrainParticipantDto> IncludedParticipants,
+    IReadOnlyList<ClusterTrainParticipantDto> ExcludedParticipants,
+    long CombinedVramMb
+);
+
+/// <summary>
+/// Deterministic participant filter shared by WPF Training UI, LocalTrainingView, and LanStatsServer.
+/// Strictly excludes any Host node where <c>ContributeHostHardware == false</c> or
+/// <c>Cluster.Training.IncludeContributingHost == false</c>.
+/// </summary>
+public static class ClusterTrainingParticipantPlanner
+{
+    public static ClusterTrainingPoolSummary EvaluateParticipants(
+        OfloConfig config,
+        string? localGpuName = null,
+        long localVramTotalMb = 0,
+        IReadOnlyList<ClusterPeerDto>? livePeers = null)
+    {
+        var cluster = config?.Cluster ?? ClusterConfigDto.Default;
+        var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
+        bool allowHostInTraining = trainCfg.IncludeContributingHost;
+
+        var rawList = new List<ClusterTrainParticipantDto>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (livePeers != null && livePeers.Count > 0)
+        {
+            foreach (var peer in livePeers)
+            {
+                if (peer == null || !peer.Online || !peer.TrainingCapable) continue;
+                string nodeId = !string.IsNullOrWhiteSpace(peer.NodeId)
+                    ? peer.NodeId
+                    : (!string.IsNullOrWhiteSpace(peer.LanIp) ? peer.LanIp : peer.HostName);
+                if (!seenIds.Add(nodeId)) continue;
+
+                string resolvedMode = !string.IsNullOrWhiteSpace(peer.NodeMode)
+                    ? peer.NodeMode.Trim().ToLowerInvariant()
+                    : (peer.IsCoordinator ? "server" : "node");
+
+                bool isLocalHostPeer = cluster.NodeMode == ClusterMachineRole.Host
+                    && (string.Equals(peer.HostName, config?.MachineName, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(peer.LanIp, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
+                if (isLocalHostPeer) resolvedMode = "host";
+
+                bool peerContrib = isLocalHostPeer
+                    ? cluster.ContributeHostHardware
+                    : peer.ContributeHostHardware;
+
+                bool included = true;
+                string? excludeReason = null;
+                if (string.Equals(resolvedMode, "host", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!peerContrib)
+                    {
+                        included = false;
+                        excludeReason = "Host GPU contribution is OFF in Server Settings";
+                    }
+                    else if (!allowHostInTraining)
+                    {
+                        included = false;
+                        excludeReason = "Host GPU excluded from Cluster Training";
+                    }
+                }
+
+                string gpuName = peer.Gpus is { Count: > 0 } && !string.IsNullOrWhiteSpace(peer.Gpus[0].Name)
+                    ? peer.Gpus[0].Name
+                    : (peer.EffectiveVramTotalMb > 0 ? $"{peer.EffectiveVramTotalMb / 1024.0:0.#} GB GPU" : "GPU");
+                double tflops = 0;
+                if (peer.Gpus != null)
+                {
+                    foreach (var g in peer.Gpus)
+                        tflops += Math.Max(0, g.ComputeTflopsFp16);
+                }
+
+                rawList.Add(new ClusterTrainParticipantDto
+                {
+                    NodeId = nodeId,
+                    HostName = string.IsNullOrWhiteSpace(peer.HostName) ? nodeId : peer.HostName,
+                    LanIp = peer.LanIp ?? "",
+                    NodeMode = resolvedMode,
+                    ContributeHostHardware = peerContrib,
+                    IsDedicatedNode = string.Equals(resolvedMode, "node", StringComparison.OrdinalIgnoreCase),
+                    Included = included,
+                    ExcludedReason = excludeReason,
+                    GpuName = gpuName,
+                    GpuCount = Math.Max(1, peer.Gpus?.Count ?? 1),
+                    VramTotalMb = peer.EffectiveVramTotalMb,
+                    EstFp16Tflops = tflops > 0 ? tflops : EstimateTflopsFromVram(peer.EffectiveVramTotalMb),
+                    LinkClass = peer.LinkClass,
+                    Status = included ? "ready" : "excluded"
+                });
+            }
+        }
+
+        // Synthesize local machine entry if live peer list didn't already include it.
+        string localName = string.IsNullOrWhiteSpace(config?.MachineName) ? Environment.MachineName : config!.MachineName;
+        bool hasLocal = false;
+        foreach (var item in rawList)
+        {
+            if (string.Equals(item.HostName, localName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.LanIp, "127.0.0.1", StringComparison.OrdinalIgnoreCase))
+            {
+                hasLocal = true;
+                break;
+            }
+        }
+
+        if (!hasLocal)
+        {
+            bool isHost = cluster.NodeMode == ClusterMachineRole.Host;
+            bool contrib = !isHost || cluster.ContributeHostHardware;
+            bool included = !isHost || (cluster.ContributeHostHardware && allowHostInTraining);
+            string? reason = !included
+                ? (!cluster.ContributeHostHardware
+                    ? "Host GPU contribution is OFF in Server Settings"
+                    : "Host GPU excluded from Cluster Training")
+                : null;
+            rawList.Insert(0, new ClusterTrainParticipantDto
+            {
+                NodeId = isHost ? $"host-{localName.ToLowerInvariant()}" : $"server-{localName.ToLowerInvariant()}",
+                HostName = localName,
+                LanIp = "127.0.0.1",
+                NodeMode = isHost ? "host" : "server",
+                ContributeHostHardware = contrib,
+                Included = included,
+                ExcludedReason = reason,
+                GpuName = string.IsNullOrWhiteSpace(localGpuName) ? "Local GPU" : localGpuName.Trim(),
+                VramTotalMb = Math.Max(0, localVramTotalMb),
+                EstFp16Tflops = EstimateTflopsFromVram(localVramTotalMb),
+                LinkClass = ClusterLinkClass.Loopback,
+                Status = included ? "ready" : "excluded"
+            });
+
+            // If this PC is a paired Cluster Host and livePeers didn't include the paired Server yet, add the paired Server placeholder so summary stays accurate.
+            if (isHost && config?.LanHost != null && !string.IsNullOrWhiteSpace(config.LanHost.Ip))
+            {
+                bool hasPairedServer = false;
+                foreach (var item in rawList)
+                {
+                    if (string.Equals(item.LanIp, config.LanHost.Ip, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(item.NodeMode, "server", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasPairedServer = true;
+                        break;
+                    }
+                }
+                if (!hasPairedServer)
+                {
+                    rawList.Insert(0, new ClusterTrainParticipantDto
+                    {
+                        NodeId = $"server-{config.LanHost.HostName.ToLowerInvariant()}",
+                        HostName = string.IsNullOrWhiteSpace(config.LanHost.HostName) ? config.LanHost.Ip : config.LanHost.HostName,
+                        LanIp = config.LanHost.Ip,
+                        NodeMode = "server",
+                        ContributeHostHardware = true,
+                        Included = true,
+                        GpuName = "Cluster Server GPU",
+                        VramTotalMb = Math.Max(8192, localVramTotalMb),
+                        EstFp16Tflops = EstimateTflopsFromVram(Math.Max(8192, localVramTotalMb)),
+                        LinkClass = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet
+                            ? ClusterLinkClass.WiredEthernet
+                            : ClusterLinkClass.Unknown,
+                        Status = "ready"
+                    });
+                }
+            }
+        }
+
+        double totalWeight = 0;
+        foreach (var p in rawList)
+        {
+            if (!p.Included) continue;
+            double w = ComputeWeight(p);
+            totalWeight += w;
+        }
+        if (totalWeight <= 0) totalWeight = 1.0;
+
+        var allFinal = new List<ClusterTrainParticipantDto>(rawList.Count);
+        var includedList = new List<ClusterTrainParticipantDto>();
+        var excludedList = new List<ClusterTrainParticipantDto>();
+        long combinedVram = 0;
+        int shardIdx = 0;
+
+        foreach (var p in rawList)
+        {
+            if (p.Included)
+            {
+                double w = ComputeWeight(p);
+                double frac = w / totalWeight;
+                var weighted = p with
+                {
+                    ShardPercent = Math.Round(frac * 100.0, 1),
+                    ShardIndex = shardIdx++
+                };
+                allFinal.Add(weighted);
+                includedList.Add(weighted);
+                combinedVram += Math.Max(0, weighted.VramTotalMb);
+            }
+            else
+            {
+                var excl = p with { ShardPercent = 0, ShardIndex = 0 };
+                allFinal.Add(excl);
+                excludedList.Add(excl);
+            }
+        }
+
+        return new ClusterTrainingPoolSummary(allFinal, includedList, excludedList, combinedVram);
+    }
+
+    public static string SerializeActiveParticipantsJson(IReadOnlyList<ClusterTrainParticipantDto> includedParticipants)
+    {
+        var list = new List<object>(includedParticipants.Count);
+        foreach (var p in includedParticipants)
+        {
+            if (!p.Included) continue;
+            list.Add(new
+            {
+                nodeId = p.NodeId,
+                hostName = p.HostName,
+                lanIp = p.LanIp,
+                nodeMode = p.NodeMode,
+                contributeHostHardware = p.ContributeHostHardware,
+                vramTotalMb = p.VramTotalMb,
+                estFp16Tflops = p.EstFp16Tflops,
+                linkClass = p.LinkClass
+            });
+        }
+        return JsonSerializer.Serialize(list);
+    }
+
+    private static double ComputeWeight(ClusterTrainParticipantDto p)
+    {
+        if (p.EstFp16Tflops > 0.1 && p.VramTotalMb > 0)
+            return Math.Max(1.0, (p.VramTotalMb / 1024.0) * 0.5 + p.EstFp16Tflops * 0.25);
+        if (p.VramTotalMb > 0)
+            return Math.Max(1.0, p.VramTotalMb / 1024.0);
+        return 8.0;
+    }
+
+    private static double EstimateTflopsFromVram(long vramMb)
+    {
+        if (vramMb >= 24_000) return 165.0;
+        if (vramMb >= 16_000) return 110.0;
+        if (vramMb >= 12_000) return 70.0;
+        if (vramMb >= 8_000) return 40.0;
+        return 20.0;
+    }
 }

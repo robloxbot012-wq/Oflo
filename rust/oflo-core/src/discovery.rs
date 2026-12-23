@@ -57,7 +57,8 @@ pub fn discover_environment(
 
     // 3. Ollama Models Dir
     let ollama_models = config_store.resolve_default_ollama_models_dir(Some(&cfg));
-    let ollama_has_manifests = ollama_models.join("manifests").is_dir();
+    let ollama_has_manifests =
+        ollama_models.join("manifests").is_dir() || ollama_models.join("manifests-v2").is_dir();
     items.push(DiscoveredPathItem {
         id: "ollama_models".to_string(),
         label: "Ollama Models Store".to_string(),

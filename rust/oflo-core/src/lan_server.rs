@@ -1231,9 +1231,31 @@ async fn handle_train_start(
         &train_dir_str,
         "-Force",
         "-Continuous",
-    ])
-    .env("OFLO_TRAINING_DIR", &train_dir)
-    .current_dir(&train_dir);
+    ]);
+    if cfg.role == crate::models::OfloRole::Cluster && cfg.cluster.training.enabled {
+        let cluster_role = cfg.cluster.effective_node_mode().as_str();
+        let sync_strategy = match cfg.cluster.training.sync_strategy {
+            crate::cluster::models::ClusterTrainSyncStrategy::DiLoCo => "DiLoCo",
+            crate::cluster::models::ClusterTrainSyncStrategy::SyncDdpGloo => "SyncDdpGloo",
+        };
+        let net_mode = match cfg.cluster.network_link_mode {
+            crate::cluster::models::ClusterNetworkLinkMode::Lan => "Lan",
+            crate::cluster::models::ClusterNetworkLinkMode::Ethernet => "Ethernet",
+        };
+        cmd.args([
+            "-ClusterMode",
+            "-ClusterRole",
+            cluster_role,
+            "-SyncStrategy",
+            sync_strategy,
+            "-SyncEverySteps",
+            &cfg.cluster.training.sync_every_steps.to_string(),
+            "-ClusterNetworkMode",
+            net_mode,
+        ]);
+    }
+    cmd.env("OFLO_TRAINING_DIR", &train_dir)
+        .current_dir(&train_dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

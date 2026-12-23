@@ -290,14 +290,15 @@ public sealed class OfloControlClient : IDisposable
                 PairedAtUtc: claimed.PairedAtUtc);
 
             bool keepCluster = preserveClusterRole || localCfg.Role == OfloRole.Cluster;
+            var existingCluster = localCfg.Cluster ?? ClusterConfigDto.Default;
             var localWithBinding = keepCluster
                 ? localCfg with
                 {
                     Role = OfloRole.Cluster,
-                    Cluster = (localCfg.Cluster ?? ClusterConfigDto.Default) with
+                    Cluster = existingCluster with
                     {
                         Enabled = true,
-                        IsCoordinator = false
+                        NodeMode = ClusterMachineRole.Host
                     },
                     LanHost = binding,
                     LastKnownLanHost = binding
@@ -318,7 +319,8 @@ public sealed class OfloControlClient : IDisposable
                     Cluster = (updated.Cluster ?? ClusterConfigDto.Default) with
                     {
                         Enabled = true,
-                        IsCoordinator = false
+                        NodeMode = ClusterMachineRole.Host,
+                        ContributeHostHardware = existingCluster.ContributeHostHardware
                     }
                 };
             }
@@ -825,6 +827,78 @@ public sealed class OfloControlClient : IDisposable
             monitorPortOverride: monitorPort,
             bearerTokenOverride: bearerToken,
             timeout: TimeSpan.FromSeconds(15),
+            ct: ct);
+    }
+
+    // ── Multi-GPU Cluster Training Control Plane (/oflo/cluster/train/*) ──
+
+    public Task<OfloApiResult<ClusterTrainingStatusSnapshot>> GetClusterTrainingStatusAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterTrainingStatusSnapshot>(
+            HttpMethod.Get,
+            "/oflo/cluster/train/status",
+            bodyObj: null,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: DefaultRequestTimeout,
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ClusterTrainingPlanResponse>> ComputeClusterTrainingPlanAsync(
+        ClusterTrainingPlanRequest? request = null,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterTrainingPlanResponse>(
+            HttpMethod.Post,
+            "/oflo/cluster/train/plan",
+            bodyObj: request ?? new ClusterTrainingPlanRequest(),
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(15),
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ClusterTrainingActionResponse>> StartClusterTrainingAsync(
+        ClusterTrainingPlanRequest? request = null,
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterTrainingActionResponse>(
+            HttpMethod.Post,
+            "/oflo/cluster/train/start",
+            bodyObj: request ?? new ClusterTrainingPlanRequest(),
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: EngineApplyTimeout,
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<ClusterTrainingActionResponse>> StopClusterTrainingAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+    {
+        return SendClusterJsonAsync<ClusterTrainingActionResponse>(
+            HttpMethod.Post,
+            "/oflo/cluster/train/stop",
+            bodyObj: new { },
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            timeout: TimeSpan.FromSeconds(30),
             ct: ct);
     }
 

@@ -8,7 +8,16 @@ param(
     [switch]$StageOnExit,
     [string]$WindowStart = "",
     [string]$WindowEnd = "",
-    [string]$BaseDir = ""
+    [string]$BaseDir = "",
+    [switch]$ClusterMode,
+    [ValidateSet("server", "worker", "host", "node", "")]
+    [string]$ClusterRole = "",
+    [string]$ClusterNodesJson = "",
+    [ValidateSet("DiLoCo", "SyncDdpGloo", "")]
+    [string]$SyncStrategy = "",
+    [int]$SyncEverySteps = 0,
+    [ValidateSet("Lan", "Ethernet", "")]
+    [string]$ClusterNetworkMode = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,6 +87,13 @@ $WindowEndLocal   = "12:00"
 $WindowDays       = @("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 $PauseOnActiveQuery = $true
 $AutoDatasetPacks = $false
+$ClusterTrainingEnabled  = $false
+$EffectiveClusterRole    = "server"
+$EffectiveSyncStrategy   = "DiLoCo"
+$EffectiveSyncEverySteps = 8
+$EffectiveClusterNetMode = "Lan"
+$EffectiveCoordinatorUrl = ""
+$EffectiveClusterNodes   = ""
 
 if (Test-Path $ConfigPath) {
     try {
@@ -161,12 +177,95 @@ if (Test-Path $ConfigPath) {
         } elseif ($null -ne $schedObj -and $schedObj.PSObject.Properties['pause_on_active_query'] -and $null -ne $schedObj.pause_on_active_query) {
             $PauseOnActiveQuery = [bool]$schedObj.pause_on_active_query
         }
+
+        # Multi-GPU / Multi-PC Cluster Training config (supports clusterTraining, cluster_training, and cluster.training)
+        $clusterObj = if ($cfg.PSObject.Properties['cluster'] -and $null -ne $cfg.cluster) { $cfg.cluster } else { $null }
+        $clusterTrainObj = $null
+        if ($cfg.PSObject.Properties['clusterTraining'] -and $null -ne $cfg.clusterTraining) {
+            $clusterTrainObj = $cfg.clusterTraining
+        } elseif ($cfg.PSObject.Properties['cluster_training'] -and $null -ne $cfg.cluster_training) {
+            $clusterTrainObj = $cfg.cluster_training
+        } elseif ($null -ne $clusterObj -and $clusterObj.PSObject.Properties['training'] -and $null -ne $clusterObj.training) {
+            $clusterTrainObj = $clusterObj.training
+        }
+        if ($null -ne $clusterObj) {
+            if ($clusterObj.PSObject.Properties['nodeMode'] -and $clusterObj.nodeMode) {
+                $EffectiveClusterRole = ([string]$clusterObj.nodeMode).Trim()
+            } elseif ($clusterObj.PSObject.Properties['isCoordinator'] -and ($clusterObj.isCoordinator -eq $false)) {
+                $EffectiveClusterRole = "worker"
+            }
+            if ($clusterObj.PSObject.Properties['networkLinkMode'] -and $clusterObj.networkLinkMode) {
+                $EffectiveClusterNetMode = ([string]$clusterObj.networkLinkMode).Trim()
+            }
+            if ($clusterObj.PSObject.Properties['coordinatorPort'] -and $clusterObj.coordinatorPort) {
+                $EffectiveCoordinatorUrl = "http://127.0.0.1:$([int]$clusterObj.coordinatorPort)"
+            }
+        }
+        # Rust-projected top-level cluster fields in training/config.json
+        if ($cfg.PSObject.Properties['clusterNodeMode'] -and $cfg.clusterNodeMode) {
+            $EffectiveClusterRole = ([string]$cfg.clusterNodeMode).Trim()
+        } elseif ($cfg.PSObject.Properties['cluster_node_mode'] -and $cfg.cluster_node_mode) {
+            $EffectiveClusterRole = ([string]$cfg.cluster_node_mode).Trim()
+        }
+        if ($cfg.PSObject.Properties['clusterNetworkLinkMode'] -and $cfg.clusterNetworkLinkMode) {
+            $EffectiveClusterNetMode = ([string]$cfg.clusterNetworkLinkMode).Trim()
+        } elseif ($cfg.PSObject.Properties['cluster_network_link_mode'] -and $cfg.cluster_network_link_mode) {
+            $EffectiveClusterNetMode = ([string]$cfg.cluster_network_link_mode).Trim()
+        }
+        if ($null -ne $clusterTrainObj) {
+            if ($clusterTrainObj.PSObject.Properties['enabled'] -and $null -ne $clusterTrainObj.enabled) {
+                $ClusterTrainingEnabled = [bool]$clusterTrainObj.enabled
+            }
+            if ($clusterTrainObj.PSObject.Properties['role'] -and $clusterTrainObj.role) {
+                $EffectiveClusterRole = ([string]$clusterTrainObj.role).Trim()
+            } elseif ($clusterTrainObj.PSObject.Properties['nodeMode'] -and $clusterTrainObj.nodeMode) {
+                $EffectiveClusterRole = ([string]$clusterTrainObj.nodeMode).Trim()
+            }
+            if ($clusterTrainObj.PSObject.Properties['syncStrategy'] -and $clusterTrainObj.syncStrategy) {
+                $EffectiveSyncStrategy = ([string]$clusterTrainObj.syncStrategy).Trim()
+            } elseif ($clusterTrainObj.PSObject.Properties['sync_strategy'] -and $clusterTrainObj.sync_strategy) {
+                $EffectiveSyncStrategy = ([string]$clusterTrainObj.sync_strategy).Trim()
+            }
+            if ($clusterTrainObj.PSObject.Properties['syncEverySteps'] -and $null -ne $clusterTrainObj.syncEverySteps) {
+                $sSteps = [int]$clusterTrainObj.syncEverySteps
+                if ($sSteps -gt 0) { $EffectiveSyncEverySteps = $sSteps }
+            } elseif ($clusterTrainObj.PSObject.Properties['sync_every_steps'] -and $null -ne $clusterTrainObj.sync_every_steps) {
+                $sSteps = [int]$clusterTrainObj.sync_every_steps
+                if ($sSteps -gt 0) { $EffectiveSyncEverySteps = $sSteps }
+            }
+            if ($clusterTrainObj.PSObject.Properties['networkLinkMode'] -and $clusterTrainObj.networkLinkMode) {
+                $EffectiveClusterNetMode = ([string]$clusterTrainObj.networkLinkMode).Trim()
+            } elseif ($clusterTrainObj.PSObject.Properties['network_link_mode'] -and $clusterTrainObj.network_link_mode) {
+                $EffectiveClusterNetMode = ([string]$clusterTrainObj.network_link_mode).Trim()
+            }
+            if ($clusterTrainObj.PSObject.Properties['coordinatorUrl'] -and $clusterTrainObj.coordinatorUrl) {
+                $EffectiveCoordinatorUrl = ([string]$clusterTrainObj.coordinatorUrl).Trim()
+            } elseif ($clusterTrainObj.PSObject.Properties['coordinator_url'] -and $clusterTrainObj.coordinator_url) {
+                $EffectiveCoordinatorUrl = ([string]$clusterTrainObj.coordinator_url).Trim()
+            }
+            if ($clusterTrainObj.PSObject.Properties['nodes'] -and $null -ne $clusterTrainObj.nodes) {
+                $EffectiveClusterNodes = (@($clusterTrainObj.nodes) | ConvertTo-Json -Depth 8 -Compress)
+            }
+        }
     } catch {
         Write-Output "[run-training] Warning: failed to parse config.json, using defaults: $($_.Exception.Message)"
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($WindowStart)) { $WindowStartLocal = $WindowStart.Trim(); $ScheduleEnabled = $true }
 if (-not [string]::IsNullOrWhiteSpace($WindowEnd))   { $WindowEndLocal   = $WindowEnd.Trim();   $ScheduleEnabled = $true }
+
+$IsClusterTraining = [bool]($ClusterMode -or $ClusterTrainingEnabled)
+if (-not [string]::IsNullOrWhiteSpace($ClusterRole))        { $EffectiveClusterRole = $ClusterRole.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($SyncStrategy))       { $EffectiveSyncStrategy = $SyncStrategy.Trim() }
+if ($SyncEverySteps -gt 0)                                   { $EffectiveSyncEverySteps = $SyncEverySteps }
+if (-not [string]::IsNullOrWhiteSpace($ClusterNetworkMode)) { $EffectiveClusterNetMode = $ClusterNetworkMode.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($ClusterNodesJson))   { $EffectiveClusterNodes = $ClusterNodesJson }
+if ([string]::IsNullOrWhiteSpace($EffectiveClusterNodes) -and -not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_NODES_FILE)) {
+    $envNodesPath = $env:OFLO_CLUSTER_NODES_FILE.Trim()
+    if (Test-Path -LiteralPath $envNodesPath) {
+        $EffectiveClusterNodes = "@$envNodesPath"
+    }
+}
 
 # Scope checkpoints, metrics, active-model, and adapters by baseModelDigest so switching Ollama models never mixes weights
 if (-not [string]::IsNullOrWhiteSpace($BaseModelDigest)) {
@@ -342,7 +441,7 @@ function Update-TrainingStatus {
     foreach ($key in $Fields.Keys) { $patch[$key] = $Fields[$key] }
     if ($IncludeLogTail) { $patch["logTail"] = @($script:LogTail.ToArray()) }
     $patch["elapsedSec"] = [math]::Round(([DateTime]::UtcNow - $RunStartDt).TotalSeconds, 1)
-    foreach ($arrKey in @("lossHistory", "lossStepIndices", "testingLossHistory", "testingLossStepIndices", "evalLossHistory", "logTail", "diskWarnings", "datasets")) {
+    foreach ($arrKey in @("lossHistory", "lossStepIndices", "testingLossHistory", "testingLossStepIndices", "evalLossHistory", "logTail", "diskWarnings", "datasets", "participatingNodes", "participating_nodes")) {
         if ($patch.ContainsKey($arrKey) -and $null -ne $patch[$arrKey]) { $patch[$arrKey] = @($patch[$arrKey]) }
     }
     if (Invoke-StatusWriterPatch -TargetFile $StatusPath -Fields $patch) { Update-RunLockHeartbeat; return }
@@ -1281,6 +1380,159 @@ try {
         } -IncludeLogTail
         $finalWritten = $true
         $exitCode = 1
+    } elseif ($IsClusterTraining) {
+        $tmpNodesFile = ""
+        try {
+            $ClusterTrainerScript = Join-Path $ScriptsDir "cluster_trainer.py"
+            if (-not (Test-Path -LiteralPath $ClusterTrainerScript)) {
+                $altBaseCluster = Join-Path $BaseDir "cluster_trainer.py"
+                if (Test-Path -LiteralPath $altBaseCluster) {
+                    $ClusterTrainerScript = $altBaseCluster
+                } elseif ($PSScriptRoot) {
+                    $altPssCluster = Join-Path $PSScriptRoot "cluster_trainer.py"
+                    if (Test-Path -LiteralPath $altPssCluster) {
+                        $ClusterTrainerScript = $altPssCluster
+                    }
+                }
+            }
+            if (-not (Test-Path -LiteralPath $ClusterTrainerScript)) {
+                throw "cluster_trainer.py not found in $ScriptsDir or $BaseDir"
+            }
+
+            $clusterCliRole = if ($EffectiveClusterRole -ieq "server") { "server" } else { "worker" }
+            $clusterSyncCanonical = if ($EffectiveSyncStrategy -ieq "SyncDdpGloo") { "syncDdpGloo" } else { "diLoCo" }
+            $clusterNetCanonical = if ($EffectiveClusterNetMode -ieq "Ethernet") { "ethernet" } else { "lan" }
+
+            Write-Log "Starting Oflo CLUSTER multi-GPU training (role=$clusterCliRole, strategy=$clusterSyncCanonical, syncEverySteps=$EffectiveSyncEverySteps, networkMode=$clusterNetCanonical, model=$OllamaLiveTag, PID=$PID, DryRun=$DryRun)"
+            $currentStage = "cluster_train"
+            Update-TrainingStatus -Fields @{
+                state                   = "running"
+                stage                   = "cluster_train"
+                stageIndex              = 1
+                stageTotal              = 5
+                stageDetail             = "Coordinating multi-GPU cluster training ($clusterSyncCanonical, role=$clusterCliRole, net=$clusterNetCanonical)..."
+                method                  = $TrainingMethod
+                datasets                = @($SelectedDatasetIds)
+                baseModelTag            = $BaseModelTag
+                baseModelDigest         = $BaseModelDigest
+                cluster_training_active = $true
+                clusterTrainingActive   = $true
+                sync_strategy           = $clusterSyncCanonical
+                syncStrategy            = $clusterSyncCanonical
+                clusterRole             = $clusterCliRole
+                clusterNetworkMode      = $clusterNetCanonical
+                startedUtc              = $StartedUtc
+                pid                     = $PID
+                childPid                = 0
+            } -IncludeLogTail
+
+            if (-not $DryRun) {
+                $currentStage = "freeing_vram"
+                Stop-OllamaForTraining
+            }
+
+            $currentStage = "cluster_train"
+            $clusterArgs = @(
+                $ClusterTrainerScript,
+                "--config", $ConfigPath,
+                "--role", $clusterCliRole,
+                "--sync-strategy", $clusterSyncCanonical,
+                "--sync-every-steps", "$EffectiveSyncEverySteps",
+                "--network-mode", $clusterNetCanonical,
+                "--status-file", $StatusPath
+            )
+            if ($MaxSteps -gt 0) { $clusterArgs += @("--max-steps", "$MaxSteps") }
+            if ($MaxRounds -gt 0) { $clusterArgs += @("--rounds", "$MaxRounds") }
+            if (-not [string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl)) {
+                $clusterArgs += @("--coordinator-url", $EffectiveCoordinatorUrl)
+            }
+            if (-not [string]::IsNullOrWhiteSpace($EffectiveClusterNodes)) {
+                $trimmedNodes = $EffectiveClusterNodes.Trim()
+                if ($trimmedNodes.StartsWith("@") -or (Test-Path -LiteralPath $trimmedNodes)) {
+                    $clusterArgs += @("--nodes-json", $trimmedNodes)
+                } else {
+                    $tmpNodesFile = Join-Path $StateDir ("cluster-nodes.$PID." + [Guid]::NewGuid().ToString("N") + ".json")
+                    [System.IO.File]::WriteAllText($tmpNodesFile, $trimmedNodes, [System.Text.UTF8Encoding]::new($false))
+                    $clusterArgs += @("--nodes-json", "@$tmpNodesFile")
+                }
+            }
+            if ($DryRun) { $clusterArgs += "--dry-run" }
+
+            $clusterPyEnv = @{
+                "OFLO_TRAINING_DIR"               = $BaseDir
+                "HF_HOME"                         = $HfHome
+                "HUGGINGFACE_HUB_CACHE"           = (Join-Path $HfHome "hub")
+                "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
+                "HF_HUB_DISABLE_SYMLINKS_WARNING" = "1"
+                "HF_HUB_DISABLE_TELEMETRY"        = "1"
+                "HF_HUB_DOWNLOAD_TIMEOUT"         = "25"
+                "HF_HUB_ETAG_TIMEOUT"             = "10"
+                "TOKENIZERS_PARALLELISM"          = "false"
+                "TQDM_ASCII"                      = " 123456789#"
+                "PYTORCH_CUDA_ALLOC_CONF"         = "max_split_size_mb:128,garbage_collection_threshold:0.8"
+                "UNSLOTH_GC_PINNED_MAX_GB"        = $(if ($cfg -and $null -ne $cfg.gc_pinned_max_gb) { "$($cfg.gc_pinned_max_gb)" } else { "4" })
+                "PYTHONUNBUFFERED"                = "1"
+                "PYTHONUTF8"                      = "1"
+                "PYTHONIOENCODING"                = "utf-8"
+            }
+
+            Invoke-ProcessClean -Tag "cluster_trainer" -FilePath $PythonExe -ArgumentList $clusterArgs -ExtraEnv $clusterPyEnv -TimeoutSec 28800 -IgnoreExitCode -UpdateChildPid
+            $clusterRc = [int]$script:LastChildExitCode
+            if ($tmpNodesFile -and (Test-Path -LiteralPath $tmpNodesFile)) {
+                Remove-Item -LiteralPath $tmpNodesFile -Force -ErrorAction SilentlyContinue
+                $tmpNodesFile = ""
+            }
+            if ($clusterRc -ne 0) {
+                $detail = if ($script:LastChildErrorLine) { ": $($script:LastChildErrorLine)" } else { "" }
+                throw "cluster_trainer failed (exit $clusterRc)$detail"
+            }
+
+            $finalState = if ($DryRun) { "idle" } else { "done" }
+            $finalMsg = if ($DryRun) { "Cluster dry-run completed successfully ($clusterSyncCanonical)" } else { "Cluster training completed successfully ($clusterSyncCanonical)" }
+            Update-TrainingStatus -Fields @{
+                state                   = $finalState
+                stage                   = "done"
+                stageDetail             = $finalMsg
+                stageIndex              = 5
+                stageTotal              = 5
+                progressPct             = 100
+                etaSec                  = 0
+                cluster_training_active = $false
+                clusterTrainingActive   = $false
+                lastResult              = $finalMsg
+                activeVersion           = $activeVersion
+                pid                     = 0
+                childPid                = 0
+            } -IncludeLogTail
+            $finalWritten = $true
+            $exitCode = 0
+            Write-Log "Cluster training pipeline finished: state=$finalState, result=$finalMsg"
+        } catch {
+            if ($tmpNodesFile -and (Test-Path -LiteralPath $tmpNodesFile)) {
+                Remove-Item -LiteralPath $tmpNodesFile -Force -ErrorAction SilentlyContinue
+            }
+            $errMsg = $_.Exception.Message
+            $script:LastErrorMsg = $errMsg
+            $script:LastErrorStage = $currentStage
+            Write-Log "ERROR (cluster): $errMsg"
+            Update-TrainingStatus -Fields @{
+                state                   = "failed"
+                stage                   = $currentStage
+                stageDetail             = $errMsg
+                lastResult              = $errMsg
+                lastError               = $errMsg
+                lastErrorStage          = $currentStage
+                recoveryAction          = "restoring_inference_engine"
+                baseModelTag            = $BaseModelTag
+                cluster_training_active = $false
+                clusterTrainingActive   = $false
+                pid                     = 0
+                childPid                = 0
+            } -IncludeLogTail
+            $finalState = "failed"
+            $finalWritten = $true
+            $exitCode = 1
+        }
     } elseif ($IsContinuousMode -and -not $DryRun) {
         $didRunContinuous = $true
         try {

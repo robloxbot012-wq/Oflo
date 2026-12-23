@@ -1,6 +1,6 @@
 use chrono::Utc;
 use oflo_core::cluster::models::{
-    ClusterTransportMode, LinkClass, DEFAULT_CLUSTER_DAEMON_PORT,
+    ClusterMachineRole, ClusterTransportMode, LinkClass, DEFAULT_CLUSTER_DAEMON_PORT,
 };
 use oflo_core::cluster::rpc_guard;
 use oflo_core::cluster::supervisor::{
@@ -101,6 +101,7 @@ pub struct NodeSelfTestReport {
     pub public_ip_blocked: bool,
     pub rpc_guard_verified: bool,
     pub loopback_status_verified: bool,
+    pub training_capable: bool,
     pub status_endpoint: String,
     pub checked_at_utc: String,
 }
@@ -413,6 +414,7 @@ pub async fn run_self_test() -> Result<NodeSelfTestReport, String> {
                         match serde_json::from_str::<NodeApplianceStatusDto>(&body) {
                             Ok(dto) => {
                                 dto.daemon_online
+                                    && dto.training_capable
                                     && dto.server_mode.cluster_appliance
                                     && dto.network.transport_mode == ClusterTransportMode::Auto
                                     && !dto.operating_state.is_empty()
@@ -456,6 +458,7 @@ pub async fn run_self_test() -> Result<NodeSelfTestReport, String> {
         public_ip_blocked,
         rpc_guard_verified,
         loopback_status_verified,
+        training_capable: loopback_status_verified,
         status_endpoint: format!("http://127.0.0.1:{}/oflo/node/status", defaults.port),
         checked_at_utc: Utc::now().to_rfc3339(),
     })
@@ -476,7 +479,7 @@ pub async fn join_coordinator_with_pin(
     }
 
     let mut cfg = store.load();
-    cfg.cluster.transport_mode = transport_mode;
+    cfg.cluster.set_transport_mode(transport_mode);
     let machine_name = cfg.machine_name.clone();
     let _ = store.save(cfg, false);
 
@@ -609,8 +612,9 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         let mut cfg = store.load();
         cfg.role = OfloRole::Cluster;
         cfg.cluster.enabled = true;
-        cfg.cluster.is_coordinator = false;
-        cfg.cluster.transport_mode = cli.transport_mode;
+        cfg.cluster.set_node_mode(ClusterMachineRole::Host);
+        cfg.cluster.contribute_host_hardware = true;
+        cfg.cluster.set_transport_mode(cli.transport_mode);
         if let Some(ref join_ip) = cli.join_ip {
             let allow_ll = cli.transport_mode.allows_wired_link_local();
             match lan_policy::validate_cluster_peer_ip(join_ip, allow_ll) {
@@ -670,11 +674,13 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
     }
 
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
-    let sup = Arc::new(ClusterSupervisorState::new(
+    let mut sup_inner = ClusterSupervisorState::new(
         Arc::clone(&store),
         pairing,
         Arc::clone(&sm),
-    ));
+    );
+    sup_inner.training_capable = true;
+    let sup = Arc::new(sup_inner);
 
     // Advertise dedicated cluster node over multi-NIC UDP :11437 (wired/direct-Ethernet + RFC1918)
     let discovery = LanDiscoveryService::new(DISCOVERY_PORT);
@@ -889,6 +895,7 @@ mod tests {
         assert!(report.public_ip_blocked);
         assert!(report.rpc_guard_verified);
         assert!(report.loopback_status_verified);
+        assert!(report.training_capable);
     }
 
     #[tokio::test]
@@ -914,6 +921,18 @@ mod tests {
 
         // Verify exact camelCase keys consumed by local-aide/oflo-node-ui/Models/NodeApplianceModels.cs
         assert_eq!(raw_val.get("daemonOnline").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            raw_val.get("trainingCapable").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            raw_val.get("trainingActive").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            raw_val.get("trainingRound").and_then(|v| v.as_u64()),
+            Some(0)
+        );
         assert!(raw_val.get("operatingState").and_then(|v| v.as_str()).is_some());
         assert!(raw_val.get("coordinator").is_some());
         assert!(raw_val.get("network").and_then(|n| n.get("transportMode")).is_some());
@@ -935,6 +954,8 @@ mod tests {
         let dto: NodeApplianceStatusDto =
             serde_json::from_value(raw_val).expect("deserialize NodeApplianceStatusDto");
         assert!(dto.daemon_online);
+        assert!(dto.training_capable);
+        assert!(!dto.training_active);
         assert!(dto.server_mode.cluster_appliance);
 
         let _ = tx.send(());

@@ -1,4 +1,9 @@
-use crate::cluster::models::{NodeHardwareProfile, PlacementPlan, DEFAULT_CLUSTER_DAEMON_PORT};
+use crate::cluster::models::{
+    ClusterMachineRole, ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
+    ClusterTrainDeltaUploadResponse, ClusterTrainingActionResponse, ClusterTrainingPlan,
+    ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, NodeHardwareProfile, PlacementPlan,
+    DEFAULT_CLUSTER_DAEMON_PORT,
+};
 use crate::cluster::supervisor::{
     ClusterActionResponse, ClusterPlanRequest, ClusterRebalanceRequest, ClusterRoleUpdateRequest,
     ClusterStatusSnapshot, WorkerLeaseRequest, WorkerLeaseResponse,
@@ -271,7 +276,7 @@ impl OfloControlClient {
                 let mut merged = merge_remote_host_config(&local, &claimed.config);
                 merged.role = OfloRole::Cluster;
                 merged.cluster.enabled = true;
-                merged.cluster.is_coordinator = false;
+                merged.cluster.set_node_mode(ClusterMachineRole::Host);
                 let binding = LanHostBinding {
                     ip: norm_ip.clone(),
                     host_name: if claimed.host_name.trim().is_empty() {
@@ -720,6 +725,141 @@ impl OfloControlClient {
             bearer,
             allow_wired_link_local,
             Duration::from_secs(8),
+        )
+        .await
+    }
+
+    // ========================================================================
+    // Multi-GPU / Multi-PC Cluster Training Control Plane Client Methods
+    // ========================================================================
+
+    pub async fn get_cluster_train_status(
+        &self,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterTrainingStatusSnapshot> {
+        self.send_cluster_json(
+            reqwest::Method::GET,
+            "/oflo/cluster/train/status",
+            Option::<&()>::None,
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_train_plan(
+        &self,
+        req: &ClusterTrainingPlanRequest,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterTrainingPlan> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/train/plan",
+            Some(req),
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(12),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_train_start(
+        &self,
+        req: &ClusterTrainingPlanRequest,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterTrainingActionResponse> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/train/start",
+            Some(req),
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_train_stop(
+        &self,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterTrainingActionResponse> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/train/stop",
+            Option::<&()>::None,
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(12),
+        )
+        .await
+    }
+
+    pub async fn post_cluster_train_upload_delta(
+        &self,
+        req: &ClusterTrainDeltaUploadRequest,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterTrainDeltaUploadResponse> {
+        self.send_cluster_json(
+            reqwest::Method::POST,
+            "/oflo/cluster/train/upload-delta",
+            Some(req),
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn get_cluster_train_checkpoint(
+        &self,
+        round: u32,
+        host_ip: &str,
+        cluster_port: Option<u16>,
+        bearer: Option<&str>,
+        allow_wired_link_local: bool,
+    ) -> OfloApiResult<ClusterTrainCheckpointResponse> {
+        let route = format!("/oflo/cluster/train/checkpoint/{round}");
+        self.send_cluster_json(
+            reqwest::Method::GET,
+            &route,
+            Option::<&()>::None,
+            true,
+            host_ip,
+            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
+            bearer,
+            allow_wired_link_local,
+            Duration::from_secs(30),
         )
         .await
     }

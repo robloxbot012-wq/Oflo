@@ -47,6 +47,10 @@ public partial class TrainingSettingsPanel : UserControl
     private bool _saveInFlight;
     private bool _hasUnsavedEdits;
     private bool _modelsLoadedOnce;
+    private bool _clusterTrainEnabled;
+    private ClusterTrainSyncStrategy _clusterSyncStrategy = ClusterTrainSyncStrategy.DiLoCo;
+    private int _clusterSyncEverySteps = 8;
+    private List<ClusterPeerDto>? _liveClusterPeers;
 
     public event Action<OfloConfig>? ConfigUpdated;
     public event Action? OpenFullDashboardRequested;
@@ -119,6 +123,7 @@ public partial class TrainingSettingsPanel : UserControl
         var cfg = store?.Load() ?? OfloConfig.Default;
         ApplyConfigToControls(cfg, clearFeedback: true);
         _ = RefreshBaseModelsAsync(forceRefresh: false);
+        _ = RefreshLiveClusterPeersAsync(cfg);
         if (IsLoaded && !_statusTimer.IsEnabled)
             _statusTimer.Start();
     }
@@ -158,7 +163,7 @@ public partial class TrainingSettingsPanel : UserControl
             finalSelection = selection with { LastAdvisorSnapshot = _lastRecommendation };
         }
 
-        var candidate = currentCfg with { Training = finalSelection };
+        var candidate = BuildCandidateConfig(currentCfg, finalSelection);
         if (OfloConfigCanonicalizer.HasSemanticChanges(currentCfg, candidate))
         {
             var (savedCfg, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
@@ -193,9 +198,11 @@ public partial class TrainingSettingsPanel : UserControl
     private void OnThemeChanged(AppAppearance _)
     {
         if (!IsInitialized) return;
-        UpdateTargetBadge(ResolveConfigStore()?.Load() ?? OfloConfig.Default);
+        var cfg = ResolveConfigStore()?.Load() ?? OfloConfig.Default;
+        UpdateTargetBadge(cfg);
         UpdateLiveScheduleStatus();
         UpdateMethodVisuals();
+        UpdateClusterTrainingVisuals(cfg);
         RefreshAdvisorSummary();
     }
 
@@ -268,6 +275,13 @@ public partial class TrainingSettingsPanel : UserControl
             if (!_modelsLoadedOnce)
                 _ = RefreshBaseModelsAsync(forceRefresh: false);
 
+            var clusterCfg = cfg.Cluster ?? ClusterConfigDto.Default;
+            var clusterTrain = clusterCfg.Training ?? ClusterTrainingConfigDto.Default;
+            _clusterTrainEnabled = clusterTrain.Enabled;
+            _clusterSyncStrategy = clusterTrain.SyncStrategy;
+            _clusterSyncEverySteps = Math.Clamp(clusterTrain.SyncEverySteps > 0 ? clusterTrain.SyncEverySteps : 8, 1, 256);
+            SelectSyncCadenceInCombo(_clusterSyncEverySteps);
+
             _hasUnsavedEdits = false;
             if (clearFeedback && ScheduleSaveFeedbackText != null)
                 ScheduleSaveFeedbackText.Text = "";
@@ -281,7 +295,258 @@ public partial class TrainingSettingsPanel : UserControl
         UpdateLiveScheduleStatus();
         UpdateMethodVisuals();
         UpdatePackMixDisplay();
+        UpdateClusterTrainingVisuals(cfg);
         RefreshAdvisorSummary();
+    }
+
+    private OfloConfig BuildCandidateConfig(OfloConfig currentCfg, TrainingSelectionConfig finalSelection)
+    {
+        var curCluster = currentCfg.Cluster ?? ClusterConfigDto.Default;
+        var curClusterTrain = curCluster.Training ?? ClusterTrainingConfigDto.Default;
+        var nextClusterTrain = curClusterTrain with
+        {
+            Enabled = _clusterTrainEnabled,
+            SyncStrategy = _clusterSyncStrategy,
+            SyncEverySteps = Math.Clamp(_clusterSyncEverySteps > 0 ? _clusterSyncEverySteps : 8, 1, 256),
+            IncludeContributingHost = curCluster.ContributeHostHardware
+        };
+        return currentCfg with
+        {
+            Training = finalSelection,
+            Cluster = curCluster with { Training = nextClusterTrain }
+        };
+    }
+
+    private void SelectSyncCadenceInCombo(int steps)
+    {
+        if (ClusterSyncCadenceCombo == null) return;
+        string target = steps.ToString(CultureInfo.InvariantCulture);
+        for (int i = 0; i < ClusterSyncCadenceCombo.Items.Count; i++)
+        {
+            if (ClusterSyncCadenceCombo.Items[i] is ComboBoxItem item
+                && string.Equals(item.Tag?.ToString(), target, StringComparison.OrdinalIgnoreCase))
+            {
+                ClusterSyncCadenceCombo.SelectedIndex = i;
+                return;
+            }
+        }
+        if (ClusterSyncCadenceCombo.Items.Count > 0)
+            ClusterSyncCadenceCombo.SelectedIndex = 0;
+    }
+
+    private async Task RefreshLiveClusterPeersAsync(OfloConfig cfg)
+    {
+        if (cfg.Role != OfloRole.Cluster && !cfg.Cluster.Enabled) return;
+        var store = ResolveConfigStore();
+        if (store == null) return;
+        OfloControlClient? owned = null;
+        try
+        {
+            var client = ResolveControlClient() ?? (owned = new OfloControlClient(store));
+            var res = await client.GetClusterStatusAsync(ct: CancellationToken.None);
+            if (res.Ok && res.Data?.Peers != null)
+            {
+                _liveClusterPeers = res.Data.Peers;
+                if (IsInitialized)
+                {
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        var latest = ResolveConfigStore()?.Load() ?? cfg;
+                        UpdateClusterTrainingVisuals(latest);
+                    });
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            owned?.Dispose();
+        }
+    }
+
+    private void ClusterTrainingEnableToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents || ClusterTrainingEnableToggle == null) return;
+        _clusterTrainEnabled = ClusterTrainingEnableToggle.IsChecked == true;
+        PersistClusterTrainingSettingsImmediate();
+    }
+
+    private void ClusterStratDiLoCoBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        _clusterSyncStrategy = ClusterTrainSyncStrategy.DiLoCo;
+        PersistClusterTrainingSettingsImmediate();
+    }
+
+    private void ClusterStratDdpBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents) return;
+        _clusterSyncStrategy = ClusterTrainSyncStrategy.SyncDdpGloo;
+        PersistClusterTrainingSettingsImmediate();
+    }
+
+    private void ClusterSyncCadenceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsInitialized || _suppressEvents || ClusterSyncCadenceCombo == null) return;
+        if (ClusterSyncCadenceCombo.SelectedItem is ComboBoxItem item
+            && int.TryParse(item.Tag?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int steps)
+            && steps > 0)
+        {
+            _clusterSyncEverySteps = steps;
+            PersistClusterTrainingSettingsImmediate();
+        }
+    }
+
+    private void PersistClusterTrainingSettingsImmediate()
+    {
+        var store = ResolveConfigStore();
+        var cur = store?.Load() ?? OfloConfig.Default;
+        var previewCluster = (cur.Cluster ?? ClusterConfigDto.Default) with
+        {
+            Training = (cur.Cluster?.Training ?? ClusterTrainingConfigDto.Default) with
+            {
+                Enabled = _clusterTrainEnabled,
+                SyncStrategy = _clusterSyncStrategy,
+                SyncEverySteps = _clusterSyncEverySteps,
+                IncludeContributingHost = cur.Cluster?.ContributeHostHardware ?? true
+            }
+        };
+        var previewCfg = cur with { Cluster = previewCluster };
+        UpdateClusterTrainingVisuals(previewCfg);
+
+        if (store == null) return;
+        var (saved, changed) = store.SaveConfig(previewCfg, projectCompatFiles: true);
+        if (changed)
+        {
+            ConfigUpdated?.Invoke(saved);
+            string stratName = _clusterSyncStrategy.ToDisplayLabel();
+            SetFeedback(
+                _clusterTrainEnabled
+                    ? $"Cluster multi-GPU training ON ({stratName}, every {_clusterSyncEverySteps} steps)"
+                    : "Cluster multi-GPU training OFF (single-GPU local training)",
+                _clusterTrainEnabled ? "SignalLocal" : "TextSecondary");
+        }
+    }
+
+    private void UpdateClusterTrainingVisuals(OfloConfig cfg)
+    {
+        if (!IsInitialized || ClusterTrainingEnableToggle == null || ClusterTrainParticipantsHeadline == null)
+            return;
+
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        bool inClusterMode = cfg.Role == OfloRole.Cluster || cluster.Enabled;
+
+        ClusterTrainingEnableToggle.IsEnabled = inClusterMode;
+        ClusterTrainingEnableToggle.IsChecked = inClusterMode && _clusterTrainEnabled;
+        ClusterTrainingEnableToggle.Content = (inClusterMode && _clusterTrainEnabled)
+            ? "[ ■ POOL CLUSTER GPUS FOR TRAINING: ON ]"
+            : "[ □ POOL CLUSTER GPUS FOR TRAINING: OFF ]";
+
+        if (ClusterStratDiLoCoBtn != null && ClusterStratDdpBtn != null)
+        {
+            bool controlsActive = inClusterMode && _clusterTrainEnabled;
+            ClusterStratDiLoCoBtn.IsEnabled = inClusterMode;
+            ClusterStratDdpBtn.IsEnabled = inClusterMode;
+            if (ClusterSyncCadenceCombo != null)
+                ClusterSyncCadenceCombo.IsEnabled = inClusterMode;
+
+            var activeBg = TryFindBrush("SurfaceCard", Brushes.Black);
+            var activeBorder = TryFindBrush("BorderActive", Brushes.White);
+            var activeFg = TryFindBrush("TextPrimary", Brushes.White);
+            var idleFg = TryFindBrush("TextSecondary", Brushes.Gray);
+            ApplyMethodSegment(ClusterStratDiLoCoBtn, ClusterStratDiLoCoLabel, _clusterSyncStrategy == ClusterTrainSyncStrategy.DiLoCo, activeBg, activeBorder, activeFg, idleFg);
+            ApplyMethodSegment(ClusterStratDdpBtn, ClusterStratDdpLabel, _clusterSyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo, activeBg, activeBorder, activeFg, idleFg);
+
+            if (ClusterTrainingCard != null)
+                ClusterTrainingCard.BorderBrush = TryFindBrush(controlsActive ? "SignalLocal" : "BorderStrong", Brushes.Gray);
+        }
+
+        if (!inClusterMode)
+        {
+            if (ClusterTrainPoolBadge != null && ClusterTrainPoolBadgeText != null)
+            {
+                ClusterTrainPoolBadgeText.Text = "CLUSTER MODE REQUIRED";
+                ClusterTrainPoolBadge.Background = TryFindBrush("SurfaceControl", Brushes.Transparent);
+                ClusterTrainPoolBadge.BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray);
+                ClusterTrainPoolBadgeText.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
+            }
+            ClusterTrainParticipantsHeadline.Text = "Switch to [04] LAN CLUSTER in Settings -> CONNECT to pool multiple PCs/GPUs for training.";
+            ClusterTrainParticipantsDetail.Text = "When Cluster Mode is active, Server GPU + contributing Workstation Host GPU + paired OfloNode GPUs train the single selected model together.";
+            if (ClusterTrainExcludedHostNotice != null)
+                ClusterTrainExcludedHostNotice.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var localGpu = App.Instance?.StatsPoller?.Latest?.Gpu;
+        var evalCfg = cfg with
+        {
+            Cluster = cluster with
+            {
+                Training = (cluster.Training ?? ClusterTrainingConfigDto.Default) with
+                {
+                    Enabled = _clusterTrainEnabled,
+                    SyncStrategy = _clusterSyncStrategy,
+                    SyncEverySteps = _clusterSyncEverySteps,
+                    IncludeContributingHost = cluster.ContributeHostHardware
+                }
+            }
+        };
+        var pool = ClusterTrainingParticipantPlanner.EvaluateParticipants(
+            evalCfg,
+            localGpuName: localGpu?.Available == true ? localGpu.Name : null,
+            localVramTotalMb: localGpu?.Available == true ? localGpu.VramTotalMb : 0,
+            livePeers: _liveClusterPeers);
+
+        int activeCount = pool.IncludedParticipants.Count;
+        double totalVramGb = pool.CombinedVramMb / 1024.0;
+        string stratLabel = _clusterSyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "Sync DDP (Gloo)" : "DiLoCo";
+
+        if (ClusterTrainPoolBadge != null && ClusterTrainPoolBadgeText != null)
+        {
+            ClusterTrainPoolBadgeText.Text = _clusterTrainEnabled
+                ? $"{activeCount} GPU{(activeCount == 1 ? "" : "S")} · {totalVramGb:0.#} GB · {stratLabel.ToUpperInvariant()}"
+                : "POOL OFF";
+            ClusterTrainPoolBadge.Background = TryFindBrush(_clusterTrainEnabled ? "TintLocalBg" : "SurfaceControl", Brushes.Transparent);
+            ClusterTrainPoolBadge.BorderBrush = TryFindBrush(_clusterTrainEnabled ? "SignalLocal" : "BorderHairline", Brushes.DimGray);
+            ClusterTrainPoolBadgeText.Foreground = TryFindBrush(_clusterTrainEnabled ? "SignalLocal" : "TextSecondary", Brushes.Gray);
+        }
+
+        string gpuListText = activeCount > 0
+            ? string.Join(" + ", pool.IncludedParticipants.Select(p =>
+            {
+                string roleTag = p.NodeMode.Equals("server", StringComparison.OrdinalIgnoreCase)
+                    ? "Server"
+                    : (p.NodeMode.Equals("host", StringComparison.OrdinalIgnoreCase) ? "Host" : "OfloNode");
+                string vramTag = p.VramTotalMb > 0 ? $" {p.VramTotalMb / 1024.0:0.#}GB" : "";
+                return $"{roleTag}: {p.HostName} ({p.GpuName}{vramTag}, {p.ShardPct:0.#}%)";
+            }))
+            : "No active contributing GPUs detected.";
+
+        ClusterTrainParticipantsHeadline.Text = _clusterTrainEnabled
+            ? $"ACTIVE TRAINING POOL ({activeCount} GPU{(activeCount == 1 ? "" : "s")} · {totalVramGb:0.#} GB VRAM) · {stratLabel} / {_clusterSyncEverySteps} steps"
+            : $"CLUSTER POOL READY ({activeCount} GPU{(activeCount == 1 ? "" : "s")}) — Toggle ON above to train with pooled GPUs";
+        ClusterTrainParticipantsDetail.Text = gpuListText;
+
+        if (ClusterTrainExcludedHostNotice != null)
+        {
+            if (pool.ExcludedParticipants.Count > 0)
+            {
+                string exclText = string.Join("; ", pool.ExcludedParticipants.Select(e =>
+                    $"{e.HostName} [HOST EXCLUDED — {e.ExcludeReason ?? "Contribute Host GPU & RAM is OFF in Server Settings"}]"));
+                ClusterTrainExcludedHostNotice.Text = $"EXCLUDED: {exclText}";
+                ClusterTrainExcludedHostNotice.Visibility = Visibility.Visible;
+            }
+            else if (cluster.NodeMode == ClusterMachineRole.Host && !cluster.ContributeHostHardware)
+            {
+                ClusterTrainExcludedHostNotice.Text = "EXCLUDED: This Workstation Host GPU is excluded because 'Contribute Host GPU & RAM' is OFF in SERVER settings.";
+                ClusterTrainExcludedHostNotice.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ClusterTrainExcludedHostNotice.Text = "";
+                ClusterTrainExcludedHostNotice.Visibility = Visibility.Collapsed;
+            }
+        }
     }
 
     private void UpdateTargetBadge(OfloConfig cfg)
@@ -302,6 +567,19 @@ public partial class TrainingSettingsPanel : UserControl
             ScheduleTargetBadge.Background = TryFindBrush("TintWarningBg", Brushes.Transparent);
             ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalWarning", Brushes.Orange);
             ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalWarning", Brushes.Orange);
+        }
+        else if (cfg.Role == OfloRole.Cluster)
+        {
+            var cl = cfg.Cluster ?? ClusterConfigDto.Default;
+            bool isServer = cl.NodeMode == ClusterMachineRole.Server;
+            ScheduleTargetBadgeText.Text = isServer
+                ? "CLUSTER SERVER (MULTI-GPU)"
+                : (cl.ContributeHostHardware ? "CLUSTER HOST (POOL ON)" : "CLUSTER HOST (EXCLUDED)");
+            string key = isServer || cl.ContributeHostHardware ? "SignalLocal" : "SignalWarning";
+            string tint = isServer || cl.ContributeHostHardware ? "TintLocalBg" : "TintWarningBg";
+            ScheduleTargetBadge.Background = TryFindBrush(tint, Brushes.Transparent);
+            ScheduleTargetBadge.BorderBrush = TryFindBrush(key, Brushes.LightGreen);
+            ScheduleTargetBadgeText.Foreground = TryFindBrush(key, Brushes.LightGreen);
         }
         else if (cfg.Role == OfloRole.Host)
         {
@@ -514,7 +792,7 @@ public partial class TrainingSettingsPanel : UserControl
                 finalSelection = selection with { LastAdvisorSnapshot = _lastRecommendation };
             }
 
-            var candidate = currentCfg with { Training = finalSelection };
+            var candidate = BuildCandidateConfig(currentCfg, finalSelection);
             bool hasSemanticChange = OfloConfigCanonicalizer.HasSemanticChanges(currentCfg, candidate);
 
             if (!hasSemanticChange)
@@ -737,27 +1015,36 @@ public partial class TrainingSettingsPanel : UserControl
     {
         if (BaseModelComboBox == null) return;
         string cleanTag = (tag ?? "").Trim();
-        for (int i = 0; i < BaseModelComboBox.Items.Count; i++)
+        bool prevSuppress = _suppressEvents;
+        _suppressEvents = true;
+        try
         {
-            if (BaseModelComboBox.Items[i] is BaseModelOption opt
-                && opt.Tag.Equals(cleanTag, StringComparison.OrdinalIgnoreCase))
+            for (int i = 0; i < BaseModelComboBox.Items.Count; i++)
             {
-                if (BaseModelComboBox.SelectedIndex != i)
-                    BaseModelComboBox.SelectedIndex = i;
-                return;
+                if (BaseModelComboBox.Items[i] is BaseModelOption opt
+                    && opt.Tag.Equals(cleanTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (BaseModelComboBox.SelectedIndex != i)
+                        BaseModelComboBox.SelectedIndex = i;
+                    return;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(cleanTag))
+            {
+                var added = new BaseModelOption(cleanTag, digest ?? "", cleanTag);
+                BaseModelComboBox.Items.Insert(0, added);
+                BaseModelComboBox.SelectedIndex = 0;
+            }
+            else if (BaseModelComboBox.Items.Count == 0)
+            {
+                BaseModelComboBox.Items.Add(new BaseModelOption("", "", "no models detected"));
+                BaseModelComboBox.SelectedIndex = 0;
             }
         }
-
-        if (!string.IsNullOrWhiteSpace(cleanTag))
+        finally
         {
-            var added = new BaseModelOption(cleanTag, digest ?? "", cleanTag);
-            BaseModelComboBox.Items.Insert(0, added);
-            BaseModelComboBox.SelectedIndex = 0;
-        }
-        else if (BaseModelComboBox.Items.Count == 0)
-        {
-            BaseModelComboBox.Items.Add(new BaseModelOption("", "", "no models detected"));
-            BaseModelComboBox.SelectedIndex = 0;
+            _suppressEvents = prevSuppress;
         }
     }
 
@@ -777,21 +1064,28 @@ public partial class TrainingSettingsPanel : UserControl
         };
         var candidate = currentCfg with { Training = updatedTraining };
         var (saved, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
-        if (changed)
+        SetFeedback($"Base model set to {opt.Tag}", "SignalLocal");
+        if (changed) ConfigUpdated?.Invoke(saved);
+        RefreshAdvisorSummary();
+
+        if (saved.Role == OfloRole.Client
+            && OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
         {
-            SetFeedback($"Base model set to {opt.Tag}", "SignalLocal");
-            ConfigUpdated?.Invoke(saved);
-            if (saved.Role == OfloRole.Client
-                && OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
+            var client = ResolveControlClient();
+            if (client != null)
             {
-                var client = ResolveControlClient();
-                if (client != null)
+                try
                 {
-                    try { _ = await client.ApplyTrainingConfigAsync(updatedTraining, ct: CancellationToken.None); } catch { }
+                    var remoteRes = await client.ApplyTrainingConfigAsync(updatedTraining, ct: CancellationToken.None);
+                    if (!remoteRes.Ok)
+                        SetFeedback($"Saved locally (Host sync failed: {remoteRes.Error})", "SignalWarning");
+                }
+                catch (Exception ex)
+                {
+                    SetFeedback($"Saved locally (Host sync error: {ex.Message})", "SignalWarning");
                 }
             }
         }
-        RefreshAdvisorSummary();
     }
 
     private TrainingSelectionConfig BuildCurrentSelection(OfloConfig currentCfg)

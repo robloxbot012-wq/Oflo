@@ -1146,6 +1146,10 @@ where
                 gguf: plan.gguf_header.clone(),
             };
             next_cfg.slots = plan.slot_plan.clone();
+            if !plan.model_tag.trim().is_empty() {
+                next_cfg.training.base_model_tag = plan.model_tag.clone();
+                next_cfg.training.base_model_digest = plan.digest.clone();
+            }
             let _ = config_store.save(next_cfg, true);
 
             Ok(SwitchEngineOutcome {
@@ -1287,7 +1291,7 @@ pub fn run_doctor_with_options(
 
     // 3. Ollama store check
     let models_dir = resolve_models_dir_from_config(config);
-    let manifests_ok = models_dir.join("manifests").is_dir();
+    let manifests_ok = models_dir.join("manifests").is_dir() || models_dir.join("manifests-v2").is_dir();
     let blobs_ok = models_dir.join("blobs").is_dir();
     let (ollama_status, ollama_detail) = if manifests_ok && blobs_ok {
         (

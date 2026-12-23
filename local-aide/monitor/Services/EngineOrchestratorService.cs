@@ -221,7 +221,8 @@ public sealed class EngineOrchestratorService
             {
                 ActiveModel = targetModel,
                 Slots = computedSlots,
-                Training = string.IsNullOrWhiteSpace(prevConfig.Training.BaseModelTag) && !string.IsNullOrWhiteSpace(targetModel.Tag)
+                Training = !string.IsNullOrWhiteSpace(targetModel.Tag)
+                    && (!string.IsNullOrWhiteSpace(modelTag) || string.IsNullOrWhiteSpace(prevConfig.Training.BaseModelTag))
                     ? prevConfig.Training with { BaseModelTag = targetModel.Tag, BaseModelDigest = targetModel.Digest }
                     : prevConfig.Training
             };
@@ -394,8 +395,11 @@ public sealed class EngineOrchestratorService
             try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
             return (124, $"{runnerLabel} timed out after 110s");
         }
-        string stderr = (await errTask).Trim();
-        string stdout = (await outTask).Trim();
+        // Detached daemons (llama-server / jstack-router) spawned by switch-engine may inherit
+        // stdout/stderr pipe handles; bound the post-exit pipe drain so we never hang waiting for EOF.
+        await Task.WhenAny(Task.WhenAll(errTask, outTask), Task.Delay(750));
+        string stderr = errTask.IsCompletedSuccessfully ? errTask.Result.Trim() : "";
+        string stdout = outTask.IsCompletedSuccessfully ? outTask.Result.Trim() : "";
         return (p.ExitCode, string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
     }
 
@@ -409,7 +413,7 @@ public sealed class EngineOrchestratorService
             : $"http://127.0.0.1:{routerPort}/router/health";
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-        for (int i = 0; i < 15; i++)
+        for (int i = 0; i < 45; i++)
         {
             ct.ThrowIfCancellationRequested();
             try

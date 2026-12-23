@@ -468,6 +468,12 @@ pub fn probe_local_node_hardware(
         host_name: host_name.into(),
         lan_ip,
         is_coordinator,
+        node_mode: if is_coordinator {
+            crate::cluster::models::ClusterMachineRole::Server
+        } else {
+            crate::cluster::models::ClusterMachineRole::Host
+        },
+        contribute_host_hardware: true,
         link_class,
         link_speed_mbps,
         gpus,

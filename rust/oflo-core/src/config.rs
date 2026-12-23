@@ -1,7 +1,7 @@
 use crate::cluster::models::{
-    ClusterTransportMode, FastestDrivePolicy, DEFAULT_CLUSTER_DAEMON_PORT,
-    DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_BACKEND_PORT,
-    DEFAULT_RPC_GUARD_PORT, DEFAULT_VERIFYD_PORT,
+    ClusterMachineRole, ClusterNetworkLinkMode, ClusterTransportMode, FastestDrivePolicy,
+    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_HELPER_DRAFT_PORT,
+    DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT, DEFAULT_VERIFYD_PORT,
 };
 use crate::dpapi;
 use crate::lan_policy;
@@ -488,8 +488,8 @@ impl OfloConfigStore {
             }
         }
 
-        // 6. Project training config.json (including Training Schedule Window + auto_dataset_packs)
-        if cfg.role.is_host_or_standalone() {
+        // 6. Project training config.json (including Training Schedule Window + auto_dataset_packs + clusterTraining)
+        if cfg.role != OfloRole::Client {
             let training_cfg_paths = dedup_paths([
                 self.resolve_training_dir(Some(cfg)).join("config.json"),
                 repo_root
@@ -616,6 +616,51 @@ impl OfloConfigStore {
                     })
                     .collect();
                 obj.insert("dataset_packs".to_string(), Value::Array(packs_arr));
+                let cluster_train_enabled =
+                    (cfg.role == OfloRole::Cluster || cfg.cluster.enabled) && cfg.cluster.training.enabled;
+                let node_mode_str = cfg.cluster.effective_node_mode().as_str().to_string();
+                let net_mode_str = cfg.cluster.network_link_mode.as_str().to_string();
+                let mut ct_obj = Map::new();
+                ct_obj.insert("enabled".to_string(), Value::Bool(cluster_train_enabled));
+                ct_obj.insert("nodeMode".to_string(), Value::String(node_mode_str.clone()));
+                ct_obj.insert(
+                    "contributeHostHardware".to_string(),
+                    Value::Bool(cfg.cluster.contribute_host_hardware),
+                );
+                ct_obj.insert(
+                    "networkLinkMode".to_string(),
+                    Value::String(net_mode_str.clone()),
+                );
+                ct_obj.insert(
+                    "syncStrategy".to_string(),
+                    Value::String(cfg.cluster.training.sync_strategy.as_str().to_string()),
+                );
+                ct_obj.insert(
+                    "syncEverySteps".to_string(),
+                    Value::from(cfg.cluster.training.sync_every_steps),
+                );
+                ct_obj.insert(
+                    "outerLr".to_string(),
+                    Value::from(cfg.cluster.training.outer_lr),
+                );
+                ct_obj.insert(
+                    "outerMomentum".to_string(),
+                    Value::from(cfg.cluster.training.outer_momentum),
+                );
+                ct_obj.insert(
+                    "includeContributingHost".to_string(),
+                    Value::Bool(cfg.cluster.training.include_contributing_host),
+                );
+                obj.insert("clusterTraining".to_string(), Value::Object(ct_obj));
+                obj.insert("clusterNodeMode".to_string(), Value::String(node_mode_str));
+                obj.insert(
+                    "clusterNetworkLinkMode".to_string(),
+                    Value::String(net_mode_str),
+                );
+                obj.insert(
+                    "contributeHostHardware".to_string(),
+                    Value::Bool(cfg.cluster.contribute_host_hardware),
+                );
                 let _ = write_json_atomic(&tr_path, &Value::Object(obj));
             }
         }
@@ -625,6 +670,93 @@ impl OfloConfigStore {
         cfg.slots.manual_count = cfg.slots.manual_count.clamp(1, 8);
         cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
         cfg.routing.max_local_retries = cfg.routing.max_local_retries.clamp(1, 5);
+
+        // Keep ClusterConfig.node_mode <-> is_coordinator strictly synchronized
+        if let Some(p) = prev {
+            if cfg.cluster.node_mode != p.cluster.node_mode {
+                cfg.cluster.is_coordinator = cfg.cluster.node_mode.is_server();
+            } else if cfg.cluster.is_coordinator != p.cluster.is_coordinator {
+                cfg.cluster.node_mode = if cfg.cluster.is_coordinator {
+                    ClusterMachineRole::Server
+                } else {
+                    ClusterMachineRole::Host
+                };
+            } else if cfg.cluster.node_mode == ClusterMachineRole::Host
+                && cfg.cluster.is_coordinator
+            {
+                cfg.cluster.is_coordinator = false;
+            } else if cfg.cluster.node_mode == ClusterMachineRole::Server
+                && !cfg.cluster.is_coordinator
+            {
+                cfg.cluster.node_mode = ClusterMachineRole::Host;
+            }
+        } else if cfg.cluster.node_mode == ClusterMachineRole::Host && cfg.cluster.is_coordinator {
+            cfg.cluster.is_coordinator = false;
+        } else if cfg.cluster.node_mode == ClusterMachineRole::Server && !cfg.cluster.is_coordinator
+        {
+            cfg.cluster.node_mode = ClusterMachineRole::Host;
+        }
+
+        // Keep ClusterConfig.network_link_mode (LAN vs Ethernet) <-> transport_mode synced
+        if let Some(p) = prev {
+            let link_changed = cfg.cluster.network_link_mode != p.cluster.network_link_mode;
+            let transport_changed = cfg.cluster.transport_mode != p.cluster.transport_mode;
+            if link_changed && !transport_changed {
+                cfg.cluster.transport_mode = cfg
+                    .cluster
+                    .network_link_mode
+                    .to_transport_mode(cfg.cluster.transport_mode);
+            } else if transport_changed {
+                cfg.cluster.network_link_mode =
+                    ClusterNetworkLinkMode::from_transport_mode(cfg.cluster.transport_mode);
+            } else {
+                let expected_link =
+                    ClusterNetworkLinkMode::from_transport_mode(cfg.cluster.transport_mode);
+                if cfg.cluster.network_link_mode != expected_link {
+                    cfg.cluster.transport_mode = cfg
+                        .cluster
+                        .network_link_mode
+                        .to_transport_mode(cfg.cluster.transport_mode);
+                }
+            }
+        } else {
+            match (cfg.cluster.network_link_mode, cfg.cluster.transport_mode) {
+                (
+                    ClusterNetworkLinkMode::Ethernet,
+                    ClusterTransportMode::Auto | ClusterTransportMode::MixedLan,
+                ) => {
+                    cfg.cluster.transport_mode = ClusterTransportMode::EthernetDirect;
+                }
+                (
+                    ClusterNetworkLinkMode::Lan,
+                    ClusterTransportMode::EthernetDirect | ClusterTransportMode::EthernetSwitch,
+                ) => {
+                    cfg.cluster.network_link_mode = ClusterNetworkLinkMode::Ethernet;
+                }
+                _ => {}
+            }
+        }
+
+        // Sanitize ClusterTrainingConfig numeric bounds
+        if cfg.cluster.training.sync_every_steps == 0 {
+            cfg.cluster.training.sync_every_steps = 8;
+        } else {
+            cfg.cluster.training.sync_every_steps =
+                cfg.cluster.training.sync_every_steps.clamp(1, 512);
+        }
+        if !cfg.cluster.training.outer_lr.is_finite() || cfg.cluster.training.outer_lr <= 0.0 {
+            cfg.cluster.training.outer_lr = 0.7;
+        } else {
+            cfg.cluster.training.outer_lr = cfg.cluster.training.outer_lr.clamp(0.01, 2.0);
+        }
+        if !cfg.cluster.training.outer_momentum.is_finite()
+            || cfg.cluster.training.outer_momentum < 0.0
+        {
+            cfg.cluster.training.outer_momentum = 0.9;
+        } else {
+            cfg.cluster.training.outer_momentum =
+                cfg.cluster.training.outer_momentum.clamp(0.0, 0.999);
+        }
 
         let allow_cluster_ll = (cfg.role == OfloRole::Cluster || cfg.cluster.enabled)
             && cfg.cluster.transport_mode.allows_wired_link_local();
@@ -764,7 +896,7 @@ pub fn resolve_engine_target_mode(cfg: &OfloConfig) -> EngineTargetMode {
     match cfg.role {
         OfloRole::Standalone | OfloRole::Host => EngineTargetMode::Local,
         OfloRole::Cluster => {
-            if cfg.cluster.is_coordinator {
+            if cfg.cluster.effective_node_mode().is_server() {
                 EngineTargetMode::Local
             } else if let Some(lh) = &cfg.lan_host {
                 let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
@@ -981,12 +1113,14 @@ mod cluster_config_tests {
                 lan_ip: "192.168.1.20".into(),
                 preferred_role: Some("BACKBONE".into()),
                 manual_wifi_override: false,
+                contribute_host_hardware: None,
             },
             ClusterPeerOverride {
                 node_id: "bad-ts".into(),
                 lan_ip: "100.64.1.2".into(),
                 preferred_role: Some("backbone".into()),
                 manual_wifi_override: true,
+                contribute_host_hardware: None,
             },
         ];
 
@@ -1077,5 +1211,119 @@ mod cluster_config_tests {
         });
         let saved_client = store.save(client_ll, false).unwrap();
         assert!(saved_client.config.lan_host.is_none());
+    }
+
+    #[test]
+    fn config_syncs_cluster_machine_role_network_link_mode_and_training_bounds() {
+        use crate::cluster::models::ClusterTrainSyncStrategy;
+
+        let tmp = TempDir::new().unwrap();
+        let store = OfloConfigStore::new(tmp.path().join("state"), None);
+
+        // 1. Setting node_mode = Host syncs is_coordinator = false; Ethernet syncs EthernetDirect
+        let mut cfg = OfloConfig::default();
+        cfg.role = OfloRole::Cluster;
+        cfg.cluster.enabled = true;
+        cfg.cluster.node_mode = ClusterMachineRole::Host;
+        cfg.cluster.contribute_host_hardware = false;
+        cfg.cluster.network_link_mode = ClusterNetworkLinkMode::Ethernet;
+        cfg.cluster.training.enabled = true;
+        cfg.cluster.training.sync_strategy = ClusterTrainSyncStrategy::SyncDdpGloo;
+        cfg.cluster.training.sync_every_steps = 0; // reset to 8
+        cfg.cluster.training.outer_lr = -1.0; // reset to 0.7
+        cfg.cluster.training.outer_momentum = 2.0; // clamped to 0.999
+
+        let s1 = store.save(cfg, false).unwrap();
+        assert_eq!(s1.config.cluster.node_mode, ClusterMachineRole::Host);
+        assert!(!s1.config.cluster.is_coordinator);
+        assert!(!s1.config.cluster.contribute_host_hardware);
+        assert_eq!(
+            s1.config.cluster.network_link_mode,
+            ClusterNetworkLinkMode::Ethernet
+        );
+        assert_eq!(
+            s1.config.cluster.transport_mode,
+            ClusterTransportMode::EthernetDirect
+        );
+        assert_eq!(s1.config.cluster.training.sync_every_steps, 8);
+        assert!((s1.config.cluster.training.outer_lr - 0.7).abs() < 1e-6);
+        assert!((s1.config.cluster.training.outer_momentum - 0.999).abs() < 1e-6);
+
+        // 2. Flipping node_mode back to Server syncs is_coordinator = true; LAN syncs Auto
+        let mut cfg2 = s1.config.clone();
+        cfg2.cluster.node_mode = ClusterMachineRole::Server;
+        cfg2.cluster.network_link_mode = ClusterNetworkLinkMode::Lan;
+        let s2 = store.save(cfg2, false).unwrap();
+        assert_eq!(s2.config.cluster.node_mode, ClusterMachineRole::Server);
+        assert!(s2.config.cluster.is_coordinator);
+        assert_eq!(s2.config.cluster.network_link_mode, ClusterNetworkLinkMode::Lan);
+        assert_eq!(s2.config.cluster.transport_mode, ClusterTransportMode::Auto);
+
+        // 3. Legacy JSON with only isCoordinator: false loads with node_mode = Host
+        let legacy_host_json = r#"{"schemaVersion":2,"role":"Cluster","cluster":{"enabled":true,"isCoordinator":false,"transportMode":"ethernetSwitch"}}"#;
+        let parsed: OfloConfig = serde_json::from_str(legacy_host_json).unwrap();
+        let saved_legacy = store.save(parsed, false).unwrap();
+        assert_eq!(saved_legacy.config.cluster.node_mode, ClusterMachineRole::Host);
+        assert!(!saved_legacy.config.cluster.is_coordinator);
+        assert_eq!(
+            saved_legacy.config.cluster.network_link_mode,
+            ClusterNetworkLinkMode::Ethernet
+        );
+        assert_eq!(
+            saved_legacy.config.cluster.transport_mode,
+            ClusterTransportMode::EthernetSwitch
+        );
+
+        // 4. Verify project_compat_files projects training/config.json for Cluster Host AND matches C# enabled gating
+        let train_dir = tmp.path().join("training");
+        fs::create_dir_all(&train_dir).unwrap();
+        let tr_cfg_path = train_dir.join("config.json");
+        fs::write(&tr_cfg_path, "{}\n").unwrap();
+
+        let mut host_cfg = OfloConfig::default();
+        host_cfg.role = OfloRole::Cluster;
+        host_cfg.training_dir = train_dir.to_string_lossy().to_string();
+        host_cfg.cluster.enabled = true;
+        host_cfg.cluster.set_node_mode(ClusterMachineRole::Host);
+        host_cfg.cluster.contribute_host_hardware = true;
+        host_cfg.cluster.set_network_link_mode(ClusterNetworkLinkMode::Ethernet);
+        host_cfg.cluster.training.enabled = true;
+        host_cfg.cluster.training.sync_strategy = ClusterTrainSyncStrategy::DiLoCo;
+        store.save(host_cfg, true).unwrap();
+
+        let projected: Value =
+            serde_json::from_str(&fs::read_to_string(&tr_cfg_path).unwrap()).unwrap();
+        assert_eq!(projected["clusterTraining"]["enabled"], Value::Bool(true));
+        assert_eq!(
+            projected["clusterTraining"]["nodeMode"],
+            Value::String("host".into())
+        );
+        assert_eq!(
+            projected["clusterTraining"]["contributeHostHardware"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            projected["clusterTraining"]["networkLinkMode"],
+            Value::String("ethernet".into())
+        );
+        assert_eq!(
+            projected["clusterTraining"]["syncStrategy"],
+            Value::String("diLoCo".into())
+        );
+
+        // Non-cluster Standalone with cluster.enabled == false must project clusterTraining.enabled == false
+        let mut standalone_cfg = OfloConfig::default();
+        standalone_cfg.role = OfloRole::Standalone;
+        standalone_cfg.training_dir = train_dir.to_string_lossy().to_string();
+        standalone_cfg.cluster.enabled = false;
+        standalone_cfg.cluster.training.enabled = true;
+        store.save(standalone_cfg, true).unwrap();
+
+        let projected_sa: Value =
+            serde_json::from_str(&fs::read_to_string(&tr_cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            projected_sa["clusterTraining"]["enabled"],
+            Value::Bool(false)
+        );
     }
 }

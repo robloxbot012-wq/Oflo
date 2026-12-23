@@ -25,6 +25,8 @@ public partial class ClusterSettingsPanel : UserControl
     private ClusterDaemonService? _daemonService;
     private bool _suppressUiEvents = true;
     private bool _hasPendingLocalEdits;
+    private ClusterMachineRole _nodeMode = ClusterMachineRole.Server;
+    private bool _contributeHostHardware = true;
     private ClusterStatusSnapshot? _lastStatus;
     private List<StorageDriveProfileDto> _knownDrives = new();
 
@@ -178,7 +180,11 @@ public partial class ClusterSettingsPanel : UserControl
         _suppressUiEvents = true;
         try
         {
+            _nodeMode = cluster.NodeMode;
+            _contributeHostHardware = cluster.ContributeHostHardware;
             SelectTransportModeInCombo(cluster.TransportMode);
+            UpdateRoleAndLinkToggleVisuals(cluster);
+            UpdateClusterTrainingSummaryPill(cfg, cluster);
             AutoRolesBox.IsChecked = cluster.AutoRoleAssignment;
             AutoHaldaBox.IsChecked = cluster.AutoHaldaPlacement;
             AutoNetcodeBox.IsChecked = cluster.AutoSpeculativeNetcode;
@@ -235,7 +241,10 @@ public partial class ClusterSettingsPanel : UserControl
 
         var nextCluster = curCluster with
         {
+            NodeMode = _nodeMode,
+            ContributeHostHardware = _contributeHostHardware,
             TransportMode = mode,
+            NetworkLinkMode = mode.ToNetworkLinkMode(),
             FastestDrivePolicy = drivePolicy,
             AutoRoleAssignment = AutoRolesBox.IsChecked != false,
             AutoHaldaPlacement = AutoHaldaBox.IsChecked != false,
@@ -243,8 +252,146 @@ public partial class ClusterSettingsPanel : UserControl
             AutoBinaryRelay = AutoBinaryRelayBox.IsChecked != false
         };
 
-        var (saved, changed) = _configStore.SaveConfig(cur with { Cluster = nextCluster }, projectCompatFiles: false);
+        var (saved, changed) = _configStore.SaveConfig(cur with { Cluster = nextCluster }, projectCompatFiles: true);
         return changed ? saved : cur;
+    }
+
+    private void UpdateRoleAndLinkToggleVisuals(ClusterConfigDto cluster)
+    {
+        bool isServer = cluster.NodeMode == ClusterMachineRole.Server;
+        if (ClusterRoleServerBtn != null && ClusterRoleHostBtn != null)
+        {
+            ClusterRoleServerBtn.SetResourceReference(Control.BackgroundProperty, isServer ? "TerminalInvertBg" : "SurfaceWindow");
+            ClusterRoleServerBtn.SetResourceReference(Control.BorderBrushProperty, isServer ? "BorderActive" : "BorderHairline");
+            ClusterRoleServerBtn.SetResourceReference(Control.ForegroundProperty, isServer ? "TerminalInvertFg" : "TextSecondary");
+
+            ClusterRoleHostBtn.SetResourceReference(Control.BackgroundProperty, !isServer ? "TerminalInvertBg" : "SurfaceWindow");
+            ClusterRoleHostBtn.SetResourceReference(Control.BorderBrushProperty, !isServer ? "BorderActive" : "BorderHairline");
+            ClusterRoleHostBtn.SetResourceReference(Control.ForegroundProperty, !isServer ? "TerminalInvertFg" : "TextSecondary");
+        }
+        if (ClusterRoleSummaryText != null)
+        {
+            ClusterRoleSummaryText.Text = isServer
+                ? "MACHINE ROLE: SERVER (Main AI Server)"
+                : (cluster.ContributeHostHardware
+                    ? "MACHINE ROLE: HOST (Contributing GPU & RAM)"
+                    : "MACHINE ROLE: HOST (Consume Only — GPU Excluded)");
+        }
+        if (ClusterContributeHostBox != null)
+        {
+            ClusterContributeHostBox.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
+            ClusterContributeHostBox.IsChecked = cluster.ContributeHostHardware;
+        }
+
+        bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        if (ClusterLinkLanBtn != null && ClusterLinkEthBtn != null)
+        {
+            ClusterLinkLanBtn.SetResourceReference(Control.BackgroundProperty, !isEth ? "TerminalInvertBg" : "SurfaceWindow");
+            ClusterLinkLanBtn.SetResourceReference(Control.BorderBrushProperty, !isEth ? "BorderActive" : "BorderHairline");
+            ClusterLinkLanBtn.SetResourceReference(Control.ForegroundProperty, !isEth ? "TerminalInvertFg" : "TextSecondary");
+
+            ClusterLinkEthBtn.SetResourceReference(Control.BackgroundProperty, isEth ? "TerminalInvertBg" : "SurfaceWindow");
+            ClusterLinkEthBtn.SetResourceReference(Control.BorderBrushProperty, isEth ? "BorderActive" : "BorderHairline");
+            ClusterLinkEthBtn.SetResourceReference(Control.ForegroundProperty, isEth ? "TerminalInvertFg" : "TextSecondary");
+        }
+    }
+
+    private void UpdateClusterTrainingSummaryPill(OfloConfig cfg, ClusterConfigDto cluster)
+    {
+        if (ClusterTrainingSummaryPill == null || ClusterTrainingSummaryPillText == null) return;
+        var train = cluster.Training ?? ClusterTrainingConfigDto.Default;
+        bool active = (cfg.Role == OfloRole.Cluster || cluster.Enabled) && train.Enabled;
+        ClusterTrainingSummaryPill.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        if (active)
+        {
+            string strat = train.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "Sync DDP" : "DiLoCo";
+            string hostNote = cluster.NodeMode == ClusterMachineRole.Host && !cluster.ContributeHostHardware
+                ? " · Host excl."
+                : "";
+            ClusterTrainingSummaryPillText.Text = $"TRAIN POOL: {strat} ({train.SyncEverySteps}st){hostNote}";
+        }
+    }
+
+    private void ClusterRoleBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _configStore == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
+        _nodeMode = string.Equals(tag, "Host", StringComparison.OrdinalIgnoreCase)
+            ? ClusterMachineRole.Host
+            : ClusterMachineRole.Server;
+        _hasPendingLocalEdits = true;
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            _suppressUiEvents = true;
+            try
+            {
+                UpdateRoleAndLinkToggleVisuals(saved.Cluster);
+                UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
+            }
+            finally { _suppressUiEvents = false; }
+            ConfigUpdated?.Invoke(saved);
+            SetFeedback(
+                _nodeMode == ClusterMachineRole.Server
+                    ? "Cluster role set to SERVER (Main AI Server)."
+                    : "Cluster role set to HOST (Workstation Host).",
+                isError: false);
+        }
+    }
+
+    private void ClusterContributeHost_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _configStore == null || ClusterContributeHostBox == null) return;
+        _contributeHostHardware = ClusterContributeHostBox.IsChecked != false;
+        _hasPendingLocalEdits = true;
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            _suppressUiEvents = true;
+            try
+            {
+                UpdateRoleAndLinkToggleVisuals(saved.Cluster);
+                UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
+            }
+            finally { _suppressUiEvents = false; }
+            ConfigUpdated?.Invoke(saved);
+            SetFeedback(
+                _contributeHostHardware
+                    ? "Host GPU & RAM contribution ON (synced with SERVER & TRAINING settings)."
+                    : "Host GPU & RAM contribution OFF (excluded from cluster inference & training).",
+                isError: false);
+        }
+    }
+
+    private void ClusterNetworkLinkBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _configStore == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
+        var targetLink = string.Equals(tag, "Ethernet", StringComparison.OrdinalIgnoreCase)
+            ? ClusterNetworkLinkMode.Ethernet
+            : ClusterNetworkLinkMode.Lan;
+        var nextTransport = targetLink.ToTransportMode(ReadSelectedTransportMode());
+        _suppressUiEvents = true;
+        try
+        {
+            SelectTransportModeInCombo(nextTransport);
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+        _hasPendingLocalEdits = true;
+        RefreshLocalNicReadout(nextTransport);
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            _suppressUiEvents = true;
+            try { UpdateRoleAndLinkToggleVisuals(saved.Cluster); }
+            finally { _suppressUiEvents = false; }
+            ConfigUpdated?.Invoke(saved);
+            SetFeedback($"Cluster link mode set to {targetLink.ToDisplayLabel()}.", isError: false);
+        }
     }
 
     private void SelectTransportModeInCombo(ClusterTransportMode mode)
@@ -583,7 +730,11 @@ public partial class ClusterSettingsPanel : UserControl
                 ClusterLinkClass.Loopback => "[LOCAL]",
                 _ => "[LAN]"
             };
-            string coordTag = peer.IsCoordinator ? " [MAIN SERVER]" : "";
+            string coordTag = peer.IsEffectiveCoordinator
+                ? " [SERVER]"
+                : (peer.IsHostNode
+                    ? (peer.ContributeHostHardware ? " [HOST · POOL ON]" : " [HOST · EXCLUDED]")
+                    : " [OFLONODE]");
             var headline = new TextBlock
             {
                 Text = $"{linkBadge} {peer.HostName} ({peer.LanIp}){coordTag}",
@@ -671,7 +822,13 @@ public partial class ClusterSettingsPanel : UserControl
         RefreshLocalNicReadout(mode);
         var saved = PersistCurrentClusterInputs();
         _hasPendingLocalEdits = false;
-        if (saved != null) ConfigUpdated?.Invoke(saved);
+        if (saved != null)
+        {
+            _suppressUiEvents = true;
+            try { UpdateRoleAndLinkToggleVisuals(saved.Cluster); }
+            finally { _suppressUiEvents = false; }
+            ConfigUpdated?.Invoke(saved);
+        }
         SetFeedback($"Cluster transport mode set to {mode.ToDisplayLabel()}.", isError: false);
     }
 

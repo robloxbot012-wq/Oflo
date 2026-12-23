@@ -510,8 +510,23 @@ public sealed class OfloConfigStore
         var cleanDrivePolicy = rawCluster.FastestDrivePolicy ?? FastestDrivePolicyDto.AutoPolicy;
         if (!cleanDrivePolicy.IsAuto && string.IsNullOrWhiteSpace(cleanDrivePolicy.DriveRoot))
             cleanDrivePolicy = FastestDrivePolicyDto.AutoPolicy;
+        var rawClusterTrain = rawCluster.Training ?? ClusterTrainingConfigDto.Default;
+        var cleanClusterTrain = rawClusterTrain with
+        {
+            SyncEverySteps = Math.Clamp(rawClusterTrain.SyncEverySteps > 0 ? rawClusterTrain.SyncEverySteps : 8, 1, 256),
+            OuterLr = (double.IsFinite(rawClusterTrain.OuterLr) && rawClusterTrain.OuterLr > 0)
+                ? Math.Clamp(rawClusterTrain.OuterLr, 0.01, 2.0)
+                : 0.7,
+            OuterMomentum = (double.IsFinite(rawClusterTrain.OuterMomentum) && rawClusterTrain.OuterMomentum >= 0)
+                ? Math.Clamp(rawClusterTrain.OuterMomentum, 0.0, 0.999)
+                : 0.9
+        };
         var cleanCluster = rawCluster with
         {
+            NodeMode = rawCluster.NodeMode,
+            NetworkLinkMode = rawCluster.TransportMode.ToNetworkLinkMode(),
+            TransportMode = rawCluster.TransportMode,
+            Training = cleanClusterTrain,
             FastestDrivePolicy = cleanDrivePolicy,
             CoordinatorPort = rawCluster.CoordinatorPort is >= 1024 and <= 65535 ? rawCluster.CoordinatorPort : ClusterConfigDto.DefaultCoordinatorPort,
             RpcGuardPort = rawCluster.RpcGuardPort is >= 1024 and <= 65535 ? rawCluster.RpcGuardPort : ClusterConfigDto.DefaultRpcGuardPort,
@@ -813,6 +828,21 @@ public sealed class OfloConfigStore
                         ["endTimeLocal"] = sched.EndTimeLocal,
                         ["daysOfWeek"] = nestedDaysArr,
                         ["pauseOnActiveQuery"] = sched.PauseOnActiveQuery
+                    };
+                    var clusterCfg = cfg.Cluster ?? ClusterConfigDto.Default;
+                    var clusterTrain = clusterCfg.Training ?? ClusterTrainingConfigDto.Default;
+                    bool clusterTrainEnabled = (cfg.Role == OfloRole.Cluster || clusterCfg.Enabled) && clusterTrain.Enabled;
+                    obj["clusterTraining"] = new JsonObject
+                    {
+                        ["enabled"] = clusterTrainEnabled,
+                        ["nodeMode"] = clusterCfg.NodeMode == ClusterMachineRole.Host ? "host" : "server",
+                        ["contributeHostHardware"] = clusterCfg.ContributeHostHardware,
+                        ["networkLinkMode"] = clusterCfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet ? "ethernet" : "lan",
+                        ["syncStrategy"] = clusterTrain.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "syncDdpGloo" : "diLoCo",
+                        ["syncEverySteps"] = clusterTrain.SyncEverySteps,
+                        ["outerLr"] = clusterTrain.OuterLr,
+                        ["outerMomentum"] = clusterTrain.OuterMomentum,
+                        ["includeContributingHost"] = clusterTrain.IncludeContributingHost
                     };
                     WriteJsonAtomic(trPath, obj);
                 }

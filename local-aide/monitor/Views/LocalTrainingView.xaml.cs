@@ -20,22 +20,6 @@ namespace LocalAideMonitor.Views;
 
 public partial class LocalTrainingView : UserControl
 {
-    private sealed class BaseModelOption
-    {
-        public string Tag { get; }
-        public string Digest { get; }
-        public string DisplayLabel { get; }
-
-        public BaseModelOption(string tag, string digest, string displayLabel)
-        {
-            Tag = tag;
-            Digest = digest;
-            DisplayLabel = displayLabel;
-        }
-
-        public override string ToString() => DisplayLabel;
-    }
-
     private readonly SpringChannel _progressWidthSpring;
     private StatsSnapshot _lastSnap = new();
     private double _lastProgressPct;
@@ -58,8 +42,6 @@ public partial class LocalTrainingView : UserControl
     private TrainingAdvisorRecommendation? _lastRecommendation;
     private bool _suppressSelectionEvents;
     private bool _saveInFlight;
-    private bool _modelsLoadedOnce;
-    private List<BaseModelOption> _baseModelOptions = new();
 
     public event Action? PopOutLossGraphRequested;
     public event Action? ResetLossGraphRequested;
@@ -81,7 +63,6 @@ public partial class LocalTrainingView : UserControl
             }
             UpdateScheduleStatusDisplay();
             RefreshAdvisorBanner();
-            _ = RefreshBaseModelsAsync(forceRefresh: false);
         };
         Unloaded += (_, _) =>
         {
@@ -94,6 +75,7 @@ public partial class LocalTrainingView : UserControl
         UpdateMethodSegmentStyles();
         UpdatePackMixSummary();
         UpdateScheduleStatusDisplay();
+        UpdateClusterTrainingPoolPill(ResolveConfigStore()?.Load(), _lastSnap.TrainingStatus);
         RefreshAdvisorBanner();
     }
 
@@ -115,7 +97,6 @@ public partial class LocalTrainingView : UserControl
 
         _orchestrator.UpdateObservedTelemetry(_lastSnap);
         ApplyConfigToControls(_configStore.Load());
-        _ = RefreshBaseModelsAsync(forceRefresh: false);
     }
 
     private void OnOfloConfigChanged(OfloConfig updated)
@@ -206,9 +187,7 @@ public partial class LocalTrainingView : UserControl
             string modelTag = !string.IsNullOrWhiteSpace(tr.BaseModelTag)
                 ? tr.BaseModelTag
                 : (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag) ? cfg.ActiveModel.Tag : "");
-            SyncBaseModelComboSelection(modelTag, tr.BaseModelDigest ?? cfg.ActiveModel.Digest ?? "");
-            if (!_modelsLoadedOnce)
-                _ = RefreshBaseModelsAsync(forceRefresh: false);
+            UpdateActiveTrainingModelBadge(modelTag);
         }
         finally
         {
@@ -218,7 +197,95 @@ public partial class LocalTrainingView : UserControl
         UpdateMethodSegmentStyles();
         UpdatePackMixSummary();
         UpdateScheduleStatusDisplay();
+        UpdateClusterTrainingPoolPill(cfg, _lastSnap.TrainingStatus);
         RefreshAdvisorBanner();
+    }
+
+    public static string FormatClusterTrainingPoolSummary(
+        OfloConfig? cfg,
+        TrainingStatus? ts = null,
+        IReadOnlyList<ClusterTrainParticipantDto>? liveParticipants = null,
+        string? localGpuName = null,
+        long localVramTotalMb = 0)
+    {
+        var cluster = cfg?.Cluster ?? ClusterConfigDto.Default;
+        var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
+        string strat = !string.IsNullOrWhiteSpace(ts?.SyncStrategy)
+            ? ts!.SyncStrategy
+            : (trainCfg.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "DDP" : "DiLoCo");
+        if (strat.Equals("SyncDdpGloo", StringComparison.OrdinalIgnoreCase) || strat.Equals("syncDdpGloo", StringComparison.OrdinalIgnoreCase))
+            strat = "DDP";
+        else if (strat.Equals("diLoCo", StringComparison.OrdinalIgnoreCase) || strat.Equals("DiLoCo", StringComparison.OrdinalIgnoreCase))
+            strat = "DiLoCo";
+
+        int round = ts != null && ts.ClusterSyncRound > 0 ? ts.ClusterSyncRound : (ts?.Round ?? 0);
+        string roundLabel = round > 0 ? $"Round {round}" : (ts?.ClusterTrainingActive == true ? "Syncing" : "Ready");
+
+        if (liveParticipants != null && liveParticipants.Count > 0)
+        {
+            var included = liveParticipants.Where(p => p.Included).ToList();
+            var excluded = liveParticipants.Where(p => !p.Included).ToList();
+            long totalMb = included.Sum(p => Math.Max(0, p.VramTotalMb));
+            string gpuNames = included.Count > 0
+                ? string.Join(" + ", included.Select(p => $"{p.HostName} ({p.GpuName})"))
+                : "0 active GPUs";
+            string exclNote = excluded.Count > 0 ? $" · Host excluded ({excluded.Count})" : "";
+            string vramNote = totalMb > 0 ? $" · {totalMb / 1024.0:0.#} GB VRAM" : "";
+            return $"{included.Count} GPU(s): {gpuNames}{vramNote}{exclNote} · {strat} ({roundLabel})";
+        }
+
+        if (ts?.ParticipatingNodes is { Count: > 0 } statusNodes)
+        {
+            string vramNote = ts.CombinedVramMb > 0 ? $" · {ts.CombinedVramMb / 1024.0:0.#} GB VRAM" : "";
+            return $"{statusNodes.Count} GPU(s): {string.Join(" + ", statusNodes)}{vramNote} · {strat} ({roundLabel})";
+        }
+
+        if (cfg != null)
+        {
+            var pool = ClusterTrainingParticipantPlanner.EvaluateParticipants(cfg, localGpuName, localVramTotalMb);
+            string names = pool.IncludedParticipants.Count > 0
+                ? string.Join(" + ", pool.IncludedParticipants.Select(p => $"{p.HostName} ({p.GpuName})"))
+                : "0 active GPUs";
+            string exclNote = pool.ExcludedParticipants.Count > 0 ? " · Host excluded (contribution OFF)" : "";
+            string vramNote = pool.CombinedVramMb > 0 ? $" · {pool.CombinedVramMb / 1024.0:0.#} GB VRAM" : "";
+            return $"{pool.IncludedParticipants.Count} GPU(s): {names}{vramNote}{exclNote} · {strat} ({roundLabel})";
+        }
+
+        return $"Cluster Pool · {strat} ({roundLabel})";
+    }
+
+    private void UpdateClusterTrainingPoolPill(OfloConfig? cfg, TrainingStatus? ts)
+    {
+        if (!IsInitialized || ClusterTrainingPoolPill == null || ClusterPoolSummaryText == null || ClusterPoolStrategyText == null)
+            return;
+
+        var cluster = cfg?.Cluster ?? ClusterConfigDto.Default;
+        var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
+        bool showPill = (ts?.ClusterTrainingActive == true)
+            || (cfg != null && (cfg.Role == OfloRole.Cluster || cluster.Enabled) && trainCfg.Enabled);
+
+        ClusterTrainingPoolPill.Visibility = showPill ? Visibility.Visible : Visibility.Collapsed;
+        if (!showPill) return;
+
+        string localGpuName = _lastSnap.Gpu?.Available == true ? _lastSnap.Gpu.Name : "";
+        long localVramMb = _lastSnap.Gpu?.Available == true ? _lastSnap.Gpu.VramTotalMb : 0;
+        ClusterPoolSummaryText.Text = FormatClusterTrainingPoolSummary(cfg, ts, null, localGpuName, localVramMb);
+
+        string strat = !string.IsNullOrWhiteSpace(ts?.SyncStrategy)
+            ? (ts!.SyncStrategy.Contains("ddp", StringComparison.OrdinalIgnoreCase) ? "DDP" : "DiLoCo")
+            : (trainCfg.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "DDP" : "DiLoCo");
+        int round = ts != null && ts.ClusterSyncRound > 0 ? ts.ClusterSyncRound : (ts?.Round ?? 0);
+        string roundTag = round > 0 ? $"R{round}" : (ts?.ClusterTrainingActive == true ? "ACTIVE" : "READY");
+        ClusterPoolStrategyText.Text = $"{strat} · {trainCfg.SyncEverySteps}st · {roundTag}";
+
+        bool hostExcluded = cluster.NodeMode == ClusterMachineRole.Host && !cluster.ContributeHostHardware;
+        string toneKey = hostExcluded ? "SignalWarning" : "SignalLocal";
+        string tintKey = hostExcluded ? "TintWarningBg" : "TintLocalBg";
+        ClusterTrainingPoolPill.Background = TryFindBrush(tintKey, Brushes.Transparent);
+        ClusterTrainingPoolPill.BorderBrush = TryFindBrush(toneKey, Brushes.LightGreen);
+        ClusterPoolDot.Fill = TryFindBrush(toneKey, Brushes.LightGreen);
+        ClusterPoolStrategyBadge.BorderBrush = TryFindBrush(toneKey, Brushes.LightGreen);
+        ClusterPoolStrategyText.Foreground = TryFindBrush(toneKey, Brushes.LightGreen);
     }
 
     private void OnThemeChanged(AppAppearance _)
@@ -227,6 +294,7 @@ public partial class LocalTrainingView : UserControl
         _lastRunDetailsFingerprint = "";
         UpdateMethodSegmentStyles();
         UpdateScheduleStatusDisplay();
+        UpdateClusterTrainingPoolPill(ResolveConfigStore()?.Load(), _lastSnap.TrainingStatus);
         RefreshAdvisorBanner();
         Render(_lastSnap);
     }
@@ -792,178 +860,26 @@ public partial class LocalTrainingView : UserControl
         return result;
     }
 
-    private async Task RefreshBaseModelsAsync(bool forceRefresh)
+    private void UpdateActiveTrainingModelBadge(string? tag)
     {
-        var store = ResolveConfigStore();
-        if (store == null || BaseModelComboBox == null) return;
-        _modelsLoadedOnce = true;
-
-        try
-        {
-            var cfg = store.Load();
-            var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
-            var options = new List<BaseModelOption>();
-
-            if (targetMode == EngineTargetMode.ClientPaired)
-            {
-                OfloControlClient? owned = null;
-                try
-                {
-                    var client = App.Instance?.OfloControlClient ?? (owned = new OfloControlClient(store));
-                    var res = await client.GetModelsAsync(ct: CancellationToken.None);
-                    if (res.Ok && res.Data?.Models != null)
-                    {
-                        foreach (var m in res.Data.Models)
-                        {
-                            double gb = m.SizeBytes / (1024.0 * 1024.0 * 1024.0);
-                            options.Add(new BaseModelOption(m.Tag, m.Digest ?? "", $"{m.Tag} ({gb:0.0} GB)"));
-                        }
-                    }
-                }
-                finally
-                {
-                    owned?.Dispose();
-                }
-            }
-            else if (targetMode == EngineTargetMode.LocalEngine)
-            {
-                var catalog = new OllamaCatalogService(store);
-                long vramMb = _lastSnap.Gpu?.Available == true ? _lastSnap.Gpu.VramTotalMb : 0;
-                var scanned = await Task.Run(() => catalog.ScanInstalledModels(vramMb, forceRefresh: forceRefresh));
-                foreach (var m in scanned)
-                {
-                    double gb = m.SizeBytes / (1024.0 * 1024.0 * 1024.0);
-                    options.Add(new BaseModelOption(m.Tag, m.Digest ?? "", $"{m.Tag} ({gb:0.0} GB)"));
-                }
-            }
-
-            string preferredTag = !string.IsNullOrWhiteSpace(cfg.Training?.BaseModelTag)
-                ? cfg.Training!.BaseModelTag
-                : (cfg.ActiveModel?.Tag ?? "");
-            string preferredDigest = !string.IsNullOrWhiteSpace(cfg.Training?.BaseModelDigest)
-                ? cfg.Training!.BaseModelDigest
-                : (cfg.ActiveModel?.Digest ?? "");
-
-            if (!string.IsNullOrWhiteSpace(preferredTag)
-                && !options.Any(o => o.Tag.Equals(preferredTag, StringComparison.OrdinalIgnoreCase)))
-            {
-                options.Insert(0, new BaseModelOption(preferredTag, preferredDigest, preferredTag));
-            }
-
-            if (options.Count == 0)
-            {
-                options.Add(new BaseModelOption("", "", "no models detected"));
-            }
-
-            _baseModelOptions = options;
-            _suppressSelectionEvents = true;
-            try
-            {
-                BaseModelComboBox.Items.Clear();
-                int selIdx = 0;
-                for (int i = 0; i < options.Count; i++)
-                {
-                    BaseModelComboBox.Items.Add(options[i]);
-                    if (!string.IsNullOrWhiteSpace(preferredTag)
-                        && options[i].Tag.Equals(preferredTag, StringComparison.OrdinalIgnoreCase))
-                    {
-                        selIdx = i;
-                    }
-                }
-                BaseModelComboBox.SelectedIndex = selIdx;
-            }
-            finally
-            {
-                _suppressSelectionEvents = false;
-            }
-        }
-        catch { }
-    }
-
-    private void SyncBaseModelComboSelection(string tag, string digest)
-    {
-        if (BaseModelComboBox == null) return;
-        string cleanTag = (tag ?? "").Trim();
-
-        for (int i = 0; i < BaseModelComboBox.Items.Count; i++)
-        {
-            if (BaseModelComboBox.Items[i] is BaseModelOption opt
-                && opt.Tag.Equals(cleanTag, StringComparison.OrdinalIgnoreCase))
-            {
-                if (BaseModelComboBox.SelectedIndex != i)
-                    BaseModelComboBox.SelectedIndex = i;
-                return;
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(cleanTag))
-        {
-            var added = new BaseModelOption(cleanTag, digest ?? "", cleanTag);
-            _baseModelOptions.Insert(0, added);
-            BaseModelComboBox.Items.Insert(0, added);
-            BaseModelComboBox.SelectedIndex = 0;
-        }
-        else if (BaseModelComboBox.Items.Count == 0)
-        {
-            var empty = new BaseModelOption("", "", "no models detected");
-            _baseModelOptions.Add(empty);
-            BaseModelComboBox.Items.Add(empty);
-            BaseModelComboBox.SelectedIndex = 0;
-        }
-    }
-
-    private async void BaseModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (!IsInitialized || _suppressSelectionEvents) return;
-        if (BaseModelComboBox.SelectedItem is not BaseModelOption opt) return;
-        if (string.IsNullOrWhiteSpace(opt.Tag)) return;
-
-        var store = ResolveConfigStore();
-        if (store == null) return;
-
-        var currentCfg = store.Load();
-        var updatedTraining = (currentCfg.Training ?? TrainingSelectionConfig.Default) with
-        {
-            BaseModelTag = opt.Tag,
-            BaseModelDigest = opt.Digest ?? ""
-        };
-        var candidate = currentCfg with { Training = updatedTraining };
-        var (saved, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
-        if (changed)
-        {
-            ShowSaveStatus($"Base model set to {opt.Tag}", isError: false);
-            TrainingConfigSaved?.Invoke(saved);
-            if (saved.Role == OfloRole.Client
-                && OfloConfigStore.ResolveEngineTargetMode(saved) == EngineTargetMode.ClientPaired)
-            {
-                var client = App.Instance?.OfloControlClient;
-                if (client != null)
-                {
-                    try { _ = await client.ApplyTrainingConfigAsync(updatedTraining, ct: CancellationToken.None); } catch { }
-                }
-            }
-        }
-        RefreshAdvisorBanner();
+        if (ActiveTrainingModelText == null) return;
+        string clean = (tag ?? "").Trim();
+        ActiveTrainingModelText.Text = string.IsNullOrWhiteSpace(clean) ? "auto" : clean;
     }
 
     private TrainingSelectionConfig BuildCurrentSelection()
     {
         var cfg = ResolveConfigStore()?.Load();
-        var selectedOpt = BaseModelComboBox?.SelectedItem as BaseModelOption;
-        string baseTag = !string.IsNullOrWhiteSpace(selectedOpt?.Tag)
-            ? selectedOpt!.Tag
-            : (cfg != null && !string.IsNullOrWhiteSpace(cfg.Training?.BaseModelTag)
-                ? cfg.Training!.BaseModelTag
-                : (cfg != null && !string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag)
-                    ? cfg.ActiveModel.Tag
-                    : (_lastSnap.TrainingStatus?.BaseModelTag ?? "")));
-        string baseDigest = !string.IsNullOrWhiteSpace(selectedOpt?.Tag)
-            ? (selectedOpt!.Digest ?? "")
-            : (cfg != null && !string.IsNullOrWhiteSpace(cfg.Training?.BaseModelDigest)
-                ? cfg.Training!.BaseModelDigest
-                : (cfg != null && !string.IsNullOrWhiteSpace(cfg.ActiveModel.Digest)
-                    ? cfg.ActiveModel.Digest
-                    : (_lastSnap.TrainingStatus?.BaseModelDigest ?? "")));
+        string baseTag = cfg != null && !string.IsNullOrWhiteSpace(cfg.Training?.BaseModelTag)
+            ? cfg.Training!.BaseModelTag
+            : (cfg != null && !string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag)
+                ? cfg.ActiveModel.Tag
+                : (_lastSnap.TrainingStatus?.BaseModelTag ?? ""));
+        string baseDigest = cfg != null && !string.IsNullOrWhiteSpace(cfg.Training?.BaseModelDigest)
+            ? cfg.Training!.BaseModelDigest
+            : (cfg != null && !string.IsNullOrWhiteSpace(cfg.ActiveModel.Digest)
+                ? cfg.ActiveModel.Digest
+                : (_lastSnap.TrainingStatus?.BaseModelDigest ?? ""));
 
         return new TrainingSelectionConfig(
             Method: _selectedMethod,
@@ -1085,10 +1001,10 @@ public partial class LocalTrainingView : UserControl
         {
             var cfg = _configStore?.Load();
             rec = _orchestrator.ComputeRecommendation(configOverride: cfg, datasetsOverride: datasets);
-            modelLabel = !string.IsNullOrWhiteSpace(cfg?.ActiveModel.Tag)
-                ? cfg!.ActiveModel.Tag
-                : (!string.IsNullOrWhiteSpace(cfg?.Training.BaseModelTag)
-                    ? cfg!.Training.BaseModelTag
+            modelLabel = !string.IsNullOrWhiteSpace(cfg?.Training.BaseModelTag)
+                ? cfg!.Training.BaseModelTag
+                : (!string.IsNullOrWhiteSpace(cfg?.ActiveModel.Tag)
+                    ? cfg!.ActiveModel.Tag
                     : (!string.IsNullOrWhiteSpace(_lastSnap.TrainingStatus?.BaseModelTag)
                         ? _lastSnap.TrainingStatus!.BaseModelTag
                         : (_lastSnap.LoadedModels != null && _lastSnap.LoadedModels.Count > 0 ? _lastSnap.LoadedModels[0].Name : "auto")));
@@ -1113,9 +1029,7 @@ public partial class LocalTrainingView : UserControl
         }
 
         _lastRecommendation = rec;
-        SyncBaseModelComboSelection(
-            string.Equals(modelLabel, "auto", StringComparison.OrdinalIgnoreCase) ? "" : modelLabel,
-            _configStore?.Load().Training?.BaseModelDigest ?? "");
+        UpdateActiveTrainingModelBadge(string.Equals(modelLabel, "auto", StringComparison.OrdinalIgnoreCase) ? "" : modelLabel);
 
         // Update per-method feasibility pills
         UpdateMethodPill(MethodSftPillBorder, MethodSftPillText, rec.MethodMatrix.TryGetValue("sft", out var sftF) ? sftF : null, MethodSftButton);
@@ -1504,6 +1418,7 @@ public partial class LocalTrainingView : UserControl
 
         RenderFitCard(ts);
         UpdateScheduleStatusDisplay();
+        UpdateClusterTrainingPoolPill(ResolveConfigStore()?.Load(), ts);
         RenderRunDetails(ts, tState, activeMethodKey);
         RenderTrainingLogs(ts);
         DrawCharts(s);
@@ -1796,7 +1711,19 @@ public partial class LocalTrainingView : UserControl
             : "—";
         string ctrlSummary = ts.Fit?.Controller?.LastEvent?.Label
             ?? (ts.Fit?.Controller != null ? $"{ts.Fit.Controller.Mode} • {ts.Fit.Controller.Phase}" : "—");
-        string fp = $"{tState}|{methodDisplay}|{datasetsDisplay}|{schedSummary}|{grpoDetail}|{dpoDetail}|{baseModel}|{loraCfg}|{datasetStr}|{batchesDetail}|{candidateVer}|{syncDetail}|{contModeStr}|{testLossDetail}|{storageDetail}|{baseScoreStr}|{lastScoreStr}|{baseIntelVal}|{curIntelVal}|{intelPillars}|{fitSummary}|{ctrlSummary}|{lastResult}|{ts.ConsecutiveRejections}|{ts.LoopHealth}";
+        var cfgForCluster = ResolveConfigStore()?.Load();
+        bool showClusterRow = ts.ClusterTrainingActive
+            || (cfgForCluster != null && (cfgForCluster.Role == OfloRole.Cluster || cfgForCluster.Cluster.Enabled) && cfgForCluster.Cluster.Training.Enabled);
+        string clusterPoolRow = showClusterRow
+            ? FormatClusterTrainingPoolSummary(
+                cfgForCluster,
+                ts,
+                null,
+                _lastSnap.Gpu?.Available == true ? _lastSnap.Gpu.Name : null,
+                _lastSnap.Gpu?.Available == true ? _lastSnap.Gpu.VramTotalMb : 0)
+            : "";
+
+        string fp = $"{tState}|{methodDisplay}|{datasetsDisplay}|{schedSummary}|{clusterPoolRow}|{grpoDetail}|{dpoDetail}|{baseModel}|{loraCfg}|{datasetStr}|{batchesDetail}|{candidateVer}|{syncDetail}|{contModeStr}|{testLossDetail}|{storageDetail}|{baseScoreStr}|{lastScoreStr}|{baseIntelVal}|{curIntelVal}|{intelPillars}|{fitSummary}|{ctrlSummary}|{lastResult}|{ts.ConsecutiveRejections}|{ts.LoopHealth}";
         if (fp == _lastRunDetailsFingerprint && RunDetailsPanel.Children.Count > 0) return;
         _lastRunDetailsFingerprint = fp;
 
@@ -1891,6 +1818,8 @@ public partial class LocalTrainingView : UserControl
 
         AddDetailRow("Training Method", methodDisplay, methodBrush, true);
         AddDetailRow("Dataset Packs", datasetsDisplay, datasetsDisplay == "—" ? textSecondary : textPrimary, true);
+        if (!string.IsNullOrEmpty(clusterPoolRow))
+            AddDetailRow("Cluster Train Pool", clusterPoolRow, accentGreen, true);
         if (!string.IsNullOrEmpty(grpoDetail))
             AddDetailRow("GRPO Rewards", grpoDetail, accentGreen, true);
         if (!string.IsNullOrEmpty(dpoDetail))

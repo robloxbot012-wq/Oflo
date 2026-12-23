@@ -8,10 +8,15 @@ pub mod staging;
 pub mod supervisor;
 
 pub use halda::{
-    rank_drives_fastest_first, rebalance_after_node_drop, select_coordinator_drive, solve_placement,
+    plan_cluster_training_shards, rank_drives_fastest_first, rebalance_after_node_drop,
+    select_coordinator_drive, solve_placement,
 };
 pub use models::{
-    ClusterConfig, ClusterNodeRole, ClusterPeerOverride, ClusterTransportMode,
+    ClusterConfig, ClusterMachineRole, ClusterNetworkLinkMode, ClusterNodeRole,
+    ClusterPeerOverride, ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
+    ClusterTrainDeltaUploadResponse, ClusterTrainParticipant, ClusterTrainSyncStrategy,
+    ClusterTrainingActionResponse, ClusterTrainingConfig, ClusterTrainingPlan,
+    ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, ClusterTransportMode,
     DriveSelectionResult, ElasticCapability, FastestDrivePolicy, GpuDeviceSpec, LinkClass,
     MoEModelProfile, NetcodeTelemetry, NodeHardwareProfile, NodePlacementAssignment,
     PeerLinkMetrics, PlacementPlan, RooflineEstimate, SessionPhase, StorageBusType,

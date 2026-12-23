@@ -181,6 +181,11 @@ public sealed class TrainingStatus
     [JsonPropertyName("grpoKlDivergence")] public double? GrpoKlDivergence { get; set; }
     [JsonPropertyName("dpoRewardMargin")] public double? DpoRewardMargin { get; set; }
     [JsonPropertyName("dpoWinAccuracy")] public double? DpoWinAccuracy { get; set; }
+    [JsonPropertyName("clusterTrainingActive")] public bool ClusterTrainingActive { get; set; }
+    [JsonPropertyName("participatingNodes")] public List<string> ParticipatingNodes { get; set; } = new();
+    [JsonPropertyName("syncStrategy")] public string SyncStrategy { get; set; } = "";
+    [JsonPropertyName("combinedVramMb")] public long CombinedVramMb { get; set; }
+    [JsonPropertyName("clusterSyncRound")] public int ClusterSyncRound { get; set; }
 }
 
 public sealed class AaProbeDeltaModel

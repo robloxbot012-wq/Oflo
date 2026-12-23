@@ -26,6 +26,22 @@
                     </StackPanel>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="ClusterTrainingSummaryPill"
+                                Background="{DynamicResource TintLocalBg}"
+                                BorderBrush="{DynamicResource SignalLocal}"
+                                BorderThickness="1"
+                                CornerRadius="0"
+                                Padding="7,3"
+                                Margin="0,0,6,0"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                            <TextBlock x:Name="ClusterTrainingSummaryPillText"
+                                       Text="CLUSTER TRAIN: DiLoCo"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource SignalLocal}"/>
+                        </Border>
                         <Border x:Name="ClusterStatusPill"
                                 Background="{DynamicResource SurfaceControl}"
                                 BorderBrush="{DynamicResource BorderStrong}"
@@ -56,6 +72,53 @@
                     </StackPanel>
                 </Grid>
 
+                <!-- Synced Cluster Machine Role (SERVER | HOST) & Host Contribution Strip -->
+                <Border Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="10,7"
+                        Margin="0,0,0,8">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,4">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="ClusterRoleServerBtn"
+                                        Content="[ SERVER ]"
+                                        Tag="Server"
+                                        Style="{DynamicResource AppleSecondaryButton}"
+                                        Padding="8,2"
+                                        MinHeight="24"
+                                        FontSize="10"
+                                        Margin="0,0,4,0"
+                                        Click="ClusterRoleBtn_Click"/>
+                                <Button x:Name="ClusterRoleHostBtn"
+                                        Content="[ HOST ]"
+                                        Tag="Host"
+                                        Style="{DynamicResource AppleSecondaryButton}"
+                                        Padding="8,2"
+                                        MinHeight="24"
+                                        FontSize="10"
+                                        Click="ClusterRoleBtn_Click"/>
+                            </StackPanel>
+                            <TextBlock x:Name="ClusterRoleSummaryText"
+                                       Text="MACHINE ROLE: SERVER (Main AI Server)"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Foreground="{DynamicResource TextPrimary}"
+                                       VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <CheckBox x:Name="ClusterContributeHostBox"
+                                  Content="Contribute this Host's GPU &amp; RAM to cluster inference &amp; cluster training"
+                                  IsChecked="True"
+                                  Visibility="Collapsed"
+                                  Foreground="{DynamicResource TextPrimary}"
+                                  FontFamily="{StaticResource MonoFontFamily}"
+                                  FontSize="11"
+                                  Margin="0,3,0,0"
+                                  Checked="ClusterContributeHost_Changed"
+                                  Unchecked="ClusterContributeHost_Changed"/>
+                    </StackPanel>
+                </Border>
+
                 <!-- Transport / Ethernet Sync Mode -->
                 <Border Background="{DynamicResource SurfaceWindow}"
                         BorderBrush="{DynamicResource BorderHairline}"
@@ -78,9 +141,29 @@
                                            Style="{DynamicResource TypeCaption}"
                                            FontSize="10"/>
                             </Border>
-                            <TextBlock Text="TRANSPORT &amp; ETHERNET SYNC MODE"
-                                       Style="{DynamicResource TypeCaption}"
-                                       VerticalAlignment="Center"/>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="LINK MODE &amp; TRANSPORT"
+                                           Style="{DynamicResource TypeCaption}"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,10,0"/>
+                                <Button x:Name="ClusterLinkLanBtn"
+                                        Content="[ LAN ]"
+                                        Tag="Lan"
+                                        Style="{DynamicResource AppleSecondaryButton}"
+                                        Padding="7,1"
+                                        MinHeight="22"
+                                        FontSize="9.5"
+                                        Margin="0,0,4,0"
+                                        Click="ClusterNetworkLinkBtn_Click"/>
+                                <Button x:Name="ClusterLinkEthBtn"
+                                        Content="[ ETHERNET ]"
+                                        Tag="Ethernet"
+                                        Style="{DynamicResource AppleSecondaryButton}"
+                                        Padding="7,1"
+                                        MinHeight="22"
+                                        FontSize="9.5"
+                                        Click="ClusterNetworkLinkBtn_Click"/>
+                            </StackPanel>
                         </DockPanel>
 
                         <ComboBox x:Name="TransportModeCombo"

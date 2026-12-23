@@ -572,6 +572,31 @@ public partial class EngineSettingsPanel : UserControl
         return (ModelComboBox.SelectedItem as ModelChoiceItem)?.Descriptor;
     }
 
+    private void SyncSelectedModelInCombo(string? tag)
+    {
+        if (ModelComboBox == null || string.IsNullOrWhiteSpace(tag)) return;
+        string clean = tag.Trim();
+        bool prev = _suppressUiEvents;
+        _suppressUiEvents = true;
+        try
+        {
+            for (int i = 0; i < ModelComboBox.Items.Count; i++)
+            {
+                if (ModelComboBox.Items[i] is ModelChoiceItem item
+                    && item.Descriptor.Tag.Equals(clean, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (ModelComboBox.SelectedIndex != i)
+                        ModelComboBox.SelectedIndex = i;
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            _suppressUiEvents = prev;
+        }
+    }
+
     private void RecalculateVramPreview()
     {
         var selected = GetSelectedModel();
@@ -861,7 +886,10 @@ public partial class EngineSettingsPanel : UserControl
             if (result.Ok)
             {
                 ShowApplyBanner("ENGINE READY", result.Message, isError: false);
-                ConfigUpdated?.Invoke(result.Config);
+                SyncSelectedModelInCombo(result.Config?.ActiveModel?.Tag);
+                RecalculateVramPreview();
+                if (result.Config != null)
+                    ConfigUpdated?.Invoke(result.Config);
             }
             else if (result.RolledBack)
             {
@@ -1040,12 +1068,21 @@ public partial class EngineSettingsPanel : UserControl
             {
                 if (res.Data.Ok && res.Data.Config != null)
                 {
-                    var synced = _configStore.Save(cfg with
+                    var remoteCfg = res.Data.Config;
+                    var mergedTraining = !string.IsNullOrWhiteSpace(remoteCfg.Training?.BaseModelTag)
+                        ? (cfg.Training ?? TrainingSelectionConfig.Default) with
+                        {
+                            BaseModelTag = remoteCfg.Training!.BaseModelTag,
+                            BaseModelDigest = remoteCfg.Training!.BaseModelDigest ?? ""
+                        }
+                        : cfg.Training;
+                    var (synced, _) = _configStore.SaveConfig(cfg with
                     {
-                        ConfigVersion = Math.Max(cfg.ConfigVersion, res.Data.Config.ConfigVersion),
-                        ActiveModel = res.Data.Config.ActiveModel,
-                        Slots = res.Data.Config.Slots
-                    });
+                        ConfigVersion = Math.Max(cfg.ConfigVersion, remoteCfg.ConfigVersion),
+                        ActiveModel = remoteCfg.ActiveModel,
+                        Slots = remoteCfg.Slots,
+                        Training = mergedTraining
+                    }, projectCompatFiles: true);
                     return res.Data with { Config = synced };
                 }
                 return res.Data;

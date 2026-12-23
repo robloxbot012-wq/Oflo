@@ -856,6 +856,15 @@ public sealed class LanStatsServer : IDisposable
         s.GrpoKlDivergence = GetDbl("grpoKlDivergence") ?? GetDbl("klDivergence");
         s.DpoRewardMargin = GetDbl("dpoRewardMargin") ?? GetDbl("dpoMargin");
         s.DpoWinAccuracy = GetDbl("dpoWinAccuracy") ?? GetDbl("dpoPreferenceAcc");
+        s.ClusterTrainingActive = GetBool("clusterTrainingActive", false) || GetBool("cluster_training_active", false);
+        var clusterNodes = GetStrList("participatingNodes");
+        if (clusterNodes.Count == 0) clusterNodes = GetStrList("participating_nodes");
+        s.ParticipatingNodes = clusterNodes;
+        var syncStrat = GetStr("syncStrategy");
+        if (string.IsNullOrEmpty(syncStrat)) syncStrat = GetStr("sync_strategy");
+        s.SyncStrategy = syncStrat;
+        s.CombinedVramMb = GetInt("combinedVramMb") ?? GetInt("combined_vram_mb") ?? 0;
+        s.ClusterSyncRound = GetInt("clusterSyncRound") ?? GetInt("cluster_sync_round") ?? s.Round;
         return s;
     }
 
@@ -873,6 +882,8 @@ public sealed class LanStatsServer : IDisposable
         status.LastResult ??= "";
         status.ActiveVersion = string.IsNullOrWhiteSpace(status.ActiveVersion) ? "base" : status.ActiveVersion;
         status.ActiveModelDigest ??= "";
+        status.ParticipatingNodes ??= new List<string>();
+        status.SyncStrategy ??= "";
         status.Method ??= "";
         status.Datasets ??= new List<string>();
         status.BaseModelTag ??= "";
@@ -1298,6 +1309,72 @@ public sealed class LanStatsServer : IDisposable
             Reason: reason);
     }
 
+    internal static string BuildTrainingScriptArguments(
+        string trainingScriptPath,
+        string trainingWorkDir,
+        bool enableContinuous,
+        OfloConfig? cfg,
+        IReadOnlyList<ClusterTrainParticipantDto>? activeParticipants = null)
+    {
+        var sb = new StringBuilder();
+        sb.Append(enableContinuous
+            ? $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -BaseDir \"{trainingWorkDir}\" -Force -Continuous"
+            : $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -BaseDir \"{trainingWorkDir}\" -WindowEnd 05:50");
+
+        var cluster = cfg?.Cluster;
+        var trainCfg = cluster?.Training;
+        bool clusterTrainActive = cfg != null
+            && cluster != null
+            && trainCfg != null
+            && (cfg.Role == OfloRole.Cluster || cluster.Enabled)
+            && trainCfg.Enabled;
+
+        if (clusterTrainActive)
+        {
+            string clusterRoleArg = cluster!.NodeMode == ClusterMachineRole.Host ? "worker" : "server";
+            string syncStrategyArg = trainCfg!.SyncStrategy.ToCliArg();
+            int syncEverySteps = Math.Clamp(trainCfg.SyncEverySteps > 0 ? trainCfg.SyncEverySteps : 8, 1, 256);
+            string networkModeArg = cluster.NetworkLinkMode.ToCliArg();
+
+            sb.Append(" -ClusterMode");
+            sb.Append($" -ClusterRole \"{clusterRoleArg}\"");
+            sb.Append($" -SyncStrategy \"{syncStrategyArg}\"");
+            sb.Append($" -SyncEverySteps {syncEverySteps}");
+            sb.Append($" -ClusterNetworkMode \"{networkModeArg}\"");
+
+            if (activeParticipants != null && activeParticipants.Count > 0)
+            {
+                string nodesJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(activeParticipants);
+                string escapedJson = nodesJson.Replace("\\", "\\\\").Replace("\"", "\\\"");
+                sb.Append($" -ClusterNodesJson \"{escapedJson}\"");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private IReadOnlyList<ClusterPeerDto>? TryFetchLiveClusterPeersSync()
+    {
+        try
+        {
+            string baseUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(600));
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/oflo/cluster/status");
+            string? token = ResolveExpectedHostToken();
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            using var resp = _http.SendAsync(req, cts.Token).GetAwaiter().GetResult();
+            if (!resp.IsSuccessStatusCode) return null;
+            string body = resp.Content.ReadAsStringAsync(cts.Token).GetAwaiter().GetResult();
+            var snap = JsonSerializer.Deserialize<ClusterStatusSnapshot>(body, _jsonOpts);
+            return snap?.Peers;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     internal (string HttpStatus, string JsonBody) HandleTrainStart(bool autoResume = false, bool? continuousOverride = null)
     {
         lock (_trainLock)
@@ -1395,9 +1472,40 @@ public sealed class LanStatsServer : IDisposable
                 }
 
                 string trainingWorkDir = EffectiveTrainingWorkDir;
-                var scriptArgs = enableContinuous
-                    ? $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -BaseDir \"{trainingWorkDir}\" -Force -Continuous"
-                    : $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -BaseDir \"{trainingWorkDir}\" -WindowEnd 05:50";
+                var ofloCfg = OfloConfigStore?.Load();
+                bool isClusterTraining = ofloCfg != null
+                    && (ofloCfg.Role == OfloRole.Cluster || ofloCfg.Cluster.Enabled)
+                    && ofloCfg.Cluster.Training.Enabled;
+
+                ClusterTrainingPoolSummary? clusterPool = null;
+                string? clusterNodesFilePath = null;
+                if (isClusterTraining && ofloCfg != null)
+                {
+                    var livePeers = TryFetchLiveClusterPeersSync();
+                    clusterPool = ClusterTrainingParticipantPlanner.EvaluateParticipants(
+                        ofloCfg,
+                        localGpuName: _latestGpu.Available ? _latestGpu.Name : null,
+                        localVramTotalMb: _latestGpu.Available ? _latestGpu.VramTotalMb : 0,
+                        livePeers: livePeers);
+
+                    try
+                    {
+                        Directory.CreateDirectory(EffectiveTrainingStateDir);
+                        clusterNodesFilePath = Path.Combine(EffectiveTrainingStateDir, "cluster-training-nodes.json");
+                        string nodesJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(clusterPool.IncludedParticipants);
+                        string tmpNodes = clusterNodesFilePath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
+                        File.WriteAllText(tmpNodes, nodesJson, new UTF8Encoding(false));
+                        MoveFileAtomicWithRetry(tmpNodes, clusterNodesFilePath);
+                    }
+                    catch { }
+                }
+
+                var scriptArgs = BuildTrainingScriptArguments(
+                    trainingScriptPath,
+                    trainingWorkDir,
+                    enableContinuous,
+                    ofloCfg,
+                    clusterPool?.IncludedParticipants);
 
                 var psi = new ProcessStartInfo
                 {
@@ -1410,6 +1518,10 @@ public sealed class LanStatsServer : IDisposable
                 if (!string.IsNullOrWhiteSpace(trainingWorkDir))
                 {
                     psi.Environment["OFLO_TRAINING_DIR"] = trainingWorkDir;
+                }
+                if (!string.IsNullOrWhiteSpace(clusterNodesFilePath))
+                {
+                    psi.Environment["OFLO_CLUSTER_NODES_FILE"] = clusterNodesFilePath;
                 }
                 var proc = Process.Start(psi);
                 if (proc == null)
@@ -1490,7 +1602,14 @@ public sealed class LanStatsServer : IDisposable
                     Method = current.Method ?? "",
                     Datasets = current.Datasets ?? new List<string>(),
                     BaseModelTag = current.BaseModelTag ?? "",
-                    BaseModelDigest = current.BaseModelDigest ?? ""
+                    BaseModelDigest = current.BaseModelDigest ?? "",
+                    ClusterTrainingActive = isClusterTraining,
+                    SyncStrategy = isClusterTraining && ofloCfg != null ? ofloCfg.Cluster.Training.SyncStrategy.ToCliArg() : "",
+                    ParticipatingNodes = clusterPool != null
+                        ? clusterPool.IncludedParticipants.Select(p => $"{p.HostName} ({p.GpuName})").ToList()
+                        : new List<string>(),
+                    CombinedVramMb = clusterPool?.CombinedVramMb ?? 0,
+                    ClusterSyncRound = 0
                 };
                 WriteTrainingStatusFile(next);
                 return ("200 OK", JsonSerializer.Serialize(new { ok = true, pid = proc.Id, state = "running", continuousEnabled = enableContinuous, autoResume }));

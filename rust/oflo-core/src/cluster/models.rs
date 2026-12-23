@@ -93,6 +93,394 @@ impl ClusterTransportMode {
             ClusterTransportMode::Auto | ClusterTransportMode::EthernetDirect
         )
     }
+
+    pub fn network_link_mode(self) -> ClusterNetworkLinkMode {
+        ClusterNetworkLinkMode::from_transport_mode(self)
+    }
+}
+
+/// High-level Cluster Machine Role toggleable in Connect & Server Settings:
+/// - `Server`: Main AI Server PC coordinating the cluster pool (`is_coordinator == true`).
+/// - `Host`: Workstation Host PC consuming the cluster, with optional local GPU & RAM contribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClusterMachineRole {
+    #[default]
+    #[serde(alias = "Server", alias = "SERVER", alias = "coordinator", alias = "Coordinator")]
+    Server,
+    #[serde(alias = "Host", alias = "HOST", alias = "worker", alias = "Worker")]
+    Host,
+}
+
+impl ClusterMachineRole {
+    pub fn is_server(self) -> bool {
+        matches!(self, ClusterMachineRole::Server)
+    }
+
+    pub fn is_host(self) -> bool {
+        matches!(self, ClusterMachineRole::Host)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClusterMachineRole::Server => "server",
+            ClusterMachineRole::Host => "host",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "server" | "coordinator" | "main" => Some(ClusterMachineRole::Server),
+            "host" | "workstation" | "worker" => Some(ClusterMachineRole::Host),
+            _ => None,
+        }
+    }
+}
+
+/// Simplified `LAN` vs `Ethernet` link mode in Server Settings, mapped 1-to-1 with
+/// `ClusterTransportMode` (`Ethernet` <=> `EthernetDirect`/`EthernetSwitch`, `Lan` <=> `Auto`/`MixedLan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClusterNetworkLinkMode {
+    #[default]
+    #[serde(alias = "Lan", alias = "LAN", alias = "mixedLan", alias = "MixedLan", alias = "auto", alias = "Auto")]
+    Lan,
+    #[serde(alias = "Ethernet", alias = "ETHERNET", alias = "wired", alias = "Wired")]
+    Ethernet,
+}
+
+impl ClusterNetworkLinkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClusterNetworkLinkMode::Lan => "lan",
+            ClusterNetworkLinkMode::Ethernet => "ethernet",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
+            "lan" | "mixedlan" | "wifi" | "auto" => Some(ClusterNetworkLinkMode::Lan),
+            "ethernet" | "wired" | "ethernetdirect" | "ethernetswitch" | "direct" | "switch" => {
+                Some(ClusterNetworkLinkMode::Ethernet)
+            }
+            _ => None,
+        }
+    }
+
+    /// Maps fine-grained `ClusterTransportMode` into high-level `ClusterNetworkLinkMode`.
+    pub fn from_transport_mode(mode: ClusterTransportMode) -> Self {
+        match mode {
+            ClusterTransportMode::EthernetDirect | ClusterTransportMode::EthernetSwitch => {
+                ClusterNetworkLinkMode::Ethernet
+            }
+            ClusterTransportMode::Auto | ClusterTransportMode::MixedLan => {
+                ClusterNetworkLinkMode::Lan
+            }
+        }
+    }
+
+    /// Maps `ClusterNetworkLinkMode` to a compatible `ClusterTransportMode`, preserving a
+    /// matching fine-grained setting (`EthernetDirect`/`EthernetSwitch` or `Auto`/`MixedLan`).
+    pub fn to_transport_mode(self, current: ClusterTransportMode) -> ClusterTransportMode {
+        match self {
+            ClusterNetworkLinkMode::Ethernet => match current {
+                ClusterTransportMode::EthernetDirect | ClusterTransportMode::EthernetSwitch => {
+                    current
+                }
+                ClusterTransportMode::Auto | ClusterTransportMode::MixedLan => {
+                    ClusterTransportMode::EthernetDirect
+                }
+            },
+            ClusterNetworkLinkMode::Lan => match current {
+                ClusterTransportMode::Auto | ClusterTransportMode::MixedLan => current,
+                ClusterTransportMode::EthernetDirect | ClusterTransportMode::EthernetSwitch => {
+                    ClusterTransportMode::Auto
+                }
+            },
+        }
+    }
+
+    /// Default `ClusterTransportMode` for this link mode.
+    pub fn default_transport_mode(self) -> ClusterTransportMode {
+        match self {
+            ClusterNetworkLinkMode::Ethernet => ClusterTransportMode::EthernetDirect,
+            ClusterNetworkLinkMode::Lan => ClusterTransportMode::Auto,
+        }
+    }
+}
+
+/// Multi-GPU / Multi-PC distributed LoRA synchronization strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClusterTrainSyncStrategy {
+    #[default]
+    #[serde(alias = "DiLoCo", alias = "diloco", alias = "DILOCO", alias = "fedlora", alias = "FedLoRA")]
+    DiLoCo,
+    #[serde(alias = "SyncDdpGloo", alias = "sync_ddp_gloo", alias = "ddp", alias = "DDP", alias = "syncddp")]
+    SyncDdpGloo,
+}
+
+impl ClusterTrainSyncStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClusterTrainSyncStrategy::DiLoCo => "diLoCo",
+            ClusterTrainSyncStrategy::SyncDdpGloo => "syncDdpGloo",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
+            "diloco" | "fedlora" | "async" | "asynclora" => Some(ClusterTrainSyncStrategy::DiLoCo),
+            "syncddpgloo" | "syncddp" | "ddp" | "gloo" | "nccl" => {
+                Some(ClusterTrainSyncStrategy::SyncDdpGloo)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn default_sync_every_steps() -> u32 {
+    8
+}
+
+fn default_outer_lr() -> f64 {
+    0.7
+}
+
+fn default_outer_momentum() -> f64 {
+    0.9
+}
+
+fn default_train_method() -> String {
+    "sft".to_string()
+}
+
+/// Multi-GPU / Multi-PC cluster training configuration mirrored 1-to-1 in C# and Python.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sync_strategy: ClusterTrainSyncStrategy,
+    #[serde(default = "default_sync_every_steps")]
+    pub sync_every_steps: u32,
+    #[serde(default = "default_outer_lr")]
+    pub outer_lr: f64,
+    #[serde(default = "default_outer_momentum")]
+    pub outer_momentum: f64,
+    #[serde(default = "default_true")]
+    pub include_contributing_host: bool,
+}
+
+impl Default for ClusterTrainingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sync_strategy: ClusterTrainSyncStrategy::DiLoCo,
+            sync_every_steps: default_sync_every_steps(),
+            outer_lr: default_outer_lr(),
+            outer_momentum: default_outer_momentum(),
+            include_contributing_host: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainParticipant {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub lan_ip: String,
+    #[serde(default)]
+    pub node_mode: ClusterMachineRole,
+    #[serde(default = "default_true")]
+    pub contribute_host_hardware: bool,
+    #[serde(default)]
+    pub is_dedicated_node: bool,
+    #[serde(default)]
+    pub link_class: LinkClass,
+    #[serde(default)]
+    pub gpu_name: String,
+    #[serde(default)]
+    pub gpu_count: u32,
+    #[serde(default)]
+    pub vram_total_mb: u64,
+    #[serde(default)]
+    pub est_fp16_tflops: f64,
+    #[serde(default)]
+    pub shard_percent: f64,
+    #[serde(default)]
+    pub shard_index: usize,
+    #[serde(default)]
+    pub included: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_reason: Option<String>,
+    #[serde(default)]
+    pub last_completed_round: u32,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainingStatusSnapshot {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub base_model: String,
+    #[serde(default = "default_train_method")]
+    pub method: String,
+    #[serde(default)]
+    pub sync_strategy: ClusterTrainSyncStrategy,
+    #[serde(default)]
+    pub current_round: u32,
+    #[serde(default)]
+    pub total_rounds: u32,
+    #[serde(default = "default_sync_every_steps")]
+    pub sync_every_steps: u32,
+    #[serde(default)]
+    pub participants: Vec<ClusterTrainParticipant>,
+    #[serde(default)]
+    pub combined_vram_mb: u64,
+    #[serde(default)]
+    pub merged_adapter_path: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_utc: Option<String>,
+}
+
+impl Default for ClusterTrainingStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            base_model: String::new(),
+            method: default_train_method(),
+            sync_strategy: ClusterTrainSyncStrategy::DiLoCo,
+            current_round: 0,
+            total_rounds: 0,
+            sync_every_steps: default_sync_every_steps(),
+            participants: Vec::new(),
+            combined_vram_mb: 0,
+            merged_adapter_path: None,
+            last_error: None,
+            updated_utc: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainingPlanRequest {
+    #[serde(default)]
+    pub base_model: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub sync_strategy: Option<ClusterTrainSyncStrategy>,
+    #[serde(default)]
+    pub sync_every_steps: Option<u32>,
+    #[serde(default)]
+    pub total_rounds: Option<u32>,
+    #[serde(default)]
+    pub include_contributing_host: Option<bool>,
+    #[serde(default)]
+    pub nodes: Option<Vec<NodeHardwareProfile>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainingPlan {
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub base_model: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub sync_strategy: ClusterTrainSyncStrategy,
+    #[serde(default = "default_sync_every_steps")]
+    pub sync_every_steps: u32,
+    #[serde(default)]
+    pub total_rounds: u32,
+    #[serde(default = "default_outer_lr")]
+    pub outer_lr: f64,
+    #[serde(default = "default_outer_momentum")]
+    pub outer_momentum: f64,
+    #[serde(default)]
+    pub network_link_mode: ClusterNetworkLinkMode,
+    #[serde(default)]
+    pub active_gpu_count: u32,
+    #[serde(default)]
+    pub combined_vram_mb: u64,
+    #[serde(default)]
+    pub participants: Vec<ClusterTrainParticipant>,
+    #[serde(default)]
+    pub excluded_nodes: Vec<ClusterTrainParticipant>,
+    #[serde(default)]
+    pub advisories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainingActionResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ClusterTrainingStatusSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<ClusterTrainingPlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainDeltaUploadRequest {
+    pub round: u32,
+    pub node_id: String,
+    pub sample_count: u64,
+    pub sha256: String,
+    pub payload_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainDeltaUploadResponse {
+    pub ok: bool,
+    pub round: u32,
+    pub node_id: String,
+    pub sample_count: u64,
+    pub sha256: String,
+    pub bytes_stored: usize,
+    pub deltas_received_for_round: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterTrainCheckpointResponse {
+    pub ok: bool,
+    pub round: u32,
+    pub sha256: String,
+    pub byte_length: usize,
+    pub payload_base64: String,
+    pub contributor_node_ids: Vec<String>,
+    pub total_sample_count: u64,
+    #[serde(default)]
+    pub merged_adapter_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -199,6 +587,10 @@ pub struct NodeHardwareProfile {
     #[serde(default)]
     pub is_coordinator: bool,
     #[serde(default)]
+    pub node_mode: ClusterMachineRole,
+    #[serde(default = "default_true")]
+    pub contribute_host_hardware: bool,
+    #[serde(default)]
     pub link_class: LinkClass,
     #[serde(default)]
     pub link_speed_mbps: u64,
@@ -236,6 +628,8 @@ impl Default for NodeHardwareProfile {
             host_name: String::new(),
             lan_ip: String::new(),
             is_coordinator: false,
+            node_mode: ClusterMachineRole::Server,
+            contribute_host_hardware: true,
             link_class: LinkClass::Unknown,
             link_speed_mbps: 0,
             gpus: Vec::new(),
@@ -253,6 +647,21 @@ impl Default for NodeHardwareProfile {
 }
 
 impl NodeHardwareProfile {
+    pub fn effective_node_mode(&self) -> ClusterMachineRole {
+        if self.is_coordinator {
+            ClusterMachineRole::Server
+        } else {
+            self.node_mode
+        }
+    }
+
+    /// Returns `true` when this node is allowed to contribute its local GPU & RAM to
+    /// cluster Backbone inference, ElasticHelper drafting, and Multi-GPU Cluster Training.
+    /// Any `Host` node with `contribute_host_hardware == false` is strictly excluded.
+    pub fn contributes_hardware(&self) -> bool {
+        !(self.node_mode == ClusterMachineRole::Host && !self.contribute_host_hardware)
+    }
+
     pub fn total_vram_mb(&self) -> u64 {
         self.gpus.iter().map(|g| g.vram_total_mb).sum()
     }
@@ -669,17 +1078,27 @@ pub struct ClusterPeerOverride {
     pub preferred_role: Option<String>,
     #[serde(default)]
     pub manual_wifi_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribute_host_hardware: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub node_mode: ClusterMachineRole,
     #[serde(default = "default_true")]
     pub is_coordinator: bool,
+    #[serde(default = "default_true")]
+    pub contribute_host_hardware: bool,
+    #[serde(default)]
+    pub network_link_mode: ClusterNetworkLinkMode,
     #[serde(default)]
     pub transport_mode: ClusterTransportMode,
+    #[serde(default)]
+    pub training: ClusterTrainingConfig,
     #[serde(default)]
     pub preferred_nic_name: Option<String>,
     #[serde(default)]
@@ -744,8 +1163,12 @@ impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            node_mode: ClusterMachineRole::Server,
             is_coordinator: true,
+            contribute_host_hardware: true,
+            network_link_mode: ClusterNetworkLinkMode::Lan,
             transport_mode: ClusterTransportMode::Auto,
+            training: ClusterTrainingConfig::default(),
             preferred_nic_name: None,
             fastest_drive_policy: FastestDrivePolicy::Auto,
             auto_role_assignment: true,
@@ -763,6 +1186,42 @@ impl Default for ClusterConfig {
             peer_overrides: Vec::new(),
             manual_peer_ips: Vec::new(),
         }
+    }
+}
+
+impl ClusterConfig {
+    /// Returns the effective `ClusterMachineRole`, keeping backward compatibility with
+    /// legacy configs where only `is_coordinator` was set to `false`.
+    pub fn effective_node_mode(&self) -> ClusterMachineRole {
+        if self.node_mode == ClusterMachineRole::Host || !self.is_coordinator {
+            ClusterMachineRole::Host
+        } else {
+            ClusterMachineRole::Server
+        }
+    }
+
+    /// Sets `node_mode` and keeps `is_coordinator` strictly synced (`node_mode == Server`).
+    pub fn set_node_mode(&mut self, mode: ClusterMachineRole) {
+        self.node_mode = mode;
+        self.is_coordinator = mode.is_server();
+    }
+
+    /// Sets `network_link_mode` (`Lan` vs `Ethernet`) and updates `transport_mode` cleanly.
+    pub fn set_network_link_mode(&mut self, mode: ClusterNetworkLinkMode) {
+        self.network_link_mode = mode;
+        self.transport_mode = mode.to_transport_mode(self.transport_mode);
+    }
+
+    /// Sets fine-grained `transport_mode` and keeps `network_link_mode` cleanly synced.
+    pub fn set_transport_mode(&mut self, mode: ClusterTransportMode) {
+        self.transport_mode = mode;
+        self.network_link_mode = ClusterNetworkLinkMode::from_transport_mode(mode);
+    }
+
+    /// Returns `true` when this local PC contributes its GPU & RAM to the cluster pool.
+    /// `Server` always contributes; `Host` contributes iff `contribute_host_hardware == true`.
+    pub fn local_contributes_hardware(&self) -> bool {
+        self.effective_node_mode().is_server() || self.contribute_host_hardware
     }
 }
 
@@ -909,9 +1368,73 @@ mod tests {
 
         let cfg = ClusterConfig::default();
         let c_json = serde_json::to_string(&cfg).unwrap();
+        assert!(c_json.contains("\"nodeMode\":\"server\""));
+        assert!(c_json.contains("\"isCoordinator\":true"));
+        assert!(c_json.contains("\"contributeHostHardware\":true"));
+        assert!(c_json.contains("\"networkLinkMode\":\"lan\""));
         assert!(c_json.contains("\"transportMode\":\"auto\""));
         assert!(c_json.contains("\"rpcGuardPort\":50052"));
         assert!(c_json.contains("\"verifydPort\":11441"));
+        assert!(c_json.contains("\"training\":{"));
+        assert!(c_json.contains("\"syncStrategy\":\"diLoCo\""));
+        assert!(c_json.contains("\"syncEverySteps\":8"));
+        assert!(c_json.contains("\"outerLr\":0.7"));
+        assert!(c_json.contains("\"outerMomentum\":0.9"));
+        assert!(c_json.contains("\"includeContributingHost\":true"));
         assert_eq!(serde_json::from_str::<ClusterConfig>(&c_json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn lan_vs_ethernet_mapping_and_machine_role_sync_round_trip() {
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::EthernetDirect),
+            ClusterNetworkLinkMode::Ethernet
+        );
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::EthernetSwitch),
+            ClusterNetworkLinkMode::Ethernet
+        );
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::Auto),
+            ClusterNetworkLinkMode::Lan
+        );
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::MixedLan),
+            ClusterNetworkLinkMode::Lan
+        );
+
+        let mut cfg = ClusterConfig::default();
+        cfg.set_network_link_mode(ClusterNetworkLinkMode::Ethernet);
+        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Ethernet);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::EthernetDirect);
+
+        // Switching to EthernetSwitch preserves Ethernet link mode
+        cfg.set_transport_mode(ClusterTransportMode::EthernetSwitch);
+        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Ethernet);
+        assert_eq!(
+            ClusterNetworkLinkMode::Ethernet.to_transport_mode(cfg.transport_mode),
+            ClusterTransportMode::EthernetSwitch
+        );
+
+        // Switching back to LAN maps cleanly to Auto
+        cfg.set_network_link_mode(ClusterNetworkLinkMode::Lan);
+        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Lan);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
+
+        // Machine role sync & contribute_host_hardware behavior
+        cfg.set_node_mode(ClusterMachineRole::Host);
+        assert!(!cfg.is_coordinator);
+        assert!(cfg.local_contributes_hardware());
+        cfg.contribute_host_hardware = false;
+        assert!(!cfg.local_contributes_hardware());
+
+        cfg.training.enabled = true;
+        cfg.training.sync_strategy = ClusterTrainSyncStrategy::SyncDdpGloo;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"nodeMode\":\"host\""));
+        assert!(json.contains("\"contributeHostHardware\":false"));
+        assert!(json.contains("\"networkLinkMode\":\"lan\""));
+        assert!(json.contains("\"syncStrategy\":\"syncDdpGloo\""));
+        assert_eq!(serde_json::from_str::<ClusterConfig>(&json).unwrap(), cfg);
     }
 }

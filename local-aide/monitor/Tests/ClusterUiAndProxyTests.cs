@@ -618,6 +618,388 @@ public sealed class ClusterUiAndProxyTests
         }
     }
 
+    [Fact]
+    public void SettingsSheet_ShouldShowServerTab_MatchesVariableRoleRule()
+    {
+        var standalone = OfloConfig.Default with { Role = OfloRole.Standalone };
+        var gpuServer = OfloConfig.Default with { Role = OfloRole.Host };
+        var clusterServer = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Server }
+        };
+        var clusterHostContribOn = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host, ContributeHostHardware = true }
+        };
+        var clusterHostContribOff = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host, ContributeHostHardware = false }
+        };
+        var clientUnpaired = OfloConfig.Default with { Role = OfloRole.Client, LanHost = null };
+        var clientPaired = OfloConfig.Default with
+        {
+            Role = OfloRole.Client,
+            LanHost = new LanHostBinding("192.168.1.50", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow)
+        };
+
+        Assert.True(SettingsSheet.ShouldShowServerTab(standalone));
+        Assert.True(SettingsSheet.ShouldShowServerTab(gpuServer));
+        Assert.True(SettingsSheet.ShouldShowServerTab(clusterServer));
+        Assert.True(SettingsSheet.ShouldShowServerTab(clusterHostContribOn));
+        Assert.True(SettingsSheet.ShouldShowServerTab(clusterHostContribOff));
+        Assert.False(SettingsSheet.ShouldShowServerTab(clientUnpaired));
+        Assert.False(SettingsSheet.ShouldShowServerTab(clientPaired));
+    }
+
+    [Fact]
+    public void ClusterMachineRole_ContributeHostHardware_AndNetworkLinkMode_PersistAndSyncCleanly()
+    {
+        // Bidirectional sync between NodeMode <-> IsCoordinator and NetworkLinkMode <-> TransportMode
+        var hostCfg = ClusterConfigDto.Default with
+        {
+            Enabled = true,
+            NodeMode = ClusterMachineRole.Host,
+            ContributeHostHardware = false,
+            NetworkLinkMode = ClusterNetworkLinkMode.Ethernet
+        };
+        Assert.Equal(ClusterMachineRole.Host, hostCfg.NodeMode);
+        Assert.False(hostCfg.IsCoordinator);
+        Assert.False(hostCfg.ContributeHostHardware);
+        Assert.Equal(ClusterNetworkLinkMode.Ethernet, hostCfg.NetworkLinkMode);
+        Assert.Equal(ClusterTransportMode.EthernetDirect, hostCfg.TransportMode);
+
+        // Preserve fine-grained EthernetSwitch when NetworkLinkMode is set to Ethernet
+        var switchCfg = ClusterConfigDto.Default with
+        {
+            TransportMode = ClusterTransportMode.EthernetSwitch
+        };
+        Assert.Equal(ClusterNetworkLinkMode.Ethernet, switchCfg.NetworkLinkMode);
+        var switchReaffirmed = switchCfg with { NetworkLinkMode = ClusterNetworkLinkMode.Ethernet };
+        Assert.Equal(ClusterTransportMode.EthernetSwitch, switchReaffirmed.TransportMode);
+
+        // Switching Ethernet -> Lan maps cleanly to Auto while MixedLan stays MixedLan
+        var backToLan = switchCfg with { NetworkLinkMode = ClusterNetworkLinkMode.Lan };
+        Assert.Equal(ClusterNetworkLinkMode.Lan, backToLan.NetworkLinkMode);
+        Assert.Equal(ClusterTransportMode.Auto, backToLan.TransportMode);
+
+        var mixedLan = ClusterConfigDto.Default with { TransportMode = ClusterTransportMode.MixedLan };
+        Assert.Equal(ClusterNetworkLinkMode.Lan, mixedLan.NetworkLinkMode);
+        Assert.Equal(ClusterTransportMode.MixedLan, (mixedLan with { NetworkLinkMode = ClusterNetworkLinkMode.Lan }).TransportMode);
+
+        // Exact camelCase JSON parity with Rust oflo-core::cluster::models
+        string json = JsonSerializer.Serialize(hostCfg);
+        Assert.Contains("\"nodeMode\":\"host\"", json);
+        Assert.Contains("\"isCoordinator\":false", json);
+        Assert.Contains("\"contributeHostHardware\":false", json);
+        Assert.Contains("\"networkLinkMode\":\"ethernet\"", json);
+        Assert.Contains("\"transportMode\":\"ethernetDirect\"", json);
+
+        // ClusterPeerOverrideDto optional contributeHostHardware round-trip parity
+        var peerOv = new ClusterPeerOverrideDto
+        {
+            NodeId = "host-1",
+            LanIp = "192.168.1.25",
+            PreferredRole = "helper",
+            ManualWifiOverride = false,
+            ContributeHostHardware = false
+        };
+        string ovJson = JsonSerializer.Serialize(peerOv);
+        Assert.Contains("\"contributeHostHardware\":false", ovJson);
+        Assert.Equal(peerOv, JsonSerializer.Deserialize<ClusterPeerOverrideDto>(ovJson));
+        var peerOvNull = new ClusterPeerOverrideDto { NodeId = "n2", LanIp = "192.168.1.26" };
+        Assert.DoesNotContain("contributeHostHardware", JsonSerializer.Serialize(peerOvNull));
+
+        // Round-trip through OfloConfigStore persistence + stale remote merge protection
+        string dir = CreateTempDir("cluster-role-persist");
+        try
+        {
+            var store = new OfloConfigStore(dir);
+            var saved = store.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                Cluster = hostCfg
+            }, projectCompatFiles: false);
+
+            var reloaded = store.Load();
+            Assert.Equal(ClusterMachineRole.Host, reloaded.Cluster.NodeMode);
+            Assert.False(reloaded.Cluster.IsCoordinator);
+            Assert.False(reloaded.Cluster.ContributeHostHardware);
+            Assert.Equal(ClusterNetworkLinkMode.Ethernet, reloaded.Cluster.NetworkLinkMode);
+            Assert.Equal(ClusterTransportMode.EthernetDirect, reloaded.Cluster.TransportMode);
+
+            var staleRemote = OfloConfig.Default with
+            {
+                ConfigVersion = Math.Max(0, saved.ConfigVersion - 1),
+                UpdatedUtc = saved.UpdatedUtc.AddMinutes(-3),
+                Cluster = ClusterConfigDto.Default with
+                {
+                    NodeMode = ClusterMachineRole.Server,
+                    ContributeHostHardware = true,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Lan
+                }
+            };
+            var merged = OfloConfigStore.MergeRemoteHostConfig(reloaded, staleRemote);
+            Assert.Equal(ClusterMachineRole.Host, merged.Cluster.NodeMode);
+            Assert.False(merged.Cluster.ContributeHostHardware);
+            Assert.Equal(ClusterNetworkLinkMode.Ethernet, merged.Cluster.NetworkLinkMode);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ClusterTrainingConfigDto_CamelCaseParity_AndHostContributionFiltering()
+    {
+        var trainCfg = new ClusterTrainingConfigDto
+        {
+            Enabled = true,
+            SyncStrategy = ClusterTrainSyncStrategy.DiLoCo,
+            SyncEverySteps = 8,
+            OuterLr = 0.7,
+            OuterMomentum = 0.9,
+            IncludeContributingHost = true
+        };
+        string json = JsonSerializer.Serialize(trainCfg);
+        Assert.Contains("\"enabled\":true", json);
+        Assert.Contains("\"syncStrategy\":\"diLoCo\"", json);
+        Assert.Contains("\"syncEverySteps\":8", json);
+        Assert.Contains("\"outerLr\":0.7", json);
+        Assert.Contains("\"outerMomentum\":0.9", json);
+        Assert.Contains("\"includeContributingHost\":true", json);
+
+        var ddpJson = JsonSerializer.Serialize(trainCfg with { SyncStrategy = ClusterTrainSyncStrategy.SyncDdpGloo });
+        Assert.Contains("\"syncStrategy\":\"syncDdpGloo\"", ddpJson);
+        var ddpBack = JsonSerializer.Deserialize<ClusterTrainingConfigDto>(ddpJson);
+        Assert.Equal(ClusterTrainSyncStrategy.SyncDdpGloo, ddpBack!.SyncStrategy);
+
+        var livePeers = new List<ClusterPeerDto>
+        {
+            new()
+            {
+                NodeId = "server-main",
+                HostName = "MainServerPC",
+                LanIp = "192.168.1.10",
+                IsCoordinator = true,
+                NodeMode = "server",
+                ContributeHostHardware = true,
+                VramTotalMb = 16384,
+                Gpus = new List<GpuDeviceSpecDto> { new() { Name = "RTX 5080", VramTotalMb = 16384, ComputeTflopsFp16 = 112 } },
+                LinkClass = ClusterLinkClass.WiredEthernet
+            },
+            new()
+            {
+                NodeId = "host-workstation",
+                HostName = "WorkstationHost",
+                LanIp = "192.168.1.20",
+                IsCoordinator = false,
+                NodeMode = "host",
+                ContributeHostHardware = true,
+                VramTotalMb = 16384,
+                Gpus = new List<GpuDeviceSpecDto> { new() { Name = "RTX 4080", VramTotalMb = 16384, ComputeTflopsFp16 = 97 } },
+                LinkClass = ClusterLinkClass.WiredEthernet
+            },
+            new()
+            {
+                NodeId = "oflonode-1",
+                HostName = "OfloNode-Rig",
+                LanIp = "192.168.1.30",
+                IsCoordinator = false,
+                NodeMode = "node",
+                ContributeHostHardware = true,
+                VramTotalMb = 24576,
+                Gpus = new List<GpuDeviceSpecDto> { new() { Name = "RTX 3090", VramTotalMb = 24576, ComputeTflopsFp16 = 71 } },
+                LinkClass = ClusterLinkClass.WiredEthernet
+            }
+        };
+
+        // Case 1: Host contributes hardware -> ALL 3 GPUs included, shards sum to ~100%.
+        var cfgContribOn = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            MachineName = "WorkstationHost",
+            Cluster = ClusterConfigDto.Default with
+            {
+                Enabled = true,
+                NodeMode = ClusterMachineRole.Host,
+                ContributeHostHardware = true,
+                Training = trainCfg
+            }
+        };
+        var poolOn = ClusterTrainingParticipantPlanner.EvaluateParticipants(cfgContribOn, "RTX 4080", 16384, livePeers);
+        Assert.Equal(3, poolOn.IncludedParticipants.Count);
+        Assert.Empty(poolOn.ExcludedParticipants);
+        Assert.Equal(16384 + 16384 + 24576, poolOn.CombinedVramMb);
+
+        // Case 2: Host toggles ContributeHostHardware == false -> Host STRICTLY excluded, Server + OfloNode remain!
+        var cfgContribOff = cfgContribOn with
+        {
+            Cluster = cfgContribOn.Cluster with { ContributeHostHardware = false }
+        };
+        var poolOff = ClusterTrainingParticipantPlanner.EvaluateParticipants(cfgContribOff, "RTX 4080", 16384, livePeers);
+        Assert.Equal(2, poolOff.IncludedParticipants.Count);
+        Assert.Single(poolOff.ExcludedParticipants);
+        Assert.Equal("WorkstationHost", poolOff.ExcludedParticipants[0].HostName);
+        Assert.Contains("Server Settings", poolOff.ExcludedParticipants[0].ExcludeReason ?? "");
+        Assert.Equal(16384 + 24576, poolOff.CombinedVramMb);
+        Assert.DoesNotContain(poolOff.IncludedParticipants, p => p.HostName == "WorkstationHost");
+
+        // Verify LanStatsServer training script CLI arguments omit excluded Host and pass all cluster flags cleanly
+        string args = LanStatsServer.BuildTrainingScriptArguments(
+            @"C:\oflo\training\run-training.ps1",
+            @"C:\oflo\training",
+            enableContinuous: true,
+            cfgContribOff with { Cluster = cfgContribOff.Cluster with { NetworkLinkMode = ClusterNetworkLinkMode.Ethernet } },
+            poolOff.IncludedParticipants);
+        Assert.Contains("-ClusterMode", args);
+        Assert.Contains("-ClusterRole \"worker\"", args);
+        Assert.Contains("-SyncStrategy \"DiLoCo\"", args);
+        Assert.Contains("-SyncEverySteps 8", args);
+        Assert.Contains("-ClusterNetworkMode \"Ethernet\"", args);
+        Assert.Contains("-ClusterNodesJson", args);
+        Assert.Contains("MainServerPC", args);
+        Assert.Contains("OfloNode-Rig", args);
+        Assert.Contains("wiredEthernet", args);
+        Assert.DoesNotContain("WorkstationHost", args);
+
+        string activeJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(poolOff.IncludedParticipants);
+        Assert.Contains("\"linkClass\":\"wiredEthernet\"", activeJson);
+
+        // Verify LocalTrainingView pool summary formats active GPUs, strategy, round & excluded Host cleanly
+        string summaryOff = LocalTrainingView.FormatClusterTrainingPoolSummary(
+            cfgContribOff,
+            new TrainingStatus { ClusterTrainingActive = true, SyncStrategy = "DiLoCo", ClusterSyncRound = 4 },
+            poolOff.AllParticipants);
+        Assert.Contains("2 GPU(s)", summaryOff);
+        Assert.Contains("MainServerPC", summaryOff);
+        Assert.Contains("Host excluded", summaryOff);
+        Assert.Contains("DiLoCo (Round 4)", summaryOff);
+
+        // Non-cluster config omits -ClusterMode cleanly
+        string nonClusterArgs = LanStatsServer.BuildTrainingScriptArguments(
+            @"C:\oflo\training\run-training.ps1",
+            @"C:\oflo\training",
+            enableContinuous: true,
+            OfloConfig.Default);
+        Assert.DoesNotContain("-ClusterMode", nonClusterArgs);
+    }
+
+    [Fact]
+    public async Task OfloControlClient_ClusterTrainingEndpoints_ProxyCleanly()
+    {
+        string tempDir = CreateTempDir("cluster-train-proxy");
+        TcpListener? mockDaemon = null;
+        using var mockCts = new CancellationTokenSource();
+        try
+        {
+            mockDaemon = new TcpListener(IPAddress.Loopback, 0);
+            mockDaemon.Start();
+            int daemonPort = ((IPEndPoint)mockDaemon.LocalEndpoint).Port;
+
+            var daemonTask = Task.Run(async () =>
+            {
+                while (!mockCts.IsCancellationRequested)
+                {
+                    TcpClient? cli = null;
+                    try { cli = await mockDaemon.AcceptTcpClientAsync(mockCts.Token); }
+                    catch { break; }
+                    _ = Task.Run(async () =>
+                    {
+                        using (cli)
+                        using (var ns = cli.GetStream())
+                        {
+                            var req = await LanStatsServer.ReadHttpRequestAsync(ns, mockCts.Token);
+                            string payload = req.Path switch
+                            {
+                                "/oflo/cluster/train/status" => JsonSerializer.Serialize(new ClusterTrainingStatusSnapshot
+                                {
+                                    Active = true,
+                                    BaseModel = "qwen3:8b",
+                                    Method = "sft",
+                                    SyncStrategy = ClusterTrainSyncStrategy.DiLoCo,
+                                    CurrentRound = 3,
+                                    TotalRounds = 10,
+                                    SyncEverySteps = 8,
+                                    CombinedVramMb = 32768
+                                }),
+                                "/oflo/cluster/train/plan" => JsonSerializer.Serialize(new ClusterTrainingPlanResponse
+                                {
+                                    PlanId = "plan-1",
+                                    BaseModel = "qwen3:8b",
+                                    Method = "sft",
+                                    SyncStrategy = ClusterTrainSyncStrategy.DiLoCo,
+                                    SyncEverySteps = 8,
+                                    ActiveGpuCount = 2,
+                                    CombinedVramMb = 32768
+                                }),
+                                _ => JsonSerializer.Serialize(new ClusterTrainingActionResponse
+                                {
+                                    Ok = true,
+                                    Message = $"handled {req.Method} {req.Path}"
+                                })
+                            };
+                            byte[] bodyBytes = Encoding.UTF8.GetBytes(payload);
+                            string hdr = $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                            await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                            await ns.WriteAsync(bodyBytes);
+                        }
+                    });
+                }
+            });
+
+            var ofloStore = new OfloConfigStore(tempDir);
+            string token = ofloStore.EnsureHostAuthToken();
+            var telemetry = new TelemetryStore(tempDir);
+            using var server = new LanStatsServer(
+                telemetry,
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: ofloStore,
+                pairingManager: new LanPairingManager(ofloStore));
+            server.ClusterDaemonBaseUrlOverride = $"http://127.0.0.1:{daemonPort}";
+            server.Start();
+            await Task.Delay(120);
+            int serverPort = server.BoundPort;
+
+            using var client = new OfloControlClient(ofloStore);
+            var stRes = await client.GetClusterTrainingStatusAsync("127.0.0.1", serverPort, token);
+            Assert.True(stRes.Ok, stRes.Error);
+            Assert.True(stRes.Data!.Active);
+            Assert.Equal(3, stRes.Data.CurrentRound);
+            Assert.Equal(ClusterTrainSyncStrategy.DiLoCo, stRes.Data.SyncStrategy);
+
+            var planRes = await client.ComputeClusterTrainingPlanAsync(
+                new ClusterTrainingPlanRequest { BaseModel = "qwen3:8b", SyncStrategy = ClusterTrainSyncStrategy.DiLoCo, SyncEverySteps = 8 },
+                "127.0.0.1", serverPort, token);
+            Assert.True(planRes.Ok, planRes.Error);
+            Assert.Equal(32768, planRes.Data!.CombinedVramMb);
+
+            var startRes = await client.StartClusterTrainingAsync(
+                new ClusterTrainingPlanRequest { BaseModel = "qwen3:8b" },
+                "127.0.0.1", serverPort, token);
+            Assert.True(startRes.Ok, startRes.Error);
+            Assert.Contains("/oflo/cluster/train/start", startRes.Data!.Message);
+
+            var stopRes = await client.StopClusterTrainingAsync("127.0.0.1", serverPort, token);
+            Assert.True(stopRes.Ok, stopRes.Error);
+            Assert.Contains("/oflo/cluster/train/stop", stopRes.Data!.Message);
+
+            mockCts.Cancel();
+            mockDaemon.Stop();
+            await Task.WhenAny(daemonTask, Task.Delay(500));
+        }
+        finally
+        {
+            mockCts.Cancel();
+            try { mockDaemon?.Stop(); } catch { }
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

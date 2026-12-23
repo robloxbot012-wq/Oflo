@@ -115,26 +115,28 @@ public sealed class OllamaCatalogService
             : _configStore.ResolveDefaultOllamaModelsDir(cfg);
 
         string manifestsRoot = Path.Combine(modelsRoot, "manifests");
+        string manifestsV2Root = Path.Combine(modelsRoot, "manifests-v2");
         string blobsRoot = Path.Combine(modelsRoot, "blobs");
 
         if (gpuTotalVramMb <= 0)
             gpuTotalVramMb = GpuTotalVramMbProbeOverride?.Invoke() ?? ProbeLocalGpuTotalVramMb();
 
         // Union-dedupe case-insensitively by tag across:
-        // (a) Disk manifests walk under manifests/**
+        // (a) Disk manifests walk under manifests/** and manifests-v2/** (Ollama 0.40+)
         // (b) Live Ollama HTTP API (/api/tags + /api/show for missing tags)
         // (c) Persistent catalog cache (and optional `ollama list` CLI fallback on forceRefresh)
         var byTag = new Dictionary<string, OllamaModelDescriptor>(StringComparer.OrdinalIgnoreCase);
         bool diskFoundAny = false;
 
-        if (Directory.Exists(manifestsRoot))
+        foreach (string rootDir in new[] { manifestsRoot, manifestsV2Root })
         {
-            foreach (string manifestPath in Directory.EnumerateFiles(manifestsRoot, "*", SearchOption.AllDirectories))
+            if (!Directory.Exists(rootDir)) continue;
+            foreach (string manifestPath in Directory.EnumerateFiles(rootDir, "*", SearchOption.AllDirectories))
             {
                 try
                 {
-                    var desc = ParseManifestFile(manifestsRoot, blobsRoot, manifestPath, gpuTotalVramMb);
-                    if (desc != null && !string.IsNullOrWhiteSpace(desc.Tag))
+                    var desc = ParseManifestFile(rootDir, blobsRoot, manifestPath, gpuTotalVramMb);
+                    if (desc != null && !string.IsNullOrWhiteSpace(desc.Tag) && !IsInvalidModelTag(desc.Tag))
                     {
                         byTag[desc.Tag] = desc;
                         diskFoundAny = true;
@@ -319,7 +321,7 @@ public sealed class OllamaCatalogService
 
                 bool hasSize = item.TryGetProperty("size", out var szEl) && szEl.ValueKind == JsonValueKind.Number && szEl.TryGetInt64(out long szVal) && szVal >= 0;
                 bool hasDigest = item.TryGetProperty("digest", out var dgEl) && dgEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(dgEl.GetString());
-                if (string.IsNullOrWhiteSpace(name) || (!hasSize && !hasDigest))
+                if (string.IsNullOrWhiteSpace(name) || IsInvalidModelTag(name) || (!hasSize && !hasDigest))
                     continue;
 
                 validCount++;
@@ -676,7 +678,9 @@ public sealed class OllamaCatalogService
             {
                 PropertyNameCaseInsensitive = true
             });
-            return parsed ?? new List<OllamaModelDescriptor>();
+            return (parsed ?? new List<OllamaModelDescriptor>())
+                .Where(m => m != null && !string.IsNullOrWhiteSpace(m.Tag) && !IsInvalidModelTag(m.Tag))
+                .ToList();
         }
         catch
         {
@@ -850,6 +854,16 @@ public sealed class OllamaCatalogService
             AutoSlotPreview: autoSlot);
     }
 
+    internal static bool IsInvalidModelTag(string? rawTag)
+    {
+        if (string.IsNullOrWhiteSpace(rawTag)) return true;
+        string t = rawTag.Trim();
+        if (t.Contains('\\') || t.StartsWith("/", StringComparison.Ordinal)) return true;
+        if (t.Length >= 2 && char.IsLetter(t[0]) && t[1] == ':') return true;
+        if (t.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
     public static string NormalizeTagFromRelativeManifestPath(string relPath)
     {
         if (string.IsNullOrWhiteSpace(relPath)) return "";
@@ -860,17 +874,20 @@ public sealed class OllamaCatalogService
         string tag = parts[^1].Trim();
         if (string.IsNullOrWhiteSpace(tag)) return "";
 
-        // registry.ollama.ai/library/<model>/<tag> -> <model>:<tag>
+        bool isDefaultRegistry = parts[0].Equals("registry.ollama.ai", StringComparison.OrdinalIgnoreCase)
+            || parts[0].Equals("ollama.com", StringComparison.OrdinalIgnoreCase);
+
+        // registry.ollama.ai/library/<model>/<tag> or ollama.com/library/<model>/<tag> -> <model>:<tag>
         if (parts.Length >= 4
-            && parts[0].Equals("registry.ollama.ai", StringComparison.OrdinalIgnoreCase)
+            && isDefaultRegistry
             && parts[1].Equals("library", StringComparison.OrdinalIgnoreCase))
         {
             string model = string.Join("/", parts[2..^1]);
             return $"{model}:{tag}";
         }
 
-        // registry.ollama.ai/<ns>/<model>/<tag> -> <ns>/<model>:<tag>
-        if (parts.Length >= 4 && parts[0].Equals("registry.ollama.ai", StringComparison.OrdinalIgnoreCase))
+        // registry.ollama.ai/<ns>/<model>/<tag> or ollama.com/<ns>/<model>/<tag> -> <ns>/<model>:<tag>
+        if (parts.Length >= 4 && isDefaultRegistry)
         {
             string model = string.Join("/", parts[1..^1]);
             return $"{model}:{tag}";

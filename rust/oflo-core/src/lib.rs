@@ -27,8 +27,13 @@ pub mod training_advisor;
 pub mod usage;
 
 pub use cluster::{
-    build_cluster_router, start_cluster_daemon, ClusterActionResponse, ClusterConfig,
-    ClusterNodeRole, ClusterStatusSnapshot, ClusterSupervisorState, ClusterTransportMode,
+    build_cluster_router, plan_cluster_training_shards, start_cluster_daemon,
+    ClusterActionResponse, ClusterConfig, ClusterMachineRole, ClusterNetworkLinkMode,
+    ClusterNodeRole, ClusterStatusSnapshot, ClusterSupervisorState,
+    ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
+    ClusterTrainDeltaUploadResponse, ClusterTrainParticipant, ClusterTrainSyncStrategy,
+    ClusterTrainingActionResponse, ClusterTrainingConfig, ClusterTrainingPlan,
+    ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, ClusterTransportMode,
     ElasticCapability, FastestDrivePolicy, GpuDeviceSpec, LinkClass, MoEModelProfile,
     NetcodeCoordinator, NetcodeTelemetry, NodeHardwareProfile, PeerLinkMetrics, PlacementPlan,
     RooflineEstimate, StorageDriveProfile, TensorOverrideRule, WorkerLease,

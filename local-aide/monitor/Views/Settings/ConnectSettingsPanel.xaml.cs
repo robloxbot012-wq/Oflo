@@ -46,6 +46,7 @@ public partial class ConnectSettingsPanel : UserControl
 
     private readonly DispatcherTimer _pinTimer;
     private DateTimeOffset? _activePinExpiresUtc;
+    private bool _suppressClusterToggleEvents;
 
     public event Action<OfloConfig>? ConfigUpdated;
     public event Action? GoToServerTabRequested;
@@ -177,9 +178,7 @@ public partial class ConnectSettingsPanel : UserControl
         if (ClusterCard != null)
             ClusterCard.Visibility = cfg.Role == OfloRole.Cluster ? Visibility.Visible : Visibility.Collapsed;
         StandaloneCard.Visibility = cfg.Role == OfloRole.Standalone ? Visibility.Visible : Visibility.Collapsed;
-        bool showServerTabLink = cfg.Role == OfloRole.Host
-            || (cfg.Role == OfloRole.Cluster && (cfg.Cluster?.IsCoordinator ?? true))
-            || (cfg.Role == OfloRole.Client && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip));
+        bool showServerTabLink = SettingsSheet.ShouldShowServerTab(cfg);
         if (GoToServerTabBtn != null)
             GoToServerTabBtn.Visibility = showServerTabLink ? Visibility.Visible : Visibility.Collapsed;
 
@@ -192,11 +191,13 @@ public partial class ConnectSettingsPanel : UserControl
         if (cfg.Role == OfloRole.Cluster)
         {
             var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
-            bool isCoord = cluster.IsCoordinator;
-            RoleStatusBadgeText.Text = isCoord ? "LAN CLUSTER · MAIN SERVER" : "LAN CLUSTER · WORKER PC";
+            bool isServer = cluster.NodeMode == ClusterMachineRole.Server;
+            RoleStatusBadgeText.Text = isServer
+                ? "LAN CLUSTER · SERVER"
+                : (cluster.ContributeHostHardware ? "LAN CLUSTER · HOST (POOL ON)" : "LAN CLUSTER · HOST (CONSUME ONLY)");
             RoleStatusBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
             RoleStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-            UpdateClusterQuickCard(cluster);
+            UpdateClusterQuickCard(cfg, cluster);
         }
         else if (cfg.Role == OfloRole.Host)
         {
@@ -219,47 +220,109 @@ public partial class ConnectSettingsPanel : UserControl
         }
     }
 
-    private void UpdateClusterQuickCard(ClusterConfigDto cluster)
+    private void UpdateClusterQuickCard(OfloConfig cfg, ClusterConfigDto cluster)
     {
         if (ClusterMainServerBtn == null || ClusterWorkerNodeBtn == null) return;
-        bool isCoord = cluster.IsCoordinator;
-        ClusterMainServerBtn.SetResourceReference(Control.BorderBrushProperty, isCoord ? "BorderActive" : "BorderHairline");
-        ClusterMainServerBtn.SetResourceReference(Control.BackgroundProperty, isCoord ? "TerminalInvertBg" : "SurfaceWindow");
-        ClusterMainServerBtn.SetResourceReference(Control.ForegroundProperty, isCoord ? "TerminalInvertFg" : "TextSecondary");
-
-        ClusterWorkerNodeBtn.SetResourceReference(Control.BorderBrushProperty, !isCoord ? "BorderActive" : "BorderHairline");
-        ClusterWorkerNodeBtn.SetResourceReference(Control.BackgroundProperty, !isCoord ? "TerminalInvertBg" : "SurfaceWindow");
-        ClusterWorkerNodeBtn.SetResourceReference(Control.ForegroundProperty, !isCoord ? "TerminalInvertFg" : "TextSecondary");
+        bool isServer = cluster.NodeMode == ClusterMachineRole.Server;
+        StyleRoleCard(ClusterMainServerBtn, ClusterServerBadge, ClusterServerBadgeText, ClusterServerTitle, ClusterServerSubtitle, isServer);
+        StyleRoleCard(ClusterWorkerNodeBtn, ClusterHostBadge, ClusterHostBadgeText, ClusterHostTitle, ClusterHostSubtitle, !isServer);
 
         if (ClusterWorkerJoinGrid != null)
-            ClusterWorkerJoinGrid.Visibility = isCoord ? Visibility.Collapsed : Visibility.Visible;
+            ClusterWorkerJoinGrid.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
         if (ClusterCoordPinBar != null)
-            ClusterCoordPinBar.Visibility = isCoord ? Visibility.Visible : Visibility.Collapsed;
+            ClusterCoordPinBar.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
+
+        if (ClusterContributeHostBox != null)
+        {
+            _suppressClusterToggleEvents = true;
+            try
+            {
+                ClusterContributeHostBox.IsChecked = cluster.ContributeHostHardware;
+            }
+            finally
+            {
+                _suppressClusterToggleEvents = false;
+            }
+
+            bool contrib = cluster.ContributeHostHardware;
+            if (ClusterContributePill != null && ClusterContributePillText != null)
+            {
+                ClusterContributePillText.Text = contrib ? "CONTRIBUTING" : "EXCLUDED";
+                ClusterContributePill.SetResourceReference(Border.BackgroundProperty, contrib ? "TintLocalBg" : "TintWarningBg");
+                ClusterContributePill.SetResourceReference(Border.BorderBrushProperty, contrib ? "SignalLocal" : "SignalWarning");
+                ClusterContributePillText.SetResourceReference(TextBlock.ForegroundProperty, contrib ? "SignalLocal" : "SignalWarning");
+            }
+            if (ClusterContributeHintText != null)
+            {
+                ClusterContributeHintText.Text = contrib
+                    ? "ON — This Workstation Host lends its local GPU & RAM to both cluster inference and cluster training. Synced 1-to-1 with SERVER settings."
+                    : "OFF — Workstation Host consumes the cluster only; local GPU & RAM are excluded from inference Backbone/Helpers and cluster training.";
+            }
+        }
+
+        if (ClusterPairedServerBanner != null && ClusterPairedServerText != null)
+        {
+            if (!isServer && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            {
+                ClusterPairedServerBanner.Visibility = Visibility.Visible;
+                ClusterPairedServerText.Text = $"PAIRED WITH CLUSTER SERVER: {cfg.LanHost.HostName} ({cfg.LanHost.Ip}:{cfg.LanHost.MonitorPort})";
+                if (string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text))
+                    ClusterCoordIpBox.Text = cfg.LanHost.Ip;
+            }
+            else
+            {
+                ClusterPairedServerBanner.Visibility = Visibility.Collapsed;
+            }
+        }
 
         var ifaces = LanAddressPolicy.GetLocalClusterInterfaces();
         string ifaceText = ifaces.Count > 0
             ? string.Join(" · ", ifaces.Take(2).Select(i => $"{i.NicName} {i.Address} ({(i.LinkClass == ClusterLinkClass.WiredEthernet ? "Wired" : "Wi-Fi")})"))
             : "127.0.0.1 loopback only";
         if (ClusterQuickNicText != null)
-            ClusterQuickNicText.Text = $"Transport: {cluster.TransportMode.ToDisplayLabel()} · {ifaceText}";
+        {
+            string linkLabel = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet ? "ETHERNET" : "LAN";
+            ClusterQuickNicText.Text = $"Link Mode: {linkLabel} · {cluster.TransportMode.ToDisplayLabel()} · {ifaceText}";
+        }
     }
 
     private void ClusterNodeKind_Click(object sender, RoutedEventArgs e)
     {
         if (_configStore == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
-        bool isCoord = !string.Equals(tag, "Worker", StringComparison.OrdinalIgnoreCase);
+        bool isServer = !string.Equals(tag, "Host", StringComparison.OrdinalIgnoreCase)
+                     && !string.Equals(tag, "Worker", StringComparison.OrdinalIgnoreCase);
         var cur = _configStore.Load();
         var cluster = (cur.Cluster ?? ClusterConfigDto.Default) with
         {
             Enabled = true,
-            IsCoordinator = isCoord
+            NodeMode = isServer ? ClusterMachineRole.Server : ClusterMachineRole.Host
         };
         var updated = _configStore.Save(cur with { Role = OfloRole.Cluster, Cluster = cluster });
         ApplyRoleVisibility(updated);
         SetStatus(
-            isCoord
-                ? "Cluster role set to Auto / Main Server PC (Coordinator)."
-                : "Cluster role set to Worker PC. Enter Main Server LAN IP + 6-digit PIN to join.",
+            isServer
+                ? "Cluster role set to SERVER (Main AI Server — coordinates model & cluster pool)."
+                : "Cluster role set to HOST (Workstation Host). Toggle GPU & RAM contribution or pair with your Main AI Server below.",
+            isError: false);
+        ConfigUpdated?.Invoke(updated);
+    }
+
+    private void ClusterContributeHost_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressClusterToggleEvents || _configStore == null || ClusterContributeHostBox == null) return;
+        bool contrib = ClusterContributeHostBox.IsChecked != false;
+        var cur = _configStore.Load();
+        var cluster = (cur.Cluster ?? ClusterConfigDto.Default) with
+        {
+            Enabled = true,
+            ContributeHostHardware = contrib
+        };
+        var updated = _configStore.Save(cur with { Role = OfloRole.Cluster, Cluster = cluster });
+        ApplyRoleVisibility(updated);
+        SetStatus(
+            contrib
+                ? "Host GPU & RAM contribution ON — this PC will join cluster inference & cluster training."
+                : "Host GPU & RAM contribution OFF — this PC will consume the cluster without lending local GPU/RAM.",
             isError: false);
         ConfigUpdated?.Invoke(updated);
     }
@@ -359,7 +422,7 @@ public partial class ConnectSettingsPanel : UserControl
                 var nextCluster = (updated.Cluster ?? ClusterConfigDto.Default) with
                 {
                     Enabled = true,
-                    IsCoordinator = false
+                    NodeMode = ClusterMachineRole.Host
                 };
                 updated = _configStore.Save(updated with
                 {
@@ -374,7 +437,7 @@ public partial class ConnectSettingsPanel : UserControl
             ConfigUpdated?.Invoke(updated);
             SetStatus(
                 string.IsNullOrWhiteSpace(message)
-                    ? $"Joined LAN Cluster Main Server {normIp} as Worker PC."
+                    ? $"Joined LAN Cluster Main Server {normIp} as Workstation Host."
                     : message,
                 isError: false);
         }
@@ -624,9 +687,16 @@ public partial class ConnectSettingsPanel : UserControl
             }
 
             string pinDigits = (resp.Pin ?? "").Trim();
-            PinValueBox.Text = pinDigits.Length == 6
+            string formattedPin = pinDigits.Length == 6
                 ? $"{pinDigits.Substring(0, 3)} {pinDigits.Substring(3, 3)}"
                 : pinDigits;
+            PinValueBox.Text = formattedPin;
+            if (ClusterCoordPinSummaryText != null)
+            {
+                string ipHint = resp.LanIps != null && resp.LanIps.Length > 0 ? $" · IP: {resp.LanIps[0]}" : "";
+                ClusterCoordPinSummaryText.Text = $"ACTIVE CLUSTER PIN: {formattedPin}{ipHint} (5 min TTL, single-use)";
+                ClusterCoordPinSummaryText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+            }
             _activePinExpiresUtc = resp.ExpiresAtUtc;
             if (resp.LanIps != null && resp.LanIps.Length > 0)
             {

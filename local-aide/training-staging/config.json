@@ -17,8 +17,22 @@
   "batch_size": 2,
   "c_drive_warn_free_gb": 40.0,
   "clean_hf_cache_on_exit": true,
+  "clusterNetworkLinkMode": "lan",
+  "clusterNodeMode": "server",
+  "clusterTraining": {
+    "enabled": false,
+    "nodeMode": "host",
+    "contributeHostHardware": true,
+    "networkLinkMode": "ethernet",
+    "syncStrategy": "diLoCo",
+    "syncEverySteps": 8,
+    "outerLr": 0.7,
+    "outerMomentum": 0.9,
+    "includeContributingHost": true
+  },
   "continuous_metrics_file": "A:\\qwen4-lora\\state\\continuous-metrics.json",
   "continuous_state_file": "A:\\qwen4-lora\\state\\continuous-mode.json",
+  "contributeHostHardware": true,
   "dataset_audit_test_path": "A:\\qwen4-lora\\datasets\\audit_test.jsonl",
   "dataset_holdout_path": "A:\\qwen4-lora\\datasets\\holdout.jsonl",
   "dataset_packs": [

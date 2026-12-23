@@ -815,6 +815,12 @@ mod tests {
             host_name: id.into(),
             lan_ip: "192.168.1.10".into(),
             is_coordinator: is_coord,
+            node_mode: if is_coord {
+                crate::cluster::models::ClusterMachineRole::Server
+            } else {
+                crate::cluster::models::ClusterMachineRole::Host
+            },
+            contribute_host_hardware: true,
             link_class: link,
             link_speed_mbps: speed_mbps,
             gpus: vec![GpuDeviceSpec {

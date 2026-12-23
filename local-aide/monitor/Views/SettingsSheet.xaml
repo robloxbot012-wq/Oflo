@@ -119,7 +119,7 @@
                         <!-- Tab 3: TRAINING -->
                         <settings:TrainingSettingsPanel x:Name="TrainingTabPanel" Visibility="Collapsed"/>
 
-                        <!-- Tab 4: SERVER (visible for GPU Server, Cluster Coordinator, or paired Client PC) -->
+                        <!-- Tab 4: SERVER (visible for This PC Only, GPU Server, and Cluster Server/Host; hidden for Client PC) -->
                         <settings:ServerSettingsPanel x:Name="ServerTabPanel" Visibility="Collapsed"/>
 
                         <!-- Tab 5: CLUSTER (visible when LAN Cluster mode is active) -->

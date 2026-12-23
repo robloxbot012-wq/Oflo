@@ -51,6 +51,8 @@ public sealed class OfloV21CoreTests : IDisposable
     [InlineData("registry.ollama.ai/library/qwen3/8b", "qwen3:8b")]
     [InlineData("registry.ollama.ai/library/qwen3/8b-500k", "qwen3:8b-500k")]
     [InlineData("registry.ollama.ai/customns/huihui-bannerlord/latest", "customns/huihui-bannerlord:latest")]
+    [InlineData("ollama.com/library/qwen4-35b-a3b/iq4xs", "qwen4-35b-a3b:iq4xs")]
+    [InlineData("ollama.com/huihui_ai/Qwen3.8-abliterated/latest", "huihui_ai/Qwen3.8-abliterated:latest")]
     [InlineData("hf.co/bartowski/Qwen3-30B-GGUF/Q4_K_M", "hf.co/bartowski/Qwen3-30B-GGUF:Q4_K_M")]
     [InlineData("registry.ollama.ai/library/nested/model/v2", "nested/model:v2")]
     [InlineData("localmodel/latest", "localmodel:latest")]
@@ -70,7 +72,7 @@ public sealed class OfloV21CoreTests : IDisposable
         string fake2 = "{\"models\":[{\"name\":\"fake-router-model\"}]}";
         Assert.False(OllamaCatalogService.TryParseOllamaTagsPayload(fake2, out _));
 
-        string real = "{\"models\":[{\"name\":\"qwen3:8b\",\"size\":5200000000,\"digest\":\"sha256:abc123\",\"details\":{\"family\":\"qwen3\",\"parameter_size\":\"8B\",\"quantization_level\":\"Q4_K_M\"}}]}";
+        string real = "{\"models\":[{\"name\":\"C:\\\\Users\\\\TestUser\\\\.ollama\\\\models\\\\blobs\\\\sha256-1bd88598\",\"size\":4683073664,\"digest\":\"sha256:bad\"},{\"name\":\"qwen3:8b\",\"size\":5200000000,\"digest\":\"sha256:abc123\",\"details\":{\"family\":\"qwen3\",\"parameter_size\":\"8B\",\"quantization_level\":\"Q4_K_M\"}}]}";
         Assert.True(OllamaCatalogService.TryParseOllamaTagsPayload(real, out var entries));
         Assert.Single(entries);
         Assert.Equal("qwen3:8b", entries[0].Tag);
@@ -622,7 +624,8 @@ public sealed class OfloV21CoreTests : IDisposable
         Assert.Equal("aggressive", merged.Routing.Mode);
         Assert.False(merged.Routing.AutoEscalateOnFailure);
         Assert.Equal("aggressive", merged.ServerMode.Level);
-        Assert.True(merged.Training.Schedule.Enabled);
+        Assert.NotNull(merged.Training.Schedule);
+        Assert.True(merged.Training.Schedule!.Enabled);
         Assert.Equal("22:00", merged.Training.Schedule.StartTimeLocal);
         Assert.Contains("claude", merged.OptedOutHarnesses);
         Assert.Contains("codex", merged.OptedOutHarnesses);

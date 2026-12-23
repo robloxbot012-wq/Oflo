@@ -1,7 +1,8 @@
-use oflo_core::cluster::halda::solve_placement;
+use oflo_core::cluster::halda::{plan_cluster_training_shards, solve_placement};
 use oflo_core::cluster::models::{
-    ClusterConfig, GpuDeviceSpec, LinkClass, MoEModelProfile, NodeHardwareProfile,
-    PeerLinkMetrics, StorageBusType, StorageDriveProfile, DEFAULT_CLUSTER_DAEMON_PORT,
+    ClusterConfig, ClusterMachineRole, ClusterTrainSyncStrategy, ClusterTrainingPlanRequest,
+    GpuDeviceSpec, LinkClass, MoEModelProfile, NodeHardwareProfile, PeerLinkMetrics,
+    StorageBusType, StorageDriveProfile, DEFAULT_CLUSTER_DAEMON_PORT,
 };
 use oflo_core::cluster::netcode::engram_prefetch::NoopEngramPrefetcher;
 use oflo_core::cluster::netcode::state::SamplerConfig;
@@ -115,6 +116,12 @@ fn build_synthetic_topology(
             host_name: id.clone(),
             lan_ip: format!("192.168.1.{}", 10 + i),
             is_coordinator: is_coord,
+            node_mode: if is_coord {
+                ClusterMachineRole::Server
+            } else {
+                ClusterMachineRole::Host
+            },
+            contribute_host_hardware: true,
             link_class: LinkClass::WiredEthernet,
             link_speed_mbps: 2500,
             gpus: vec![GpuDeviceSpec {
@@ -171,6 +178,8 @@ fn build_synthetic_topology(
             host_name: id.clone(),
             lan_ip: format!("192.168.1.{}", 50 + h),
             is_coordinator: false,
+            node_mode: ClusterMachineRole::Host,
+            contribute_host_hardware: true,
             link_class: LinkClass::Wifi,
             link_speed_mbps: 600,
             gpus: vec![GpuDeviceSpec {
@@ -662,8 +671,262 @@ pub async fn run_cluster_cli(args: &[String]) -> i32 {
                 _ => 2,
             }
         }
+        "train" => run_cluster_train_cli(rest).await,
         _ => {
-            eprintln!("Usage: oflo-mcp cluster <sim|plan|probe|status|start|stop|rebalance|bench> [flags]");
+            eprintln!(
+                "Usage: oflo-mcp cluster <sim|plan|probe|status|start|stop|rebalance|bench|train> [flags]"
+            );
+            2
+        }
+    }
+}
+
+async fn run_cluster_train_cli(args: &[String]) -> i32 {
+    let sub = args.first().map(String::as_str).unwrap_or("help");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let as_json = has_flag(rest, "--json");
+    let host_override = flag_value(rest, "--host");
+    let port_override = flag_value(rest, "--port").and_then(|s| s.parse::<u16>().ok());
+    let host = host_override
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = port_override.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+
+    let strategy = match flag_value(rest, "--strategy") {
+        Some(raw) => match ClusterTrainSyncStrategy::parse_loose(&raw) {
+            Some(s) => Some(s),
+            None => {
+                eprintln!(
+                    "Invalid --strategy '{raw}'. Expected 'diloco' or 'ddp' (syncDdpGloo)."
+                );
+                return 2;
+            }
+        },
+        None => None,
+    };
+
+    let store = Arc::new(OfloConfigStore::new(
+        OfloConfigStore::default_state_dir(),
+        None,
+    ));
+    let client = OfloControlClient::new(Some(Arc::clone(&store)));
+    let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
+
+    match sub {
+        "status" => {
+            let res = client
+                .get_cluster_train_status(&host, Some(port), None, allow_ll)
+                .await;
+            if res.ok {
+                if let Some(st) = res.data {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                    } else {
+                        println!(
+                            "Cluster Training: {} | model={} | method={} | strategy={:?} | round={}/{} | sync_every={} | participants={} ({} MB VRAM)",
+                            if st.active { "ACTIVE" } else { "IDLE" },
+                            if st.base_model.is_empty() { "-" } else { &st.base_model },
+                            st.method,
+                            st.sync_strategy,
+                            st.current_round,
+                            st.total_rounds,
+                            st.sync_every_steps,
+                            st.participants.len(),
+                            st.combined_vram_mb
+                        );
+                    }
+                    return 0;
+                }
+            }
+            eprintln!(
+                "cluster train status failed (HTTP {}): {}",
+                res.status_code, res.error
+            );
+            1
+        }
+        "plan" => {
+            let model_tag = flag_value(rest, "--model");
+            let method = flag_value(rest, "--method");
+            let sync_steps = flag_value(rest, "--sync-steps").and_then(|s| s.parse::<u32>().ok());
+            let rounds = flag_value(rest, "--rounds").and_then(|s| s.parse::<u32>().ok());
+            let offline = has_flag(rest, "--offline")
+                || flag_value(rest, "--nodes").is_some()
+                || flag_value(rest, "--host-contribute").is_some();
+
+            let print_plan = |plan: &oflo_core::cluster::models::ClusterTrainingPlan| {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(plan).unwrap_or_default());
+                } else {
+                    println!(
+                        "Oflo Cluster Training Plan [{}] (method={}, strategy={:?}, sync_every={}, rounds={})",
+                        plan.base_model,
+                        plan.method,
+                        plan.sync_strategy,
+                        plan.sync_every_steps,
+                        plan.total_rounds
+                    );
+                    println!(
+                        "  Pooled GPUs: {} | Combined VRAM: {} MB | Network: {:?}",
+                        plan.active_gpu_count, plan.combined_vram_mb, plan.network_link_mode
+                    );
+                    for p in &plan.participants {
+                        println!(
+                            "  Shard #{}: {} ({:?}, {}) -> {:.2}% ({} MB VRAM)",
+                            p.shard_index, p.node_id, p.node_mode, p.gpu_name, p.shard_percent, p.vram_total_mb
+                        );
+                    }
+                    for ex in &plan.excluded_nodes {
+                        println!(
+                            "  Excluded: {} ({:?}) -> {}",
+                            ex.node_id,
+                            ex.node_mode,
+                            ex.excluded_reason.as_deref().unwrap_or("excluded")
+                        );
+                    }
+                }
+            };
+
+            if !offline && (host_override.is_some() || port_override.is_some()) {
+                let req = ClusterTrainingPlanRequest {
+                    base_model: model_tag,
+                    method,
+                    sync_strategy: strategy,
+                    sync_every_steps: sync_steps,
+                    total_rounds: rounds,
+                    include_contributing_host: None,
+                    nodes: None,
+                };
+                let res = client
+                    .post_cluster_train_plan(&req, &host, Some(port), None, allow_ll)
+                    .await;
+                if res.ok {
+                    if let Some(plan) = res.data {
+                        print_plan(&plan);
+                        return 0;
+                    }
+                }
+                eprintln!(
+                    "cluster train plan failed (HTTP {}): {}",
+                    res.status_code, res.error
+                );
+                return 1;
+            }
+
+            if !offline {
+                let req = ClusterTrainingPlanRequest {
+                    base_model: model_tag.clone(),
+                    method: method.clone(),
+                    sync_strategy: strategy,
+                    sync_every_steps: sync_steps,
+                    total_rounds: rounds,
+                    include_contributing_host: None,
+                    nodes: None,
+                };
+                let res = client
+                    .post_cluster_train_plan(&req, &host, Some(port), None, allow_ll)
+                    .await;
+                if res.ok {
+                    if let Some(plan) = res.data {
+                        print_plan(&plan);
+                        return 0;
+                    }
+                }
+            }
+
+            // Local/offline deterministic shard planning fallback
+            let cfg = store.load();
+            let nodes_count = flag_value(rest, "--nodes")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2);
+            let vram_gb = flag_value(rest, "--vram")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(24);
+            let host_contribute = flag_value(rest, "--host-contribute")
+                .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
+                .unwrap_or(cfg.cluster.contribute_host_hardware);
+            let mut nodes = build_synthetic_topology(nodes_count, vram_gb, 64, 0);
+            if let Some(second) = nodes.get_mut(1) {
+                second.node_mode = ClusterMachineRole::Host;
+                second.contribute_host_hardware = host_contribute;
+            }
+            let effective_model = model_tag
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    (!cfg.training.base_model_tag.trim().is_empty())
+                        .then(|| cfg.training.base_model_tag.clone())
+                })
+                .or_else(|| {
+                    (!cfg.active_model.tag.trim().is_empty()).then(|| cfg.active_model.tag.clone())
+                })
+                .unwrap_or_else(|| "qwen3-coder:30b".to_string());
+            let effective_method = method.as_deref().unwrap_or_else(|| cfg.training.method.as_key());
+            let plan = plan_cluster_training_shards(
+                &effective_model,
+                effective_method,
+                &nodes,
+                &cfg.cluster,
+                strategy,
+                sync_steps,
+                rounds,
+                None,
+            );
+            print_plan(&plan);
+            0
+        }
+        "start" => {
+            let req = ClusterTrainingPlanRequest {
+                base_model: flag_value(rest, "--model"),
+                method: flag_value(rest, "--method"),
+                sync_strategy: strategy,
+                sync_every_steps: flag_value(rest, "--sync-steps")
+                    .and_then(|s| s.parse::<u32>().ok()),
+                total_rounds: flag_value(rest, "--rounds").and_then(|s| s.parse::<u32>().ok()),
+                include_contributing_host: None,
+                nodes: None,
+            };
+            let res = client
+                .post_cluster_train_start(&req, &host, Some(port), None, allow_ll)
+                .await;
+            if res.ok {
+                if let Some(data) = res.data {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+                    } else {
+                        println!("{}", data.message);
+                    }
+                    return 0;
+                }
+            }
+            eprintln!(
+                "cluster train start failed (HTTP {}): {}",
+                res.status_code, res.error
+            );
+            1
+        }
+        "stop" => {
+            let res = client
+                .post_cluster_train_stop(&host, Some(port), None, allow_ll)
+                .await;
+            if res.ok {
+                if let Some(data) = res.data {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+                    } else {
+                        println!("{}", data.message);
+                    }
+                    return 0;
+                }
+            }
+            eprintln!(
+                "cluster train stop failed (HTTP {}): {}",
+                res.status_code, res.error
+            );
+            1
+        }
+        _ => {
+            eprintln!(
+                "Usage: oflo-mcp cluster train <status|plan|start|stop> [--model <tag>] [--strategy diloco|ddp] [--host <ip>] [--port <u16>] [--json]"
+            );
             2
         }
     }
@@ -689,7 +952,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             }
             let mut cfg = store.load();
             cfg.cluster.enabled = true;
-            cfg.cluster.is_coordinator = false;
+            cfg.cluster.set_node_mode(ClusterMachineRole::Host);
             if !cfg.cluster.manual_peer_ips.contains(&join_ip) {
                 cfg.cluster.manual_peer_ips.push(join_ip);
             }
@@ -755,5 +1018,143 @@ mod tests {
         assert!(report.helper_kill_tested);
         assert!(report.helper_kill_zero_error);
         assert!(report.helper_kill_exact_match);
+    }
+
+    #[tokio::test]
+    async fn cluster_train_cli_supports_plan_start_status_stop_against_live_daemon() {
+        use tempfile::TempDir;
+
+        // 1. Offline plan command works with both strategies & rejects invalid strategy
+        assert_eq!(
+            run_cluster_cli(&[
+                "train".into(),
+                "plan".into(),
+                "--offline".into(),
+                "--model".into(),
+                "qwen3-coder:30b".into(),
+                "--strategy".into(),
+                "diloco".into(),
+                "--json".into(),
+            ])
+            .await,
+            0
+        );
+        assert_eq!(
+            run_cluster_cli(&[
+                "train".into(),
+                "plan".into(),
+                "--offline".into(),
+                "--strategy".into(),
+                "ddp".into(),
+                "--host-contribute".into(),
+                "false".into(),
+                "--json".into(),
+            ])
+            .await,
+            0
+        );
+        assert_eq!(
+            run_cluster_cli(&[
+                "train".into(),
+                "plan".into(),
+                "--strategy".into(),
+                "invalid-strat".into(),
+            ])
+            .await,
+            2
+        );
+
+        // 2. Live daemon round-trip: plan -> start -> status -> stop via CLI flags
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let _ = store.ensure_host_auth_token();
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let sm = Arc::new(ServerModeController::new(None, Some(state_dir)));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, sm));
+        {
+            let mut local = sup.local_profile.lock().unwrap();
+            local.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 4090".into(),
+                vram_total_mb: 24_576,
+                vram_free_mb: 22_000,
+                mem_bw_gbps: 1008.0,
+                compute_tflops_fp16: 165.0,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                bw_provenance: "measured".into(),
+            }];
+        }
+
+        let (addr, tx, handle) = start_cluster_daemon(sup, IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .await
+            .unwrap();
+        let port_str = addr.port().to_string();
+
+        assert_eq!(
+            run_cluster_cli(&[
+                "train".into(),
+                "plan".into(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                port_str.clone(),
+                "--model".into(),
+                "qwen3-coder:30b".into(),
+                "--strategy".into(),
+                "diloco".into(),
+                "--json".into(),
+            ])
+            .await,
+            0
+        );
+        assert_eq!(
+            run_cluster_cli(&[
+                "train".into(),
+                "start".into(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                port_str.clone(),
+                "--model".into(),
+                "qwen3-coder:30b".into(),
+                "--strategy".into(),
+                "diloco".into(),
+                "--json".into(),
+            ])
+            .await,
+            0
+        );
+        assert_eq!(
+            run_cluster_cli(&[
+                "train".into(),
+                "status".into(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                port_str.clone(),
+                "--json".into(),
+            ])
+            .await,
+            0
+        );
+        assert_eq!(
+            run_cluster_cli(&[
+                "train".into(),
+                "stop".into(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                port_str,
+                "--json".into(),
+            ])
+            .await,
+            0
+        );
+
+        let _ = tx.send(());
+        let _ = handle.await;
     }
 }
