@@ -65,11 +65,13 @@ public sealed class StatsPoller : IDisposable
     private DateTime _lastHostContributionReportUtc = DateTime.MinValue;
     private bool? _lastReportedContributeState;
     private int _hostContributionInFlight = 0;
+    private DateTime _lastRemotePairStatusCheckUtc = DateTime.MinValue;
     private GpuInfo? _cachedLocalContribGpu;
     private DateTime _cachedLocalContribGpuUtc = DateTime.MinValue;
 
     public event Action<StatsSnapshot>? SnapshotUpdated;
     public event Action<OfloConfig>? RemoteConfigSynced;
+    public event Action<string, string>? RemotePairingRevoked;
     public event Action? ForceRefreshRequested;
 
     /// <summary>
@@ -79,6 +81,7 @@ public sealed class StatsPoller : IDisposable
     internal Func<GpuInfo>? LocalGpuProbeOverride { get; set; }
     internal Func<long>? LocalRamMbProbeOverride { get; set; }
     internal Func<string, int, string?, CancellationToken, Task<StatsSnapshot?>>? RemoteStatsFetcherOverride { get; set; }
+    internal Func<string, int, string?, CancellationToken, Task<int?>>? RemotePairStatusCheckerOverride { get; set; }
     public bool IsServerHostMode => _hostServer != null;
     public OfloConfigStore OfloConfigStore => _ofloStore;
     public LanStatsServer? HostServer => _hostServer;
@@ -630,6 +633,11 @@ public sealed class StatsPoller : IDisposable
             monitorPort: effectiveCfg.LanHost.MonitorPort,
             bearerToken: _remoteGatewayToken,
             ct: ct).ConfigureAwait(false);
+        if (res.StatusCode == 401)
+        {
+            HandleRemoteUnpairedByServer(effectiveCfg.LanHost.Ip, res.Error);
+            return false;
+        }
         return res.Ok;
     }
 
@@ -648,12 +656,16 @@ public sealed class StatsPoller : IDisposable
             try
             {
                 var report = BuildHostContributionReport(cfg, contribute);
-                await _controlClient.ReportHostContributionAsync(
+                var res = await _controlClient.ReportHostContributionAsync(
                     report,
                     hostIp: targetIp,
                     monitorPort: targetPort,
                     bearerToken: token,
                     ct: _cts.Token).ConfigureAwait(false);
+                if (res.StatusCode == 401)
+                {
+                    HandleRemoteUnpairedByServer(targetIp, res.Error);
+                }
             }
             catch { }
             finally
@@ -661,6 +673,77 @@ public sealed class StatsPoller : IDisposable
                 Interlocked.Exchange(ref _hostContributionInFlight, 0);
             }
         });
+    }
+
+    private void HandleRemoteUnpairedByServer(string serverIp, string? reason)
+    {
+        try
+        {
+            var cur = _ofloStore.Load();
+            if (cur.LanHost == null) return;
+            _ofloStore.UnpairClient(projectCompatFiles: true);
+        }
+        catch { return; }
+
+        _remoteGatewayToken = null;
+        _activeServerHost = "";
+        _lastRemoteSnap = null;
+        _lastRemoteSnapUtc = DateTime.MinValue;
+        _lastReportedContributeState = null;
+        _lastRemotePairStatusCheckUtc = DateTime.MinValue;
+        _lastConfigLoadUtc = DateTime.MinValue;
+        RemotePairingRevoked?.Invoke(serverIp, string.IsNullOrWhiteSpace(reason) ? "Unpaired by Server PC." : reason);
+    }
+
+    private async Task<bool> CheckRemotePairingAliveAsync(string serverIp, int monitorPort)
+    {
+        if (RemoteStatsFetcherOverride != null && RemotePairStatusCheckerOverride == null)
+            return true;
+        if ((DateTime.UtcNow - _lastRemotePairStatusCheckUtc).TotalSeconds < 2.0)
+            return true;
+        _lastRemotePairStatusCheckUtc = DateTime.UtcNow;
+
+        if (RemotePairStatusCheckerOverride != null)
+        {
+            int? overrideStatus = await RemotePairStatusCheckerOverride(serverIp, monitorPort, _remoteGatewayToken, _cts.Token);
+            if (overrideStatus == 401)
+            {
+                HandleRemoteUnpairedByServer(serverIp, "client_unpaired");
+                return false;
+            }
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(_remoteGatewayToken))
+            return true;
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"http://{serverIp}:{monitorPort}/oflo/pair/status");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _remoteGatewayToken);
+            using var resp = await _http.SendAsync(req, _cts.Token);
+            int code = (int)resp.StatusCode;
+            if (code == 401)
+            {
+                HandleRemoteUnpairedByServer(serverIp, "Unpaired by Server PC.");
+                return false;
+            }
+            if (code == 404)
+            {
+                // Older Server PC without /oflo/pair/status: verify token via /oflo/config
+                using var cfgReq = new HttpRequestMessage(HttpMethod.Get, $"http://{serverIp}:{monitorPort}/oflo/config");
+                cfgReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _remoteGatewayToken);
+                using var cfgResp = await _http.SendAsync(cfgReq, _cts.Token);
+                if ((int)cfgResp.StatusCode == 401)
+                {
+                    HandleRemoteUnpairedByServer(serverIp, "Pairing revoked by Server PC.");
+                    return false;
+                }
+            }
+        }
+        catch { }
+
+        return true;
     }
 
     public void ReloadOfloConfig()
@@ -1351,6 +1434,11 @@ public sealed class StatsPoller : IDisposable
 
             string serverIp = ofloCfg.LanHost.Ip;
             int monitorPort = ResolveMonitorPortForHost(serverIp);
+            if (!await CheckRemotePairingAliveAsync(serverIp, monitorPort))
+            {
+                var unpairedCfg = _ofloStore.Load();
+                return BuildDisconnectedClusterHostSnapshot(unpairedCfg, "Unpaired by Main Server PC");
+            }
             try
             {
                 var remote = await FetchRemoteStatsSnapshotAsync(serverIp, monitorPort);
@@ -1384,6 +1472,15 @@ public sealed class StatsPoller : IDisposable
         }
 
         var hosts = _remoteHosts;
+        if (ofloCfg.Role == OfloRole.Client && ofloCfg.LanHost != null && !string.IsNullOrWhiteSpace(ofloCfg.LanHost.Ip))
+        {
+            int clientMonitorPort = ResolveMonitorPortForHost(ofloCfg.LanHost.Ip);
+            if (!await CheckRemotePairingAliveAsync(ofloCfg.LanHost.Ip, clientMonitorPort))
+            {
+                _activeServerHost = "";
+                return BuildDisconnectedClusterHostSnapshot(_ofloStore.Load(), "Unpaired by GPU Server");
+            }
+        }
         foreach (var host in hosts)
         {
             try

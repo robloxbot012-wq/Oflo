@@ -34,6 +34,9 @@ public partial class ClusterSettingsPanel : UserControl
     private ClusterDaemonService? _daemonService;
     private LanDiscoveryService? _discoveryService;
     private LanPairingManager? _pairingManager;
+    private LanPairingManager? _subscribedPairingManager;
+    private OfloConfigStore? _subscribedConfigStore;
+    private StatsPoller? _subscribedPoller;
     private readonly DispatcherTimer _pinTimer;
     private DateTimeOffset? _activePinExpiresUtc;
     private bool _suppressUiEvents = true;
@@ -68,12 +71,83 @@ public partial class ClusterSettingsPanel : UserControl
         LanDiscoveryService? discoveryService = null,
         LanPairingManager? pairingManager = null)
     {
+        UnsubscribeLiveEvents();
         _configStore = configStore;
         _controlClient = controlClient;
         _daemonService = daemonService;
         _discoveryService = discoveryService;
-        _pairingManager = pairingManager;
+        _pairingManager = pairingManager ?? App.Instance?.PairingManager ?? App.Instance?.StatsPoller?.PairingManager;
+        SubscribeLiveEvents();
         RefreshView();
+    }
+
+    private void SubscribeLiveEvents()
+    {
+        if (_pairingManager != null)
+        {
+            _subscribedPairingManager = _pairingManager;
+            _subscribedPairingManager.PairingStateChanged += OnPairingStateChanged;
+        }
+        if (_configStore != null)
+        {
+            _subscribedConfigStore = _configStore;
+            _subscribedConfigStore.ConfigChanged += OnExternalConfigChanged;
+        }
+        var poller = App.Instance?.StatsPoller;
+        if (poller != null)
+        {
+            _subscribedPoller = poller;
+            _subscribedPoller.RemotePairingRevoked += OnRemotePairingRevoked;
+        }
+    }
+
+    private void UnsubscribeLiveEvents()
+    {
+        if (_subscribedPairingManager != null)
+        {
+            _subscribedPairingManager.PairingStateChanged -= OnPairingStateChanged;
+            _subscribedPairingManager = null;
+        }
+        if (_subscribedConfigStore != null)
+        {
+            _subscribedConfigStore.ConfigChanged -= OnExternalConfigChanged;
+            _subscribedConfigStore = null;
+        }
+        if (_subscribedPoller != null)
+        {
+            _subscribedPoller.RemotePairingRevoked -= OnRemotePairingRevoked;
+            _subscribedPoller = null;
+        }
+    }
+
+    private void OnPairingStateChanged()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RefreshClusterActivePin();
+            RefreshClusterPairedClientsList();
+            try { App.Instance?.StatsPoller?.RequestSync(forceRefresh: true); } catch { }
+        });
+    }
+
+    private void OnExternalConfigChanged(OfloConfig cfg)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_suppressUiEvents) return;
+            RefreshClusterPairCard(cfg, cfg.Cluster ?? ClusterConfigDto.Default);
+        });
+    }
+
+    private void OnRemotePairingRevoked(string serverIp, string reason)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RefreshView();
+            SetPairFeedback(
+                $"Unpaired by Main Server PC ({serverIp}). Generate a new 6-digit PIN on the Main Server PC to reconnect.",
+                isError: true);
+        });
     }
 
     /// <summary>
@@ -230,6 +304,7 @@ public partial class ClusterSettingsPanel : UserControl
     public void StopTimers()
     {
         _pinTimer.Stop();
+        UnsubscribeLiveEvents();
     }
 
     public void TriggerReconnectLastHost()
@@ -508,6 +583,19 @@ public partial class ClusterSettingsPanel : UserControl
             _pinTimer.Start();
             UpdateClusterPinCountdown();
         }
+        else
+        {
+            _activePinExpiresUtc = null;
+            _pinTimer.Stop();
+            ClusterPinValueBox.Text = "--- ---";
+            if (ClusterPinCountdownText != null)
+            {
+                bool hasPaired = (_pairingManager.GetPairedClients().Count) > 0;
+                ClusterPinCountdownText.Text = hasPaired
+                    ? "Previous PIN claimed (single-use). Click [ GENERATE 6-DIGIT PIN ] to pair another PC."
+                    : "Click [ GENERATE 6-DIGIT PIN ] to open a 5-minute single-use pairing window.";
+            }
+        }
     }
 
     private void UpdateClusterPinCountdown()
@@ -550,7 +638,23 @@ public partial class ClusterSettingsPanel : UserControl
 
         foreach (var c in clients)
         {
+            var clientCopy = c;
             var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+
+            var unpairBtn = new Button
+            {
+                Content = "[ UNPAIR ]",
+                Padding = new Thickness(7, 1, 7, 1),
+                MinHeight = 20,
+                FontSize = 9.5,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            unpairBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
+            unpairBtn.Click += (_, _) => UnpairSingleClusterClient(clientCopy);
+            DockPanel.SetDock(unpairBtn, Dock.Right);
+            row.Children.Add(unpairBtn);
+
             var stamp = new TextBlock
             {
                 Text = c.PairedAtUtc.ToLocalTime().ToString("MMM d HH:mm"),
@@ -571,6 +675,19 @@ public partial class ClusterSettingsPanel : UserControl
             row.Children.Add(label);
             ClusterPairedClientsPanel.Children.Add(row);
         }
+    }
+
+    private void UnpairSingleClusterClient(PairedClientRecord client)
+    {
+        if (_pairingManager != null)
+        {
+            _pairingManager.RemovePairedClient(client.RemoteIp, client.ClientName, client.Id, markIpRevoked: true);
+        }
+        System.Net.IPAddress.TryParse(client.RemoteIp, out var ipAddr);
+        App.Instance?.StatsPoller?.HostServer?.RemoveHostContribution(ipAddr, null, client.ClientName);
+        App.Instance?.StatsPoller?.RequestSync(forceRefresh: true);
+        RefreshClusterPairedClientsList();
+        SetFeedback($"Unpaired {client.ClientName} ({client.RemoteIp}). It will disconnect automatically within seconds.", isError: false);
     }
 
     private async void ClusterGeneratePin_Click(object sender, RoutedEventArgs e)
@@ -634,6 +751,8 @@ public partial class ClusterSettingsPanel : UserControl
             if (_pairingManager != null)
             {
                 int count = _pairingManager.RevokeAllClients();
+                App.Instance?.StatsPoller?.HostServer?.ClearAllHostContributions();
+                App.Instance?.StatsPoller?.RequestSync(forceRefresh: true);
                 message = $"Revoked {count} paired Cluster PC(s) and rotated 256-bit Bearer token.";
             }
             else
@@ -806,19 +925,67 @@ public partial class ClusterSettingsPanel : UserControl
         }
     }
 
-    private void UnpairClusterHost_Click(object sender, RoutedEventArgs e)
+    private async void UnpairClusterHost_Click(object sender, RoutedEventArgs e)
     {
         if (_configStore == null) return;
         var cur = _configStore.Load();
-        var updated = _configStore.Save(cur with { LanHost = null }, projectCompatFiles: true);
+        var oldHost = cur.LanHost;
         var sec = _configStore.LoadSecrets();
-        if (!string.IsNullOrWhiteSpace(sec.PairedHostToken))
+        string oldToken = (sec.PairedHostToken ?? "").Trim();
+        var cluster = cur.Cluster ?? ClusterConfigDto.Default;
+        bool allowDirect = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet
+            || cluster.TransportMode.AllowsWiredLinkLocal();
+
+        // Notify the Main Server PC BEFORE clearing local credentials so it removes this PC
+        // from its paired list and pooled GPU metrics immediately.
+        if (oldHost != null && !string.IsNullOrWhiteSpace(oldHost.Ip) && !string.IsNullOrWhiteSpace(oldToken))
         {
-            sec.PairedHostToken = "";
-            _configStore.SaveSecrets(sec);
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
+                string machine = !string.IsNullOrWhiteSpace(cur.MachineName) ? cur.MachineName.Trim() : Environment.MachineName;
+                string nodeId = $"host-{machine.ToLowerInvariant()}";
+                var unpairRes = await client.NotifyUnpairAsync(
+                    oldHost.Ip,
+                    oldHost.MonitorPort,
+                    oldToken,
+                    machine,
+                    nodeId,
+                    allowDirect,
+                    CancellationToken.None);
+                if (!unpairRes.Ok && unpairRes.StatusCode == 404)
+                {
+                    // Fallback for older Server PCs without /oflo/pair/unpair
+                    await client.ReportHostContributionAsync(
+                        new HostContributionReportDto
+                        {
+                            NodeId = nodeId,
+                            MachineName = machine,
+                            ContributeHostHardware = false
+                        },
+                        oldHost.Ip,
+                        oldHost.MonitorPort,
+                        oldToken,
+                        CancellationToken.None);
+                }
+            }
+            catch { }
+            finally
+            {
+                owned?.Dispose();
+            }
+        }
+
+        var updated = _configStore.UnpairClient(projectCompatFiles: true);
+        var poller = App.Instance?.StatsPoller;
+        if (poller != null)
+        {
+            poller.ReloadOfloConfig();
+            poller.RequestSync(forceRefresh: true);
         }
         RefreshView();
-        SetFeedback("Unpaired from Main Server PC. Scan or enter a Server IP + 6-digit PIN to reconnect.", isError: false);
+        SetPairFeedback("Unpaired from Main Server PC. Scan or enter a Server IP + 6-digit PIN to reconnect.", isError: false);
         ConfigUpdated?.Invoke(updated);
     }
 
@@ -1591,6 +1758,16 @@ public partial class ClusterSettingsPanel : UserControl
         {
             TryCommitPendingLocalChanges();
             var cfg = _configStore.Load();
+            if (OfloConfigStore.IsClusterConsumerHost(cfg))
+            {
+                string pairedTok = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
+                if (cfg.LanHost == null || string.IsNullOrWhiteSpace(cfg.LanHost.Ip) || string.IsNullOrWhiteSpace(pairedTok))
+                {
+                    SetFeedback("Pair with your Main Server PC above first to rebalance the cluster pool.", isError: true);
+                    return;
+                }
+            }
+
             if (_daemonService != null)
                 await _daemonService.EnsureClusterActiveAsync(cfg);
 

@@ -879,6 +879,74 @@ public sealed class LanStatsServer : IDisposable
         return ("200 OK", JsonSerializer.Serialize(ack));
     }
 
+    public int RemoveHostContribution(IPAddress? remoteIp, string? nodeId = null, string? machineName = null)
+    {
+        string cleanIp = "";
+        if (remoteIp != null)
+        {
+            var normalized = remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
+            cleanIp = normalized.ToString();
+        }
+        string cleanNodeId = (nodeId ?? "").Trim();
+        string cleanMachine = (machineName ?? "").Trim();
+        bool hasNonLoopbackIp = !string.IsNullOrEmpty(cleanIp) && !string.Equals(cleanIp, "127.0.0.1", StringComparison.Ordinal);
+
+        int removed = 0;
+        foreach (var kv in _hostContributions)
+        {
+            var r = kv.Value.Report;
+            bool match =
+                (!string.IsNullOrEmpty(cleanNodeId)
+                    && (string.Equals(kv.Key, cleanNodeId, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.NodeId, cleanNodeId, StringComparison.OrdinalIgnoreCase)))
+                || (!string.IsNullOrEmpty(cleanMachine)
+                    && string.Equals(r.MachineName, cleanMachine, StringComparison.OrdinalIgnoreCase))
+                || (hasNonLoopbackIp
+                    && string.Equals(r.LanIp, cleanIp, StringComparison.OrdinalIgnoreCase));
+            if (match && _hostContributions.TryRemove(kv.Key, out _))
+                removed++;
+        }
+        return removed;
+    }
+
+    public void ClearAllHostContributions()
+    {
+        _hostContributions.Clear();
+    }
+
+    private (string HttpStatus, string JsonBody) HandlePairUnpairBody(IPAddress? remoteIp, string bodyPart, bool markIpRevoked)
+    {
+        PairUnpairRequest? req = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(bodyPart))
+                req = JsonSerializer.Deserialize<PairUnpairRequest>(bodyPart, _jsonOpts);
+        }
+        catch { }
+
+        IPAddress? effectiveIp = remoteIp;
+        if (!string.IsNullOrWhiteSpace(req?.RemoteIp) && IPAddress.TryParse(req.RemoteIp.Trim(), out var parsedOverride))
+        {
+            if (IsLoopbackIp(remoteIp))
+                effectiveIp = parsedOverride;
+        }
+        string ipStr = effectiveIp != null
+            ? (effectiveIp.IsIPv4MappedToIPv6 ? effectiveIp.MapToIPv4() : effectiveIp).ToString()
+            : "";
+
+        int removedClients = PairingManager?.RemovePairedClient(
+            remoteIp: string.Equals(ipStr, "127.0.0.1", StringComparison.Ordinal) ? null : ipStr,
+            clientName: req?.ClientName,
+            clientId: req?.ClientId,
+            markIpRevoked: markIpRevoked) ?? 0;
+        RemoveHostContribution(
+            string.Equals(ipStr, "127.0.0.1", StringComparison.Ordinal) ? null : effectiveIp,
+            nodeId: req?.NodeId,
+            machineName: req?.ClientName);
+
+        return ("200 OK", JsonSerializer.Serialize(new PairUnpairResponse(true, true, removedClients)));
+    }
+
     private async Task RefreshClusterPeersCacheAsync(CancellationToken ct)
     {
         try
@@ -3644,10 +3712,10 @@ public sealed class LanStatsServer : IDisposable
         try
         {
             using var req = new HttpRequestMessage(new HttpMethod(method), targetUri);
-            if (headers.TryGetValue("Authorization", out var authVal) && !string.IsNullOrWhiteSpace(authVal))
-                req.Headers.TryAddWithoutValidation("Authorization", authVal);
-            else if (ResolveExpectedHostToken() is { Length: >= 24 } hostTok)
+            if (ResolveExpectedHostToken() is { Length: >= 24 } hostTok)
                 req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + hostTok);
+            else if (headers.TryGetValue("Authorization", out var authVal) && !string.IsNullOrWhiteSpace(authVal))
+                req.Headers.TryAddWithoutValidation("Authorization", authVal);
 
             if (!method.Equals("GET", StringComparison.OrdinalIgnoreCase)
                 && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
@@ -4366,6 +4434,11 @@ public sealed class LanStatsServer : IDisposable
                         await WriteResponseAsync(stream, clusterErrStatus, clusterErrJson);
                         return;
                     }
+                    if (!IsLoopbackIp(remoteIp) && PairingManager != null && PairingManager.IsRemoteIpRevoked(remoteIp))
+                    {
+                        await WriteResponseAsync(stream, "401 Unauthorized", "{\"ok\":false,\"error\":\"client_unpaired\"}");
+                        return;
+                    }
                     if (!IsLoopbackIp(remoteIp))
                     {
                         PairingManager?.TouchClientLastSeen(remoteIp);
@@ -4451,16 +4524,30 @@ public sealed class LanStatsServer : IDisposable
                     if (PairingManager != null)
                     {
                         int revoked = PairingManager.RevokeAllClients();
+                        ClearAllHostContributions();
                         await WriteResponseAsync(stream, "200 OK", JsonSerializer.Serialize(new OfloRevokeResponse(true, revoked, true)));
                         return;
                     }
                     if (OfloConfigStore != null)
                     {
                         OfloConfigStore.RotateHostAuthToken();
+                        ClearAllHostContributions();
                         await WriteResponseAsync(stream, "200 OK", JsonSerializer.Serialize(new OfloRevokeResponse(true, 0, true)));
                         return;
                     }
                     await WriteResponseAsync(stream, "503 Service Unavailable", "{\"ok\":false,\"error\":\"pairing_unavailable\"}");
+                    return;
+                }
+                if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/pair/remove-client")
+                {
+                    var (loopAllowed, errStatus, errJson) = AuthorizeLoopbackOnly(remoteIp);
+                    if (!loopAllowed)
+                    {
+                        await WriteResponseAsync(stream, errStatus, errJson);
+                        return;
+                    }
+                    var (remStatus, remJson) = HandlePairUnpairBody(remoteIp, bodyPart, markIpRevoked: true);
+                    await WriteResponseAsync(stream, remStatus, remJson);
                     return;
                 }
 
@@ -4476,6 +4563,28 @@ public sealed class LanStatsServer : IDisposable
                     if (!ofloAllowed)
                     {
                         await WriteResponseAsync(stream, errStatus, errJson);
+                        return;
+                    }
+                    if (!IsLoopbackIp(remoteIp) && PairingManager != null && PairingManager.IsRemoteIpRevoked(remoteIp))
+                    {
+                        await WriteResponseAsync(stream, "401 Unauthorized", "{\"ok\":false,\"error\":\"client_unpaired\"}");
+                        return;
+                    }
+                    if (method.Equals("POST", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/pair/unpair")
+                    {
+                        var (unpairStatus, unpairJson) = HandlePairUnpairBody(remoteIp, bodyPart, markIpRevoked: false);
+                        await WriteResponseAsync(stream, unpairStatus, unpairJson);
+                        return;
+                    }
+                    if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) && cleanPath == "/oflo/pair/status")
+                    {
+                        if (!IsLoopbackIp(remoteIp))
+                            PairingManager?.TouchClientLastSeen(remoteIp);
+                        string hostName = !string.IsNullOrWhiteSpace(OfloConfigStore?.Load().MachineName)
+                            ? OfloConfigStore!.Load().MachineName
+                            : Environment.MachineName;
+                        int count = PairingManager?.GetPairedClients().Count ?? 0;
+                        await WriteResponseAsync(stream, "200 OK", JsonSerializer.Serialize(new PairStatusResponse(true, true, hostName, count)));
                         return;
                     }
                     if (!IsLoopbackIp(remoteIp))

@@ -77,6 +77,7 @@ public partial class App : System.Windows.Application
     public ServerModeController ServerModeController { get; } = new();
     public OfloControlClient? ControlClient => _controlClient;
     public OfloControlClient? OfloControlClient => _controlClient;
+    public LanPairingManager? PairingManager => _pairingManager;
     public StatsPoller? StatsPoller => _poller;
     public HarnessRegistryService? HarnessRegistry => _harnessRegistry;
     public SettingsStore? SettingsStore => _settingsStore;

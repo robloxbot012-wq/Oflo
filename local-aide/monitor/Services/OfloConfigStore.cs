@@ -385,7 +385,7 @@ public sealed class OfloConfigStore
         var preservedLast = current.LanHost ?? current.LastKnownLanHost;
         var updated = current with
         {
-            Role = OfloRole.Client,
+            Role = current.Role == OfloRole.Cluster ? OfloRole.Cluster : OfloRole.Client,
             LanHost = null,
             LastKnownLanHost = preservedLast
         };

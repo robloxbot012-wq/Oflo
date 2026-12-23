@@ -225,18 +225,55 @@ public sealed class OfloControlClient : IDisposable
             var secrets = _configStore.LoadSecrets();
             string stored = (secrets.PairedHostToken ?? "").Trim();
             if (!string.IsNullOrEmpty(stored))
-            {
                 token = stored;
-            }
-            else if (allowEthernetDirectLinkLocal)
-            {
-                string hostTok = (secrets.HostAuthToken ?? "").Trim();
-                if (!string.IsNullOrEmpty(hostTok))
-                    token = hostTok;
-            }
         }
 
         return true;
+    }
+
+    public Task<OfloApiResult<PairUnpairResponse>> NotifyUnpairAsync(
+        string hostIp,
+        int monitorPort = LanStatsServer.DefaultPort,
+        string? bearerToken = null,
+        string? clientName = null,
+        string? nodeId = null,
+        bool allowEthernetDirectLinkLocal = false,
+        CancellationToken ct = default)
+    {
+        var req = new PairUnpairRequest(
+            ClientName: string.IsNullOrWhiteSpace(clientName) ? Environment.MachineName : clientName.Trim(),
+            NodeId: nodeId);
+        return SendJsonCoreAsync<PairUnpairResponse>(
+            HttpMethod.Post,
+            "/oflo/pair/unpair",
+            bodyObj: req,
+            includeBearer: true,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            allowEthernetDirectLinkLocal: allowEthernetDirectLinkLocal || ShouldAllowClusterWiredLinkLocalForRemoteCalls(),
+            timeout: TimeSpan.FromSeconds(2.5),
+            ct: ct);
+    }
+
+    public Task<OfloApiResult<PairStatusResponse>> CheckPairStatusAsync(
+        string hostIp,
+        int monitorPort = LanStatsServer.DefaultPort,
+        string? bearerToken = null,
+        bool allowEthernetDirectLinkLocal = false,
+        CancellationToken ct = default)
+    {
+        return SendJsonCoreAsync<PairStatusResponse>(
+            HttpMethod.Get,
+            "/oflo/pair/status",
+            bodyObj: null,
+            includeBearer: true,
+            hostIpOverride: hostIp,
+            monitorPortOverride: monitorPort,
+            bearerTokenOverride: bearerToken,
+            allowEthernetDirectLinkLocal: allowEthernetDirectLinkLocal || ShouldAllowClusterWiredLinkLocalForRemoteCalls(),
+            timeout: TimeSpan.FromSeconds(2.5),
+            ct: ct);
     }
 
     public Task<OfloApiResult<OfloHostInfo>> GetInfoAsync(
@@ -1021,6 +1058,17 @@ public sealed class OfloControlClient : IDisposable
             if (effectivePort <= 0) effectivePort = ClusterConfigDto.DefaultCoordinatorPort;
         }
 
+        string? effectiveBearer = bearerTokenOverride;
+        if (string.IsNullOrWhiteSpace(effectiveBearer)
+            && _configStore != null
+            && IPAddress.TryParse(effectiveHost, out var clusterTargetIp)
+            && LanAddressPolicy.IsLoopback(clusterTargetIp))
+        {
+            // Local cluster daemon (:11438) ALWAYS requires this PC's own HostAuthToken
+            // (never a stale remote PairedHostToken and never an empty header).
+            effectiveBearer = _configStore.EnsureHostAuthToken();
+        }
+
         return SendJsonCoreAsync<T>(
             method,
             route,
@@ -1028,7 +1076,7 @@ public sealed class OfloControlClient : IDisposable
             includeBearer: true,
             hostIpOverride: effectiveHost,
             monitorPortOverride: effectivePort,
-            bearerTokenOverride: bearerTokenOverride,
+            bearerTokenOverride: effectiveBearer,
             allowEthernetDirectLinkLocal: ResolveClusterEthernetDirectAllowed(),
             timeout: timeout,
             ct: ct);

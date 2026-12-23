@@ -72,6 +72,7 @@ public sealed class LanPairingManager
     private readonly OfloConfigStore _configStore;
     private readonly string _pairedClientsPath;
     private readonly Dictionary<string, Queue<DateTimeOffset>> _ipAttemptWindows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _revokedClientIps = new(StringComparer.OrdinalIgnoreCase);
     private List<PairedClientRecord> _pairedClients = new();
 
     private string? _activePin;
@@ -214,10 +215,10 @@ public sealed class LanPairingManager
                     $"Too many pairing attempts from {ipKey}. Try again in {retryAfter}s.",
                     RetryAfterSeconds: retryAfter);
             }
-            attempts.Enqueue(now);
 
             if (_activePin == null)
             {
+                attempts.Enqueue(now);
                 return new PairClaimResult(
                     PairClaimOutcome.NoActivePin,
                     401,
@@ -227,6 +228,7 @@ public sealed class LanPairingManager
 
             if (now >= _pinExpiresAtUtc)
             {
+                attempts.Enqueue(now);
                 _activePin = null;
                 _pinExpiresAtUtc = DateTimeOffset.MinValue;
                 _failedClaimCount = 0;
@@ -239,10 +241,11 @@ public sealed class LanPairingManager
             }
             else
             {
-                string candidate = (submittedPin ?? "").Trim();
+                string candidate = new string((submittedPin ?? "").Where(c => !char.IsWhiteSpace(c) && c != '-').ToArray());
                 bool pinMatch = FixedTimeStringEquals(_activePin, candidate);
                 if (!pinMatch)
                 {
+                    attempts.Enqueue(now);
                     _failedClaimCount++;
                     if (_failedClaimCount >= MaxTotalFailedClaims)
                     {
@@ -268,10 +271,12 @@ public sealed class LanPairingManager
                 }
                 else
                 {
-                    // Single-use burn immediately inside lock
+                    // Single-use burn immediately inside lock; valid claims clear rate-limit & revocation state for this IP
                     _activePin = null;
                     _pinExpiresAtUtc = DateTimeOffset.MinValue;
                     _failedClaimCount = 0;
+                    _ipAttemptWindows.Remove(ipKey);
+                    _revokedClientIps.Remove(ipKey);
                     stateChanged = true;
 
                     // Issue 256-bit Bearer token via DPAPI-backed OfloConfigStore
@@ -379,6 +384,65 @@ public sealed class LanPairingManager
         }
     }
 
+    public bool IsRemoteIpRevoked(IPAddress? remoteIp)
+    {
+        if (remoteIp == null) return false;
+        if (remoteIp.IsIPv4MappedToIPv6) remoteIp = remoteIp.MapToIPv4();
+        string ipStr = remoteIp.ToString();
+        lock (_gate)
+        {
+            return _revokedClientIps.Contains(ipStr);
+        }
+    }
+
+    /// <summary>
+    /// Removes a specific paired client (called either when the remote Host/Client notifies
+    /// POST /oflo/pair/unpair, or when the Server owner clicks [ UNPAIR ] on that client row).
+    /// Marks the removed IP as revoked until that client completes a fresh PIN pairing.
+    /// </summary>
+    public int RemovePairedClient(string? remoteIp, string? clientName = null, string? clientId = null, bool markIpRevoked = true)
+    {
+        string cleanIp = (remoteIp ?? "").Trim();
+        if (IPAddress.TryParse(cleanIp, out var parsedIp))
+        {
+            if (parsedIp.IsIPv4MappedToIPv6) parsedIp = parsedIp.MapToIPv4();
+            cleanIp = parsedIp.ToString();
+        }
+        string cleanName = (clientName ?? "").Trim();
+        string cleanId = (clientId ?? "").Trim();
+
+        int removed;
+        lock (_gate)
+        {
+            var matched = _pairedClients.Where(c =>
+                (!string.IsNullOrEmpty(cleanId) && string.Equals(c.Id, cleanId, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(cleanIp) && string.Equals(c.RemoteIp, cleanIp, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(cleanName) && string.Equals(c.ClientName, cleanName, StringComparison.OrdinalIgnoreCase))
+            ).ToList();
+
+            removed = matched.Count;
+            if (removed > 0)
+            {
+                foreach (var m in matched)
+                {
+                    _pairedClients.Remove(m);
+                    if (markIpRevoked && !string.IsNullOrWhiteSpace(m.RemoteIp))
+                        _revokedClientIps.Add(m.RemoteIp.Trim());
+                }
+                SavePairedClientsUnsafe();
+            }
+            if (markIpRevoked && !string.IsNullOrEmpty(cleanIp) && !string.Equals(cleanIp, "127.0.0.1", StringComparison.Ordinal))
+            {
+                _revokedClientIps.Add(cleanIp);
+            }
+        }
+
+        if (removed > 0)
+            PairingStateChanged?.Invoke();
+
+        return removed;
+    }
+
     /// <summary>
     /// Rotates the Host 256-bit Bearer token via DPAPI OfloConfigStore, revokes any active PIN,
     /// and clears all paired client records.
@@ -389,6 +453,11 @@ public sealed class LanPairingManager
         lock (_gate)
         {
             revokedCount = _pairedClients.Count;
+            foreach (var c in _pairedClients)
+            {
+                if (!string.IsNullOrWhiteSpace(c.RemoteIp))
+                    _revokedClientIps.Add(c.RemoteIp.Trim());
+            }
             _pairedClients.Clear();
             _activePin = null;
             _pinExpiresAtUtc = DateTimeOffset.MinValue;

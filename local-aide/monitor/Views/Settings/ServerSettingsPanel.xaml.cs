@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Net.Http;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -17,12 +20,16 @@ public partial class ServerSettingsPanel : UserControl
     private OfloControlClient? _controlClient;
     private ServerModeController? _serverModeController;
     private Func<CancellationToken, Task<ServerModeSnapshot?>>? _statusOverrideAsync;
+    private StatsPoller? _subscribedPoller;
+    private OfloConfigStore? _subscribedStore;
+    private DateTime _lastLiveSnapshotRenderUtc = DateTime.MinValue;
 
     private ServerModeLevel _selectedLevel = ServerModeLevel.Medium;
     private bool _hasPendingLocalEdits;
     private ServerModeSnapshot? _lastSnap;
     private ServerModeSnapshot? _lastMetricsSnap;
     private GpuInfo? _lastLocalGpu;
+    private StatsSnapshot? _lastClusterStats;
     private string _gpuNameOverride = "";
     private bool _busy;
 
@@ -42,12 +49,203 @@ public partial class ServerSettingsPanel : UserControl
         return true;
     }
 
+    /// <summary>
+    /// Resolves the exact list of contributing cluster PCs and combined pooled GPU capacity to
+    /// display on the SERVER tab.
+    /// - Cluster Host + Contribute ON: includes BOTH the Main Server PC (plus any OfloNodes) AND this local Host PC.
+    /// - Cluster Host + Contribute OFF: strictly excludes this local Host PC (Main Server PC + cluster-only nodes only).
+    /// - Cluster Server: includes this Main Server PC PLUS every opted-in contributing Host PC / OfloNode.
+    /// </summary>
+    public static (IReadOnlyList<ContributingGpuNodeDto> Nodes, GpuInfo? PooledGpu) ResolveClusterNodesForDisplay(
+        OfloConfig? cfg,
+        StatsSnapshot? latestStats,
+        GpuInfo? localGpu)
+    {
+        if (cfg == null || cfg.Role != OfloRole.Cluster)
+            return (Array.Empty<ContributingGpuNodeDto>(), null);
+
+        bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
+        bool showLocal = ShouldShowLocalHostTelemetry(cfg);
+        string localMachine = !string.IsNullOrWhiteSpace(cfg.MachineName)
+            ? cfg.MachineName.Trim()
+            : Environment.MachineName;
+        string localHostNodeId = $"host-{localMachine.ToLowerInvariant()}";
+        string localServerNodeId = $"server-{localMachine.ToLowerInvariant()}";
+
+        static bool IsThisLocalHost(ContributingGpuNodeDto n, string hostNodeId, string machine)
+        {
+            if (string.Equals(n.NodeId, hostNodeId, StringComparison.OrdinalIgnoreCase)) return true;
+            return string.Equals(n.Role, "host", StringComparison.OrdinalIgnoreCase)
+                && (n.IsLocalMachine
+                    || (!string.IsNullOrWhiteSpace(n.MachineName)
+                        && string.Equals(n.MachineName.Trim(), machine, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        var rawNodes = latestStats?.ContributingNodes ?? new List<ContributingGpuNodeDto>();
+        var result = new List<ContributingGpuNodeDto>();
+
+        if (isClusterHost && !showLocal)
+        {
+            foreach (var n in rawNodes)
+            {
+                if (IsThisLocalHost(n, localHostNodeId, localMachine)) continue;
+                result.Add(n with { IsLocalMachine = false });
+            }
+
+            if (result.Count == 0
+                && cfg.LanHost != null
+                && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)
+                && latestStats?.Gpu != null
+                && latestStats.Gpu.Available
+                && latestStats.Gpu.VramTotalMb > 0
+                && latestStats.SourceKind == SnapshotSourceKind.RemoteLanHost)
+            {
+                string srvName = !string.IsNullOrWhiteSpace(latestStats.ServerHost)
+                    ? latestStats.ServerHost.Trim()
+                    : (!string.IsNullOrWhiteSpace(cfg.LanHost.HostName) ? cfg.LanHost.HostName.Trim() : cfg.LanHost.Ip);
+                result.Add(new ContributingGpuNodeDto
+                {
+                    NodeId = $"server-{srvName.ToLowerInvariant()}",
+                    MachineName = srvName,
+                    Role = "server",
+                    GpuName = latestStats.Gpu.Name,
+                    VramTotalMb = latestStats.Gpu.VramTotalMb,
+                    VramUsedMb = latestStats.Gpu.VramUsedMb,
+                    UtilPct = Math.Clamp(latestStats.Gpu.UtilizationPct, 0, 100),
+                    Online = true,
+                    IsLocalMachine = false
+                });
+            }
+
+            GpuInfo? pooledOff = result.Count > 0
+                ? LanStatsServer.AggregatePooledGpu(result, new GpuInfo { Available = false })
+                : null;
+            return (result, pooledOff);
+        }
+
+        if (isClusterHost && showLocal)
+        {
+            bool hasServerNode = false;
+            bool hasLocalHostNode = false;
+
+            foreach (var n in rawNodes)
+            {
+                bool isLocal = IsThisLocalHost(n, localHostNodeId, localMachine);
+                if (string.Equals(n.Role, "server", StringComparison.OrdinalIgnoreCase))
+                    hasServerNode = true;
+                if (isLocal)
+                {
+                    hasLocalHostNode = true;
+                    if (localGpu?.Available == true && localGpu.VramTotalMb > 0)
+                    {
+                        result.Add(n with
+                        {
+                            MachineName = localMachine,
+                            GpuName = string.IsNullOrWhiteSpace(localGpu.Name) ? n.GpuName : localGpu.Name,
+                            VramTotalMb = Math.Max(0L, localGpu.VramTotalMb),
+                            VramUsedMb = Math.Clamp(localGpu.VramUsedMb, 0, Math.Max(0, localGpu.VramTotalMb)),
+                            UtilPct = Math.Clamp(localGpu.UtilizationPct, 0, 100),
+                            Online = true,
+                            IsLocalMachine = true
+                        });
+                    }
+                    else
+                    {
+                        result.Add(n with { IsLocalMachine = true });
+                    }
+                }
+                else
+                {
+                    result.Add(n with { IsLocalMachine = false });
+                }
+            }
+
+            if (!hasServerNode
+                && cfg.LanHost != null
+                && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)
+                && latestStats?.Gpu != null
+                && latestStats.Gpu.Available
+                && latestStats.Gpu.VramTotalMb > 0
+                && latestStats.SourceKind == SnapshotSourceKind.RemoteLanHost)
+            {
+                string srvName = !string.IsNullOrWhiteSpace(latestStats.ServerHost)
+                    ? latestStats.ServerHost.Trim()
+                    : (!string.IsNullOrWhiteSpace(cfg.LanHost.HostName) ? cfg.LanHost.HostName.Trim() : cfg.LanHost.Ip);
+                result.Insert(0, new ContributingGpuNodeDto
+                {
+                    NodeId = $"server-{srvName.ToLowerInvariant()}",
+                    MachineName = srvName,
+                    Role = "server",
+                    GpuName = latestStats.Gpu.Name,
+                    VramTotalMb = latestStats.Gpu.VramTotalMb,
+                    VramUsedMb = latestStats.Gpu.VramUsedMb,
+                    UtilPct = Math.Clamp(latestStats.Gpu.UtilizationPct, 0, 100),
+                    Online = true,
+                    IsLocalMachine = false
+                });
+            }
+
+            if (!hasLocalHostNode && localGpu?.Available == true && localGpu.VramTotalMb > 0)
+            {
+                result.Add(new ContributingGpuNodeDto
+                {
+                    NodeId = localHostNodeId,
+                    MachineName = localMachine,
+                    Role = "host",
+                    GpuName = string.IsNullOrWhiteSpace(localGpu.Name) ? "Host GPU" : localGpu.Name.Trim(),
+                    VramTotalMb = Math.Max(0L, localGpu.VramTotalMb),
+                    VramUsedMb = Math.Clamp(localGpu.VramUsedMb, 0, Math.Max(0, localGpu.VramTotalMb)),
+                    UtilPct = Math.Clamp(localGpu.UtilizationPct, 0, 100),
+                    Online = true,
+                    IsLocalMachine = true
+                });
+            }
+
+            GpuInfo? pooledOn = result.Count > 0
+                ? LanStatsServer.AggregatePooledGpu(result, localGpu ?? new GpuInfo { Available = false })
+                : localGpu;
+            return (result, pooledOn);
+        }
+
+        // Cluster Main Server PC: show THIS Main Server PC + every contributing Host / OfloNode peer
+        bool serverPresent = false;
+        foreach (var n in rawNodes)
+        {
+            bool isThisServer = string.Equals(n.NodeId, localServerNodeId, StringComparison.OrdinalIgnoreCase)
+                || (string.Equals(n.Role, "server", StringComparison.OrdinalIgnoreCase) && n.IsLocalMachine);
+            if (isThisServer) serverPresent = true;
+            result.Add(n with { IsLocalMachine = isThisServer });
+        }
+
+        if (!serverPresent && localGpu?.Available == true && localGpu.VramTotalMb > 0)
+        {
+            result.Insert(0, new ContributingGpuNodeDto
+            {
+                NodeId = localServerNodeId,
+                MachineName = localMachine,
+                Role = "server",
+                GpuName = string.IsNullOrWhiteSpace(localGpu.Name) ? "Server GPU" : localGpu.Name.Trim(),
+                VramTotalMb = Math.Max(0L, localGpu.VramTotalMb),
+                VramUsedMb = Math.Clamp(localGpu.VramUsedMb, 0, Math.Max(0, localGpu.VramTotalMb)),
+                UtilPct = Math.Clamp(localGpu.UtilizationPct, 0, 100),
+                Online = true,
+                IsLocalMachine = true
+            });
+        }
+
+        GpuInfo? pooledSrv = result.Count > 0
+            ? LanStatsServer.AggregatePooledGpu(result, localGpu ?? new GpuInfo { Available = false })
+            : localGpu;
+        return (result, pooledSrv);
+    }
+
     public event Action<OfloConfig>? ConfigUpdated;
 
     public ServerSettingsPanel()
     {
         InitializeComponent();
         UpdateLevelCardVisuals();
+        Unloaded += (_, _) => UnsubscribeLiveEvents();
     }
 
     public void Configure(
@@ -56,13 +254,65 @@ public partial class ServerSettingsPanel : UserControl
         ServerModeController? serverModeController = null,
         Func<CancellationToken, Task<ServerModeSnapshot?>>? statusOverrideAsync = null)
     {
+        UnsubscribeLiveEvents();
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _controlClient = controlClient;
         _serverModeController = serverModeController ?? App.Instance?.ServerModeController ?? new ServerModeController();
         _statusOverrideAsync = statusOverrideAsync;
+        SubscribeLiveEvents();
 
         var cfg = _configStore.Load();
         SyncStateFromConfig(cfg);
+    }
+
+    private void SubscribeLiveEvents()
+    {
+        if (_configStore != null)
+        {
+            _subscribedStore = _configStore;
+            _subscribedStore.ConfigChanged += OnExternalConfigChanged;
+        }
+        var poller = App.Instance?.StatsPoller;
+        if (poller != null)
+        {
+            _subscribedPoller = poller;
+            _subscribedPoller.SnapshotUpdated += OnPollerSnapshotUpdated;
+        }
+    }
+
+    private void UnsubscribeLiveEvents()
+    {
+        if (_subscribedStore != null)
+        {
+            _subscribedStore.ConfigChanged -= OnExternalConfigChanged;
+            _subscribedStore = null;
+        }
+        if (_subscribedPoller != null)
+        {
+            _subscribedPoller.SnapshotUpdated -= OnPollerSnapshotUpdated;
+            _subscribedPoller = null;
+        }
+    }
+
+    private void OnExternalConfigChanged(OfloConfig cfg)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!IsLoaded) return;
+            _ = RefreshStatusAsync(cfg);
+        });
+    }
+
+    private void OnPollerSnapshotUpdated(StatsSnapshot snap)
+    {
+        if ((DateTime.UtcNow - _lastLiveSnapshotRenderUtc).TotalSeconds < 1.5) return;
+        _lastLiveSnapshotRenderUtc = DateTime.UtcNow;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!IsLoaded || _configStore == null || _lastSnap == null) return;
+            _lastClusterStats = snap;
+            RenderSnapshot(_configStore.Load(), _lastSnap);
+        });
     }
 
     public void RefreshView()
@@ -340,14 +590,17 @@ public partial class ServerSettingsPanel : UserControl
 
                 if (isClusterHost && showLocalTelemetry)
                 {
-                    // Cluster Host opted IN to Contribute -> show THIS PC's live GPU & RAM telemetry!
+                    // Cluster Host opted IN to Contribute -> probe THIS PC's live GPU AND pull
+                    // the paired Main Server PC's live cluster snapshot so BOTH PCs show up in SERVER!
                     localGpu = await Task.Run(() => LanStatsServer.QueryNvidiaSmi());
                     metricsSnap = snap;
+                    _lastClusterStats = await FetchClusterStatsSnapshotAsync(cfg);
                 }
                 else if (isClusterHost && !showLocalTelemetry)
                 {
                     // Cluster Host opted OUT of Contribute -> NEVER display this PC's local telemetry;
                     // fetch the paired Main Server PC's remote telemetry instead (if paired).
+                    _lastClusterStats = await FetchClusterStatsSnapshotAsync(cfg);
                     if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
                     {
                         OfloControlClient? owned = null;
@@ -370,6 +623,13 @@ public partial class ServerSettingsPanel : UserControl
                 else
                 {
                     metricsSnap = snap;
+                    if (OfloConfigStore.IsClusterServer(cfg))
+                    {
+                        _lastClusterStats = App.Instance?.StatsPoller?.HostServer?.GetSnapshot()
+                            ?? App.Instance?.StatsPoller?.Latest;
+                        if (snap.GpuVramTotalMb <= 0)
+                            localGpu = await Task.Run(() => LanStatsServer.QueryNvidiaSmi());
+                    }
                 }
             }
 
@@ -382,6 +642,46 @@ public partial class ServerSettingsPanel : UserControl
         {
             SetFeedback($"Status probe error: {ex.Message}", "SignalWarning");
         }
+    }
+
+    private static async Task<StatsSnapshot?> FetchClusterStatsSnapshotAsync(OfloConfig cfg)
+    {
+        var poller = App.Instance?.StatsPoller;
+        if (cfg.LanHost == null || string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            return poller?.Latest;
+
+        var latest = poller?.Latest;
+        if (latest != null && latest.SourceKind == SnapshotSourceKind.RemoteLanHost && latest.ContributingNodes.Count > 0)
+            return latest;
+
+        if (poller != null)
+        {
+            try { await poller.RequestSyncAsync(forceRefresh: true); } catch { }
+            latest = poller.Latest;
+            if (latest != null && latest.SourceKind == SnapshotSourceKind.RemoteLanHost && (latest.ContributingNodes.Count > 0 || latest.Gpu.Available))
+                return latest;
+        }
+
+        // Direct lightweight /stats fallback if StatsPoller hasn't polled the paired Main Server PC yet
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2.5) };
+            int port = cfg.LanHost.MonitorPort is >= 1 and <= 65535 ? cfg.LanHost.MonitorPort : LanStatsServer.DefaultPort;
+            using var resp = await http.GetAsync($"http://{cfg.LanHost.Ip}:{port}/stats");
+            if (resp.IsSuccessStatusCode)
+            {
+                string json = await resp.Content.ReadAsStringAsync();
+                var parsed = JsonSerializer.Deserialize<StatsSnapshot>(json);
+                if (parsed != null)
+                {
+                    parsed.SourceKind = SnapshotSourceKind.RemoteLanHost;
+                    return parsed;
+                }
+            }
+        }
+        catch { }
+
+        return poller?.Latest;
     }
 
     private void RenderUnpaired()
@@ -414,24 +714,39 @@ public partial class ServerSettingsPanel : UserControl
             };
 
         bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
+        bool isClusterServer = OfloConfigStore.IsClusterServer(cfg);
         bool showLocalTelemetry = ShouldShowLocalHostTelemetry(cfg);
         var metricsSnap = isClusterHost && !showLocalTelemetry ? _lastMetricsSnap : (_lastMetricsSnap ?? snap);
 
-        // Resolve GPU telemetry strictly according to Contribute opt-in rules:
-        // - Cluster Host + Contribute ON: show THIS PC's live local GPU (probed via nvidia-smi) + local RAM.
-        // - Cluster Host + Contribute OFF: NEVER show local Host GPU; show ONLY remote Main Server PC / cluster-only pool GPU.
-        // - Standalone / GPU Server / Cluster Server: show local GPU from ServerModeController or StatsPoller.
-        GpuInfo? pollerGpu = null;
-        if (isClusterHost && showLocalTelemetry)
+        StatsSnapshot? clusterStats = _lastClusterStats
+            ?? (isClusterServer ? App.Instance?.StatsPoller?.HostServer?.GetSnapshot() : null)
+            ?? App.Instance?.StatsPoller?.Latest;
+
+        GpuInfo? localGpuForCluster = _lastLocalGpu;
+        if (localGpuForCluster == null && isClusterServer && metricsSnap != null && metricsSnap.GpuVramTotalMb > 0)
         {
-            pollerGpu = _lastLocalGpu;
+            localGpuForCluster = new GpuInfo
+            {
+                Available = true,
+                Name = !string.IsNullOrWhiteSpace(_gpuNameOverride) ? _gpuNameOverride : (clusterStats?.Gpu.Name ?? "Server GPU"),
+                VramTotalMb = (int)Math.Round(metricsSnap.GpuVramTotalMb),
+                VramUsedMb = (int)Math.Round(metricsSnap.GpuVramUsedMb),
+                UtilizationPct = (int)Math.Round(metricsSnap.GpuUtilPct),
+                TempC = (int)Math.Round(metricsSnap.GpuTempC)
+            };
         }
-        else if (isClusterHost && !showLocalTelemetry)
+
+        var (clusterNodes, pooledClusterGpu) = ResolveClusterNodesForDisplay(cfg, clusterStats, localGpuForCluster);
+
+        // Resolve GPU telemetry strictly according to Contribute opt-in rules:
+        // - Cluster Host + Contribute ON: show POOLED GPU capacity (Main Server PC + this PC) + individual node cards.
+        // - Cluster Host + Contribute OFF: NEVER show local Host GPU; show ONLY remote Main Server PC / cluster-only pool GPU.
+        // - Cluster Server: show POOLED GPU capacity (this Main Server PC + contributing Host/OfloNode peers).
+        // - Standalone / GPU Server: show local GPU from ServerModeController or StatsPoller.
+        GpuInfo? pollerGpu = null;
+        if (cfg.Role == OfloRole.Cluster)
         {
-            var latest = App.Instance?.StatsPoller?.Latest;
-            bool isPaired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
-            if (isPaired && latest != null && latest.Gpu.Available)
-                pollerGpu = latest.Gpu;
+            pollerGpu = pooledClusterGpu;
         }
         else
         {
@@ -442,12 +757,18 @@ public partial class ServerSettingsPanel : UserControl
         {
             if (isClusterHost && showLocalTelemetry)
             {
-                ServerMetricsTitleText.Text = $"[ SERVER METRICS & GPU CAPACITY — THIS PC ({cfg.MachineName} · CONTRIBUTING) ]";
-                var latest = App.Instance?.StatsPoller?.Latest;
-                string poolNote = cfg.LanHost != null && latest != null && latest.ContributingNodes.Count > 1
-                    ? $" · Pooled Cluster Total: {latest.ContributingNodes.Count} nodes ({latest.Gpu.VramTotalMb / 1024.0:0.#} GB combined VRAM)"
-                    : "";
-                ServerMetricsScopeText.Text = $"Opted IN to Contribute — showing this PC's live GPU & system telemetry{poolNote}.";
+                bool hasMultiNodes = clusterNodes.Count > 1;
+                double pooledGb = pooledClusterGpu != null && pooledClusterGpu.VramTotalMb > 0
+                    ? pooledClusterGpu.VramTotalMb / 1024.0
+                    : 0;
+                ServerMetricsTitleText.Text = hasMultiNodes
+                    ? $"[ CLUSTER POOL METRICS & GPU CAPACITY ({clusterNodes.Count} PCS · THIS PC CONTRIBUTING) ]"
+                    : $"[ SERVER METRICS & GPU CAPACITY — THIS PC ({cfg.MachineName} · CONTRIBUTING) ]";
+                ServerMetricsScopeText.Text = hasMultiNodes
+                    ? $"Opted IN to Contribute — pooling Main Server PC ({hostName}) + this PC ({cfg.MachineName}) for {pooledGb:0.0} GB combined VRAM."
+                    : (cfg.LanHost != null
+                        ? $"Opted IN to Contribute — showing this PC's live GPU & system telemetry (waiting for Main Server PC {hostName} stats)."
+                        : "Opted IN to Contribute — showing this PC's live GPU & system telemetry. Pair with your Main Server PC in CLUSTER to pool GPUs.");
                 ServerMetricsScopeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
                 ServerMetricsScopeText.Visibility = Visibility.Visible;
             }
@@ -461,6 +782,16 @@ public partial class ServerSettingsPanel : UserControl
                     ? $"Contribute is OFF — local Host PC telemetry hidden; showing only Main Server PC ({cfg.LanHost!.Ip}) + cluster-only nodes."
                     : "Contribute is OFF — local Host PC telemetry is hidden. Pair with your Main Server PC in CLUSTER, or enable Contribute to view this PC's telemetry.";
                 ServerMetricsScopeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+                ServerMetricsScopeText.Visibility = Visibility.Visible;
+            }
+            else if (isClusterServer && clusterNodes.Count > 1)
+            {
+                double pooledGb = pooledClusterGpu != null && pooledClusterGpu.VramTotalMb > 0
+                    ? pooledClusterGpu.VramTotalMb / 1024.0
+                    : 0;
+                ServerMetricsTitleText.Text = $"[ CLUSTER POOL METRICS & GPU CAPACITY ({clusterNodes.Count} PCS CONTRIBUTING) ]";
+                ServerMetricsScopeText.Text = $"Main Server PC ({cfg.MachineName}) + {clusterNodes.Count - 1} contributing peer(s) pooled ({pooledGb:0.0} GB combined VRAM).";
+                ServerMetricsScopeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
                 ServerMetricsScopeText.Visibility = Visibility.Visible;
             }
             else
@@ -523,20 +854,38 @@ public partial class ServerSettingsPanel : UserControl
             ? $"{targetLabel} — Server Mode helper not installed on target machine."
             : $"{targetLabel} · 3-level reversible RAM/CPU/VRAM reclaim";
 
-        // GPU capacity & fit recommendation (honors metricsSnap so Cluster Host Contribute OFF never leaks local GPU)
-        double vramTotalMb = (metricsSnap?.GpuVramTotalMb ?? 0) > 0 ? metricsSnap!.GpuVramTotalMb : (pollerGpu?.Available == true ? pollerGpu.VramTotalMb : 0);
-        double vramUsedMb = (metricsSnap?.GpuVramUsedMb ?? 0) > 0 ? metricsSnap!.GpuVramUsedMb : (pollerGpu?.Available == true ? pollerGpu.VramUsedMb : 0);
-        double vramFreeMb = (metricsSnap?.GpuVramFreeMb ?? 0) > 0 ? metricsSnap!.GpuVramFreeMb : Math.Max(0, vramTotalMb - vramUsedMb);
-        double gpuUtil = (metricsSnap?.GpuUtilPct ?? 0) > 0 ? metricsSnap!.GpuUtilPct : (pollerGpu?.Available == true ? pollerGpu.UtilizationPct : 0);
+        // GPU capacity & fit recommendation:
+        // When in Cluster mode with pooled GPUs (multiple PCs or Cluster Host), prefer pooledClusterGpu
+        // so the top capacity bar reflects ALL contributing GPUs rather than only the local GPU.
+        bool usePooledClusterGpu = cfg.Role == OfloRole.Cluster
+            && pollerGpu != null
+            && pollerGpu.Available
+            && pollerGpu.VramTotalMb > 0
+            && (clusterNodes.Count > 1 || isClusterHost);
+
+        double vramTotalMb = usePooledClusterGpu
+            ? pollerGpu!.VramTotalMb
+            : ((metricsSnap?.GpuVramTotalMb ?? 0) > 0 ? metricsSnap!.GpuVramTotalMb : (pollerGpu?.Available == true ? pollerGpu.VramTotalMb : 0));
+        double vramUsedMb = usePooledClusterGpu
+            ? pollerGpu!.VramUsedMb
+            : ((metricsSnap?.GpuVramUsedMb ?? 0) > 0 ? metricsSnap!.GpuVramUsedMb : (pollerGpu?.Available == true ? pollerGpu.VramUsedMb : 0));
+        double vramFreeMb = usePooledClusterGpu
+            ? Math.Max(0, vramTotalMb - vramUsedMb)
+            : ((metricsSnap?.GpuVramFreeMb ?? 0) > 0 ? metricsSnap!.GpuVramFreeMb : Math.Max(0, vramTotalMb - vramUsedMb));
+        double gpuUtil = usePooledClusterGpu
+            ? pollerGpu!.UtilizationPct
+            : ((metricsSnap?.GpuUtilPct ?? 0) > 0 ? metricsSnap!.GpuUtilPct : (pollerGpu?.Available == true ? pollerGpu.UtilizationPct : 0));
         double gpuTemp = (metricsSnap?.GpuTempC ?? 0) > 0 ? metricsSnap!.GpuTempC : (pollerGpu?.Available == true ? pollerGpu.TempC : 0);
 
-        string gpuName = !string.IsNullOrWhiteSpace(_gpuNameOverride)
-            ? _gpuNameOverride
-            : (pollerGpu?.Available == true && !string.IsNullOrWhiteSpace(pollerGpu.Name)
-                ? pollerGpu.Name
-                : (isClusterHost && !showLocalTelemetry
-                    ? "Local Host GPU Excluded (Contribute OFF)"
-                    : "GPU Telemetry"));
+        string gpuName = usePooledClusterGpu && !string.IsNullOrWhiteSpace(pollerGpu!.Name)
+            ? pollerGpu.Name
+            : (!string.IsNullOrWhiteSpace(_gpuNameOverride)
+                ? _gpuNameOverride
+                : (pollerGpu?.Available == true && !string.IsNullOrWhiteSpace(pollerGpu.Name)
+                    ? pollerGpu.Name
+                    : (isClusterHost && !showLocalTelemetry
+                        ? "Local Host GPU Excluded (Contribute OFF)"
+                        : "GPU Telemetry")));
         GpuNameText.Text = gpuName;
         GpuUtilText.Text = vramTotalMb > 0 ? $"UTIL {gpuUtil:0}%" : "UTIL —%";
         GpuTempText.Text = gpuTemp > 0.1 ? $"{gpuTemp:0.#} °C" : "— °C";
@@ -562,6 +911,8 @@ public partial class ServerSettingsPanel : UserControl
             GpuMaxModelText.Text = "Max fit: —";
             GpuFitSummaryBadge.Text = isClusterHost && !showLocalTelemetry ? "HOST OPTED OUT" : "GPU PENDING";
         }
+
+        RenderClusterNodesBreakdown(cfg, clusterNodes, pooledClusterGpu);
 
         // System resource recovery grid (strictly scoped to metricsSnap so Contribute OFF never leaks local Host RAM/CPU)
         var sysSnap = metricsSnap;
@@ -602,12 +953,137 @@ public partial class ServerSettingsPanel : UserControl
         PowerPlanText.Text = string.IsNullOrWhiteSpace(powerPlan) ? "—" : powerPlan;
 
         LanPortsText.Text = "11434 / 11435 / 11437";
-        PairedClientsText.Text = $"{Math.Max(0, snap.PairedClientCount)} connected";
+        if (isClusterHost)
+        {
+            PairedClientsText.Text = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)
+                ? $"Paired -> {hostName}"
+                : "Not paired";
+        }
+        else
+        {
+            int livePairedCount = (App.Instance?.PairingManager ?? App.Instance?.StatsPoller?.PairingManager)?.GetPairedClients().Count ?? 0;
+            int totalPaired = Math.Max(Math.Max(0, snap.PairedClientCount), livePairedCount);
+            PairedClientsText.Text = $"{totalPaired} connected";
+        }
 
         bool canControl = !notInstalled && !_busy;
         ApplyServerModeBtn.IsEnabled = canControl;
         RestoreDesktopBtn.IsEnabled = canControl && (isActive || snap.BootTierApplied);
         UpdateLevelCardVisuals();
+    }
+
+    private void RenderClusterNodesBreakdown(
+        OfloConfig cfg,
+        IReadOnlyList<ContributingGpuNodeDto> nodes,
+        GpuInfo? pooledGpu)
+    {
+        if (ClusterNodesBreakdownBorder == null || ClusterNodesBreakdownPanel == null) return;
+        ClusterNodesBreakdownPanel.Children.Clear();
+
+        if (cfg.Role != OfloRole.Cluster)
+        {
+            ClusterNodesBreakdownBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ClusterNodesBreakdownBorder.Visibility = Visibility.Visible;
+        long totalVramMb = nodes.Sum(n => Math.Max(0L, n.VramTotalMb));
+        if (totalVramMb <= 0 && pooledGpu != null && pooledGpu.VramTotalMb > 0)
+            totalVramMb = pooledGpu.VramTotalMb;
+
+        if (ClusterNodesHeaderText != null)
+            ClusterNodesHeaderText.Text = $"CONTRIBUTING CLUSTER PCS ({nodes.Count} {(nodes.Count == 1 ? "GPU" : "GPUS")})";
+        if (ClusterNodesTotalBadge != null)
+            ClusterNodesTotalBadge.Text = totalVramMb > 0 ? $"{totalVramMb / 1024.0:0.0} GB POOLED" : "AWAITING PEERS";
+
+        if (nodes.Count == 0)
+        {
+            var empty = new TextBlock
+            {
+                Text = OfloConfigStore.IsClusterConsumerHost(cfg)
+                    ? "No contributing cluster GPUs detected yet. Pair with your Main Server PC in CLUSTER."
+                    : "No contributing peer PCs connected yet. Pair a Host PC or OfloNode in CLUSTER to pool GPUs.",
+                FontSize = 10.5,
+                TextWrapping = TextWrapping.Wrap
+            };
+            empty.SetResourceReference(StyleProperty, "TypeCallout");
+            ClusterNodesBreakdownPanel.Children.Add(empty);
+            return;
+        }
+
+        foreach (var n in nodes)
+        {
+            string roleBadge = n.Role.ToLowerInvariant() switch
+            {
+                "server" => n.IsLocalMachine ? "MAIN SERVER · THIS PC" : "MAIN SERVER",
+                "node" => "CLUSTER NODE",
+                _ => n.IsLocalMachine ? "HOST · THIS PC" : "HOST PEER"
+            };
+
+            var rowBorder = new Border
+            {
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(0),
+                Padding = new Thickness(8, 5, 8, 5),
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+            rowBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
+            rowBorder.SetResourceReference(Border.BorderBrushProperty, n.IsLocalMachine ? "SignalLocal" : "BorderHairline");
+
+            var dock = new DockPanel();
+            var rightStats = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var vramTxt = new TextBlock
+            {
+                Text = $"{n.VramUsedMb / 1024.0:0.1} / {n.VramTotalMb / 1024.0:0.1} GB",
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            vramTxt.SetResourceReference(StyleProperty, "TypeCaption");
+            vramTxt.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+            rightStats.Children.Add(vramTxt);
+
+            var utilTxt = new TextBlock
+            {
+                Text = $"UTIL {Math.Clamp(n.UtilPct, 0, 100)}%",
+                FontSize = 10,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            utilTxt.SetResourceReference(StyleProperty, "TypeCaption");
+            utilTxt.SetResourceReference(TextBlock.ForegroundProperty, "AccentPrimary");
+            rightStats.Children.Add(utilTxt);
+
+            DockPanel.SetDock(rightStats, Dock.Right);
+            dock.Children.Add(rightStats);
+
+            var leftInfo = new StackPanel();
+            var titleLine = new TextBlock
+            {
+                Text = $"{n.MachineName}  ·  [{roleBadge}]",
+                FontSize = 11,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            titleLine.SetResourceReference(StyleProperty, "TypeHeadline");
+            leftInfo.Children.Add(titleLine);
+
+            var gpuLine = new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(n.GpuName) ? "GPU telemetry pending" : n.GpuName,
+                FontSize = 10,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            gpuLine.SetResourceReference(StyleProperty, "TypeCaption");
+            leftInfo.Children.Add(gpuLine);
+
+            dock.Children.Add(leftInfo);
+            rowBorder.Child = dock;
+            ClusterNodesBreakdownPanel.Children.Add(rowBorder);
+        }
     }
 
     private static string ResolveRecommendedModelFit(double totalVramGb)

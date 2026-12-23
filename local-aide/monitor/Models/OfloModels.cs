@@ -470,6 +470,26 @@ public sealed record PairClaimResponse(
     [property: JsonPropertyName("config")] OfloConfig Config
 );
 
+public sealed record PairUnpairRequest(
+    [property: JsonPropertyName("clientName")] string? ClientName = null,
+    [property: JsonPropertyName("nodeId")] string? NodeId = null,
+    [property: JsonPropertyName("clientId")] string? ClientId = null,
+    [property: JsonPropertyName("remoteIp")] string? RemoteIp = null
+);
+
+public sealed record PairUnpairResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("unpaired")] bool Unpaired,
+    [property: JsonPropertyName("removedCount")] int RemovedCount = 0
+);
+
+public sealed record PairStatusResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("paired")] bool Paired,
+    [property: JsonPropertyName("hostName")] string HostName = "",
+    [property: JsonPropertyName("pairedClientCount")] int PairedClientCount = 0
+);
+
 public sealed record HarnessConfigTarget(
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("pointer")] string Pointer,

@@ -1675,6 +1675,387 @@ public sealed class ClusterUiAndProxyTests
         Assert.False(ServerSettingsPanel.ShouldShowLocalHostTelemetry(clientPc));
     }
 
+    [Fact]
+    public async Task RebalancePool_LoopbackAlwaysUsesHostAuthToken_EvenWithStalePairedToken()
+    {
+        string tempDir = CreateTempDir("rebalance-bearer");
+        try
+        {
+            var store = new OfloConfigStore(Path.Combine(tempDir, "state"), repoRootOverride: tempDir);
+            string hostToken = store.EnsureHostAuthToken();
+            var sec = store.LoadSecrets();
+            sec.PairedHostToken = "stale-remote-token-from-another-pc-1234567890";
+            store.SaveSecrets(sec);
+
+            // Server PC in LAN mode (allowEthernetDirectLinkLocal == false)
+            store.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Server,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Lan,
+                    TransportMode = ClusterTransportMode.EthernetSwitch
+                }
+            }, projectCompatFiles: false);
+
+            string? capturedAuth = null;
+            var handler = new CaptureAuthJsonHandler(
+                "{\"ok\":true,\"message\":\"Cluster pool rebalanced.\"}",
+                auth => capturedAuth = auth);
+            using var http = new HttpClient(handler);
+            using var client = new OfloControlClient(store, http);
+
+            var res = await client.RebalanceClusterAsync();
+            Assert.True(res.Ok, res.Error);
+            Assert.Equal($"Bearer {hostToken}", capturedAuth);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Pairing_RapidPairUnpairRePair_NeverHits429_AndAcceptsFormattedPin()
+    {
+        string tempDir = CreateTempDir("rapid-repair");
+        try
+        {
+            var stateDir = Path.Combine(tempDir, "state");
+            var cfgStore = new OfloConfigStore(stateDir, repoRootOverride: tempDir);
+            cfgStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "ServerPC",
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Server,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Ethernet,
+                    TransportMode = ClusterTransportMode.EthernetDirect
+                }
+            }, projectCompatFiles: false);
+
+            var pairing = new LanPairingManager(cfgStore);
+            var telStore = new TelemetryStore(stateDir);
+            IPAddress simulatedIp = IPAddress.Parse("192.168.137.2");
+            using var srv = new LanStatsServer(
+                telStore,
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: cfgStore,
+                pairingManager: pairing)
+            {
+                RemoteIpResolverOverride = _ => simulatedIp,
+                PhysicalWiredNicCheckOverride = _ => true
+            };
+            srv.Start();
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            string baseUrl = $"http://127.0.0.1:{srv.BoundPort}";
+
+            // 8 rapid consecutive pair -> unpair -> re-pair cycles from the same IP must all succeed (zero 429)
+            for (int i = 0; i < 8; i++)
+            {
+                var start = pairing.StartPairing(11434, srv.BoundPort);
+                string formattedPin = i % 2 == 0
+                    ? $"{start.Pin[..3]} {start.Pin[3..]}"
+                    : start.Pin;
+                var claimBody = JsonSerializer.Serialize(new PairClaimRequest(formattedPin, "DESKTOP-HOST"));
+                using var claimResp = await http.PostAsync(
+                    $"{baseUrl}/pair/claim",
+                    new StringContent(claimBody, Encoding.UTF8, "application/json"));
+                Assert.Equal(HttpStatusCode.OK, claimResp.StatusCode);
+
+                var claimed = JsonSerializer.Deserialize<PairClaimResponse>(
+                    await claimResp.Content.ReadAsStringAsync(),
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+                Assert.Single(pairing.GetPairedClients());
+
+                using var unpairReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/oflo/pair/unpair")
+                {
+                    Content = new StringContent(
+                        JsonSerializer.Serialize(new PairUnpairRequest("DESKTOP-HOST", "host-desktop-host")),
+                        Encoding.UTF8,
+                        "application/json")
+                };
+                unpairReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", claimed.Token);
+                using var unpairResp = await http.SendAsync(unpairReq);
+                Assert.Equal(HttpStatusCode.OK, unpairResp.StatusCode);
+                Assert.Empty(pairing.GetPairedClients());
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task BidirectionalInstantUnpair_HostUnpairsServer_AndServerRevokesHostAutomatically()
+    {
+        string tempDir = CreateTempDir("bidir-unpair");
+        try
+        {
+            string srvState = Path.Combine(tempDir, "srv-state");
+            var srvStore = new OfloConfigStore(srvState, repoRootOverride: tempDir);
+            srvStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "ServerPC",
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Server,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Ethernet,
+                    TransportMode = ClusterTransportMode.EthernetDirect
+                }
+            }, projectCompatFiles: false);
+            var srvPairing = new LanPairingManager(srvStore);
+            var srvTel = new TelemetryStore(srvState);
+            IPAddress remoteClientIp = IPAddress.Parse("192.168.137.2");
+
+            using var srv = new LanStatsServer(
+                srvTel,
+                port: 0,
+                enableBackgroundServices: false,
+                ofloConfigStore: srvStore,
+                pairingManager: srvPairing)
+            {
+                RemoteIpResolverOverride = _ => remoteClientIp,
+                PhysicalWiredNicCheckOverride = _ => true
+            };
+            srv.Start();
+
+            using var rawHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            string baseUrl = $"http://127.0.0.1:{srv.BoundPort}";
+
+            // 1. Pair Host PC -> report Host GPU contribution -> Server sees client + Host GPU
+            var start1 = srvPairing.StartPairing(11434, srv.BoundPort);
+            using var claim1 = await rawHttp.PostAsync(
+                $"{baseUrl}/pair/claim",
+                new StringContent(JsonSerializer.Serialize(new PairClaimRequest(start1.Pin, "DESKTOP-HOST")), Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, claim1.StatusCode);
+            var claimed1 = JsonSerializer.Deserialize<PairClaimResponse>(
+                await claim1.Content.ReadAsStringAsync(),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+
+            using (var contribReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/oflo/cluster/peers/contribute")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new HostContributionReportDto
+                {
+                    NodeId = "host-desktop-host",
+                    MachineName = "DESKTOP-HOST",
+                    LanIp = "192.168.137.2",
+                    ContributeHostHardware = true,
+                    GpuName = "NVIDIA GeForce RTX 5080",
+                    VramTotalMb = 16303
+                }), Encoding.UTF8, "application/json")
+            })
+            {
+                contribReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", claimed1.Token);
+                using var contribResp = await rawHttp.SendAsync(contribReq);
+                Assert.Equal(HttpStatusCode.OK, contribResp.StatusCode);
+            }
+            Assert.Single(srvPairing.GetPairedClients());
+            Assert.Contains(srv.BuildClusterContributingNodes(srvStore.Load()), n => n.MachineName == "DESKTOP-HOST");
+
+            // Direction A: Host calls POST /oflo/pair/unpair -> Server immediately drops client AND GPU contribution!
+            using (var unpairReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/oflo/pair/unpair")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new PairUnpairRequest("DESKTOP-HOST", "host-desktop-host")), Encoding.UTF8, "application/json")
+            })
+            {
+                unpairReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", claimed1.Token);
+                using var unpairResp = await rawHttp.SendAsync(unpairReq);
+                Assert.Equal(HttpStatusCode.OK, unpairResp.StatusCode);
+            }
+            Assert.Empty(srvPairing.GetPairedClients());
+            Assert.DoesNotContain(srv.BuildClusterContributingNodes(srvStore.Load()), n => n.MachineName == "DESKTOP-HOST");
+
+            // Direction B: Host re-pairs -> Server unpairs/removes that single client -> Host StatsPoller auto-unpairs on 401!
+            var start2 = srvPairing.StartPairing(11434, srv.BoundPort);
+            using var claim2 = await rawHttp.PostAsync(
+                $"{baseUrl}/pair/claim",
+                new StringContent(JsonSerializer.Serialize(new PairClaimRequest(start2.Pin, "DESKTOP-HOST")), Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, claim2.StatusCode);
+            var claimed2 = JsonSerializer.Deserialize<PairClaimResponse>(
+                await claim2.Content.ReadAsStringAsync(),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+
+            string hostState = Path.Combine(tempDir, "host-state");
+            var hostStore = new OfloConfigStore(hostState, repoRootOverride: tempDir);
+            var binding = new LanHostBinding("192.168.137.1", "ServerPC", 11434, srv.BoundPort, DateTimeOffset.UtcNow);
+            hostStore.Save(OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                MachineName = "DESKTOP-HOST",
+                LanHost = binding,
+                LastKnownLanHost = binding,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Host,
+                    ContributeHostHardware = true,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Ethernet,
+                    TransportMode = ClusterTransportMode.EthernetDirect
+                }
+            }, projectCompatFiles: false);
+            var hostSec = hostStore.LoadSecrets();
+            hostSec.PairedHostToken = claimed2.Token;
+            hostStore.SaveSecrets(hostSec);
+
+            // Server owner removes DESKTOP-HOST -> Server rejects /oflo/pair/status with 401 client_unpaired
+            int removedCount = srvPairing.RemovePairedClient("192.168.137.2", "DESKTOP-HOST", markIpRevoked: true);
+            Assert.Equal(1, removedCount);
+            using (var statusReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/oflo/pair/status"))
+            {
+                statusReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", claimed2.Token);
+                using var statusResp = await rawHttp.SendAsync(statusReq);
+                Assert.Equal(HttpStatusCode.Unauthorized, statusResp.StatusCode);
+            }
+
+            // Host's StatsPoller sees 401 on pair status check -> auto-unpairs locally while preserving Cluster role & LastKnownLanHost!
+            string? revokedIp = null;
+            using var poller = new StatsPoller(new TelemetryStore(hostState), hostStore)
+            {
+                RemoteStatsFetcherOverride = (_, _, _, _) => Task.FromResult<StatsSnapshot?>(new StatsSnapshot()),
+                RemotePairStatusCheckerOverride = (_, _, _, _) => Task.FromResult<int?>(401)
+            };
+            poller.RemotePairingRevoked += (ip, _) => revokedIp = ip;
+
+            var afterPoll = await poller.PollOnceAsync();
+            Assert.Equal("192.168.137.1", revokedIp);
+            var updatedHostCfg = hostStore.Load();
+            Assert.Equal(OfloRole.Cluster, updatedHostCfg.Role);
+            Assert.Null(updatedHostCfg.LanHost);
+            Assert.Equal("192.168.137.1", updatedHostCfg.LastKnownLanHost?.Ip);
+            Assert.True(string.IsNullOrEmpty(hostStore.LoadSecrets().PairedHostToken));
+            Assert.False(afterPoll.Gpu.Available);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ServerSettingsPanel_ResolveClusterNodes_ShowsBothPcsWhenContributeOn_AndExcludesHostWhenOff()
+    {
+        var serverNode = new ContributingGpuNodeDto
+        {
+            NodeId = "server-serverpc",
+            MachineName = "ServerPC",
+            Role = "server",
+            GpuName = "NVIDIA RTX PRO 4000 Blackwell",
+            VramTotalMb = 24467,
+            VramUsedMb = 1200,
+            UtilPct = 15,
+            Online = true,
+            IsLocalMachine = false
+        };
+        var localRtx5080 = new GpuInfo
+        {
+            Available = true,
+            Name = "NVIDIA GeForce RTX 5080",
+            VramTotalMb = 16303,
+            VramUsedMb = 2100,
+            UtilizationPct = 25,
+            TempC = 44
+        };
+        var remoteSnapWithServerOnly = new StatsSnapshot
+        {
+            SourceKind = SnapshotSourceKind.RemoteLanHost,
+            ServerHost = "ServerPC",
+            Gpu = new GpuInfo { Available = true, Name = serverNode.GpuName, VramTotalMb = 24467, VramUsedMb = 1200, UtilizationPct = 15 },
+            ContributingNodes = new List<ContributingGpuNodeDto> { serverNode }
+        };
+
+        var hostOnCfg = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            MachineName = "DESKTOP-HOST",
+            LanHost = new LanHostBinding("192.168.137.1", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow),
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host, ContributeHostHardware = true }
+        };
+
+        // 1. Cluster Host + Contribute ON -> BOTH ServerPC (24 GB) AND DESKTOP-HOST (16 GB) appear!
+        var (nodesOn, pooledOn) = ServerSettingsPanel.ResolveClusterNodesForDisplay(hostOnCfg, remoteSnapWithServerOnly, localRtx5080);
+        Assert.Equal(2, nodesOn.Count);
+        Assert.Contains(nodesOn, n => n.MachineName == "ServerPC" && n.Role == "server" && !n.IsLocalMachine);
+        Assert.Contains(nodesOn, n => n.MachineName == "DESKTOP-HOST" && n.Role == "host" && n.IsLocalMachine);
+        Assert.NotNull(pooledOn);
+        Assert.Equal(24467 + 16303, pooledOn!.VramTotalMb);
+
+        // 2. Cluster Host + Contribute OFF -> ONLY ServerPC appears (local Host RTX 5080 strictly excluded!)
+        var remoteSnapWithBoth = new StatsSnapshot
+        {
+            SourceKind = SnapshotSourceKind.RemoteLanHost,
+            ServerHost = "ServerPC",
+            Gpu = pooledOn,
+            ContributingNodes = new List<ContributingGpuNodeDto>(nodesOn)
+        };
+        var hostOffCfg = hostOnCfg with { Cluster = hostOnCfg.Cluster with { ContributeHostHardware = false } };
+        var (nodesOff, pooledOff) = ServerSettingsPanel.ResolveClusterNodesForDisplay(hostOffCfg, remoteSnapWithBoth, localRtx5080);
+        Assert.Single(nodesOff);
+        Assert.Equal("ServerPC", nodesOff[0].MachineName);
+        Assert.NotNull(pooledOff);
+        Assert.Equal(24467, pooledOff!.VramTotalMb);
+
+        // 3. Cluster Server -> shows BOTH Main Server PC AND contributing Host PC!
+        var srvCfg = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            MachineName = "ServerPC",
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Server }
+        };
+        var serverSnapWithBoth = new StatsSnapshot
+        {
+            ContributingNodes = new List<ContributingGpuNodeDto>
+            {
+                serverNode with { IsLocalMachine = true },
+                new ContributingGpuNodeDto
+                {
+                    NodeId = "host-desktop-host",
+                    MachineName = "DESKTOP-HOST",
+                    Role = "host",
+                    GpuName = localRtx5080.Name,
+                    VramTotalMb = 16303,
+                    VramUsedMb = 2100,
+                    UtilPct = 25,
+                    Online = true,
+                    IsLocalMachine = false
+                }
+            }
+        };
+        var (nodesSrv, pooledSrv) = ServerSettingsPanel.ResolveClusterNodesForDisplay(srvCfg, serverSnapWithBoth, null);
+        Assert.Equal(2, nodesSrv.Count);
+        Assert.Contains(nodesSrv, n => n.MachineName == "ServerPC" && n.IsLocalMachine);
+        Assert.Contains(nodesSrv, n => n.MachineName == "DESKTOP-HOST" && !n.IsLocalMachine);
+        Assert.Equal(24467 + 16303, pooledSrv!.VramTotalMb);
+    }
+
+    private sealed class CaptureAuthJsonHandler : HttpMessageHandler
+    {
+        private readonly string _json;
+        private readonly Action<string?> _onAuth;
+        public CaptureAuthJsonHandler(string json, Action<string?> onAuth)
+        {
+            _json = json;
+            _onAuth = onAuth;
+        }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            _onAuth(request.Headers.Authorization?.ToString());
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(_json, Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
     private sealed class StaticJsonHandler : HttpMessageHandler
     {
         private readonly string _json;

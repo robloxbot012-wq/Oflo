@@ -8,10 +8,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>OfloNode</AssemblyName>
     <RootNamespace>OfloNode</RootNamespace>
-    <Version>2.3.1</Version>
-    <AssemblyVersion>2.3.1.0</AssemblyVersion>
-    <FileVersion>2.3.1.0</FileVersion>
-    <InformationalVersion>2.3.1</InformationalVersion>
+    <Version>2.3.2</Version>
+    <AssemblyVersion>2.3.2.0</AssemblyVersion>
+    <FileVersion>2.3.2.0</FileVersion>
+    <InformationalVersion>2.3.2</InformationalVersion>
     <ApplicationIcon Condition="Exists('..\monitor\Assets\app.ico')">..\monitor\Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
 

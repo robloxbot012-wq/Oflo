@@ -33,6 +33,9 @@ public partial class ConnectSettingsPanel : UserControl
     private OfloConfigStore? _configStore;
     private LanDiscoveryService? _discoveryService;
     private LanPairingManager? _pairingManager;
+    private LanPairingManager? _subscribedPairingManager;
+    private OfloConfigStore? _subscribedConfigStore;
+    private StatsPoller? _subscribedPoller;
     private OfloControlClient? _controlClient;
     private ServerModeController? _serverModeController;
 
@@ -76,7 +79,7 @@ public partial class ConnectSettingsPanel : UserControl
     {
         _configStore = configStore;
         _discoveryService = discoveryService;
-        _pairingManager = pairingManager;
+        _pairingManager = pairingManager ?? App.Instance?.PairingManager ?? App.Instance?.StatsPoller?.PairingManager;
         _controlClient = controlClient;
         _startHostPairingAsync = startHostPairingAsync;
         _revokeAllClientsAsync = revokeAllClientsAsync;
@@ -86,7 +89,74 @@ public partial class ConnectSettingsPanel : UserControl
         _localLanIpsOverride = localLanIpsOverride;
         _serverModeController = serverModeController ?? (System.Windows.Application.Current as App)?.ServerModeController ?? new ServerModeController();
         _serverModeStatusOverrideAsync = serverModeStatusOverrideAsync;
+        SubscribeLiveEvents();
         RefreshFromConfig();
+    }
+
+    private void SubscribeLiveEvents()
+    {
+        UnsubscribeLiveEvents();
+        if (_pairingManager != null)
+        {
+            _subscribedPairingManager = _pairingManager;
+            _subscribedPairingManager.PairingStateChanged += OnPairingStateChanged;
+        }
+        if (_configStore != null)
+        {
+            _subscribedConfigStore = _configStore;
+            _subscribedConfigStore.ConfigChanged += OnExternalConfigChanged;
+        }
+        var poller = App.Instance?.StatsPoller;
+        if (poller != null)
+        {
+            _subscribedPoller = poller;
+            _subscribedPoller.RemotePairingRevoked += OnRemotePairingRevoked;
+        }
+    }
+
+    private void UnsubscribeLiveEvents()
+    {
+        if (_subscribedPairingManager != null)
+        {
+            _subscribedPairingManager.PairingStateChanged -= OnPairingStateChanged;
+            _subscribedPairingManager = null;
+        }
+        if (_subscribedConfigStore != null)
+        {
+            _subscribedConfigStore.ConfigChanged -= OnExternalConfigChanged;
+            _subscribedConfigStore = null;
+        }
+        if (_subscribedPoller != null)
+        {
+            _subscribedPoller.RemotePairingRevoked -= OnRemotePairingRevoked;
+            _subscribedPoller = null;
+        }
+    }
+
+    private void OnPairingStateChanged()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RefreshActivePinIfOpen();
+            RefreshPairedClientsList();
+        });
+    }
+
+    private void OnExternalConfigChanged(OfloConfig cfg)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RefreshClientPairingBanner(cfg);
+        });
+    }
+
+    private void OnRemotePairingRevoked(string serverIp, string reason)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            RefreshFromConfig();
+            ShowClientError($"Unpaired by GPU Server ({serverIp}). Generate a new 6-digit PIN on the GPU Server to reconnect.");
+        });
     }
 
     public void RefreshFromConfig()
@@ -115,6 +185,7 @@ public partial class ConnectSettingsPanel : UserControl
     public void StopTimers()
     {
         _pinTimer.Stop();
+        UnsubscribeLiveEvents();
     }
 
     private void RoleCard_Click(object sender, RoutedEventArgs e)
@@ -387,6 +458,16 @@ public partial class ConnectSettingsPanel : UserControl
             _pinTimer.Start();
             UpdatePinCountdown();
         }
+        else
+        {
+            _activePinExpiresUtc = null;
+            _pinTimer.Stop();
+            PinValueBox.Text = "--- ---";
+            bool hasPaired = _pairingManager.GetPairedClients().Count > 0;
+            PinCountdownText.Text = hasPaired
+                ? "Previous PIN claimed (single-use). Click [ GENERATE 6-DIGIT PIN ] to pair another PC."
+                : "Click [ GENERATE 6-DIGIT PIN ] to open a 5-minute single-use pairing window.";
+        }
     }
 
     private void RefreshPairedClientsList()
@@ -418,7 +499,33 @@ public partial class ConnectSettingsPanel : UserControl
 
         foreach (var c in clients)
         {
+            var clientCopy = c;
             var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+
+            if (_pairingManager != null && _getPairedClients == null)
+            {
+                var unpairBtn = new Button
+                {
+                    Content = "[ UNPAIR ]",
+                    Padding = new Thickness(7, 1, 7, 1),
+                    MinHeight = 20,
+                    FontSize = 9.5,
+                    Margin = new Thickness(8, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                unpairBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
+                unpairBtn.Click += (_, _) =>
+                {
+                    _pairingManager.RemovePairedClient(clientCopy.Ip, clientCopy.ClientName, null, markIpRevoked: true);
+                    System.Net.IPAddress.TryParse(clientCopy.Ip, out var ipAddr);
+                    App.Instance?.StatsPoller?.HostServer?.RemoveHostContribution(ipAddr, null, clientCopy.ClientName);
+                    RefreshPairedClientsList();
+                    SetStatus($"Unpaired {clientCopy.ClientName} ({clientCopy.Ip}). It will disconnect automatically within seconds.", isError: false);
+                };
+                DockPanel.SetDock(unpairBtn, Dock.Right);
+                row.Children.Add(unpairBtn);
+            }
+
             var timeTxt = new TextBlock
             {
                 Text = c.PairedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"),
@@ -983,10 +1090,45 @@ public partial class ConnectSettingsPanel : UserControl
         }
     }
 
-    private void UnpairClient_Click(object sender, RoutedEventArgs e)
+    private async void UnpairClient_Click(object sender, RoutedEventArgs e)
     {
         if (_configStore == null) return;
+        var cur = _configStore.Load();
+        var oldHost = cur.LanHost;
+        var sec = _configStore.LoadSecrets();
+        string oldToken = (sec.PairedHostToken ?? "").Trim();
+        bool isEth = cur.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+
+        if (oldHost != null && !string.IsNullOrWhiteSpace(oldHost.Ip) && !string.IsNullOrWhiteSpace(oldToken))
+        {
+            OfloControlClient? owned = null;
+            try
+            {
+                var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
+                string machine = !string.IsNullOrWhiteSpace(cur.MachineName) ? cur.MachineName.Trim() : Environment.MachineName;
+                await client.NotifyUnpairAsync(
+                    oldHost.Ip,
+                    oldHost.MonitorPort,
+                    oldToken,
+                    machine,
+                    null,
+                    isEth,
+                    CancellationToken.None);
+            }
+            catch { }
+            finally
+            {
+                owned?.Dispose();
+            }
+        }
+
         var updated = _configStore.UnpairClient(projectCompatFiles: true);
+        var poller = App.Instance?.StatsPoller;
+        if (poller != null)
+        {
+            poller.ReloadOfloConfig();
+            poller.RequestSync(forceRefresh: true);
+        }
         RefreshFromConfig();
         SetStatus("Unpaired from GPU Server (last known LAN target preserved for 1-click reconnect).", isError: false);
         ConfigUpdated?.Invoke(updated);
