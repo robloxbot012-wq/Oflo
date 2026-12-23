@@ -18,10 +18,17 @@ if ([string]::IsNullOrWhiteSpace($BaseDir)) {
         $BaseDir = $env:OFLO_TRAINING_DIR
     } elseif ($env:LOCAL_AIDE_TRAINING_DIR) {
         $BaseDir = $env:LOCAL_AIDE_TRAINING_DIR
+    } elseif ($PSScriptRoot -and (
+        (Test-Path -LiteralPath (Join-Path $PSScriptRoot "config.json")) -or
+        (Test-Path -LiteralPath (Join-Path $PSScriptRoot ".venv")) -or
+        (Test-Path -LiteralPath (Join-Path $PSScriptRoot "scripts"))
+    )) {
+        $BaseDir = $PSScriptRoot
     } else {
         $BaseDir = Join-Path $env:USERPROFILE "oflo\training"
     }
 }
+$env:OFLO_TRAINING_DIR = $BaseDir
 $StateDir   = Join-Path $BaseDir "state"
 $LogsDir    = Join-Path $BaseDir "logs"
 $ReportsDir = Join-Path $BaseDir "reports"
@@ -102,7 +109,8 @@ if (Test-Path $ConfigPath) {
             }
         }
         $SelectedDatasetIds = @($idList.ToArray())
-        if ($cfg.baseModelTag)         { $BaseModelTag = [string]$cfg.baseModelTag }
+        if ($cfg.base_model_tag)       { $BaseModelTag = [string]$cfg.base_model_tag }
+        elseif ($cfg.baseModelTag)     { $BaseModelTag = [string]$cfg.baseModelTag }
         elseif ($cfg.ollama_live_tag)  { $BaseModelTag = [string]$cfg.ollama_live_tag }
         if ($cfg.baseModelDigest)      { $BaseModelDigest = [string]$cfg.baseModelDigest }
         elseif ($cfg.base_model_digest){ $BaseModelDigest = [string]$cfg.base_model_digest }
@@ -511,7 +519,7 @@ function Invoke-ProcessClean {
     if ($isPythonChild) {
         $psi.EnvironmentVariables["PYTHONUTF8"] = "1"
         $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"
-        $psi.EnvironmentVariables["TQDM_ASCII"] = "1"
+        $psi.EnvironmentVariables["TQDM_ASCII"] = " 123456789#"
         $psi.EnvironmentVariables["HF_HUB_ETAG_TIMEOUT"] = "10"
         $psi.EnvironmentVariables["HF_HUB_DOWNLOAD_TIMEOUT"] = "25"
     }
@@ -717,6 +725,7 @@ function Write-DiskWarningIfLow {
 function Invoke-PyStep {
     param([string]$Tag, [string[]]$PyArgs, [int]$TimeoutSec = 1800)
     $pyEnv = @{
+        "OFLO_TRAINING_DIR"               = $BaseDir
         "HF_HOME"                         = $HfHome
         "HUGGINGFACE_HUB_CACHE"           = (Join-Path $HfHome "hub")
         "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
@@ -725,7 +734,7 @@ function Invoke-PyStep {
         "HF_HUB_DOWNLOAD_TIMEOUT"         = "25"
         "HF_HUB_ETAG_TIMEOUT"             = "10"
         "TOKENIZERS_PARALLELISM"          = "false"
-        "TQDM_ASCII"                      = "1"
+        "TQDM_ASCII"                      = " 123456789#"
         "PYTHONUNBUFFERED"                = "1"
         "PYTHONUTF8"                      = "1"
         "PYTHONIOENCODING"                = "utf-8"
@@ -1327,6 +1336,7 @@ try {
                 if ($winEndEpoch -gt 0) { $pyArgs += @("--window-end-epoch", "$winEndEpoch") }
 
                 $pyEnv = @{
+                    "OFLO_TRAINING_DIR"               = $BaseDir
                     "HF_HOME"                         = $HfHome
                     "HUGGINGFACE_HUB_CACHE"           = (Join-Path $HfHome "hub")
                     "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
@@ -1335,7 +1345,7 @@ try {
                     "HF_HUB_DOWNLOAD_TIMEOUT"         = "25"
                     "HF_HUB_ETAG_TIMEOUT"             = "10"
                     "TOKENIZERS_PARALLELISM"          = "false"
-                    "TQDM_ASCII"                      = "1"
+                    "TQDM_ASCII"                      = " 123456789#"
                     "PYTORCH_CUDA_ALLOC_CONF"         = "max_split_size_mb:128,garbage_collection_threshold:0.8"
                     "UNSLOTH_GC_PINNED_MAX_GB"        = $(if ($cfg -and $null -ne $cfg.gc_pinned_max_gb) { "$($cfg.gc_pinned_max_gb)" } else { "4" })
                     "PYTHONUNBUFFERED"                = "1"
@@ -1665,6 +1675,7 @@ try {
                 $currentStage = "train_lora"
                 $maxProfileIdx = if ($cfg -and $cfg.gpu_saturation_profiles) { [Math]::Max(0, $cfg.gpu_saturation_profiles.Count - 1) } else { 4 }
                 $trainPyEnv = @{
+                    "OFLO_TRAINING_DIR"               = $BaseDir
                     "HF_HOME"                         = $HfHome
                     "HUGGINGFACE_HUB_CACHE"           = (Join-Path $HfHome "hub")
                     "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
@@ -1673,7 +1684,7 @@ try {
                     "HF_HUB_DOWNLOAD_TIMEOUT"         = "25"
                     "HF_HUB_ETAG_TIMEOUT"             = "10"
                     "TOKENIZERS_PARALLELISM"          = "false"
-                    "TQDM_ASCII"                      = "1"
+                    "TQDM_ASCII"                      = " 123456789#"
                     "PYTORCH_CUDA_ALLOC_CONF"         = "max_split_size_mb:128,garbage_collection_threshold:0.8"
                     "UNSLOTH_GC_PINNED_MAX_GB"        = $(if ($cfg -and $null -ne $cfg.gc_pinned_max_gb) { "$($cfg.gc_pinned_max_gb)" } else { "4" })
                     "PYTHONUNBUFFERED"                = "1"

@@ -559,7 +559,7 @@ def run_dry_run(
         ollama_ver = f"error: {exc}"
 
     peft_dir = (adapters_dir / version / "peft") if version else None
-    base_model_tag = str(cfg.get("baseModelTag") or cfg.get("ollama_live_tag") or "local-model:latest")
+    base_model_tag = str(cfg.get("base_model_tag") or cfg.get("baseModelTag") or cfg.get("ollama_live_tag") or "local-model:latest")
     base_model_digest = str(cfg.get("baseModelDigest") or cfg.get("base_model_digest") or "")
     method = str(cfg.get("method") or cfg.get("training_method") or "sft").strip().lower()
     summary = {

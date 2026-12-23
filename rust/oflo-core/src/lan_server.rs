@@ -1217,6 +1217,7 @@ async fn handle_train_start(
     let _ = fs::remove_file(state_dir.join("stop-requested.flag"));
     let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
 
+    let train_dir_str = train_dir.to_string_lossy().to_string();
     let mut cmd = std::process::Command::new("powershell.exe");
     cmd.args([
         "-NoProfile",
@@ -1226,9 +1227,12 @@ async fn handle_train_start(
         "Hidden",
         "-File",
         &script.to_string_lossy(),
+        "-BaseDir",
+        &train_dir_str,
         "-Force",
         "-Continuous",
     ])
+    .env("OFLO_TRAINING_DIR", &train_dir)
     .current_dir(&train_dir);
     #[cfg(windows)]
     {

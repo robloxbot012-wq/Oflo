@@ -1394,11 +1394,11 @@ public sealed class LanStatsServer : IDisposable
                     catch { }
                 }
 
-                var scriptArgs = enableContinuous
-                    ? $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -Force -Continuous"
-                    : $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -WindowEnd 05:50";
-
                 string trainingWorkDir = EffectiveTrainingWorkDir;
+                var scriptArgs = enableContinuous
+                    ? $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -BaseDir \"{trainingWorkDir}\" -Force -Continuous"
+                    : $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{trainingScriptPath}\" -BaseDir \"{trainingWorkDir}\" -WindowEnd 05:50";
+
                 var psi = new ProcessStartInfo
                 {
                     FileName = "powershell.exe",
@@ -1407,6 +1407,10 @@ public sealed class LanStatsServer : IDisposable
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                if (!string.IsNullOrWhiteSpace(trainingWorkDir))
+                {
+                    psi.Environment["OFLO_TRAINING_DIR"] = trainingWorkDir;
+                }
                 var proc = Process.Start(psi);
                 if (proc == null)
                 {

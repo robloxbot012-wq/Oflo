@@ -441,6 +441,8 @@ class RunTrainingPs1ReliabilityTests(unittest.TestCase):
 
         # UTF-8 / ASCII tqdm / short HF timeouts for Python subprocesses
         self.assertIn('"TQDM_ASCII"', src)
+        self.assertNotIn('"TQDM_ASCII"] = "1"', src)
+        self.assertNotIn('"TQDM_ASCII"                      = "1"', src)
         self.assertIn('"PYTHONUTF8"', src)
         self.assertIn('"PYTHONIOENCODING"', src)
         self.assertIn('"HF_HUB_ETAG_TIMEOUT"', src)
@@ -509,6 +511,42 @@ class RunTrainingPs1ReliabilityTests(unittest.TestCase):
             self.assertEqual(run_proc.returncode, 0, run_proc.stdout + "\n" + run_proc.stderr)
             self.assertIn("heartbeat", run_proc.stdout.lower())
             self.assertIn("reaping stale run-lock.json", run_proc.stdout.lower())
+
+    def test_ps1_infers_basedir_from_psscriptroot_without_env_or_arg(self) -> None:
+        ps1_path = TRAINING_ROOT / "run-training.ps1"
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            copied = base / "run-training.ps1"
+            copied.write_bytes(ps1_path.read_bytes())
+            (base / "config.json").write_text(
+                json.dumps(
+                    {
+                        "schedule_enabled": True,
+                        "window_start_local": "08:00",
+                        "window_end_local": "12:00",
+                        "window_days": [],
+                        "base_model_tag": "custom-model:latest",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            env.pop("OFLO_TRAINING_DIR", None)
+            env.pop("LOCAL_AIDE_TRAINING_DIR", None)
+            run_proc = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(copied),
+                    "-DryRun",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+            )
+            self.assertEqual(run_proc.returncode, 0, run_proc.stdout + "\n" + run_proc.stderr)
+            self.assertTrue((base / "logs").is_dir())
+            self.assertTrue(any((base / "logs").glob("train-*.log")), "Expected log file inside $PSScriptRoot, not ~/oflo/training")
 
 
 if __name__ == "__main__":

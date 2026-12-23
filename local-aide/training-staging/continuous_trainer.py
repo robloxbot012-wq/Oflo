@@ -42,7 +42,8 @@ os.environ.setdefault(
 os.environ.setdefault("UNSLOTH_GC_PINNED_MAX_GB", "4")
 os.environ.setdefault("PYTHONUTF8", "1")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
-os.environ.setdefault("TQDM_ASCII", "1")
+if len(os.environ.get("TQDM_ASCII", "")) < 2:
+    os.environ["TQDM_ASCII"] = " 123456789#"
 os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "10")
 os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "25")
 
