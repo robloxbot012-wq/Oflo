@@ -1450,6 +1450,7 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains("ClusterLinkEthBtn", clusterFields);
         Assert.Contains("TransportModeCombo", clusterFields);
         Assert.Contains("ClusterPairCard", clusterFields);
+        Assert.Contains("ClusterPairFeedbackBanner", clusterFields);
         Assert.Contains("ClusterCoordIpBox", clusterFields);
         Assert.Contains("ClusterCoordPinBox", clusterFields);
         Assert.Contains("ClusterJoinNowBtn", clusterFields);
@@ -1532,10 +1533,13 @@ public sealed class ClusterUiAndProxyTests
             // 5. Ethernet-only interface subnet filter accepts wired direct 169.254.x.x & wired switch subnet, rejects Wi-Fi subnet
             var wiredIfaces = new List<LocalClusterInterfaceInfo>
             {
-                new(IPAddress.Parse("169.254.44.2"), IPAddress.Parse("169.254.255.255"), "Ethernet", ClusterLinkClass.WiredEthernet, 2500, true),
-                new(IPAddress.Parse("192.168.50.2"), IPAddress.Parse("192.168.50.255"), "Ethernet 2", ClusterLinkClass.WiredEthernet, 1000, false)
+                new(IPAddress.Parse("169.254.44.2"), IPAddress.Parse("169.254.255.255"), "Ethernet", ClusterLinkClass.WiredEthernet, 2500, true, IPAddress.Parse("255.255.0.0")),
+                new(IPAddress.Parse("192.168.137.2"), IPAddress.Parse("192.168.137.255"), "Ethernet 2", ClusterLinkClass.WiredEthernet, 2500, false, IPAddress.Parse("255.255.255.0")),
+                new(IPAddress.Parse("192.168.50.2"), IPAddress.Parse("192.168.50.255"), "Ethernet 3", ClusterLinkClass.WiredEthernet, 1000, false)
             };
             Assert.True(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("169.254.44.10"), wiredIfaces));
+            Assert.True(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("192.168.137.1"), wiredIfaces));
+            Assert.True(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("192.168.50.1"), wiredIfaces));
             Assert.True(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("192.168.50.99"), wiredIfaces));
             Assert.False(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("192.168.1.50"), wiredIfaces));
             Assert.False(LanAddressPolicy.IsPeerOnWiredInterfaces(IPAddress.Parse("100.64.1.1"), wiredIfaces));
@@ -1625,6 +1629,50 @@ public sealed class ClusterUiAndProxyTests
         {
             try { Directory.Delete(tempDir, true); } catch { }
         }
+    }
+
+    [Fact]
+    public void EthernetIpPortParsing_TabOverflowSmoothFade_AndServerTelemetryContributeRules()
+    {
+        // 1. Pasted IP:port or full readout line from ServerPC Ethernet box validates cleanly
+        LanAddressPolicy.ExtractIpAndOptionalPort("192.168.137.1:11435 (Ethernet · 2.5 Gbps)", out string ip1, out int? port1);
+        Assert.Equal("192.168.137.1", ip1);
+        Assert.Equal(11435, port1);
+
+        Assert.True(LanAddressPolicy.TryValidateClusterLanIp("192.168.137.1:11435", allowEthernetDirectLinkLocal: true, out string norm1, out _));
+        Assert.Equal("192.168.137.1", norm1);
+        Assert.True(LanAddressPolicy.TryValidateClusterLanIp("http://169.254.22.10:11435/", allowEthernetDirectLinkLocal: true, out string norm2, out _));
+        Assert.Equal("169.254.22.10", norm2);
+        Assert.False(LanAddressPolicy.TryValidateClusterLanIp("100.64.10.1:11435", allowEthernetDirectLinkLocal: true, out _, out _));
+
+        // 2. Smooth tab overflow fade transitions gradually from 1.0 -> 0.5 -> 0.0 (never snaps abruptly)
+        Assert.Equal(0.0, SettingsSheet.ComputeTabOverflowFade(0.0));
+        Assert.Equal(0.0, SettingsSheet.ComputeTabOverflowFade(0.4));
+        double mid = SettingsSheet.ComputeTabOverflowFade(32.0, 64.0);
+        Assert.InRange(mid, 0.45, 0.55);
+        Assert.Equal(1.0, SettingsSheet.ComputeTabOverflowFade(64.0, 64.0));
+        Assert.Equal(1.0, SettingsSheet.ComputeTabOverflowFade(180.0, 64.0));
+
+        // 3. ServerSettingsPanel shows local Host telemetry strictly when Contribute == ON (hidden when OFF)
+        var hostOptIn = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host, ContributeHostHardware = true }
+        };
+        var hostOptOut = hostOptIn with
+        {
+            Cluster = hostOptIn.Cluster with { ContributeHostHardware = false }
+        };
+        var clusterServer = hostOptIn with
+        {
+            Cluster = hostOptIn.Cluster with { NodeMode = ClusterMachineRole.Server }
+        };
+        var clientPc = OfloConfig.Default with { Role = OfloRole.Client };
+
+        Assert.True(ServerSettingsPanel.ShouldShowLocalHostTelemetry(hostOptIn));
+        Assert.False(ServerSettingsPanel.ShouldShowLocalHostTelemetry(hostOptOut));
+        Assert.True(ServerSettingsPanel.ShouldShowLocalHostTelemetry(clusterServer));
+        Assert.False(ServerSettingsPanel.ShouldShowLocalHostTelemetry(clientPc));
     }
 
     private sealed class StaticJsonHandler : HttpMessageHandler

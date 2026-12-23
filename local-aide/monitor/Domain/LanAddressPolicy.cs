@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using LocalAideMonitor.Models;
 
 namespace LocalAideMonitor.Domain;
@@ -13,7 +14,8 @@ public sealed record LocalClusterInterfaceInfo(
     string NicName,
     ClusterLinkClass LinkClass,
     long SpeedMbps,
-    bool IsLinkLocal
+    bool IsLinkLocal,
+    IPAddress? SubnetMask = null
 );
 
 /// <summary>
@@ -89,6 +91,46 @@ public static class LanAddressPolicy
         return false;
     }
 
+    /// <summary>
+    /// Extracts an IPv4 address and optional port from user input such as
+    /// <c>192.168.137.1</c>, <c>192.168.137.1:11435</c>, <c>http://192.168.137.1:11435</c>,
+    /// or a pasted readout line like <c>192.168.137.1:11435 (Ethernet · 2.5 Gbps)</c>.
+    /// </summary>
+    public static void ExtractIpAndOptionalPort(string? raw, out string ipPart, out int? port)
+    {
+        ipPart = "";
+        port = null;
+        string s = (raw ?? "").Trim();
+        if (string.IsNullOrEmpty(s)) return;
+
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            s = s.Substring(7);
+        else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            s = s.Substring(8);
+
+        int slashIdx = s.IndexOf('/');
+        if (slashIdx >= 0) s = s.Substring(0, slashIdx);
+
+        int wsIdx = s.IndexOfAny(new[] { ' ', '\t', '\r', '\n', '(' });
+        if (wsIdx >= 0) s = s.Substring(0, wsIdx);
+
+        s = s.Trim();
+        int colonIdx = s.IndexOf(':');
+        if (colonIdx > 0 && s.IndexOf(':', colonIdx + 1) < 0)
+        {
+            string hostSub = s.Substring(0, colonIdx).Trim();
+            string portSub = s.Substring(colonIdx + 1).Trim();
+            if (int.TryParse(portSub, out int parsedPort) && parsedPort is >= 1 and <= 65535)
+            {
+                ipPart = hostSub;
+                port = parsedPort;
+                return;
+            }
+        }
+
+        ipPart = s;
+    }
+
     public static bool TryValidateClusterLanIp(
         string? raw,
         bool allowEthernetDirectLinkLocal,
@@ -97,10 +139,10 @@ public static class LanAddressPolicy
     {
         normalizedIp = "";
         error = "";
-        string trimmed = (raw ?? "").Trim();
+        ExtractIpAndOptionalPort(raw, out string trimmed, out _);
         if (string.IsNullOrEmpty(trimmed))
         {
-            error = "Enter a private LAN IPv4 address (e.g. 192.168.1.20 or direct Ethernet 169.254.x.x).";
+            error = "Enter a private LAN IPv4 address (e.g. 192.168.137.1 or direct Ethernet 169.254.x.x).";
             return false;
         }
         if (trimmed.Equals("localhost", StringComparison.OrdinalIgnoreCase))
@@ -197,7 +239,8 @@ public static class LanAddressPolicy
                         string.IsNullOrWhiteSpace(nic.Name) ? (nic.Description ?? "NIC") : nic.Name,
                         linkClass,
                         speedMbps,
-                        isWiredApipa));
+                        isWiredApipa,
+                        mask));
                 }
             }
         }
@@ -238,6 +281,50 @@ public static class LanAddressPolicy
         return filtered;
     }
 
+    private static byte[] ResolveSubnetMaskBytes(LocalClusterInterfaceInfo iface)
+    {
+        if (iface.SubnetMask != null && iface.SubnetMask.AddressFamily == AddressFamily.InterNetwork)
+            return iface.SubnetMask.GetAddressBytes();
+
+        // Derive contiguous IPv4 netmask from Address + Broadcast when SubnetMask was omitted:
+        // trailing 1-bits in Broadcast that could belong to the host range are identified by
+        // finding the highest differing bit (or trailing all-1s octets in Broadcast).
+        var ab = iface.Address.GetAddressBytes();
+        var bb = iface.Broadcast.GetAddressBytes();
+        uint addrU = ((uint)ab[0] << 24) | ((uint)ab[1] << 16) | ((uint)ab[2] << 8) | ab[3];
+        uint bcastU = ((uint)bb[0] << 24) | ((uint)bb[1] << 16) | ((uint)bb[2] << 8) | bb[3];
+        uint diff = addrU ^ bcastU;
+        // Spread highest differing bit down to bit 0 so hostMask covers ALL host bits (even bits that happen to be 1 in addrU!)
+        uint hostMask = diff;
+        hostMask |= hostMask >> 1;
+        hostMask |= hostMask >> 2;
+        hostMask |= hostMask >> 4;
+        hostMask |= hostMask >> 8;
+        hostMask |= hostMask >> 16;
+        // Also ensure trailing 1-bits of broadcast below any zero bit in broadcast are included
+        uint netMask = ~hostMask;
+        return new[]
+        {
+            (byte)((netMask >> 24) & 0xFF),
+            (byte)((netMask >> 16) & 0xFF),
+            (byte)((netMask >> 8) & 0xFF),
+            (byte)(netMask & 0xFF)
+        };
+    }
+
+    private static bool IsSameSubnet(IPAddress peerIp, LocalClusterInterfaceInfo iface)
+    {
+        var pb = peerIp.GetAddressBytes();
+        var ab = iface.Address.GetAddressBytes();
+        var mb = ResolveSubnetMaskBytes(iface);
+        for (int i = 0; i < 4; i++)
+        {
+            if ((pb[i] & mb[i]) != (ab[i] & mb[i]))
+                return false;
+        }
+        return true;
+    }
+
     /// <summary>
     /// Returns true if <paramref name="peerIp"/> belongs to any of the supplied local interfaces' subnets
     /// (or is a 169.254.0.0/16 link-local peer when a wired link-local NIC is present).
@@ -252,7 +339,6 @@ public static class LanAddressPolicy
         if (peerIp.AddressFamily != AddressFamily.InterNetwork) return false;
         if (IsTailscaleCgnat(peerIp)) return false;
 
-        var pb = peerIp.GetAddressBytes();
         if (IsApipaLinkLocal(peerIp))
         {
             foreach (var iface in wiredInterfaces)
@@ -266,20 +352,7 @@ public static class LanAddressPolicy
         foreach (var iface in wiredInterfaces)
         {
             if (iface.LinkClass != ClusterLinkClass.WiredEthernet) continue;
-            var ab = iface.Address.GetAddressBytes();
-            var bb = iface.Broadcast.GetAddressBytes();
-            bool match = true;
-            for (int i = 0; i < 4; i++)
-            {
-                byte hostMask = (byte)(ab[i] ^ bb[i]);
-                byte netMask = (byte)~hostMask;
-                if ((pb[i] & netMask) != (ab[i] & netMask))
-                {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) return true;
+            if (IsSameSubnet(peerIp, iface)) return true;
         }
         return false;
     }
@@ -288,7 +361,7 @@ public static class LanAddressPolicy
     {
         normalizedIp = "";
         error = "";
-        string trimmed = (raw ?? "").Trim();
+        ExtractIpAndOptionalPort(raw, out string trimmed, out _);
         if (string.IsNullOrEmpty(trimmed))
         {
             error = "Enter a private LAN IPv4 address (e.g. 192.168.1.20 or 10.0.0.5).";
@@ -357,5 +430,116 @@ public static class LanAddressPolicy
         }
         catch { }
         return results;
+    }
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
+
+    /// <summary>
+    /// Reads the Windows IPv4 ARP/neighbor table and returns candidate peer IPs that belong to
+    /// <paramref name="allowedInterfaces"/> (plus direct-Ethernet .1/.2 peer hints on /24 wired links).
+    /// Strictly excludes own IPs, loopback, multicast, broadcast, Tailscale CGNAT (100.64.0.0/10), and public IPs.
+    /// </summary>
+    public static IReadOnlyList<IPAddress> GetLocalNeighborCandidates(
+        IReadOnlyList<LocalClusterInterfaceInfo> allowedInterfaces,
+        bool includeWiredLinkLocal,
+        bool ethernetOnly)
+    {
+        var results = new List<IPAddress>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (allowedInterfaces == null || allowedInterfaces.Count == 0)
+            return results;
+
+        var ownIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var bcastIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var iface in allowedInterfaces)
+        {
+            ownIps.Add(iface.Address.ToString());
+            bcastIps.Add(iface.Broadcast.ToString());
+        }
+
+        void TryAddCandidate(IPAddress ip)
+        {
+            if (ip.AddressFamily != AddressFamily.InterNetwork) return;
+            if (IsLoopback(ip) || IsTailscaleCgnat(ip)) return;
+            var b = ip.GetAddressBytes();
+            if (b[0] >= 224 || b[0] == 0) return; // multicast / reserved
+            if (b[3] == 255 || b[3] == 0) return; // broadcast / network id
+            string s = ip.ToString();
+            if (ownIps.Contains(s) || bcastIps.Contains(s)) return;
+            bool ok = IsRfc1918Lan(ip) || (includeWiredLinkLocal && IsApipaLinkLocal(ip));
+            if (!ok) return;
+            if (ethernetOnly && !IsPeerOnWiredInterfaces(ip, allowedInterfaces)) return;
+            if (!ethernetOnly && !IsPeerOnAnyInterfaceSubnet(ip, allowedInterfaces, includeWiredLinkLocal)) return;
+            if (seen.Add(s))
+                results.Add(ip);
+        }
+
+        // 1. Read Windows IPv4 ARP table via iphlpapi.dll (zero process spawn, <2 ms)
+        try
+        {
+            int size = 0;
+            GetIpNetTable(IntPtr.Zero, ref size, false);
+            if (size > 0 && size < 4 * 1024 * 1024)
+            {
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    if (GetIpNetTable(buf, ref size, false) == 0)
+                    {
+                        int count = Marshal.ReadInt32(buf);
+                        IntPtr rowPtr = IntPtr.Add(buf, 4);
+                        const int rowSize = 24; // MIB_IPNETROW size on x86/x64 Windows
+                        for (int i = 0; i < count; i++)
+                        {
+                            int dwType = Marshal.ReadInt32(rowPtr, 20); // 3=Dynamic, 4=Static
+                            if (dwType == 3 || dwType == 4)
+                            {
+                                uint addrRaw = unchecked((uint)Marshal.ReadInt32(rowPtr, 16));
+                                var ip = new IPAddress(addrRaw);
+                                TryAddCandidate(ip);
+                            }
+                            rowPtr = IntPtr.Add(rowPtr, rowSize);
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }
+        catch { }
+
+        // 2. Add direct-Ethernet /24 common host endpoints (.1 and .2) for each wired Ethernet NIC
+        //    so direct PC-to-PC links (e.g. 192.168.137.1 <-> 192.168.137.2) discover immediately
+        //    even before ARP is populated!
+        foreach (var iface in allowedInterfaces)
+        {
+            if (iface.LinkClass != ClusterLinkClass.WiredEthernet || iface.IsLinkLocal) continue;
+            var ab = iface.Address.GetAddressBytes();
+            foreach (byte lastOctet in new byte[] { 1, 2 })
+            {
+                if (ab[3] == lastOctet) continue;
+                TryAddCandidate(new IPAddress(new byte[] { ab[0], ab[1], ab[2], lastOctet }));
+            }
+        }
+
+        return results;
+    }
+
+    private static bool IsPeerOnAnyInterfaceSubnet(
+        IPAddress peerIp,
+        IReadOnlyList<LocalClusterInterfaceInfo> interfaces,
+        bool includeWiredLinkLocal)
+    {
+        if (IsApipaLinkLocal(peerIp))
+            return includeWiredLinkLocal && HasLocalPhysicalWiredLinkLocalNic();
+
+        foreach (var iface in interfaces)
+        {
+            if (IsSameSubnet(peerIp, iface)) return true;
+        }
+        return false;
     }
 }

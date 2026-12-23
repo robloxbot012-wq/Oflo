@@ -694,6 +694,11 @@ public partial class ConnectSettingsPanel : UserControl
                 ? "Scanning physical wired Ethernet (169.254.x.x direct cable & switch) for Oflo GPU Servers (UDP :11437)..."
                 : "Scanning private RFC1918 LAN for Oflo GPU Servers (UDP :11437)...",
             isError: false);
+        var hintIps = new List<string>();
+        if (curCfg.LanHost != null && !string.IsNullOrWhiteSpace(curCfg.LanHost.Ip)) hintIps.Add(curCfg.LanHost.Ip);
+        if (curCfg.LastKnownLanHost != null && !string.IsNullOrWhiteSpace(curCfg.LastKnownLanHost.Ip)) hintIps.Add(curCfg.LastKnownLanHost.Ip);
+        if (ManualIpBox != null && !string.IsNullOrWhiteSpace(ManualIpBox.Text)) hintIps.Add(ManualIpBox.Text);
+
         try
         {
             IReadOnlyList<DiscoveredLanHost> hosts;
@@ -707,7 +712,8 @@ public partial class ConnectSettingsPanel : UserControl
                     TimeSpan.FromMilliseconds(2000),
                     CancellationToken.None,
                     allowWiredLinkLocal: isEth,
-                    ethernetOnly: isEth);
+                    ethernetOnly: isEth,
+                    hintIps: hintIps);
             }
             else
             {
@@ -716,7 +722,8 @@ public partial class ConnectSettingsPanel : UserControl
                     TimeSpan.FromMilliseconds(2000),
                     CancellationToken.None,
                     allowWiredLinkLocal: isEth,
-                    ethernetOnly: isEth);
+                    ethernetOnly: isEth,
+                    hintIps: hintIps);
             }
 
             RenderDiscoveredHosts(hosts);
@@ -852,6 +859,8 @@ public partial class ConnectSettingsPanel : UserControl
     {
         ClearClientError();
         bool isEth = (_configStore?.Load().NetworkLinkMode ?? ClusterNetworkLinkMode.Lan) == ClusterNetworkLinkMode.Ethernet;
+        LanAddressPolicy.ExtractIpAndOptionalPort(ManualIpBox.Text, out _, out int? parsedPort);
+        int targetPort = parsedPort ?? 11435;
         bool validIp = isEth
             ? LanAddressPolicy.TryValidateClusterLanIp(ManualIpBox.Text, allowEthernetDirectLinkLocal: true, out string normalizedIp, out string ipError)
             : LanAddressPolicy.TryValidateManualLanIp(ManualIpBox.Text, out normalizedIp, out ipError);
@@ -868,8 +877,9 @@ public partial class ConnectSettingsPanel : UserControl
             return;
         }
 
+        ManualIpBox.Text = normalizedIp;
         ClientConnectBtn.IsEnabled = false;
-        SetStatus($"Connecting to GPU Server {normalizedIp}:11435{(isEth ? " over Ethernet" : "")}...", isError: false);
+        SetStatus($"Connecting to GPU Server {normalizedIp}:{targetPort}{(isEth ? " over Ethernet" : "")}...", isError: false);
         try
         {
             bool ok;
@@ -879,7 +889,7 @@ public partial class ConnectSettingsPanel : UserControl
 
             if (_claimPairAsync != null)
             {
-                (ok, message, response) = await _claimPairAsync(normalizedIp, 11435, pin, CancellationToken.None);
+                (ok, message, response) = await _claimPairAsync(normalizedIp, targetPort, pin, CancellationToken.None);
             }
             else if (_controlClient != null)
             {
@@ -887,7 +897,7 @@ public partial class ConnectSettingsPanel : UserControl
                     normalizedIp,
                     pin,
                     Environment.MachineName,
-                    11435,
+                    targetPort,
                     persistToStore: true,
                     ct: CancellationToken.None,
                     allowEthernetDirectLinkLocal: isEth);
@@ -903,7 +913,7 @@ public partial class ConnectSettingsPanel : UserControl
                     normalizedIp,
                     pin,
                     Environment.MachineName,
-                    11435,
+                    targetPort,
                     persistToStore: true,
                     ct: CancellationToken.None,
                     allowEthernetDirectLinkLocal: isEth);
@@ -914,7 +924,7 @@ public partial class ConnectSettingsPanel : UserControl
             }
             else
             {
-                (ok, message, response) = await DefaultClaimPairAsync(normalizedIp, 11435, pin, CancellationToken.None, isEth);
+                (ok, message, response) = await DefaultClaimPairAsync(normalizedIp, targetPort, pin, CancellationToken.None, isEth);
             }
 
             if (!ok)

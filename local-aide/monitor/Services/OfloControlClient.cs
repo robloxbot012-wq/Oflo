@@ -341,6 +341,7 @@ public sealed class OfloControlClient : IDisposable
                         Enabled = true,
                         NodeMode = ClusterMachineRole.Host,
                         ContributeHostHardware = existingCluster.ContributeHostHardware,
+                        NetworkLinkMode = existingCluster.NetworkLinkMode,
                         TransportMode = existingCluster.TransportMode
                     }
                 };

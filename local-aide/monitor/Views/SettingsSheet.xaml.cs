@@ -358,15 +358,33 @@ public partial class SettingsSheet : UserControl
         UpdateTabOverflowIndicators();
     }
 
+    internal static double ComputeTabOverflowFade(double remainingPx, double fadeRangePx = 64.0)
+    {
+        if (remainingPx <= 0.5 || fadeRangePx <= 0.0) return 0.0;
+        double t = Math.Clamp(remainingPx / fadeRangePx, 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t); // smoothstep cubic fade
+    }
+
     private void UpdateTabOverflowIndicators()
     {
-        if (SettingsTabsScroller == null || TabOverflowLeftBtn == null || TabOverflowRightBtn == null)
+        if (SettingsTabsScroller == null || TabOverflowLeftOverlay == null || TabOverflowRightOverlay == null)
             return;
 
         double scrollable = SettingsTabsScroller.ScrollableWidth;
         double offset = SettingsTabsScroller.HorizontalOffset;
-        TabOverflowLeftBtn.Visibility = (scrollable > 1.0 && offset > 1.5) ? Visibility.Visible : Visibility.Collapsed;
-        TabOverflowRightBtn.Visibility = (scrollable > 1.0 && offset < scrollable - 1.5) ? Visibility.Visible : Visibility.Collapsed;
+
+        double leftFade = scrollable > 1.0 ? ComputeTabOverflowFade(offset) : 0.0;
+        double rightFade = scrollable > 1.0 ? ComputeTabOverflowFade(scrollable - offset) : 0.0;
+
+        TabOverflowLeftOverlay.Opacity = leftFade;
+        TabOverflowLeftOverlay.IsHitTestVisible = leftFade > 0.12;
+        if (TabOverflowLeftSlide != null)
+            TabOverflowLeftSlide.X = (1.0 - leftFade) * -6.0;
+
+        TabOverflowRightOverlay.Opacity = rightFade;
+        TabOverflowRightOverlay.IsHitTestVisible = rightFade > 0.12;
+        if (TabOverflowRightSlide != null)
+            TabOverflowRightSlide.X = (1.0 - rightFade) * 6.0;
     }
 
     private void StartTabScrollAnimation()

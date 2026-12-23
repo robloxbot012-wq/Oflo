@@ -619,7 +619,7 @@
                         </StackPanel>
                         <StackPanel Grid.Column="2">
                             <TextBlock Text="6-Digit Pairing PIN" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
-                            <TextBox x:Name="ClusterCoordPinBox" Style="{StaticResource TerminalInputStyle}" MaxLength="7"/>
+                            <TextBox x:Name="ClusterCoordPinBox" Style="{StaticResource TerminalInputStyle}" MaxLength="16"/>
                         </StackPanel>
                         <Button x:Name="ClusterJoinNowBtn"
                                 Grid.Column="4"
@@ -630,6 +630,22 @@
                                 Click="ClusterJoinNow_Click"/>
                     </Grid>
                 </StackPanel>
+
+                <!-- Inline Connect & Pair Status / Error Banner (always visible inside Card 3) -->
+                <Border x:Name="ClusterPairFeedbackBanner"
+                        Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="9,6"
+                        Margin="0,8,0,0"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="ClusterPairFeedbackText"
+                               Text=""
+                               Style="{DynamicResource TypeCallout}"
+                               FontSize="11"
+                               TextWrapping="Wrap"/>
+                </Border>
             </StackPanel>
         </Border>
 

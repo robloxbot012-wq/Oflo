@@ -335,7 +335,7 @@
         <!-- Card 2: Live Server Metrics & GPU Capacity -->
         <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,6">
             <StackPanel>
-                <DockPanel Margin="0,0,0,8">
+                <DockPanel Margin="0,0,0,4">
                     <TextBlock x:Name="GpuFitSummaryBadge"
                                DockPanel.Dock="Right"
                                Text="fits up to —"
@@ -343,10 +343,18 @@
                                FontWeight="Bold"
                                Foreground="{DynamicResource SignalLocal}"
                                VerticalAlignment="Center"/>
-                    <TextBlock Text="[ SERVER METRICS &amp; GPU CAPACITY ]"
+                    <TextBlock x:Name="ServerMetricsTitleText"
+                               Text="[ SERVER METRICS &amp; GPU CAPACITY ]"
                                Style="{DynamicResource TypeCaption}"
                                VerticalAlignment="Center"/>
                 </DockPanel>
+                <TextBlock x:Name="ServerMetricsScopeText"
+                           Text=""
+                           Style="{DynamicResource TypeCaption}"
+                           FontSize="10"
+                           Margin="0,0,0,8"
+                           TextWrapping="Wrap"
+                           Visibility="Collapsed"/>
 
                 <!-- GPU VRAM Capacity Bar -->
                 <Border Background="{DynamicResource SurfaceWindow}"

@@ -446,6 +446,14 @@ public partial class ClusterSettingsPanel : UserControl
             else
             {
                 ClusterPairedServerBanner.Visibility = Visibility.Collapsed;
+                if (!isServer
+                    && ClusterCoordIpBox != null
+                    && string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text)
+                    && cfg.LastKnownLanHost != null
+                    && !string.IsNullOrWhiteSpace(cfg.LastKnownLanHost.Ip))
+                {
+                    ClusterCoordIpBox.Text = cfg.LastKnownLanHost.Ip;
+                }
             }
         }
 
@@ -666,11 +674,16 @@ public partial class ClusterSettingsPanel : UserControl
         bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
         bool allowLl = isEth || cluster.TransportMode.AllowsWiredLinkLocal();
 
+        var hintIps = new List<string>();
+        if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)) hintIps.Add(cfg.LanHost.Ip);
+        if (cfg.LastKnownLanHost != null && !string.IsNullOrWhiteSpace(cfg.LastKnownLanHost.Ip)) hintIps.Add(cfg.LastKnownLanHost.Ip);
+        if (ClusterCoordIpBox != null && !string.IsNullOrWhiteSpace(ClusterCoordIpBox.Text)) hintIps.Add(ClusterCoordIpBox.Text);
+
         ClusterScanBtn.IsEnabled = false;
-        SetFeedback(
+        SetPairFeedback(
             isEth
-                ? "Scanning physical wired Ethernet (direct cable 169.254.x.x & wired switch) for Main Server PC (UDP :11437)..."
-                : "Scanning private LAN for Main Server PCs (UDP :11437)...",
+                ? "Scanning physical wired Ethernet (ARP neighbors, direct cable & switch) for Main Server PC..."
+                : "Scanning private LAN (UDP :11437 + ARP/HTTP :11435) for Main Server PCs...",
             isError: false);
         try
         {
@@ -681,7 +694,8 @@ public partial class ClusterSettingsPanel : UserControl
                     TimeSpan.FromMilliseconds(2200),
                     CancellationToken.None,
                     allowWiredLinkLocal: allowLl,
-                    ethernetOnly: isEth);
+                    ethernetOnly: isEth,
+                    hintIps: hintIps);
             }
             else
             {
@@ -690,21 +704,22 @@ public partial class ClusterSettingsPanel : UserControl
                     TimeSpan.FromMilliseconds(2200),
                     CancellationToken.None,
                     allowWiredLinkLocal: allowLl,
-                    ethernetOnly: isEth);
+                    ethernetOnly: isEth,
+                    hintIps: hintIps);
             }
 
             RenderClusterDiscoveredServers(hosts);
-            SetFeedback(
+            SetPairFeedback(
                 hosts.Count > 0
                     ? $"Found {hosts.Count} Main Server PC(s) over {(isEth ? "Ethernet" : "LAN")}. Click one to fill its IP, enter the 6-digit PIN, and click [ CONNECT ]."
                     : (isEth
-                        ? "No UDP :11437 beacons heard over Ethernet. Ensure the Main Server PC is set to CLUSTER -> SERVER -> ETHERNET, or enter its Ethernet IP (169.254.x.x or wired IP) below."
-                        : "No UDP :11437 beacons heard. Enter your Main Server PC LAN IP manually below."),
-                isError: false);
+                        ? "No Main Server PC responded over Ethernet. Verify Oflo is running on the Main Server PC (CLUSTER -> SERVER -> ETHERNET) and enter its Ethernet IP below."
+                        : "No Main Server PC responded on LAN. Enter your Main Server PC LAN IP manually below."),
+                isError: hosts.Count == 0);
         }
         catch (Exception ex)
         {
-            SetFeedback($"{(isEth ? "Ethernet" : "LAN")} scan error: {ex.Message}", isError: true);
+            SetPairFeedback($"{(isEth ? "Ethernet" : "LAN")} scan error: {ex.Message}", isError: true);
         }
         finally
         {
@@ -814,21 +829,25 @@ public partial class ClusterSettingsPanel : UserControl
         var cluster = cur.Cluster ?? ClusterConfigDto.Default;
         bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
         bool allowDirect = isEth || cluster.TransportMode.AllowsWiredLinkLocal();
+
+        LanAddressPolicy.ExtractIpAndOptionalPort(ClusterCoordIpBox.Text, out _, out int? parsedPort);
+        int targetPort = parsedPort ?? 11435;
         if (!LanAddressPolicy.TryValidateClusterLanIp(ClusterCoordIpBox.Text, allowDirect, out string normIp, out string err))
         {
-            SetFeedback(err, isError: true);
+            SetPairFeedback(err, isError: true);
             return;
         }
 
         string pin = new string((ClusterCoordPinBox.Text ?? "").Where(char.IsDigit).ToArray());
         if (pin.Length != 6)
         {
-            SetFeedback("Enter the exact 6-digit pairing PIN displayed on your Main Server PC.", isError: true);
+            SetPairFeedback("Enter the exact 6-digit pairing PIN displayed on your Main Server PC.", isError: true);
             return;
         }
 
+        ClusterCoordIpBox.Text = normIp;
         ClusterJoinNowBtn.IsEnabled = false;
-        SetFeedback($"Connecting to Main Server PC {normIp}:11435{(isEth ? " over Ethernet" : "")}...", isError: false);
+        SetPairFeedback($"Connecting to Main Server PC {normIp}:{targetPort}{(isEth ? " over Ethernet" : "")}...", isError: false);
         try
         {
             OfloControlClient? owned = null;
@@ -839,14 +858,14 @@ public partial class ClusterSettingsPanel : UserControl
                     normIp,
                     pin,
                     Environment.MachineName,
-                    11435,
+                    targetPort,
                     persistToStore: true,
                     ct: CancellationToken.None,
                     allowEthernetDirectLinkLocal: allowDirect,
                     preserveClusterRole: true);
                 if (!apiRes.Ok)
                 {
-                    SetFeedback(apiRes.Error, isError: true);
+                    SetPairFeedback($"Connect failed ({normIp}:{targetPort}): {apiRes.Error}", isError: true);
                     return;
                 }
 
@@ -867,8 +886,8 @@ public partial class ClusterSettingsPanel : UserControl
 
                 RefreshView();
                 ConfigUpdated?.Invoke(updated);
-                SetFeedback(
-                    $"Connected to Main Server PC {apiRes.Data?.HostName ?? normIp} ({normIp}) — unified models, metrics, and cluster pool synced automatically.",
+                SetPairFeedback(
+                    $"Connected to Main Server PC {apiRes.Data?.HostName ?? normIp} ({normIp}:{targetPort}) — unified models, metrics, and cluster pool synced automatically.",
                     isError: false);
             }
             finally
@@ -878,12 +897,31 @@ public partial class ClusterSettingsPanel : UserControl
         }
         catch (Exception ex)
         {
-            SetFeedback($"Cluster connect failed: {ex.Message}", isError: true);
+            SetPairFeedback($"Cluster connect failed: {ex.Message}", isError: true);
         }
         finally
         {
             ClusterJoinNowBtn.IsEnabled = true;
         }
+    }
+
+    private void SetPairFeedback(string message, bool isError)
+    {
+        if (ClusterPairFeedbackBanner != null && ClusterPairFeedbackText != null)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                ClusterPairFeedbackBanner.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                ClusterPairFeedbackBanner.Visibility = Visibility.Visible;
+                ClusterPairFeedbackText.Text = message;
+                ClusterPairFeedbackText.SetResourceReference(TextBlock.ForegroundProperty, isError ? "SignalDanger" : "SignalLocal");
+                ClusterPairFeedbackBanner.SetResourceReference(Border.BorderBrushProperty, isError ? "SignalDanger" : "SignalLocal");
+            }
+        }
+        SetFeedback(message, isError);
     }
 
     private void UpdateClusterTrainingSummaryPill(OfloConfig cfg, ClusterConfigDto cluster)

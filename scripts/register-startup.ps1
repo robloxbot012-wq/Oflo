@@ -14,7 +14,7 @@ $BundledIcon = Join-Path $InstallDir 'app.ico'
 $AssetIcon   = Join-Path $RepoRoot 'local-aide\monitor\Assets\app.ico'
 $IconPath    = if (Test-Path -LiteralPath $BundledIcon) { $BundledIcon } elseif (Test-Path -LiteralPath $AssetIcon) { $AssetIcon } else { $ExePath }
 $AppUserModelId = 'Oflo.Desktop'
-$DisplayVersion = '2.3.0'
+$DisplayVersion = '2.3.1'
 
 function Set-ShortcutAppUserModelId {
     param(
@@ -180,9 +180,12 @@ if ($isAdmin) {
         @{ Name = 'Oflo Discovery LAN UDP 11437'; Proto = 'UDP'; Port = 11437 }
     )
     foreach ($r in $rules) {
-        if (-not (Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue)) {
-            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port -Action Allow -Profile Private,Domain | Out-Null
-            Write-Host "Added Windows Firewall inbound rule: $($r.Name) (Private/Domain)."
+        $existingRule = Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
+        if (-not $existingRule) {
+            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Protocol $r.Proto -LocalPort $r.Port -RemoteAddress LocalSubnet -Action Allow -Profile Private,Domain,Public | Out-Null
+            Write-Host "Added Windows Firewall inbound rule: $($r.Name) (LocalSubnet on Private/Domain/Public Ethernet)."
+        } else {
+            Set-NetFirewallRule -DisplayName $r.Name -RemoteAddress LocalSubnet -Profile Private,Domain,Public -ErrorAction SilentlyContinue | Out-Null
         }
     }
 } else {

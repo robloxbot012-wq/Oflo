@@ -43,37 +43,17 @@
                     </StackPanel>
                 </DockPanel>
 
-                <!-- Dynamic Scrollbar-Free Animated Wheel-Scrollable Tab Strip + Overflow Indicators -->
+                <!-- Dynamic Scrollbar-Free Animated Wheel-Scrollable Tab Strip + Smoothly Fading Overflow Indicators -->
                 <Border Grid.Row="1"
                         Background="{DynamicResource SurfaceWindow}"
                         BorderBrush="{DynamicResource BorderStrong}"
                         BorderThickness="1"
                         CornerRadius="0"
                         Padding="2"
-                        Margin="0,0,0,14">
+                        Margin="0,0,0,14"
+                        ClipToBounds="True">
                     <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-
-                        <Button x:Name="TabOverflowLeftBtn"
-                                Grid.Column="0"
-                                Content="◂"
-                                Style="{DynamicResource AppleSecondaryButton}"
-                                BorderThickness="0,0,1,0"
-                                BorderBrush="{DynamicResource BorderHairline}"
-                                Padding="8,4"
-                                MinWidth="28"
-                                MinHeight="30"
-                                FontSize="11"
-                                Visibility="Collapsed"
-                                ToolTip="Scroll tabs left"
-                                Click="TabOverflowLeft_Click"/>
-
                         <ScrollViewer x:Name="SettingsTabsScroller"
-                                      Grid.Column="1"
                                       HorizontalScrollBarVisibility="Hidden"
                                       VerticalScrollBarVisibility="Disabled"
                                       CanContentScroll="False"
@@ -85,18 +65,72 @@
                                         VerticalAlignment="Center"/>
                         </ScrollViewer>
 
-                        <Button x:Name="TabOverflowRightBtn"
-                                Grid.Column="2"
-                                Content="MORE ▸"
-                                Style="{DynamicResource AppleSecondaryButton}"
-                                BorderThickness="1,0,0,0"
-                                BorderBrush="{DynamicResource BorderHairline}"
-                                Padding="9,4"
-                                MinHeight="30"
-                                FontSize="10"
-                                Visibility="Collapsed"
-                                ToolTip="Scroll to see more settings tabs (or scroll mouse wheel)"
-                                Click="TabOverflowRight_Click"/>
+                        <!-- Smoothly fading Left Overflow Overlay (zero layout shift) -->
+                        <StackPanel x:Name="TabOverflowLeftOverlay"
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Stretch"
+                                    Opacity="0"
+                                    IsHitTestVisible="False">
+                            <StackPanel.RenderTransform>
+                                <TranslateTransform x:Name="TabOverflowLeftSlide" X="-6"/>
+                            </StackPanel.RenderTransform>
+                            <Button x:Name="TabOverflowLeftBtn"
+                                    Content="◂"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    Background="{DynamicResource SurfaceWindow}"
+                                    BorderThickness="0,0,1,0"
+                                    BorderBrush="{DynamicResource BorderHairline}"
+                                    Padding="8,4"
+                                    MinWidth="28"
+                                    MinHeight="30"
+                                    FontSize="11"
+                                    ToolTip="Scroll tabs left"
+                                    Click="TabOverflowLeft_Click"/>
+                            <Border Width="22"
+                                    Background="{DynamicResource SurfaceWindow}"
+                                    IsHitTestVisible="False">
+                                <Border.OpacityMask>
+                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                        <GradientStop Color="#EB000000" Offset="0"/>
+                                        <GradientStop Color="#00000000" Offset="1"/>
+                                    </LinearGradientBrush>
+                                </Border.OpacityMask>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- Smoothly fading Right Overflow Overlay (zero layout shift) -->
+                        <StackPanel x:Name="TabOverflowRightOverlay"
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Stretch"
+                                    Opacity="0"
+                                    IsHitTestVisible="False">
+                            <StackPanel.RenderTransform>
+                                <TranslateTransform x:Name="TabOverflowRightSlide" X="6"/>
+                            </StackPanel.RenderTransform>
+                            <Border Width="26"
+                                    Background="{DynamicResource SurfaceWindow}"
+                                    IsHitTestVisible="False">
+                                <Border.OpacityMask>
+                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                        <GradientStop Color="#00000000" Offset="0"/>
+                                        <GradientStop Color="#EB000000" Offset="1"/>
+                                    </LinearGradientBrush>
+                                </Border.OpacityMask>
+                            </Border>
+                            <Button x:Name="TabOverflowRightBtn"
+                                    Content="MORE ▸"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    Background="{DynamicResource SurfaceWindow}"
+                                    BorderThickness="1,0,0,0"
+                                    BorderBrush="{DynamicResource BorderHairline}"
+                                    Padding="9,4"
+                                    MinHeight="30"
+                                    FontSize="10"
+                                    ToolTip="Scroll to see more settings tabs (or scroll mouse wheel)"
+                                    Click="TabOverflowRight_Click"/>
+                        </StackPanel>
                     </Grid>
                 </Border>
 

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -301,14 +302,17 @@ public sealed class LanDiscoveryService : IDisposable
 
     /// <summary>
     /// Actively probes local private LAN and/or physical wired Ethernet (including 169.254.0.0/16 direct cable)
-    /// interfaces on UDP :11437 and collects both direct probe replies and periodic host beacons during the scan
-    /// window. Strictly ignores Tailscale CGNAT (100.64.0.0/10) and public IPs.
+    /// interfaces via BOTH UDP :11437 beacons/probes AND parallel HTTP :11435 /oflo/info neighbor probing
+    /// (ARP neighbors + direct wired .1/.2 endpoints + optional hint IPs) so discovery succeeds even when
+    /// Windows Firewall blocks UDP broadcast on Unidentified Ethernet networks.
+    /// Strictly ignores Tailscale CGNAT (100.64.0.0/10) and public IPs.
     /// </summary>
     public async Task<IReadOnlyList<DiscoveredLanHost>> ScanAsync(
         TimeSpan? timeout = null,
         CancellationToken ct = default,
         bool allowWiredLinkLocal = false,
-        bool ethernetOnly = false)
+        bool ethernetOnly = false,
+        IEnumerable<string>? hintIps = null)
     {
         var window = timeout ?? TimeSpan.FromMilliseconds(2200);
         if (window < TimeSpan.FromMilliseconds(250)) window = TimeSpan.FromMilliseconds(250);
@@ -332,9 +336,27 @@ public sealed class LanDiscoveryService : IDisposable
             scanFound[host.LanIp] = host;
         }
 
+        // Gather ARP neighbors + wired direct .1/.2 + explicit hint IPs (e.g. LastKnownLanHost)
+        var neighborIps = LanAddressPolicy.GetLocalNeighborCandidates(ifaces, includeLl, ethernetOnly).ToList();
+        var neighborSeen = new HashSet<string>(neighborIps.Select(i => i.ToString()), StringComparer.OrdinalIgnoreCase);
+        if (hintIps != null)
+        {
+            foreach (var rawHint in hintIps)
+            {
+                if (!LanAddressPolicy.TryValidateClusterLanIp(rawHint, includeLl, out string normHint, out _))
+                    continue;
+                if (!IPAddress.TryParse(normHint, out var hintIp) || LanAddressPolicy.IsLoopback(hintIp))
+                    continue;
+                if (ethernetOnly && !LanAddressPolicy.IsPeerOnWiredInterfaces(hintIp, ifaces))
+                    continue;
+                if (neighborSeen.Add(normHint))
+                    neighborIps.Add(hintIp);
+            }
+        }
+
         try
         {
-            // 1. Best-effort passive listener on _port to catch periodic broadcasts
+            // 1. Best-effort passive UDP listener on _port to catch periodic broadcasts
             passiveListener = TryCreateSharedListener(_port);
             if (passiveListener != null)
             {
@@ -345,7 +367,7 @@ public sealed class LanDiscoveryService : IDisposable
                     scanCts.Token));
             }
 
-            // 2. Active probe per matching local interface (bound to localIp so direct Ethernet cables route cleanly)
+            // 2. Active UDP probe per matching local interface (broadcast + unicast to ARP neighbors)
             foreach (var iface in ifaces)
             {
                 try
@@ -355,11 +377,14 @@ public sealed class LanDiscoveryService : IDisposable
                     probeSockets.Add(probe);
 
                     await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(iface.Broadcast, _port));
-                    // On Windows direct Ethernet (169.254.0.0/16) or switched links, also emit a NIC-bound
-                    // 255.255.255.255 probe so hosts listening on INADDR_ANY reply immediately.
                     if (iface.LinkClass == ClusterLinkClass.WiredEthernet && !iface.Broadcast.Equals(IPAddress.Broadcast))
                     {
                         try { await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(IPAddress.Broadcast, _port)); }
+                        catch { }
+                    }
+                    foreach (var nIp in neighborIps.Take(16))
+                    {
+                        try { await probe.SendAsync(ProbePayload, ProbePayload.Length, new IPEndPoint(nIp, _port)); }
                         catch { }
                     }
                     tasks.Add(ReceiveBeaconsUntilCancelledAsync(
@@ -369,6 +394,13 @@ public sealed class LanDiscoveryService : IDisposable
                         scanCts.Token));
                 }
                 catch { }
+            }
+
+            // 3. Parallel TCP/HTTP :11435 /oflo/info probe across ARP neighbors & wired peer hints
+            //    (succeeds in <20ms even when Windows Firewall blocks UDP :11437 on Public Ethernet!)
+            if (neighborIps.Count > 0)
+            {
+                tasks.Add(ProbeHttpInfoNeighborsAsync(neighborIps.Take(32).ToList(), RecordHost, scanCts.Token));
             }
 
             if (tasks.Count == 0)
@@ -402,6 +434,48 @@ public sealed class LanDiscoveryService : IDisposable
         }
         HostsChanged?.Invoke(snapshot);
         return snapshot;
+    }
+
+    private static async Task ProbeHttpInfoNeighborsAsync(
+        IReadOnlyList<IPAddress> candidateIps,
+        Action<DiscoveredLanHost> onHost,
+        CancellationToken ct)
+    {
+        using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromMilliseconds(750) };
+        using var http = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromMilliseconds(1200) };
+
+        var probeTasks = candidateIps.Select(async ip =>
+        {
+            string ipStr = ip.ToString();
+            try
+            {
+                using var resp = await http.GetAsync($"http://{ipStr}:{LanStatsServer.DefaultPort}/oflo/info", ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) return;
+                string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var info = JsonSerializer.Deserialize<OfloHostInfo>(body, JsonOpts);
+                if (info == null || !string.Equals(info.App, "Oflo", StringComparison.OrdinalIgnoreCase))
+                    return;
+                if (info.Role != OfloRole.Host && info.Role != OfloRole.Cluster)
+                    return;
+
+                var discovered = new DiscoveredLanHost(
+                    HostName: string.IsNullOrWhiteSpace(info.HostName) ? ipStr : info.HostName.Trim(),
+                    LanIp: ipStr,
+                    RouterPort: info.RouterPort is >= 1 and <= 65535 ? info.RouterPort : 11434,
+                    MonitorPort: info.MonitorPort is >= 1 and <= 65535 ? info.MonitorPort : LanStatsServer.DefaultPort,
+                    GpuName: (info.GpuName ?? "").Trim(),
+                    VramTotalMb: Math.Max(0, info.VramTotalMb),
+                    ActiveModel: (info.ActiveModel ?? "").Trim(),
+                    Slots: Math.Clamp(info.Slots > 0 ? info.Slots : 1, 1, 8),
+                    PairingOpen: info.PairingOpen,
+                    LastSeenUtc: DateTimeOffset.UtcNow);
+                onHost(discovered);
+            }
+            catch { }
+        });
+
+        try { await Task.WhenAll(probeTasks).ConfigureAwait(false); }
+        catch { }
     }
 
     private async Task HostBroadcastLoopAsync(
