@@ -2323,21 +2323,25 @@ def compute_hardware_training_profile(
     local_vram_gb = max(0.0, _float_field(local_entry, "vramTotalMb", "vram_total_mb", default=0.0)) / 1024.0
     combined_vram_gb = total_vram_mb / 1024.0
 
-    # Per-GPU hardware-maximized micro-batch & context length
+    # Per-GPU hardware-maximized micro-batch & context length to saturate every GPU near 100% compute
     if local_vram_gb >= 22.0:
         batch_size = max(int(cfg.get("batch_size") or 2), 4)
+        eval_batch_size = max(int(cfg.get("eval_batch_size") or 1), 4)
         max_seq_len = max(int(cfg.get("max_seq_len") or 1536), 2048)
         grad_accum = 2
     elif local_vram_gb >= 14.5:
-        batch_size = max(int(cfg.get("batch_size") or 2), 2)
+        batch_size = max(int(cfg.get("batch_size") or 2), 4)
+        eval_batch_size = max(int(cfg.get("eval_batch_size") or 1), 2)
         max_seq_len = max(int(cfg.get("max_seq_len") or 1536), 1536)
-        grad_accum = 4
+        grad_accum = 2
     elif local_vram_gb >= 10.5:
         batch_size = 2
+        eval_batch_size = 2
         max_seq_len = 1280
         grad_accum = 4
     else:
         batch_size = 1
+        eval_batch_size = 1
         max_seq_len = 1024
         grad_accum = 8
 
@@ -2363,10 +2367,15 @@ def compute_hardware_training_profile(
         "combinedVramGb": round(combined_vram_gb, 1),
         "activeNodes": active_count,
         "batch_size": batch_size,
+        "eval_batch_size": eval_batch_size,
         "gradient_accumulation_steps": grad_accum,
         "max_seq_len": max_seq_len,
         "lora_r": unified_lora_r,
         "lora_alpha": unified_lora_alpha,
+        "dataloader_pin_memory": True,
+        "bf16": True,
+        "tf32": True,
+        "gradient_checkpointing": True,
         "recommended_sync_steps": max(base_steps, int(round(base_steps * hw_scale))),
     }
 
@@ -2378,10 +2387,15 @@ def write_hardware_maximized_config(
 ) -> Path:
     merged = load_config_safe(base_config_path)
     merged["batch_size"] = int(profile["batch_size"])
+    merged["eval_batch_size"] = int(profile.get("eval_batch_size") or 2)
     merged["gradient_accumulation_steps"] = int(profile["gradient_accumulation_steps"])
     merged["max_seq_len"] = int(profile["max_seq_len"])
     merged["lora_r"] = int(profile["lora_r"])
     merged["lora_alpha"] = int(profile["lora_alpha"])
+    merged["bf16"] = True
+    merged["tf32"] = True
+    merged["dataloader_pin_memory"] = True
+    merged["gradient_checkpointing"] = True
     atomic_write_json(dest_path, merged)
     return dest_path
 
@@ -2438,6 +2452,9 @@ def _run_local_shard_training(
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["TQDM_ASCII"] = " 123456789#"
+    env["TORCH_CUDA_ALLOW_TF32"] = "1"
+    env["CUDNN_BENCHMARK"] = "1"
+    env["CUDA_LAUNCH_BLOCKING"] = "0"
     log(f"Launching local shard trainer: {' '.join(cmd)}")
     proc = subprocess.run(cmd, env=env)
     return int(proc.returncode)

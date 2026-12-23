@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -273,11 +274,34 @@ public sealed class StatsPoller : IDisposable
         return false;
     }
 
+    private readonly object _localClusterWorkerLock = new();
+    private Process? _localClusterWorkerProcess;
     private bool _localClusterWorkerActive;
+
+    private bool IsLocalClusterWorkerAliveLocked()
+    {
+        try
+        {
+            if (_localClusterWorkerProcess == null) return false;
+            if (_localClusterWorkerProcess.HasExited)
+            {
+                _localClusterWorkerProcess.Dispose();
+                _localClusterWorkerProcess = null;
+                return false;
+            }
+            return true;
+        }
+        catch
+        {
+            _localClusterWorkerProcess = null;
+            return false;
+        }
+    }
 
     /// <summary>
     /// Starts or stops the local GPU as a DiLoCo Cluster Training worker when this PC is a
     /// contributing Cluster Host (e.g. RTX 5080 joining ServerPC's RTX PRO 4000 Blackwell).
+    /// Works directly even when _hostServer is null (Cluster Consumer Host mode).
     /// </summary>
     public bool TryLocalClusterWorkerAction(
         bool start,
@@ -287,26 +311,106 @@ public sealed class StatsPoller : IDisposable
         out string error)
     {
         error = "";
-        if (_hostServer == null)
+        if (_hostServer != null)
         {
-            error = "Local cluster worker host service not attached";
+            var (status, body) = start
+                ? _hostServer.HandleClusterWorkerStart(coordinatorUrl, authToken)
+                : _hostServer.HandleTrainStop(forceStop);
+            if (status.StartsWith("200", StringComparison.Ordinal) || status.StartsWith("409", StringComparison.Ordinal))
+            {
+                _localClusterWorkerActive = start;
+                return true;
+            }
+            error = $"{status}: {body}";
             return false;
         }
-        var (status, body) = start
-            ? _hostServer.HandleClusterWorkerStart(coordinatorUrl, authToken)
-            : _hostServer.HandleTrainStop(forceStop);
-        if (status.StartsWith("200", StringComparison.Ordinal) || status.StartsWith("409", StringComparison.Ordinal))
+
+        // Direct standalone Cluster Consumer Host worker lifecycle (no local LanStatsServer required)
+        lock (_localClusterWorkerLock)
         {
-            _localClusterWorkerActive = start;
-            return true;
+            string trainingRoot = _ofloStore.ResolveTrainingDir();
+            string scriptPath = Path.Combine(trainingRoot, "run-training.ps1");
+            string stopFlagPath = Path.Combine(trainingRoot, "state", "stop-requested.flag");
+
+            if (!start)
+            {
+                _localClusterWorkerActive = false;
+                try
+                {
+                    var dir = Path.GetDirectoryName(stopFlagPath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    File.WriteAllText(stopFlagPath, DateTimeOffset.UtcNow.ToString("o"), new UTF8Encoding(false));
+                }
+                catch { }
+
+                if (forceStop && IsLocalClusterWorkerAliveLocked() && _localClusterWorkerProcess != null)
+                {
+                    try { _localClusterWorkerProcess.Kill(entireProcessTree: true); } catch { }
+                    try { _localClusterWorkerProcess.Dispose(); } catch { }
+                    _localClusterWorkerProcess = null;
+                }
+                return true;
+            }
+
+            if (IsLocalClusterWorkerAliveLocked())
+            {
+                _localClusterWorkerActive = true;
+                return true;
+            }
+
+            if (!File.Exists(scriptPath))
+            {
+                error = $"Local worker training script not found: {scriptPath}";
+                return false;
+            }
+
+            try
+            {
+                try { if (File.Exists(stopFlagPath)) File.Delete(stopFlagPath); } catch { }
+                var ofloCfg = _ofloStore.Load();
+                string scriptArgs = LanStatsServer.BuildTrainingScriptArguments(
+                    scriptPath,
+                    trainingRoot,
+                    enableContinuous: true,
+                    ofloCfg,
+                    activeParticipants: null,
+                    clusterRoleOverride: "worker");
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = scriptArgs,
+                    WorkingDirectory = Directory.Exists(trainingRoot) ? trainingRoot : Environment.CurrentDirectory,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                psi.Environment["OFLO_TRAINING_DIR"] = trainingRoot;
+                if (!string.IsNullOrWhiteSpace(coordinatorUrl))
+                    psi.Environment["OFLO_CLUSTER_URL"] = coordinatorUrl.Trim();
+                if (!string.IsNullOrWhiteSpace(authToken))
+                    psi.Environment["OFLO_CLUSTER_TOKEN"] = authToken.Trim();
+                psi.Environment["OFLO_CLUSTER_MAX_UTIL"] = "1";
+
+                var proc = Process.Start(psi);
+                if (proc == null)
+                {
+                    error = "Failed to launch local cluster worker process";
+                    return false;
+                }
+                _localClusterWorkerProcess = proc;
+                _localClusterWorkerActive = true;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
-        error = $"{status}: {body}";
-        return false;
     }
 
     private void SyncLocalClusterTrainingWorker(StatsSnapshot remoteSnap, OfloConfig ofloCfg, bool contributeHost, string serverIp)
     {
-        if (_hostServer == null) return;
         var trainCfg = ofloCfg.Cluster?.Training ?? ClusterTrainingConfigDto.Default;
         bool eligibleWorker = contributeHost && trainCfg.IncludeContributingHost;
 
@@ -316,23 +420,28 @@ public sealed class StatsPoller : IDisposable
             && ts.ClusterTrainingActive
             && (state == "running" || state == "evaluating");
 
+        bool currentlyRunning;
+        lock (_localClusterWorkerLock)
+        {
+            currentlyRunning = _hostServer != null ? _localClusterWorkerActive : IsLocalClusterWorkerAliveLocked();
+        }
+
         if (eligibleWorker && serverTrainingActive)
         {
-            if (!_localClusterWorkerActive)
+            if (!currentlyRunning)
             {
                 string coordUrl = !string.IsNullOrWhiteSpace(ts?.ClusterCoordinatorUrl)
                     ? ts!.ClusterCoordinatorUrl.Trim()
                     : $"http://{serverIp}:11439";
-                // Ensure the URL uses the reachable paired LAN/Ethernet server IP rather than 127.0.0.1
                 if (coordUrl.Contains("127.0.0.1", StringComparison.OrdinalIgnoreCase)
                     || coordUrl.Contains("localhost", StringComparison.OrdinalIgnoreCase))
                 {
                     coordUrl = $"http://{serverIp}:11439";
                 }
-                TryLocalClusterWorkerAction(true, false, coordUrl, _remoteGatewayToken, out _);
+                TryLocalClusterWorkerAction(true, false, coordUrl, ResolveFreshRemoteToken(), out _);
             }
         }
-        else if (_localClusterWorkerActive)
+        else if (currentlyRunning || _localClusterWorkerActive)
         {
             TryLocalClusterWorkerAction(false, false, "", null, out _);
         }
@@ -1390,13 +1499,28 @@ public sealed class StatsPoller : IDisposable
             return remote;
         }
 
-        // Contribute == ON: normalize IsLocalMachine flags and ensure THIS Host is included exactly once!
+        // Contribute == ON: normalize IsLocalMachine flags and overlay fresh 1s local GPU stats on THIS Host!
         bool alreadyIncludesThisHost = false;
+        var freshLocalGpu = ProbeLocalGpuForContribution();
         var normalized = new List<ContributingGpuNodeDto>(existingNodes.Count + 2);
         foreach (var n in existingNodes)
         {
             bool isThisHost = MatchesLocalHostNode(n, localNodeId, localMachine);
-            if (isThisHost) alreadyIncludesThisHost = true;
+            if (isThisHost)
+            {
+                alreadyIncludesThisHost = true;
+                if (freshLocalGpu.Available && freshLocalGpu.VramTotalMb > 0)
+                {
+                    normalized.Add(n with
+                    {
+                        IsLocalMachine = true,
+                        UtilPct = Math.Clamp(freshLocalGpu.UtilizationPct, 0, 100),
+                        VramUsedMb = Math.Clamp(freshLocalGpu.VramUsedMb, 0, Math.Max(0, freshLocalGpu.VramTotalMb)),
+                        VramTotalMb = Math.Max(0L, freshLocalGpu.VramTotalMb)
+                    });
+                    continue;
+                }
+            }
             normalized.Add(n with { IsLocalMachine = isThisHost });
         }
 
@@ -1523,7 +1647,7 @@ public sealed class StatsPoller : IDisposable
                 }
                 catch { }
             }
-            else if (contributeHost && secsSinceReport >= 5.0)
+            else if (contributeHost && secsSinceReport >= 2.0)
             {
                 TriggerBackgroundHostContributionReport(ofloCfg, true);
             }

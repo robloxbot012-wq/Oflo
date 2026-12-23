@@ -765,8 +765,10 @@ class CliAndRunTrainingPs1ClusterIntegrationTests(unittest.TestCase):
         self.assertEqual(srv_prof["lora_r"], 32)
         self.assertEqual(host_prof["lora_r"], 32)
         self.assertEqual(srv_prof["batch_size"], 4)
+        self.assertEqual(srv_prof["eval_batch_size"], 4)
         self.assertEqual(srv_prof["max_seq_len"], 2048)
-        self.assertEqual(host_prof["batch_size"], 2)
+        self.assertEqual(host_prof["batch_size"], 4)
+        self.assertEqual(host_prof["eval_batch_size"], 2)
         self.assertEqual(host_prof["max_seq_len"], 1536)
 
         with tempfile.TemporaryDirectory() as td:

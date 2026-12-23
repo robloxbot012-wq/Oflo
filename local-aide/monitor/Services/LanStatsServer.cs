@@ -3711,11 +3711,16 @@ public sealed class LanStatsServer : IDisposable
             if (string.IsNullOrWhiteSpace(line)) return new GpuInfo();
             var parts = line.Split(',');
             if (parts.Length < 5) return new GpuInfo();
+            int smiUtil = double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var u) ? (int)Math.Round(u) : 0;
+            // On Windows WDDM Blackwell/RTX GPUs, nvidia-smi utilization.gpu can stall on the 3D ring (e.g. 6%)
+            // while CUDA/Compute engines are running at 99-100%. Merge with Task Manager PDH GPU Engine counters.
+            int pdhUtil = WindowsGpuEngineMonitor.SampleMaxEngineUtilizationPct();
+            int effectiveUtil = Math.Clamp(pdhUtil >= 0 ? Math.Max(smiUtil, pdhUtil) : smiUtil, 0, 100);
             return new GpuInfo
             {
                 Available = true,
                 Name = parts[0].Trim(),
-                UtilizationPct = double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var u) ? (int)Math.Round(u) : 0,
+                UtilizationPct = effectiveUtil,
                 VramUsedMb = double.TryParse(parts[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var vu) ? (int)Math.Round(vu) : 0,
                 VramTotalMb = double.TryParse(parts[3].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var vt) ? (int)Math.Round(vt) : 0,
                 TempC = double.TryParse(parts[4].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var t) ? Math.Round(t, 1) : 0.0

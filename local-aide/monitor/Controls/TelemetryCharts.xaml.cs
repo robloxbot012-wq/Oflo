@@ -401,8 +401,10 @@ public partial class TelemetryCharts : UserControl
         var prBrush = Res("SignalLocal", Color.FromRgb(52, 208, 88));
 
         double slotW = plotW / _ghDaily.Count;
-        double groupW = Math.Clamp(slotW * 0.64, 6.0, 36.0);
-        double singleW = Math.Max(2.5, (groupW - 2.0) / 2.0);
+        double groupW = ComputeDailyBarWidth(plotW, _ghDaily.Count);
+        bool isTodaySingle = _ghDaily.Count == 1;
+        double barGap = isTodaySingle ? 12.0 : 2.0;
+        double singleW = Math.Max(2.5, (groupW - barGap) / 2.0);
         bool showTopLabels = _ghDaily.Count <= 10;
 
         for (int i = 0; i < _ghDaily.Count; i++)
@@ -412,36 +414,56 @@ public partial class TelemetryCharts : UserControl
                 DrawHoverBand(slotX, slotW, plotH);
 
             var g = _ghDaily[i];
+            int prs = g.PrsOpened + g.PrsMerged;
             double gx = slotX + (slotW - groupW) / 2.0;
 
-            if (g.Commits > 0)
+            if (isTodaySingle && prs == 0)
             {
-                double bh = Math.Max(4.0, (g.Commits / (double)maxCount) * plotH);
-                double y = PadTop + plotH - bh;
-                AddBar(gx, y, singleW, bh, commitBrush, 2.0);
-                if (showTopLabels)
-                    AddTopValueLabel(gx - 4, singleW + 8, y - 14, g.Commits.ToString(), labelBrush);
+                // Today with commits only: render one bold fat bar matching Overview/Cloud Today style
+                if (g.Commits > 0)
+                {
+                    double bh = Math.Max(4.0, (g.Commits / (double)maxCount) * plotH);
+                    double y = PadTop + plotH - bh;
+                    AddBar(gx, y, groupW, bh, commitBrush, 2.5);
+                    AddTopValueLabel(slotX, slotW, y - 14, $"{g.Commits:N0} commits · 0 PRs", labelBrush);
+                }
+                else
+                {
+                    AddBar(gx, PadTop + plotH - 2, groupW, 2, gridBrush, 1);
+                }
             }
             else
             {
-                AddBar(gx, PadTop + plotH - 2, singleW, 2, gridBrush, 1);
-            }
+                if (g.Commits > 0)
+                {
+                    double bh = Math.Max(4.0, (g.Commits / (double)maxCount) * plotH);
+                    double y = PadTop + plotH - bh;
+                    AddBar(gx, y, singleW, bh, commitBrush, isTodaySingle ? 2.5 : 2.0);
+                    if (showTopLabels)
+                        AddTopValueLabel(gx - 4, singleW + 8, y - 14, isTodaySingle ? $"{g.Commits:N0} commits" : g.Commits.ToString(), labelBrush);
+                }
+                else
+                {
+                    AddBar(gx, PadTop + plotH - 2, singleW, 2, gridBrush, 1);
+                }
 
-            int prs = g.PrsOpened + g.PrsMerged;
-            double px = gx + singleW + 2.0;
-            if (prs > 0)
-            {
-                double ph = Math.Max(4.0, (prs / (double)maxCount) * plotH);
-                double py = PadTop + plotH - ph;
-                AddBar(px, py, singleW, ph, prBrush, 2.0);
-            }
-            else
-            {
-                AddBar(px, PadTop + plotH - 2, singleW, 2, gridBrush, 1);
+                double px = gx + singleW + barGap;
+                if (prs > 0)
+                {
+                    double ph = Math.Max(4.0, (prs / (double)maxCount) * plotH);
+                    double py = PadTop + plotH - ph;
+                    AddBar(px, py, singleW, ph, prBrush, isTodaySingle ? 2.5 : 2.0);
+                    if (isTodaySingle)
+                        AddTopValueLabel(px - 4, singleW + 8, py - 14, $"{prs:N0} PRs", labelBrush);
+                }
+                else
+                {
+                    AddBar(px, PadTop + plotH - 2, singleW, 2, gridBrush, 1);
+                }
             }
 
             if (ShouldShowXLabel(i, _ghDaily.Count))
-                AddXLabel(slotX, slotW, PadTop + plotH + 4, g.LocalDate.ToString(_ghDaily.Count <= 7 ? "ddd dd" : "MM/dd"), labelBrush);
+                AddXLabel(slotX, slotW, PadTop + plotH + 4, g.LocalDate.ToString(isTodaySingle ? "ddd MMM dd" : (_ghDaily.Count <= 7 ? "ddd dd" : "MM/dd")), labelBrush);
         }
     }
 

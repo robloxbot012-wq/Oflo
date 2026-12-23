@@ -2437,6 +2437,23 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains("-ClusterRole \"worker\"", workerArgs);
     }
 
+    [Fact]
+    public void WindowsGpuEngineMonitor_AggregatesComputeAndCudaPerEngineLikeTaskManager()
+    {
+        // Regression test for Blackwell/WDDM where 3D ring sits at 6% while CUDA/Compute runs at 99% across processes.
+        var samples = new (string InstanceName, double Value)[]
+        {
+            ("pid_1200_luid_0x00000000_0x000163fa_phys_0_eng_0_engtype_3d", 4.0),
+            ("pid_1300_luid_0x00000000_0x000163fa_phys_0_eng_0_engtype_3d", 2.0),
+            ("pid_5555_luid_0x00000000_0x000163fa_phys_0_eng_5_engtype_cuda", 61.5),
+            ("pid_5556_luid_0x00000000_0x000163fa_phys_0_eng_5_engtype_cuda", 37.8),
+            ("pid_9999_luid_0x00000000_0x000163fa_phys_0_eng_2_engtype_videodecode", 40.0)
+        };
+
+        int maxPct = WindowsGpuEngineMonitor.AggregateEngineUtilizationPct(samples);
+        Assert.Equal(99, maxPct);
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

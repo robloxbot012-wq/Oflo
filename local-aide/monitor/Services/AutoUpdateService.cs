@@ -1387,8 +1387,33 @@ if ($smEntry) {{
 
 foreach ($tf in @('cluster_trainer.py','run-training.ps1')) {{
     $tSrc = Get-ChildItem -LiteralPath $extractDir -Filter $tf -Recurse -File | Select-Object -First 1
-    if ($tSrc) {{ [void](Copy-WithRetry $tSrc.FullName (Join-Path $primaryRoot (Join-Path 'local-aide\training-staging' $tf))) }}
+    if ($tSrc) {{
+        [void](Copy-WithRetry $tSrc.FullName (Join-Path $primaryRoot (Join-Path 'local-aide\training-staging' $tf)))
+        # Also sync into any existing active training directories so ServerPC immediately runs the latest cluster trainer
+        $activeTrainDirs = @(
+            (Join-Path $env:USERPROFILE 'oflo\training'),
+            'C:\qwen4-lora',
+            'D:\qwen4-lora'
+        )
+        foreach ($td in $activeTrainDirs) {{
+            if (Test-Path -LiteralPath $td) {{
+                [void](Copy-WithRetry $tSrc.FullName (Join-Path $td $tf))
+                $tdScripts = Join-Path $td 'scripts'
+                if ($tf -eq 'cluster_trainer.py' -and (Test-Path -LiteralPath $tdScripts)) {{
+                    [void](Copy-WithRetry $tSrc.FullName (Join-Path $tdScripts $tf))
+                }}
+            }}
+        }}
+    }}
 }}
+
+# Ensure Windows Firewall allows LAN/Ethernet DiLoCo Cluster Training Coordinator on TCP 11439
+try {{
+    $fwRule = Get-NetFirewallRule -DisplayName 'Oflo Cluster Training Coordinator (11439)' -ErrorAction SilentlyContinue
+    if (-not $fwRule) {{
+        New-NetFirewallRule -DisplayName 'Oflo Cluster Training Coordinator (11439)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 11439 -Profile Private,Domain -ErrorAction SilentlyContinue | Out-Null
+    }}
+}} catch {{ }}
 
 # 5. Refresh Windows Taskbar pin, Start Menu, Run key, App Paths, and Uninstall DisplayVersion in place
 $primaryDir = Split-Path -Parent $primaryExe

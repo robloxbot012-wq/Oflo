@@ -254,6 +254,22 @@ if (Test-Path $ConfigPath) {
 if (-not [string]::IsNullOrWhiteSpace($WindowStart)) { $WindowStartLocal = $WindowStart.Trim(); $ScheduleEnabled = $true }
 if (-not [string]::IsNullOrWhiteSpace($WindowEnd))   { $WindowEndLocal   = $WindowEnd.Trim();   $ScheduleEnabled = $true }
 
+# Auto-discover local CUDA training venv when configured python_exe does not exist on this PC
+if ([string]::IsNullOrWhiteSpace($PythonExe) -or -not (Test-Path -LiteralPath $PythonExe)) {
+    $pyCandidates = @(
+        (Join-Path $BaseDir ".venv\Scripts\python.exe"),
+        (Join-Path $env:USERPROFILE "oflo\training\.venv\Scripts\python.exe"),
+        "C:\qwen4-lora\.venv\Scripts\python.exe",
+        "D:\qwen4-lora\.venv\Scripts\python.exe"
+    )
+    foreach ($pyc in $pyCandidates) {
+        if (Test-Path -LiteralPath $pyc) {
+            $PythonExe = $pyc
+            break
+        }
+    }
+}
+
 $IsClusterTraining = [bool]($ClusterMode -or $ClusterTrainingEnabled)
 if (-not [string]::IsNullOrWhiteSpace($ClusterRole))        { $EffectiveClusterRole = $ClusterRole.Trim() }
 if (-not [string]::IsNullOrWhiteSpace($SyncStrategy))       { $EffectiveSyncStrategy = $SyncStrategy.Trim() }
