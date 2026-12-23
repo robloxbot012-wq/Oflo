@@ -22,6 +22,53 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Resolve-SafeTrainingPath {
+    param(
+        [string]$CandidatePath,
+        [string]$FallbackPath
+    )
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $FallbackPath }
+    $trimmed = $CandidatePath.Trim()
+    try {
+        $root = [System.IO.Path]::GetPathRoot($trimmed)
+        if (-not [string]::IsNullOrWhiteSpace($root) -and -not [System.IO.Directory]::Exists($root)) {
+            return $FallbackPath
+        }
+        return $trimmed
+    } catch {
+        return $FallbackPath
+    }
+}
+
+# Top-level crash trap: guarantees ANY fatal startup error is written to training-status.json instead of silent dead-PID exit
+trap {
+    $errMsg = $_.Exception.Message
+    $errLine = if ($_.InvocationInfo) { "line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" } else { "startup" }
+    try {
+        $stTarget = if ($StatusPath) { $StatusPath } elseif ($StateDir) { Join-Path $StateDir "training-status.json" } else { "" }
+        if ($stTarget) {
+            $stParent = Split-Path -Parent $stTarget
+            if ($stParent -and -not (Test-Path -LiteralPath $stParent)) { New-Item -ItemType Directory -Path $stParent -Force | Out-Null }
+            $crashObj = [ordered]@{
+                state       = "failed"
+                stage       = "startup_error"
+                stageDetail = "Training startup failed ($errLine): $errMsg"
+                lastResult  = "Startup error: $errMsg"
+                lastError   = "$errMsg ($errLine)"
+                pid         = 0
+                childPid    = 0
+                updatedUtc  = ([DateTime]::UtcNow.ToString("o"))
+                logTail     = @("[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] FATAL ($errLine): $errMsg")
+            }
+            $tmpCrash = "$stTarget.trap.$PID.tmp"
+            [System.IO.File]::WriteAllText($tmpCrash, ($crashObj | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
+            Move-Item -LiteralPath $tmpCrash -Destination $stTarget -Force
+        }
+    } catch { }
+    Write-Error "FATAL ($errLine): $errMsg"
+    exit 1
+}
+
 if ([string]::IsNullOrWhiteSpace($BaseDir)) {
     if ($env:OFLO_TRAINING_DIR) {
         $BaseDir = $env:OFLO_TRAINING_DIR
@@ -98,11 +145,11 @@ $EffectiveClusterNodes   = ""
 if (Test-Path $ConfigPath) {
     try {
         $cfg = Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($cfg.python_exe)           { $PythonExe     = [string]$cfg.python_exe }
-        if ($cfg.hf_home)              { $HfHome        = [string]$cfg.hf_home }
-        if ($cfg.status_file)          { $StatusPath    = [string]$cfg.status_file }
-        if ($cfg.dataset_train_path)   { $TrainJsonl    = [string]$cfg.dataset_train_path }
-        if ($cfg.adapters_dir)         { $AdaptersDir   = [string]$cfg.adapters_dir }
+        if ($cfg.python_exe)           { $PythonExe     = Resolve-SafeTrainingPath ([string]$cfg.python_exe) $PythonExe }
+        if ($cfg.hf_home)              { $HfHome        = Resolve-SafeTrainingPath ([string]$cfg.hf_home) (Join-Path $BaseDir "hf-cache") }
+        if ($cfg.status_file)          { $StatusPath    = Resolve-SafeTrainingPath ([string]$cfg.status_file) (Join-Path $StateDir "training-status.json") }
+        if ($cfg.dataset_train_path)   { $TrainJsonl    = Resolve-SafeTrainingPath ([string]$cfg.dataset_train_path) (Join-Path $BaseDir "datasets\train.jsonl") }
+        if ($cfg.adapters_dir)         { $AdaptersDir   = Resolve-SafeTrainingPath ([string]$cfg.adapters_dir) (Join-Path $BaseDir "adapters") }
         if ($cfg.method)               { $TrainingMethod = ([string]$cfg.method).Trim().ToLowerInvariant() }
         elseif ($cfg.training_method)  { $TrainingMethod = ([string]$cfg.training_method).Trim().ToLowerInvariant() }
         if ($cfg.PSObject.Properties['auto_dataset_packs'] -and $null -ne $cfg.auto_dataset_packs) { $AutoDatasetPacks = [bool]$cfg.auto_dataset_packs }

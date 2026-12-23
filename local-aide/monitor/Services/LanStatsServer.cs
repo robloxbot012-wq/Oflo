@@ -1869,7 +1869,8 @@ public sealed class LanStatsServer : IDisposable
         bool enableContinuous,
         OfloConfig? cfg,
         IReadOnlyList<ClusterTrainParticipantDto>? activeParticipants = null,
-        string? clusterRoleOverride = null)
+        string? clusterRoleOverride = null,
+        string? clusterNodesFilePath = null)
     {
         var sb = new StringBuilder();
         sb.Append(enableContinuous
@@ -1901,7 +1902,12 @@ public sealed class LanStatsServer : IDisposable
             sb.Append($" -SyncEverySteps {syncEverySteps}");
             sb.Append($" -ClusterNetworkMode \"{networkModeArg}\"");
 
-            if (activeParticipants != null && activeParticipants.Count > 0)
+            if (!string.IsNullOrWhiteSpace(clusterNodesFilePath))
+            {
+                // File reference (@path) avoids Windows PowerShell 5.1 command-line JSON quote-mangling
+                sb.Append($" -ClusterNodesJson \"@{clusterNodesFilePath}\"");
+            }
+            else if (activeParticipants != null && activeParticipants.Count > 0)
             {
                 string nodesJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(activeParticipants);
                 string escapedJson = nodesJson.Replace("\\", "\\\\").Replace("\"", "\\\"");
@@ -1910,6 +1916,123 @@ public sealed class LanStatsServer : IDisposable
         }
 
         return sb.ToString();
+    }
+
+    private void SyncBundledTrainingScriptsBeforeLaunch(string trainingWorkDir)
+    {
+        if (string.IsNullOrWhiteSpace(trainingWorkDir) || !Directory.Exists(trainingWorkDir)) return;
+        try
+        {
+            string? installRoot = AutoUpdateService.DeriveInstallRootFromExe(Environment.ProcessPath);
+            if (string.IsNullOrWhiteSpace(installRoot)) return;
+            string bundledDir = Path.Combine(installRoot, "local-aide", "training-staging");
+            if (!Directory.Exists(bundledDir)) return;
+            if (string.Equals(Path.GetFullPath(bundledDir), Path.GetFullPath(trainingWorkDir), StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string scriptsSubDir = Path.Combine(trainingWorkDir, "scripts");
+            foreach (string fn in new[] { "run-training.ps1", "cluster_trainer.py", "continuous_trainer.py" })
+            {
+                string src = Path.Combine(bundledDir, fn);
+                if (!File.Exists(src)) continue;
+                string dst = Path.Combine(trainingWorkDir, fn);
+                if (!File.Exists(dst) || File.GetLastWriteTimeUtc(src) > File.GetLastWriteTimeUtc(dst))
+                {
+                    try { File.Copy(src, dst, overwrite: true); } catch { }
+                }
+                if (fn != "run-training.ps1" && Directory.Exists(scriptsSubDir))
+                {
+                    string dstScript = Path.Combine(scriptsSubDir, fn);
+                    if (!File.Exists(dstScript) || File.GetLastWriteTimeUtc(src) > File.GetLastWriteTimeUtc(dstScript))
+                    {
+                        try { File.Copy(src, dstScript, overwrite: true); } catch { }
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void AttachTrainingProcessWatchdog(
+        Process proc,
+        int pid,
+        bool isClusterLaunch,
+        bool enableContinuous,
+        bool allowClusterFallback)
+    {
+        var capturedLines = new List<string>(64);
+        var lineLock = new object();
+
+        void AddLine(string prefix, string? line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return;
+            lock (lineLock)
+            {
+                capturedLines.Add($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {prefix}{line.TrimEnd()}");
+                if (capturedLines.Count > 40) capturedLines.RemoveAt(0);
+            }
+        }
+
+        proc.OutputDataReceived += (_, e) => AddLine("", e.Data);
+        proc.ErrorDataReceived += (_, e) => AddLine("[ERR] ", e.Data);
+        try { proc.BeginOutputReadLine(); } catch { }
+        try { proc.BeginErrorReadLine(); } catch { }
+
+        var launchedAt = DateTime.UtcNow;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                proc.WaitForExit();
+                int exitCode = proc.ExitCode;
+                double aliveSecs = (DateTime.UtcNow - launchedAt).TotalSeconds;
+                bool earlyCrash = exitCode != 0 && aliveSecs < 30.0;
+
+                List<string> tailSnapshot;
+                lock (lineLock) tailSnapshot = new List<string>(capturedLines);
+
+                if (exitCode != 0)
+                {
+                    string errSummary = tailSnapshot.LastOrDefault(l => l.Contains("[ERR]", StringComparison.Ordinal) || l.Contains("FATAL", StringComparison.OrdinalIgnoreCase))
+                        ?? tailSnapshot.LastOrDefault()
+                        ?? $"Training script exited with code {exitCode} after {aliveSecs:0.1}s";
+
+                    RecordRecoveryError("TrainingProcessExit", null, $"PID {pid} exit={exitCode} ({aliveSecs:0.1}s): {errSummary}");
+
+                    // Automatic redundant fallback: if a Cluster Mode launch dies immediately on startup,
+                    // retry once in resilient single-node continuous mode so training still succeeds.
+                    if (earlyCrash && isClusterLaunch && allowClusterFallback
+                        && !File.Exists(EffectiveStopFlagPath) && !_cts.IsCancellationRequested)
+                    {
+                        RecordRecoveryError("ClusterTrainFallback", null, $"Cluster launch failed early (exit={exitCode}); falling back to resilient single-node continuous training.");
+                        HandleTrainStart(autoResume: true, continuousOverride: enableContinuous, forceDisableCluster: true);
+                        return;
+                    }
+
+                    // Write exact captured stderr/stdout into training-status.json so UI never shows blind "dead PID"
+                    var cur = ReadTrainingStatus();
+                    bool stillClaimsActive = string.Equals(cur.State, "running", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(cur.State, "evaluating", StringComparison.OrdinalIgnoreCase);
+                    if (stillClaimsActive && (cur.Pid == pid || cur.Pid == 0))
+                    {
+                        cur.State = "failed";
+                        cur.Stage = "startup_error";
+                        cur.StageDetail = $"Trainer exited (code {exitCode}): {errSummary}";
+                        cur.LastResult = errSummary;
+                        cur.Pid = 0;
+                        cur.UpdatedUtc = UtcNow().ToString("o");
+                        if (tailSnapshot.Count > 0)
+                            cur.LogTail = tailSnapshot;
+                        WriteTrainingStatusFile(cur);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                try { proc.Dispose(); } catch { }
+            }
+        });
     }
 
     internal List<ClusterPeerDto> BuildCombinedClusterPeersForTraining()
@@ -1999,7 +2122,7 @@ public sealed class LanStatsServer : IDisposable
         }
     }
 
-    internal (string HttpStatus, string JsonBody) HandleTrainStart(bool autoResume = false, bool? continuousOverride = null)
+    internal (string HttpStatus, string JsonBody) HandleTrainStart(bool autoResume = false, bool? continuousOverride = null, bool forceDisableCluster = false)
     {
         lock (_trainLock)
         {
@@ -2096,8 +2219,10 @@ public sealed class LanStatsServer : IDisposable
                 }
 
                 string trainingWorkDir = EffectiveTrainingWorkDir;
+                SyncBundledTrainingScriptsBeforeLaunch(trainingWorkDir);
                 var ofloCfg = OfloConfigStore?.Load();
-                bool isClusterRole = ofloCfg != null
+                bool isClusterRole = !forceDisableCluster
+                    && ofloCfg != null
                     && (ofloCfg.Role == OfloRole.Cluster || ofloCfg.Cluster.Enabled);
 
                 ClusterTrainingPoolSummary? clusterPool = null;
@@ -2141,12 +2266,17 @@ public sealed class LanStatsServer : IDisposable
                     }
                 }
 
+                var effectiveCfgForArgs = forceDisableCluster && ofloCfg != null
+                    ? ofloCfg with { Cluster = ofloCfg.Cluster with { Enabled = false, Training = ofloCfg.Cluster.Training with { Enabled = false } } }
+                    : ofloCfg;
+
                 var scriptArgs = BuildTrainingScriptArguments(
                     trainingScriptPath,
                     trainingWorkDir,
                     enableContinuous,
-                    ofloCfg,
-                    isClusterTraining ? clusterPool?.IncludedParticipants : null);
+                    effectiveCfgForArgs,
+                    isClusterTraining ? clusterPool?.IncludedParticipants : null,
+                    clusterNodesFilePath: isClusterTraining ? clusterNodesFilePath : null);
 
                 var psi = new ProcessStartInfo
                 {
@@ -2154,6 +2284,8 @@ public sealed class LanStatsServer : IDisposable
                     Arguments = scriptArgs,
                     WorkingDirectory = Directory.Exists(trainingWorkDir) ? trainingWorkDir : Environment.CurrentDirectory,
                     UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
                     CreateNoWindow = true
                 };
                 if (!string.IsNullOrWhiteSpace(trainingWorkDir))
@@ -2179,6 +2311,7 @@ public sealed class LanStatsServer : IDisposable
                 }
 
                 _launchedTrainPid = proc.Id;
+                AttachTrainingProcessWatchdog(proc, proc.Id, isClusterTraining, enableContinuous, allowClusterFallback: !forceDisableCluster);
                 var nowIso = UtcNow().ToString("o");
                 var next = new TrainingStatus
                 {

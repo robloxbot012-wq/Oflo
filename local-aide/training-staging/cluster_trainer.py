@@ -2113,7 +2113,10 @@ class ClusterTrainHttpServer:
 
                 self._send_json(404, {"ok": False, "error": "not found"})
 
-        self._httpd = http.server.ThreadingHTTPServer((self.host, self.port), _Handler)
+        class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        self._httpd = _ReusableThreadingHTTPServer((self.host, self.port), _Handler)
         self._httpd.daemon_threads = True
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="oflo-cluster-train-http", daemon=True)
         self._thread.start()
@@ -2458,6 +2461,50 @@ def _run_local_shard_training(
     log(f"Launching local shard trainer: {' '.join(cmd)}")
     proc = subprocess.run(cmd, env=env)
     return int(proc.returncode)
+
+
+def _run_local_shard_training_with_retry(
+    *,
+    trainer_script: str,
+    base_config_path: Path,
+    hw_profile: Mapping[str, Any],
+    node_cfg_path: Path,
+    shard_path: Path,
+    sync_every_steps: int,
+    version: str,
+    training_root: Path,
+    max_attempts: int = 3,
+) -> int:
+    """Runs local shard training with automatic VRAM step-down retry on OOM / native CUDA abort."""
+    cur_profile = dict(hw_profile)
+    last_rc = 1
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
+        write_hardware_maximized_config(base_config_path, cur_profile, node_cfg_path)
+        rc = _run_local_shard_training(
+            trainer_script=trainer_script,
+            config_path=node_cfg_path,
+            shard_path=shard_path,
+            sync_every_steps=sync_every_steps,
+            version=version,
+            training_root=training_root,
+        )
+        if rc == 0:
+            return 0
+        last_rc = rc
+        if attempt >= max_attempts:
+            break
+        old_bs = int(cur_profile.get("batch_size") or 2)
+        old_seq = int(cur_profile.get("max_seq_len") or 1536)
+        cur_profile["batch_size"] = max(1, old_bs // 2)
+        cur_profile["gradient_accumulation_steps"] = min(16, int(cur_profile.get("gradient_accumulation_steps") or 2) * 2)
+        cur_profile["max_seq_len"] = max(1024, old_seq - 256)
+        log(
+            f"WARN: shard trainer exited with code {rc} (attempt {attempt}/{max_attempts}); "
+            f"stepping down to batch={cur_profile['batch_size']} grad_accum={cur_profile['gradient_accumulation_steps']} "
+            f"seq={cur_profile['max_seq_len']} and retrying in 3s..."
+        )
+        time.sleep(3.0)
+    return last_rc
 
 
 # ---------------------------------------------------------------------------
@@ -3118,17 +3165,17 @@ def run_cli(args: argparse.Namespace) -> int:
                 log(f"Worker {local_node_id} using local shard fallback ({shard_file}): {exc}")
 
             hw_profile = compute_hardware_training_profile(active_participants_for_hw, local_node_id, cfg)
-            node_cfg_path = write_hardware_maximized_config(
-                config_path, hw_profile, state_dir / f"cluster_worker_cfg_{local_node_id}.json"
-            )
+            node_cfg_path = state_dir / f"cluster_worker_cfg_{local_node_id}.json"
             log(
                 f"Worker {local_node_id} maximized hardware profile: {hw_profile['localVramGb']}GB/{hw_profile['combinedVramGb']}GB "
                 f"batch={hw_profile['batch_size']} grad_accum={hw_profile['gradient_accumulation_steps']} "
                 f"seq={hw_profile['max_seq_len']} lora_r={hw_profile['lora_r']}"
             )
-            rc = _run_local_shard_training(
+            rc = _run_local_shard_training_with_retry(
                 trainer_script=args.trainer_script,
-                config_path=node_cfg_path,
+                base_config_path=config_path,
+                hw_profile=hw_profile,
+                node_cfg_path=node_cfg_path,
                 shard_path=shard_file,
                 sync_every_steps=sync_every_steps,
                 version=round_ver,
@@ -3190,17 +3237,17 @@ def run_cli(args: argparse.Namespace) -> int:
             server_entry = round_plan["participants"][0]
             round_ver = f"cluster_srv_r{rd}"
             srv_hw_profile = compute_hardware_training_profile(round_plan["participants"], server_entry["nodeId"], cfg)
-            srv_cfg_path = write_hardware_maximized_config(
-                config_path, srv_hw_profile, state_dir / f"cluster_server_cfg_r{rd}.json"
-            )
+            srv_cfg_path = state_dir / f"cluster_server_cfg_r{rd}.json"
             log(
                 f"Server {server_entry['nodeId']} maximized hardware profile: {srv_hw_profile['localVramGb']}GB/{srv_hw_profile['combinedVramGb']}GB "
                 f"({srv_hw_profile['activeNodes']} GPUs) batch={srv_hw_profile['batch_size']} grad_accum={srv_hw_profile['gradient_accumulation_steps']} "
                 f"seq={srv_hw_profile['max_seq_len']} lora_r={srv_hw_profile['lora_r']}"
             )
-            rc = _run_local_shard_training(
+            rc = _run_local_shard_training_with_retry(
                 trainer_script=args.trainer_script,
-                config_path=srv_cfg_path,
+                base_config_path=config_path,
+                hw_profile=srv_hw_profile,
+                node_cfg_path=srv_cfg_path,
                 shard_path=Path(server_entry["shardPath"] or dataset_path),
                 sync_every_steps=sync_every_steps,
                 version=round_ver,

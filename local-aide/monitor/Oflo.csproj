@@ -8,10 +8,10 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>Oflo</AssemblyName>
     <RootNamespace>LocalAideMonitor</RootNamespace>
-    <Version>2.4.6</Version>
-    <AssemblyVersion>2.4.6.0</AssemblyVersion>
-    <FileVersion>2.4.6.0</FileVersion>
-    <InformationalVersion>2.4.6</InformationalVersion>
+    <Version>2.4.7</Version>
+    <AssemblyVersion>2.4.7.0</AssemblyVersion>
+    <FileVersion>2.4.7.0</FileVersion>
+    <InformationalVersion>2.4.7</InformationalVersion>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>

@@ -2432,9 +2432,11 @@ public sealed class ClusterUiAndProxyTests
             enableContinuous: true,
             cfg,
             participants,
-            clusterRoleOverride: "worker");
+            clusterRoleOverride: "worker",
+            clusterNodesFilePath: @"C:\oflo\training\state\cluster-training-nodes.json");
         Assert.Contains("-ClusterMode", workerArgs);
         Assert.Contains("-ClusterRole \"worker\"", workerArgs);
+        Assert.Contains("-ClusterNodesJson \"@C:\\oflo\\training\\state\\cluster-training-nodes.json\"", workerArgs);
     }
 
     [Fact]

@@ -1389,13 +1389,15 @@ foreach ($tf in @('cluster_trainer.py','continuous_trainer.py','run-training.ps1
     $tSrc = Get-ChildItem -LiteralPath $extractDir -Filter $tf -Recurse -File | Select-Object -First 1
     if ($tSrc) {{
         [void](Copy-WithRetry $tSrc.FullName (Join-Path $primaryRoot (Join-Path 'local-aide\training-staging' $tf)))
-        # Also sync into ALL existing active training directories across every fixed drive (e.g. A:\qwen4-lora, C:\qwen4-lora, ~/oflo/training)
+        # Also sync into ALL existing active training directories across every ready drive (including A:\qwen4-lora, subst/VHD drives, and ~/oflo/training)
         $activeTrainDirs = New-Object 'System.Collections.Generic.List[string]'
         $activeTrainDirs.Add((Join-Path $env:USERPROFILE 'oflo\training'))
+        $activeTrainDirs.Add('A:\qwen4-lora')
         try {{
             foreach ($drv in [System.IO.DriveInfo]::GetDrives()) {{
-                if ($drv.IsReady -and $drv.DriveType -eq [System.IO.DriveType]::Fixed) {{
-                    $activeTrainDirs.Add((Join-Path $drv.RootDirectory.FullName 'qwen4-lora'))
+                if ($drv.IsReady -and $drv.DriveType -ne [System.IO.DriveType]::CDRom -and $drv.DriveType -ne [System.IO.DriveType]::NoRootDirectory) {{
+                    $cand = Join-Path $drv.RootDirectory.FullName 'qwen4-lora'
+                    if (-not $activeTrainDirs.Contains($cand)) {{ $activeTrainDirs.Add($cand) }}
                 }}
             }}
         }} catch {{ }}
