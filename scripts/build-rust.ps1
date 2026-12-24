@@ -82,6 +82,18 @@ if ($InstallToLocalAide) {
     New-Item -ItemType Directory -Force -Path $localBin | Out-Null
 }
 
+# Stop running Oflo cluster sidecars / router before staging binaries so locks never skip fresh builds
+# (never kills IDE stdio MCP servers that have no cluster-daemon/worker subcommand).
+try {
+    Get-CimInstance Win32_Process -Filter "Name='oflo-mcp.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match '\b(cluster-daemon|worker)\b' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    foreach ($pn in @('jstack-router', 'oflo-node', 'oflo-verifyd')) {
+        Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 300
+} catch {}
+
 $cliBins = @(
     'oflo-mcp.exe',
     'jstack-fast.exe',

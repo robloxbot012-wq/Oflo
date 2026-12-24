@@ -6,6 +6,7 @@ use oflo_core::cluster::rpc_guard;
 use oflo_core::cluster::supervisor::{
     start_cluster_daemon, ClusterSupervisorState, NodeApplianceStatusDto, SweptProcessEntryDto,
 };
+use oflo_core::cluster::worker_agent::{spawn_worker_agent, WorkerAgentConfig};
 use oflo_core::lan_discovery::{LanDiscoveryService, BEACON_PROTOCOL, DISCOVERY_PORT};
 use oflo_core::models::{LanBeaconPacket, OfloRole, ServerModeActionKind};
 use oflo_core::{
@@ -676,7 +677,7 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
     let mut sup_inner = ClusterSupervisorState::new(
         Arc::clone(&store),
-        pairing,
+        Arc::clone(&pairing),
         Arc::clone(&sm),
     );
     sup_inner.training_capable = true;
@@ -751,6 +752,31 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         None
     };
 
+    // Spawn shared persistent WorkerAgent (identical to `oflo-mcp worker`) whenever a coordinator IP is known
+    let worker_handle = {
+        let cfg = store.load();
+        let coord_ip = cli
+            .join_ip
+            .clone()
+            .or_else(|| cfg.cluster.manual_peer_ips.first().cloned());
+        coord_ip.map(|ip| {
+            let token = pairing.get_expected_host_token().unwrap_or_default();
+            let mut wcfg = WorkerAgentConfig::default_for_node(
+                format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"),
+                token,
+                sup.node_id.clone(),
+                cfg.machine_name.clone(),
+                "node".to_string(),
+                state_dir.clone(),
+                store.resolve_engine_dir(),
+            );
+            wcfg.contribute_hardware = cfg.cluster.contribute_host_hardware;
+            wcfg.lease_ttl_sec = cfg.cluster.lease_ttl_sec;
+            wcfg.model_cache_cap_gb = cfg.cluster.model_cache_cap_gb;
+            spawn_worker_agent(wcfg, Arc::clone(&sup.worker_wake_notify))
+        })
+    };
+
     eprintln!(
         "[oflo-node] v{OFLO_NODE_VERSION} listening on http://{addr} (transport={:?}, headless={}, serverModeAggressive={}, periodicSweep={})",
         cli.transport_mode,
@@ -761,6 +787,10 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
 
     let _ = tokio::signal::ctrl_c().await;
     eprintln!("[oflo-node] Shutting down cluster appliance daemon cleanly...");
+    if let Some((_agent, wtx, wh)) = worker_handle {
+        let _ = wtx.send(());
+        let _ = wh.await;
+    }
     discovery.stop_host_beacon();
     if let Some(h) = sweeper_handle {
         h.abort();

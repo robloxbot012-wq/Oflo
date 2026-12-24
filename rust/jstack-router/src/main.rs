@@ -8,9 +8,15 @@
 //! - In-memory LRU response cache (512 entries, 128 MiB cap) keyed by activeModelDigest + prompt / X-Aide-Cache-Key
 
 mod cluster_proxy;
+mod multi_node_pool;
 
 use crate::cluster_proxy::{
     ClusterEndpointKind, ClusterRouterBridge, ClusterRuntimeConfig,
+};
+use crate::multi_node_pool::{
+    extract_tok_per_sec_from_json, format_post_first_token_ollama_error,
+    format_post_first_token_sse_error, ClusterBackendsUpdate, MultiNodeSlotPool,
+    PoolDispatchError, PoolUpstreamResponse,
 };
 use axum::{
     body::Body,
@@ -456,6 +462,7 @@ struct AppState {
     max_slots: usize,
     slot_ctx_cap: u64,
     scheduler: Arc<SlotScheduler>,
+    multi_node_pool: Arc<MultiNodeSlotPool>,
     client: reqwest::Client,
     vram_cache: Mutex<Option<VramCache>>,
     routing_cache: Mutex<RoutingModeCache>,
@@ -1196,7 +1203,9 @@ fn is_retryable_upstream_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_request()
 }
 
-async fn send_upstream_with_retry<F>(mut build_req: F) -> Result<reqwest::Response, reqwest::Error>
+pub(crate) async fn send_upstream_with_retry<F>(
+    mut build_req: F,
+) -> Result<reqwest::Response, reqwest::Error>
 where
     F: FnMut() -> reqwest::RequestBuilder,
 {
@@ -1213,30 +1222,34 @@ where
     }
 }
 
-fn engine_unavailable_ollama_response(detail: &str) -> Response {
+fn engine_unavailable_ollama_with_code(code: &str, detail: &str) -> Response {
     json_response(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({
             "error": "engine_unavailable",
-            "code": "engine_restarting",
+            "code": code,
             "message": format!("llama-server unavailable or restarting: {detail}"),
             "retryable": true
         }),
     )
 }
 
-fn engine_unavailable_openai_response(detail: &str) -> Response {
+fn engine_unavailable_openai_with_code(code: &str, detail: &str) -> Response {
     json_response(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({
             "error": {
                 "message": format!("llama-server unavailable or restarting: {detail}"),
                 "type": "service_unavailable",
-                "code": "engine_restarting"
+                "code": code
             },
             "retryable": true
         }),
     )
+}
+
+fn engine_unavailable_openai_response(detail: &str) -> Response {
+    engine_unavailable_openai_with_code("engine_restarting", detail)
 }
 
 async fn fetch_upstream_model_ids(state: &AppState) -> Vec<String> {
@@ -1472,10 +1485,15 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
     let lock = get_quiet_or_training_lock(&state.oflo_store);
     let role = state.effective_role();
     let routing_mode = state.refresh_routing_mode();
-    let (total_slots, _queue_depth, slots) = state.scheduler.snapshot();
-    let free_slots = slots.iter().filter(|s| !s.busy).count();
-    let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
     let cluster_active = state.cluster_bridge.is_active();
+    let (total_slots, free_slots) = if cluster_active {
+        let (total, _q, slots) = state.scheduler.snapshot();
+        (total, slots.iter().filter(|s| !s.busy).count())
+    } else {
+        let (total, _q, slots) = state.multi_node_pool.primary_slot_snapshot();
+        (total, slots.iter().filter(|s| !s.busy).count())
+    };
+    let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
     let cluster_json = state.cluster_bridge.telemetry_json();
     if cluster_active {
         let info = read_active_model_info(&state);
@@ -1576,10 +1594,17 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
     let role = state.effective_role();
     let routing_mode = state.refresh_routing_mode();
     let meta = state.effective_model_meta();
-    let (max_slots, queue_depth, slots) = state.scheduler.snapshot();
-    let free_slots = slots.iter().filter(|s| !s.busy).count();
-    let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
     let cluster_active = state.cluster_bridge.is_active();
+    let (max_slots, queue_depth, free_slots, slots_json) = if cluster_active {
+        let (max_s, q, slots) = state.scheduler.snapshot();
+        let free = slots.iter().filter(|s| !s.busy).count();
+        (max_s, q, free, json!(slots))
+    } else {
+        let (max_s, q, slots) = state.multi_node_pool.primary_slot_snapshot();
+        let free = slots.iter().filter(|s| !s.busy).count();
+        (max_s, q, free, json!(slots))
+    };
+    let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
     let cluster_json = state.cluster_bridge.telemetry_json();
     json_response(
         StatusCode::OK,
@@ -1599,7 +1624,7 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
             "maxSlots": max_slots,
             "slotCtxCap": state.slot_ctx_cap,
             "queueDepth": queue_depth,
-            "slots": slots,
+            "slots": slots_json,
             "loadMode": state.cfg.load_mode,
             "cacheRamMiB": state.cfg.cache_ram_mib,
             "cacheHits": cache_hits,
@@ -1610,6 +1635,73 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
             "cluster": cluster_json
         }),
     )
+}
+
+fn is_loopback_peer(req: &Request) -> bool {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(false)
+}
+
+async fn handle_internal_cluster_backends(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    if !is_loopback_peer(&req) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "ok": false, "error": "loopback_only" }),
+        );
+    }
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 512 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": e.to_string() }),
+            )
+        }
+    };
+    let update: ClusterBackendsUpdate = match serde_json::from_slice(&body_bytes) {
+        Ok(u) => u,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": format!("invalid cluster backends payload: {e}") }),
+            )
+        }
+    };
+    match state.multi_node_pool.update_backends(update) {
+        Ok(stats) => json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "clusterEpoch": stats.cluster_epoch,
+                "poolMode": stats.pool_mode,
+                "rpcReconfiguring": stats.rpc_reconfiguring,
+                "backends": stats.backends
+            }),
+        ),
+        Err(e) => json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": e }),
+        ),
+    }
+}
+
+async fn handle_internal_cluster_pool_stats(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    if !is_loopback_peer(&req) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "ok": false, "error": "loopback_only" }),
+        );
+    }
+    let stats = state.multi_node_pool.stats();
+    json_response(StatusCode::OK, json!(stats))
 }
 
 async fn handle_router_cluster_config(
@@ -1766,8 +1858,8 @@ async fn handle_ollama_common_inner(
     let lane = resolve_lane(&headers, max_tokens);
     let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
 
-    let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
     if state.cluster_bridge.is_active() {
+        let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
         let slot_id = slot_guard.slot_id();
         let cache_arc = Arc::clone(&state.response_cache);
         let cache_cb = cache_key.map(|ck| {
@@ -1799,255 +1891,536 @@ async fn handle_ollama_common_inner(
     }
 
     let t0 = Instant::now();
-    let payload = build_llama_payload_from_ollama(&body, slot_guard.slot_id(), &state);
-    let want_stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
-    let url = format!("http://{}:{}/v1/chat/completions", state.engine_host, state.engine_port);
+    let dispatch_res = state
+        .multi_node_pool
+        .dispatch_upstream(
+            &state.client,
+            lane,
+            prefix_hash.as_deref(),
+            "/v1/chat/completions",
+            want_stream,
+            |slot_id| build_llama_payload_from_ollama(&body, slot_id, &state),
+        )
+        .await;
 
-    let up_res = match send_upstream_with_retry(|| state.client.post(&url).json(&payload)).await {
-        Ok(r) => r,
-        Err(e) => {
-            return engine_unavailable_ollama_response(&e.to_string());
-        }
+    let up = match dispatch_res {
+        Ok(u) => u,
+        Err(e) => return engine_unavailable_ollama_with_code(e.code(), &e.detail()),
     };
 
-    let status = up_res.status();
-    if !status.is_success() {
-        let err_text = up_res.text().await.unwrap_or_default();
-        let trimmed: String = err_text.chars().take(500).collect();
-        return json_response(
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            json!({ "error": trimmed }),
-        );
-    }
-
-    if !want_stream {
-        let text = match up_res.text().await {
-            Ok(t) => t,
-            Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({ "error": e.to_string() })),
-        };
-        drop(slot_guard);
-        let j: Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(e) => return json_response(StatusCode::BAD_GATEWAY, json!({ "error": format!("Upstream parse error: {e}") })),
-        };
-        let choice = j.get("choices").and_then(|c| c.get(0)).cloned().unwrap_or_else(|| json!({}));
-        let msg = choice.get("message").cloned().unwrap_or_else(|| json!({}));
-        let total_ns = t0.elapsed().as_nanos() as u64;
-        let mut out = ollama_timing_fields(j.get("timings"), j.get("usage"), total_ns);
-        out.insert("model".to_string(), json!(req_model));
-        out.insert("created_at".to_string(), json!(iso_now()));
-        out.insert("done".to_string(), json!(true));
-        out.insert(
-            "done_reason".to_string(),
-            json!(choice.get("finish_reason").and_then(|v| v.as_str()).unwrap_or("stop")),
-        );
-        if is_generate {
-            out.insert("response".to_string(), json!(msg.get("content").and_then(|v| v.as_str()).unwrap_or("")));
-        } else {
-            let mut out_msg = Map::new();
-            out_msg.insert("role".to_string(), json!(msg.get("role").and_then(|v| v.as_str()).unwrap_or("assistant")));
-            out_msg.insert("content".to_string(), json!(msg.get("content").and_then(|v| v.as_str()).unwrap_or("")));
-            if let Some(think) = msg.get("reasoning_content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                out_msg.insert("thinking".to_string(), json!(think));
-            }
-            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()).and_then(|a| convert_tool_calls_to_ollama(a)) {
-                out_msg.insert("tool_calls".to_string(), tcs);
-            }
-            out.insert("message".to_string(), Value::Object(out_msg));
-        }
-        let out_val = Value::Object(out);
-        if let Some(ck) = cache_key {
-            if let Ok(bytes) = serde_json::to_vec(&out_val) {
-                state.response_cache.put(
-                    ck,
-                    CachedResponse {
-                        content_type: "application/json; charset=utf-8".to_string(),
-                        body: Bytes::from(bytes),
-                    },
+    match up {
+        PoolUpstreamResponse::Buffered {
+            guard,
+            status,
+            body: resp_bytes,
+            elapsed,
+            ..
+        } => {
+            if !status.is_success() {
+                drop(guard);
+                let err_text = String::from_utf8_lossy(&resp_bytes);
+                let trimmed: String = err_text.chars().take(500).collect();
+                return json_response(
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                    json!({ "error": trimmed }),
                 );
             }
-        }
-        let mut resp = json_response(StatusCode::OK, out_val);
-        resp.headers_mut().insert("X-Aide-Cache", HeaderValue::from_static("MISS"));
-        return resp;
-    }
-
-    // Streaming SSE -> Ollama NDJSON with channel backpressure; dropping receiver cancels task & drops SlotGuard immediately!
-    let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    let cache_arc = Arc::clone(&state.response_cache);
-    tokio::spawn(async move {
-        let _guard = slot_guard;
-        let mut byte_stream = up_res.bytes_stream();
-        let mut buf = String::new();
-        let mut cache_buf: Vec<u8> = Vec::new();
-        let mut cache_overflow = cache_key.is_none();
-        let mut last_timings: Option<Value> = None;
-        let mut last_usage: Option<Value> = None;
-        let mut finish_reason = "stop".to_string();
-        let mut tool_tok_pending: u32 = 0;
-        let mut acc_tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-
-        while let Some(chunk_res) = byte_stream.next().await {
-            let chunk = match chunk_res {
-                Ok(c) => c,
-                Err(_) => break,
+            let node_id = guard.node_id().to_string();
+            let j: Value = match serde_json::from_slice(&resp_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(guard);
+                    return json_response(
+                        StatusCode::BAD_GATEWAY,
+                        json!({ "error": format!("Upstream parse error: {e}") }),
+                    );
+                }
             };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(nl) = buf.find('\n') {
-                let raw_line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
-                let Some(data) = raw_line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    continue;
-                }
-                let Ok(evt) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                if let Some(t) = evt.get("timings") {
-                    last_timings = Some(t.clone());
-                }
-                if let Some(u) = evt.get("usage") {
-                    last_usage = Some(u.clone());
-                }
-                let Some(ch) = evt.get("choices").and_then(|c| c.get(0)) else {
-                    continue;
-                };
-                if let Some(fr) = ch.get("finish_reason").and_then(|v| v.as_str()) {
-                    if !fr.is_empty() {
-                        finish_reason = fr.to_string();
-                    }
-                }
-                let delta = ch.get("delta");
-                if let Some(tcs) = delta.and_then(|d| d.get("tool_calls")).and_then(|v| v.as_array()) {
-                    for tc in tcs {
-                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let entry = acc_tool_calls
-                            .entry(idx)
-                            .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
-                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                            entry.0 = id.to_string();
-                        }
-                        if let Some(f) = tc.get("function") {
-                            if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                                entry.1.push_str(n);
-                            }
-                            if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
-                                entry.2.push_str(a);
-                            }
-                        }
-                    }
-                    tool_tok_pending += 1;
-                }
-                let text_piece = delta.and_then(|d| d.get("content")).and_then(|v| v.as_str()).unwrap_or("");
-                let think_piece = delta.and_then(|d| d.get("reasoning_content")).and_then(|v| v.as_str()).unwrap_or("");
-                if !text_piece.is_empty() || !think_piece.is_empty() {
-                    let out = if is_generate {
-                        json!({
-                            "model": req_model,
-                            "created_at": iso_now(),
-                            "response": text_piece,
-                            "done": false
-                        })
-                    } else {
-                        let mut m = Map::new();
-                        m.insert("role".to_string(), json!("assistant"));
-                        m.insert("content".to_string(), json!(text_piece));
-                        if !think_piece.is_empty() {
-                            m.insert("thinking".to_string(), json!(think_piece));
-                        }
-                        json!({
-                            "model": req_model,
-                            "created_at": iso_now(),
-                            "message": Value::Object(m),
-                            "done": false
-                        })
-                    };
-                    let mut line = serde_json::to_string(&out).unwrap_or_default();
-                    line.push('\n');
-                    if !cache_overflow {
-                        if cache_buf.len() + line.len() <= CACHE_MAX_ENTRY_BYTES {
-                            cache_buf.extend_from_slice(line.as_bytes());
-                        } else {
-                            cache_overflow = true;
-                            cache_buf.clear();
-                        }
-                    }
-                    if tx.send(Ok(Bytes::from(line))).await.is_err() {
-                        return;
-                    }
-                } else if !is_generate && tool_tok_pending >= 4 {
-                    let hb = json!({
-                        "model": req_model,
-                        "created_at": iso_now(),
-                        "message": { "role": "assistant", "content": "" },
-                        "_tool_tokens": tool_tok_pending,
-                        "done": false
-                    });
-                    tool_tok_pending = 0;
-                    let mut line = serde_json::to_string(&hb).unwrap_or_default();
-                    line.push('\n');
-                    if tx.send(Ok(Bytes::from(line))).await.is_err() {
-                        return;
-                    }
-                }
+            if let Some(tps) = extract_tok_per_sec_from_json(&j, elapsed) {
+                guard.record_tok_per_sec(tps);
             }
-        }
+            drop(guard);
 
-        let total_ns = t0.elapsed().as_nanos() as u64;
-        let mut done_obj = ollama_timing_fields(last_timings.as_ref(), last_usage.as_ref(), total_ns);
-        done_obj.insert("model".to_string(), json!(req_model));
-        done_obj.insert("created_at".to_string(), json!(iso_now()));
-        done_obj.insert("done".to_string(), json!(true));
-        done_obj.insert("done_reason".to_string(), json!(finish_reason));
-        if is_generate {
-            done_obj.insert("response".to_string(), json!(""));
-        } else {
-            let mut final_msg = Map::new();
-            final_msg.insert("role".to_string(), json!("assistant"));
-            final_msg.insert("content".to_string(), json!(""));
-            if !acc_tool_calls.is_empty() {
-                let raw_tcs: Vec<Value> = acc_tool_calls
-                    .into_values()
-                    .map(|(id, name, args)| {
-                        json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } })
-                    })
-                    .collect();
-                if let Some(converted) = convert_tool_calls_to_ollama(&raw_tcs) {
-                    final_msg.insert("tool_calls".to_string(), converted);
+            let choice = j.get("choices").and_then(|c| c.get(0)).cloned().unwrap_or_else(|| json!({}));
+            let msg = choice.get("message").cloned().unwrap_or_else(|| json!({}));
+            let total_ns = t0.elapsed().as_nanos() as u64;
+            let mut out = ollama_timing_fields(j.get("timings"), j.get("usage"), total_ns);
+            out.insert("model".to_string(), json!(req_model));
+            out.insert("created_at".to_string(), json!(iso_now()));
+            out.insert("done".to_string(), json!(true));
+            out.insert(
+                "done_reason".to_string(),
+                json!(choice.get("finish_reason").and_then(|v| v.as_str()).unwrap_or("stop")),
+            );
+            if is_generate {
+                out.insert("response".to_string(), json!(msg.get("content").and_then(|v| v.as_str()).unwrap_or("")));
+            } else {
+                let mut out_msg = Map::new();
+                out_msg.insert("role".to_string(), json!(msg.get("role").and_then(|v| v.as_str()).unwrap_or("assistant")));
+                out_msg.insert("content".to_string(), json!(msg.get("content").and_then(|v| v.as_str()).unwrap_or("")));
+                if let Some(think) = msg.get("reasoning_content").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    out_msg.insert("thinking".to_string(), json!(think));
                 }
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()).and_then(|a| convert_tool_calls_to_ollama(a)) {
+                    out_msg.insert("tool_calls".to_string(), tcs);
+                }
+                out.insert("message".to_string(), Value::Object(out_msg));
             }
-            done_obj.insert("message".to_string(), Value::Object(final_msg));
-        }
-        let mut final_line = serde_json::to_string(&Value::Object(done_obj)).unwrap_or_default();
-        final_line.push('\n');
-        if !cache_overflow {
+            let out_val = Value::Object(out);
             if let Some(ck) = cache_key {
-                if cache_buf.len() + final_line.len() <= CACHE_MAX_ENTRY_BYTES {
-                    cache_buf.extend_from_slice(final_line.as_bytes());
-                    cache_arc.put(
+                if let Ok(bytes) = serde_json::to_vec(&out_val) {
+                    state.response_cache.put(
                         ck,
                         CachedResponse {
-                            content_type: "application/x-ndjson; charset=utf-8".to_string(),
-                            body: Bytes::from(cache_buf),
+                            content_type: "application/json; charset=utf-8".to_string(),
+                            body: Bytes::from(bytes),
                         },
                     );
                 }
             }
+            let mut resp = json_response(StatusCode::OK, out_val);
+            resp.headers_mut().insert("X-Aide-Cache", HeaderValue::from_static("MISS"));
+            if let Ok(hv) = HeaderValue::from_str(&node_id) {
+                resp.headers_mut().insert("X-Oflo-Backend-Node", hv);
+            }
+            resp
         }
-        let _ = tx.send(Ok(Bytes::from(final_line))).await;
-    });
+        PoolUpstreamResponse::Stream {
+            guard,
+            first_chunk,
+            mut stream,
+            started_at,
+            ..
+        } => {
+            let node_id = guard.node_id().to_string();
+            // Streaming SSE -> Ollama NDJSON with channel backpressure; dropping receiver cancels task & drops BackendSlotGuard immediately!
+            let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+            let cache_arc = Arc::clone(&state.response_cache);
+            tokio::spawn(async move {
+                let mut buf = String::new();
+                let mut cache_buf: Vec<u8> = Vec::new();
+                let mut cache_overflow = cache_key.is_none();
+                let mut last_timings: Option<Value> = None;
+                let mut last_usage: Option<Value> = None;
+                let mut finish_reason = "stop".to_string();
+                let mut tool_tok_pending: u32 = 0;
+                let mut token_events: u64 = 0;
+                let mut acc_tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+                let mut stream_err: Option<String> = None;
 
-    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header("X-Aide-Cache", "MISS")
-        .body(Body::from_stream(stream))
-        .unwrap()
+                let mut pending_first = first_chunk;
+                loop {
+                    let chunk = if let Some(first) = pending_first.take() {
+                        first
+                    } else {
+                        match stream.next().await {
+                            Some(Ok(c)) => c,
+                            Some(Err(e)) => {
+                                stream_err = Some(e.to_string());
+                                break;
+                            }
+                            None => break,
+                        }
+                    };
+                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                    while let Some(nl) = buf.find('\n') {
+                        let raw_line = buf[..nl].trim().to_string();
+                        buf.drain(..=nl);
+                        let Some(data) = raw_line.strip_prefix("data:") else {
+                            continue;
+                        };
+                        let data = data.trim();
+                        if data.is_empty() || data == "[DONE]" {
+                            continue;
+                        }
+                        let Ok(evt) = serde_json::from_str::<Value>(data) else {
+                            continue;
+                        };
+                        if let Some(t) = evt.get("timings") {
+                            last_timings = Some(t.clone());
+                        }
+                        if let Some(u) = evt.get("usage") {
+                            last_usage = Some(u.clone());
+                        }
+                        let Some(ch) = evt.get("choices").and_then(|c| c.get(0)) else {
+                            continue;
+                        };
+                        if let Some(fr) = ch.get("finish_reason").and_then(|v| v.as_str()) {
+                            if !fr.is_empty() {
+                                finish_reason = fr.to_string();
+                            }
+                        }
+                        let delta = ch.get("delta");
+                        if let Some(tcs) = delta.and_then(|d| d.get("tool_calls")).and_then(|v| v.as_array()) {
+                            for tc in tcs {
+                                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let entry = acc_tool_calls
+                                    .entry(idx)
+                                    .or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+                                if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                    entry.0 = id.to_string();
+                                }
+                                if let Some(f) = tc.get("function") {
+                                    if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                                        entry.1.push_str(n);
+                                    }
+                                    if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
+                                        entry.2.push_str(a);
+                                    }
+                                }
+                            }
+                            tool_tok_pending += 1;
+                            token_events += 1;
+                        }
+                        let text_piece = delta.and_then(|d| d.get("content")).and_then(|v| v.as_str()).unwrap_or("");
+                        let think_piece = delta.and_then(|d| d.get("reasoning_content")).and_then(|v| v.as_str()).unwrap_or("");
+                        if !text_piece.is_empty() || !think_piece.is_empty() {
+                            token_events += 1;
+                            let out = if is_generate {
+                                json!({
+                                    "model": req_model,
+                                    "created_at": iso_now(),
+                                    "response": text_piece,
+                                    "done": false
+                                })
+                            } else {
+                                let mut m = Map::new();
+                                m.insert("role".to_string(), json!("assistant"));
+                                m.insert("content".to_string(), json!(text_piece));
+                                if !think_piece.is_empty() {
+                                    m.insert("thinking".to_string(), json!(think_piece));
+                                }
+                                json!({
+                                    "model": req_model,
+                                    "created_at": iso_now(),
+                                    "message": Value::Object(m),
+                                    "done": false
+                                })
+                            };
+                            let mut line = serde_json::to_string(&out).unwrap_or_default();
+                            line.push('\n');
+                            if !cache_overflow {
+                                if cache_buf.len() + line.len() <= CACHE_MAX_ENTRY_BYTES {
+                                    cache_buf.extend_from_slice(line.as_bytes());
+                                } else {
+                                    cache_overflow = true;
+                                    cache_buf.clear();
+                                }
+                            }
+                            if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                                return;
+                            }
+                        } else if !is_generate && tool_tok_pending >= 4 {
+                            let hb = json!({
+                                "model": req_model,
+                                "created_at": iso_now(),
+                                "message": { "role": "assistant", "content": "" },
+                                "_tool_tokens": tool_tok_pending,
+                                "done": false
+                            });
+                            tool_tok_pending = 0;
+                            let mut line = serde_json::to_string(&hb).unwrap_or_default();
+                            line.push('\n');
+                            if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(err_detail) = stream_err {
+                    guard.mark_degraded();
+                    let err_line = format_post_first_token_ollama_error(
+                        &req_model,
+                        &iso_now(),
+                        guard.node_id(),
+                        &err_detail,
+                    );
+                    let _ = tx.send(Ok(err_line)).await;
+                    return;
+                }
+
+                let elapsed = started_at.elapsed();
+                if let Some(tps) = last_timings
+                    .as_ref()
+                    .and_then(|t| t.get("predicted_per_second"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| {
+                        let toks = last_usage
+                            .as_ref()
+                            .and_then(|u| u.get("completion_tokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(token_events);
+                        let secs = elapsed.as_secs_f64();
+                        (toks > 0 && secs > 1e-4).then_some(toks as f64 / secs)
+                    })
+                {
+                    guard.record_tok_per_sec(tps);
+                }
+
+                let total_ns = t0.elapsed().as_nanos() as u64;
+                let mut done_obj = ollama_timing_fields(last_timings.as_ref(), last_usage.as_ref(), total_ns);
+                done_obj.insert("model".to_string(), json!(req_model));
+                done_obj.insert("created_at".to_string(), json!(iso_now()));
+                done_obj.insert("done".to_string(), json!(true));
+                done_obj.insert("done_reason".to_string(), json!(finish_reason));
+                if is_generate {
+                    done_obj.insert("response".to_string(), json!(""));
+                } else {
+                    let mut final_msg = Map::new();
+                    final_msg.insert("role".to_string(), json!("assistant"));
+                    final_msg.insert("content".to_string(), json!(""));
+                    if !acc_tool_calls.is_empty() {
+                        let raw_tcs: Vec<Value> = acc_tool_calls
+                            .into_values()
+                            .map(|(id, name, args)| {
+                                json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } })
+                            })
+                            .collect();
+                        if let Some(converted) = convert_tool_calls_to_ollama(&raw_tcs) {
+                            final_msg.insert("tool_calls".to_string(), converted);
+                        }
+                    }
+                    done_obj.insert("message".to_string(), Value::Object(final_msg));
+                }
+                let mut final_line = serde_json::to_string(&Value::Object(done_obj)).unwrap_or_default();
+                final_line.push('\n');
+                if !cache_overflow {
+                    if let Some(ck) = cache_key {
+                        if cache_buf.len() + final_line.len() <= CACHE_MAX_ENTRY_BYTES {
+                            cache_buf.extend_from_slice(final_line.as_bytes());
+                            cache_arc.put(
+                                ck,
+                                CachedResponse {
+                                    content_type: "application/x-ndjson; charset=utf-8".to_string(),
+                                    body: Bytes::from(cache_buf),
+                                },
+                            );
+                        }
+                    }
+                }
+                let _ = tx.send(Ok(Bytes::from(final_line))).await;
+                drop(guard);
+            });
+
+            let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("X-Aide-Cache", "MISS");
+            if let Ok(hv) = HeaderValue::from_str(&node_id) {
+                builder = builder.header("X-Oflo-Backend-Node", hv);
+            }
+            builder.body(Body::from_stream(stream)).unwrap()
+        }
+    }
+}
+
+fn forward_openai_pool_response(
+    state: &Arc<AppState>,
+    dispatch_res: Result<PoolUpstreamResponse, PoolDispatchError>,
+    cache_key: Option<String>,
+) -> Response {
+    let up = match dispatch_res {
+        Ok(u) => u,
+        Err(e) => return engine_unavailable_openai_with_code(e.code(), &e.detail()),
+    };
+
+    match up {
+        PoolUpstreamResponse::Buffered {
+            guard,
+            status,
+            headers,
+            body,
+            elapsed,
+        } => {
+            let status_code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+            let resp_ct = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json; charset=utf-8")
+                .to_string();
+            if status_code == StatusCode::OK {
+                if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+                    if let Some(tps) = extract_tok_per_sec_from_json(&val, elapsed) {
+                        guard.record_tok_per_sec(tps);
+                    }
+                }
+                if let Some(ck) = cache_key {
+                    if !body.is_empty() && body.len() <= CACHE_MAX_ENTRY_BYTES {
+                        state.response_cache.put(
+                            ck,
+                            CachedResponse {
+                                content_type: resp_ct,
+                                body: body.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            let node_id = guard.node_id().to_string();
+            drop(guard);
+
+            let mut builder = Response::builder()
+                .status(status_code)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("X-Aide-Cache", "MISS");
+            if let Ok(hv) = HeaderValue::from_str(&node_id) {
+                builder = builder.header("X-Oflo-Backend-Node", hv);
+            }
+            for (k, v) in &headers {
+                let kl = k.as_str().to_ascii_lowercase();
+                if kl == "transfer-encoding"
+                    || kl == "connection"
+                    || kl == "access-control-allow-origin"
+                    || kl == "content-length"
+                {
+                    continue;
+                }
+                builder = builder.header(k.as_str(), v.as_bytes());
+            }
+            builder.body(Body::from(body)).unwrap()
+        }
+        PoolUpstreamResponse::Stream {
+            guard,
+            status,
+            headers,
+            first_chunk,
+            mut stream,
+            started_at,
+        } => {
+            let status_code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+            let resp_ct = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("text/event-stream; charset=utf-8")
+                .to_string();
+            let node_id = guard.node_id().to_string();
+            let mut builder = Response::builder()
+                .status(status_code)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("X-Aide-Cache", "MISS");
+            if let Ok(hv) = HeaderValue::from_str(&node_id) {
+                builder = builder.header("X-Oflo-Backend-Node", hv);
+            }
+            for (k, v) in &headers {
+                let kl = k.as_str().to_ascii_lowercase();
+                if kl == "transfer-encoding" || kl == "connection" || kl == "access-control-allow-origin" {
+                    continue;
+                }
+                builder = builder.header(k.as_str(), v.as_bytes());
+            }
+
+            let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+            let cache_arc = Arc::clone(&state.response_cache);
+            let cacheable_status = status_code == StatusCode::OK;
+            tokio::spawn(async move {
+                let mut cache_buf: Vec<u8> = Vec::new();
+                let mut cache_overflow = !cacheable_status || cache_key.is_none();
+                let mut clean_eof = true;
+                let mut sse_buf = String::new();
+                let mut sse_token_chunks: u64 = 0;
+                let mut measured_tps: Option<f64> = None;
+                let mut reported_completion_tokens: Option<u64> = None;
+
+                let mut inspect_sse = |bytes: &Bytes| {
+                    sse_buf.push_str(&String::from_utf8_lossy(bytes));
+                    while let Some(nl) = sse_buf.find('\n') {
+                        let line = sse_buf[..nl].trim().to_string();
+                        sse_buf.drain(..=nl);
+                        let Some(data) = line.strip_prefix("data:") else {
+                            continue;
+                        };
+                        let data = data.trim();
+                        if data.is_empty() || data == "[DONE]" {
+                            continue;
+                        }
+                        sse_token_chunks += 1;
+                        if let Ok(evt) = serde_json::from_str::<Value>(data) {
+                            if let Some(tps) = evt
+                                .get("timings")
+                                .and_then(|t| t.get("predicted_per_second"))
+                                .and_then(Value::as_f64)
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                            {
+                                measured_tps = Some(tps);
+                            }
+                            if let Some(ct) = evt
+                                .get("usage")
+                                .and_then(|u| u.get("completion_tokens"))
+                                .and_then(Value::as_u64)
+                            {
+                                reported_completion_tokens = Some(ct);
+                            }
+                        }
+                    }
+                };
+
+                let mut pending_first = first_chunk;
+                loop {
+                    let next_chunk = if let Some(first) = pending_first.take() {
+                        Ok(first)
+                    } else {
+                        match stream.next().await {
+                            Some(res) => res,
+                            None => break,
+                        }
+                    };
+                    match next_chunk {
+                        Ok(b) => {
+                            inspect_sse(&b);
+                            if !cache_overflow {
+                                if cache_buf.len() + b.len() <= CACHE_MAX_ENTRY_BYTES {
+                                    cache_buf.extend_from_slice(&b);
+                                } else {
+                                    cache_overflow = true;
+                                    cache_buf.clear();
+                                }
+                            }
+                            if tx.send(Ok(b)).await.is_err() {
+                                clean_eof = false;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            clean_eof = false;
+                            guard.mark_degraded();
+                            let err_sse =
+                                format_post_first_token_sse_error(guard.node_id(), &e.to_string());
+                            let _ = tx.send(Ok(err_sse)).await;
+                            break;
+                        }
+                    }
+                }
+                if clean_eof {
+                    let secs = started_at.elapsed().as_secs_f64();
+                    let tps = measured_tps.or_else(|| {
+                        let toks = reported_completion_tokens.unwrap_or(sse_token_chunks);
+                        (toks > 0 && secs > 1e-4).then_some(toks as f64 / secs)
+                    });
+                    if let Some(v) = tps {
+                        guard.record_tok_per_sec(v);
+                    }
+                    if !cache_overflow && !cache_buf.is_empty() {
+                        if let Some(ck) = cache_key {
+                            cache_arc.put(
+                                ck,
+                                CachedResponse {
+                                    content_type: resp_ct,
+                                    body: Bytes::from(cache_buf),
+                                },
+                            );
+                        }
+                    }
+                }
+                drop(guard);
+            });
+            let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+            builder.body(Body::from_stream(stream)).unwrap()
+        }
+    }
 }
 
 async fn handle_openai_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, raw_body: Bytes) -> Response {
@@ -2073,7 +2446,7 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
             }),
         );
     }
-    let mut body: Value = match serde_json::from_slice(&raw_body) {
+    let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
@@ -2093,9 +2466,9 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
         .unwrap_or(0);
     let lane = resolve_lane(&headers, max_tokens);
     let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
-    let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
 
     if state.cluster_bridge.is_active() {
+        let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
         let slot_id = slot_guard.slot_id();
         let req_model = body
             .get("model")
@@ -2127,87 +2500,32 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
             .await;
     }
 
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("cache_prompt".to_string(), json!(true));
-        if !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
-            obj.insert("id_slot".to_string(), json!(slot_guard.slot_id()));
-        }
-        if max_tokens > state.slot_ctx_cap {
-            obj.insert("max_tokens".to_string(), json!(state.slot_ctx_cap));
-        }
-    }
-
-    let url = format!("http://{}:{}/v1/chat/completions", state.engine_host, state.engine_port);
-    let up_res = match send_upstream_with_retry(|| state.client.post(&url).json(&body)).await {
-        Ok(r) => r,
-        Err(e) => return engine_unavailable_openai_response(&e.to_string()),
-    };
-
-    let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
-    let resp_ct = up_res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json; charset=utf-8")
-        .to_string();
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header("X-Aide-Cache", "MISS");
-    for (k, v) in up_res.headers() {
-        let kl = k.as_str().to_ascii_lowercase();
-        if kl == "transfer-encoding" || kl == "connection" || kl == "access-control-allow-origin" {
-            continue;
-        }
-        builder = builder.header(k.as_str(), v.as_bytes());
-    }
-
-    let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    let cache_arc = Arc::clone(&state.response_cache);
-    let cacheable_status = status == StatusCode::OK;
-    tokio::spawn(async move {
-        let _guard = slot_guard;
-        let mut s = up_res.bytes_stream();
-        let mut cache_buf: Vec<u8> = Vec::new();
-        let mut cache_overflow = !cacheable_status || cache_key.is_none();
-        let mut clean_eof = true;
-        while let Some(chunk) = s.next().await {
-            match chunk {
-                Ok(b) => {
-                    if !cache_overflow {
-                        if cache_buf.len() + b.len() <= CACHE_MAX_ENTRY_BYTES {
-                            cache_buf.extend_from_slice(&b);
-                        } else {
-                            cache_overflow = true;
-                            cache_buf.clear();
-                        }
+    let slot_ctx_cap = state.slot_ctx_cap;
+    let dispatch_res = state
+        .multi_node_pool
+        .dispatch_upstream(
+            &state.client,
+            lane,
+            prefix_hash.as_deref(),
+            "/v1/chat/completions",
+            want_stream,
+            |slot_id| {
+                let mut payload = body.clone();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("cache_prompt".to_string(), json!(true));
+                    if !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
+                        obj.insert("id_slot".to_string(), json!(slot_id));
                     }
-                    if tx.send(Ok(b)).await.is_err() {
-                        clean_eof = false;
-                        break;
+                    if max_tokens > slot_ctx_cap {
+                        obj.insert("max_tokens".to_string(), json!(slot_ctx_cap));
                     }
                 }
-                Err(e) => {
-                    clean_eof = false;
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                    break;
-                }
-            }
-        }
-        if clean_eof && !cache_overflow && !cache_buf.is_empty() {
-            if let Some(ck) = cache_key {
-                cache_arc.put(
-                    ck,
-                    CachedResponse {
-                        content_type: resp_ct,
-                        body: Bytes::from(cache_buf),
-                    },
-                );
-            }
-        }
-    });
-    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-    builder.body(Body::from_stream(stream)).unwrap()
+                payload
+            },
+        )
+        .await;
+
+    forward_openai_pool_response(&state, dispatch_res, cache_key)
 }
 
 async fn handle_openai_completions(
@@ -2242,7 +2560,7 @@ async fn handle_openai_completions_inner(
         );
     }
 
-    let mut body: Value = match serde_json::from_slice(&raw_body) {
+    let body: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid JSON body" })),
     };
@@ -2258,9 +2576,9 @@ async fn handle_openai_completions_inner(
     let max_tokens = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
     let lane = resolve_lane(&headers, max_tokens);
     let prefix_hash = compute_prefix_hash(&headers, None);
-    let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
 
     if state.cluster_bridge.is_active() {
+        let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
         let slot_id = slot_guard.slot_id();
         let req_model = body
             .get("model")
@@ -2292,84 +2610,28 @@ async fn handle_openai_completions_inner(
             .await;
     }
 
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("cache_prompt".to_string(), json!(true));
-        if !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
-            obj.insert("id_slot".to_string(), json!(slot_guard.slot_id()));
-        }
-    }
-
-    let url = format!("http://{}:{}/v1/completions", state.engine_host, state.engine_port);
-    let up_res = match send_upstream_with_retry(|| state.client.post(&url).json(&body)).await {
-        Ok(r) => r,
-        Err(e) => return engine_unavailable_openai_response(&e.to_string()),
-    };
-
-    let status = StatusCode::from_u16(up_res.status().as_u16()).unwrap_or(StatusCode::OK);
-    let resp_ct = up_res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json; charset=utf-8")
-        .to_string();
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header("X-Aide-Cache", "MISS");
-    for (k, v) in up_res.headers() {
-        let kl = k.as_str().to_ascii_lowercase();
-        if kl == "transfer-encoding" || kl == "connection" || kl == "access-control-allow-origin" {
-            continue;
-        }
-        builder = builder.header(k.as_str(), v.as_bytes());
-    }
-
-    let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    let cache_arc = Arc::clone(&state.response_cache);
-    let cacheable_status = status == StatusCode::OK;
-    tokio::spawn(async move {
-        let _guard = slot_guard;
-        let mut s = up_res.bytes_stream();
-        let mut cache_buf: Vec<u8> = Vec::new();
-        let mut cache_overflow = !cacheable_status || cache_key.is_none();
-        let mut clean_eof = true;
-        while let Some(chunk) = s.next().await {
-            match chunk {
-                Ok(b) => {
-                    if !cache_overflow {
-                        if cache_buf.len() + b.len() <= CACHE_MAX_ENTRY_BYTES {
-                            cache_buf.extend_from_slice(&b);
-                        } else {
-                            cache_overflow = true;
-                            cache_buf.clear();
-                        }
-                    }
-                    if tx.send(Ok(b)).await.is_err() {
-                        clean_eof = false;
-                        break;
+    let dispatch_res = state
+        .multi_node_pool
+        .dispatch_upstream(
+            &state.client,
+            lane,
+            prefix_hash.as_deref(),
+            "/v1/completions",
+            want_stream,
+            |slot_id| {
+                let mut payload = body.clone();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("cache_prompt".to_string(), json!(true));
+                    if !obj.get("id_slot").map(|v| v.is_number()).unwrap_or(false) {
+                        obj.insert("id_slot".to_string(), json!(slot_id));
                     }
                 }
-                Err(e) => {
-                    clean_eof = false;
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                    break;
-                }
-            }
-        }
-        if clean_eof && !cache_overflow && !cache_buf.is_empty() {
-            if let Some(ck) = cache_key {
-                cache_arc.put(
-                    ck,
-                    CachedResponse {
-                        content_type: resp_ct,
-                        body: Bytes::from(cache_buf),
-                    },
-                );
-            }
-        }
-    });
-    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-    builder.body(Body::from_stream(stream)).unwrap()
+                payload
+            },
+        )
+        .await;
+
+    forward_openai_pool_response(&state, dispatch_res, cache_key)
 }
 
 async fn handle_fallback(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -2526,6 +2788,7 @@ async fn main() {
         max_slots,
         slot_ctx_cap,
         scheduler: SlotScheduler::new(max_slots),
+        multi_node_pool: MultiNodeSlotPool::new_solo(&engine_host, engine_port, max_slots),
         client,
         vram_cache: Mutex::new(None),
         routing_cache: Mutex::new(RoutingModeCache::default()),
@@ -2565,6 +2828,8 @@ fn build_router_app(state: Arc<AppState>) -> Router {
         .route("/router/health", get(handle_router_health))
         .route("/router/status", get(handle_router_status))
         .route("/router/cluster/config", post(handle_router_cluster_config))
+        .route("/internal/cluster/backends", post(handle_internal_cluster_backends))
+        .route("/internal/cluster/pool-stats", get(handle_internal_cluster_pool_stats))
         .fallback(any(handle_fallback))
         .with_state(state)
 }
@@ -2601,6 +2866,7 @@ mod tests {
             max_slots: 4,
             slot_ctx_cap: 32768,
             scheduler: SlotScheduler::new(4),
+            multi_node_pool: MultiNodeSlotPool::new_solo("127.0.0.1", engine_port, 4),
             client: build_upstream_client(),
             vram_cache: Mutex::new(None),
             routing_cache: Mutex::new(RoutingModeCache::default()),
@@ -2968,6 +3234,7 @@ mod tests {
             max_slots: 4,
             slot_ctx_cap: 32768,
             scheduler: SlotScheduler::new(4),
+            multi_node_pool: MultiNodeSlotPool::new_solo("127.0.0.1", engine_port, 4),
             client: build_upstream_client(),
             vram_cache: Mutex::new(None),
             routing_cache: Mutex::new(RoutingModeCache::default()),
@@ -4234,6 +4501,919 @@ mod tests {
 
         srv.abort();
         detok_srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn multi_node_pool_saturates_two_backends_concurrently_with_auth_and_affinity() {
+        use std::sync::atomic::AtomicUsize;
+
+        let primary_inflight = Arc::new(AtomicUsize::new(0));
+        let primary_peak = Arc::new(AtomicUsize::new(0));
+        let primary_total = Arc::new(AtomicUsize::new(0));
+        let primary_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+        let worker_inflight = Arc::new(AtomicUsize::new(0));
+        let worker_peak = Arc::new(AtomicUsize::new(0));
+        let worker_total = Arc::new(AtomicUsize::new(0));
+        let worker_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let recorded_slots = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+
+        let p_in = Arc::clone(&primary_inflight);
+        let p_pk = Arc::clone(&primary_peak);
+        let p_tot = Arc::clone(&primary_total);
+        let p_auth = Arc::clone(&primary_auth_seen);
+        let p_slots = Arc::clone(&recorded_slots);
+        let primary_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, axum::Json(payload): axum::Json<Value>| {
+                let p_in = Arc::clone(&p_in);
+                let p_pk = Arc::clone(&p_pk);
+                let p_tot = Arc::clone(&p_tot);
+                let p_auth = Arc::clone(&p_auth);
+                let p_slots = Arc::clone(&p_slots);
+                async move {
+                    let cur = p_in.fetch_add(1, Ordering::SeqCst) + 1;
+                    p_pk.fetch_max(cur, Ordering::SeqCst);
+                    p_tot.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    p_auth.lock().unwrap().push(auth);
+                    let slot = payload.get("id_slot").and_then(Value::as_i64).unwrap_or(-1);
+                    p_slots.lock().unwrap().push(("server-1".to_string(), slot));
+                    tokio::time::sleep(Duration::from_millis(140)).await;
+                    p_in.fetch_sub(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "id": "chatcmpl-primary",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": { "role": "assistant", "content": format!("primary-slot-{slot}") }
+                        }],
+                        "timings": { "predicted_per_second": 124.5, "predicted_n": 16 },
+                        "usage": { "prompt_tokens": 8, "completion_tokens": 16 }
+                    }))
+                }
+            }),
+        );
+
+        let w_in = Arc::clone(&worker_inflight);
+        let w_pk = Arc::clone(&worker_peak);
+        let w_tot = Arc::clone(&worker_total);
+        let w_auth = Arc::clone(&worker_auth_seen);
+        let w_slots = Arc::clone(&recorded_slots);
+        let worker_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, axum::Json(payload): axum::Json<Value>| {
+                let w_in = Arc::clone(&w_in);
+                let w_pk = Arc::clone(&w_pk);
+                let w_tot = Arc::clone(&w_tot);
+                let w_auth = Arc::clone(&w_auth);
+                let w_slots = Arc::clone(&w_slots);
+                async move {
+                    let cur = w_in.fetch_add(1, Ordering::SeqCst) + 1;
+                    w_pk.fetch_max(cur, Ordering::SeqCst);
+                    w_tot.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    w_auth.lock().unwrap().push(auth);
+                    let slot = payload.get("id_slot").and_then(Value::as_i64).unwrap_or(-1);
+                    w_slots.lock().unwrap().push(("host-1".to_string(), slot));
+                    tokio::time::sleep(Duration::from_millis(140)).await;
+                    w_in.fetch_sub(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "id": "chatcmpl-worker",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": { "role": "assistant", "content": format!("worker-slot-{slot}") }
+                        }],
+                        "timings": { "predicted_per_second": 98.25, "predicted_n": 16 },
+                        "usage": { "prompt_tokens": 8, "completion_tokens": 16 }
+                    }))
+                }
+            }),
+        );
+
+        let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        let p_srv = tokio::spawn(async move {
+            let _ = axum::serve(p_listener, primary_app).await;
+        });
+
+        let w_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_addr = w_listener.local_addr().unwrap();
+        let w_srv = tokio::spawn(async move {
+            let _ = axum::serve(w_listener, worker_app).await;
+        });
+
+        let tmp = env::temp_dir().join(format!("jstack-router-pool-sat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state(EngineConfig::default(), p_addr.port(), tmp.clone());
+
+        let router_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        let router_app = build_router_app(Arc::clone(&state));
+        let router_srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                router_listener,
+                router_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let cfg_resp = client
+            .post(format!("http://{router_addr}/internal/cluster/backends"))
+            .json(&json!({
+                "clusterEpoch": 14,
+                "poolMode": "parallel_slots",
+                "rpcReconfiguring": false,
+                "primary": {
+                    "nodeId": "server-1",
+                    "baseUrl": format!("http://{p_addr}"),
+                    "maxSlots": 4,
+                    "weight": 1.0,
+                    "authToken": null,
+                    "linkClass": "loopback"
+                },
+                "workers": [{
+                    "nodeId": "host-1",
+                    "baseUrl": format!("http://{w_addr}"),
+                    "maxSlots": 3,
+                    "weight": 0.75,
+                    "authToken": "worker-secret-tok",
+                    "linkClass": "ethernetDirect"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), reqwest::StatusCode::OK);
+
+        // Fire 6 concurrent requests and prove BOTH backends saturate simultaneously.
+        let mut handles = Vec::new();
+        for i in 0..6usize {
+            let c = client.clone();
+            let url = format!("http://{router_addr}/v1/chat/completions");
+            handles.push(tokio::spawn(async move {
+                let resp = c
+                    .post(&url)
+                    .header("x-aide-no-cache", "1")
+                    .json(&json!({
+                        "model": "qwen4",
+                        "messages": [{ "role": "user", "content": format!("concurrent prompt {i}") }],
+                        "stream": false
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                let node = resp
+                    .headers()
+                    .get("x-oflo-backend-node")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let body: Value = resp.json().await.unwrap();
+                (node, body)
+            }));
+        }
+
+        // Mid-burst snapshot of GET /internal/cluster/pool-stats must show activeSlots > 0 on both.
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let mid_stats: Value = client
+            .get(format!("http://{router_addr}/internal/cluster/pool-stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mid_stats["clusterEpoch"], 14);
+        assert_eq!(mid_stats["poolMode"], "parallel_slots");
+        assert_eq!(mid_stats["rpcReconfiguring"], false);
+        let mid_backends = mid_stats["backends"].as_array().unwrap();
+        assert_eq!(mid_backends.len(), 2);
+        assert!(
+            mid_backends.iter().all(|b| b["activeSlots"].as_u64().unwrap_or(0) >= 1),
+            "both backends must be actively serving concurrent slots mid-burst: {mid_stats}"
+        );
+
+        let mut served_nodes = Vec::new();
+        for h in handles {
+            let (node, _body) = h.await.unwrap();
+            served_nodes.push(node);
+        }
+
+        assert!(
+            primary_total.load(Ordering::SeqCst) >= 2 && worker_total.load(Ordering::SeqCst) >= 2,
+            "6 concurrent requests must split across both backends (primary={}, worker={})",
+            primary_total.load(Ordering::SeqCst),
+            worker_total.load(Ordering::SeqCst)
+        );
+        assert!(
+            primary_peak.load(Ordering::SeqCst) >= 2 && worker_peak.load(Ordering::SeqCst) >= 2,
+            "both backends must serve concurrent load simultaneously (primary_peak={}, worker_peak={})",
+            primary_peak.load(Ordering::SeqCst),
+            worker_peak.load(Ordering::SeqCst)
+        );
+        assert!(
+            worker_auth_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|a| a.as_deref() == Some("Bearer worker-secret-tok")),
+            "worker requests must attach Authorization: Bearer <authToken>"
+        );
+        assert!(
+            primary_auth_seen.lock().unwrap().iter().all(|a| a.is_none()),
+            "primary with null authToken must not receive Authorization header"
+        );
+
+        // Verify sticky X-Aide-Prefix-Hash affinity across sequential requests -> exact (backend, id_slot).
+        recorded_slots.lock().unwrap().clear();
+        for n in 0..2 {
+            let r = client
+                .post(format!("http://{router_addr}/v1/chat/completions"))
+                .header("x-aide-no-cache", "1")
+                .header("x-aide-prefix-hash", "sticky-prefix-42")
+                .json(&json!({
+                    "model": "qwen4",
+                    "messages": [{ "role": "user", "content": format!("sticky turn {n}") }],
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
+        }
+        let sticky_log = recorded_slots.lock().unwrap().clone();
+        assert_eq!(sticky_log.len(), 2);
+        assert_eq!(
+            sticky_log[0], sticky_log[1],
+            "sequential requests with identical X-Aide-Prefix-Hash must hit the same (backend, id_slot)"
+        );
+
+        // Post-burst stats must report 0 activeSlots and positive rollingTokPerSec on both backends.
+        let post_stats: Value = client
+            .get(format!("http://{router_addr}/internal/cluster/pool-stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for b in post_stats["backends"].as_array().unwrap() {
+            assert_eq!(b["activeSlots"], 0);
+            assert_eq!(b["healthy"], true);
+            assert_eq!(b["circuitOpen"], false);
+            assert!(
+                b["rollingTokPerSec"].as_f64().unwrap_or(0.0) > 0.0,
+                "rollingTokPerSec must update after requests: {b}"
+            );
+        }
+
+        router_srv.abort();
+        p_srv.abort();
+        w_srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn multi_node_pool_mid_burst_remote_kill_has_zero_dropped_requests() {
+        use std::sync::atomic::AtomicUsize;
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = Arc::clone(&primary_hits);
+        let primary_app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |axum::Json(payload): axum::Json<Value>| {
+                    let p_hits = Arc::clone(&p_hits);
+                    async move {
+                        p_hits.fetch_add(1, Ordering::SeqCst);
+                        let is_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                        if is_stream {
+                            let sse = concat!(
+                                "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"primary-stream\"}}]}\n\n",
+                                "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"timings\":{\"predicted_per_second\":110.0}}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                                .body(Body::from(sse))
+                                .unwrap();
+                        }
+                        json_response(
+                            StatusCode::OK,
+                            json!({
+                                "id": "chatcmpl-primary-ok",
+                                "choices": [{
+                                    "index": 0,
+                                    "finish_reason": "stop",
+                                    "message": { "role": "assistant", "content": "primary-ok" }
+                                }],
+                                "timings": { "predicted_per_second": 110.0, "predicted_n": 4 },
+                                "usage": { "prompt_tokens": 4, "completion_tokens": 4 }
+                            }),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/completions",
+                post(|| async {
+                    json_response(
+                        StatusCode::OK,
+                        json!({
+                            "id": "cmpl-primary-ok",
+                            "choices": [{ "index": 0, "text": "primary-cmpl", "finish_reason": "stop" }],
+                            "usage": { "prompt_tokens": 3, "completion_tokens": 3 }
+                        }),
+                    )
+                }),
+            );
+
+        let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        let p_srv = tokio::spawn(async move {
+            let _ = axum::serve(p_listener, primary_app).await;
+        });
+
+        // Remote worker 1: returns 503 on first call, then gets killed mid-burst -> all must retry to primary.
+        let worker_calls = Arc::new(AtomicUsize::new(0));
+        let wc = Arc::clone(&worker_calls);
+        let worker_app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let wc = Arc::clone(&wc);
+                    async move {
+                        wc.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        json_response(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "worker_dying" }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/completions",
+                post(|| async {
+                    json_response(StatusCode::BAD_GATEWAY, json!({ "error": "worker_502" }))
+                }),
+            );
+        let w_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_addr = w_listener.local_addr().unwrap();
+        let w_srv = tokio::spawn(async move {
+            let _ = axum::serve(w_listener, worker_app).await;
+        });
+
+        let tmp = env::temp_dir().join(format!("jstack-router-pool-failover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state(EngineConfig::default(), p_addr.port(), tmp.clone());
+
+        let router_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        let router_app = build_router_app(Arc::clone(&state));
+        let router_srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                router_listener,
+                router_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let upd = client
+            .post(format!("http://{router_addr}/internal/cluster/backends"))
+            .json(&json!({
+                "clusterEpoch": 15,
+                "poolMode": "parallel_slots",
+                "rpcReconfiguring": false,
+                "primary": {
+                    "nodeId": "server-1",
+                    "baseUrl": format!("http://{p_addr}"),
+                    "maxSlots": 4,
+                    "weight": 1.0,
+                    "authToken": null,
+                    "linkClass": "loopback"
+                },
+                "workers": [{
+                    "nodeId": "host-1",
+                    "baseUrl": format!("http://{w_addr}"),
+                    "maxSlots": 4,
+                    "weight": 2.0,
+                    "authToken": "tok-1",
+                    "linkClass": "ethernetDirect"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd.status(), reqwest::StatusCode::OK);
+
+        // Fire 8 concurrent requests across OpenAI chat (sync + SSE), OpenAI completions, and Ollama chat/generate
+        // while hard-killing the remote worker mid-burst.
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let c = client.clone();
+            let base = format!("http://{router_addr}");
+            handles.push(tokio::spawn(async move {
+                if i == 2 {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                let resp = match i % 4 {
+                    0 => {
+                        c.post(format!("{base}/v1/chat/completions"))
+                            .header("x-aide-no-cache", "1")
+                            .json(&json!({
+                                "model": "qwen4",
+                                "messages": [{ "role": "user", "content": format!("burst chat {i}") }],
+                                "stream": false
+                            }))
+                            .send()
+                            .await
+                            .unwrap()
+                    }
+                    1 => {
+                        c.post(format!("{base}/v1/chat/completions"))
+                            .header("x-aide-no-cache", "1")
+                            .json(&json!({
+                                "model": "qwen4",
+                                "messages": [{ "role": "user", "content": format!("burst sse {i}") }],
+                                "stream": true
+                            }))
+                            .send()
+                            .await
+                            .unwrap()
+                    }
+                    2 => {
+                        c.post(format!("{base}/v1/completions"))
+                            .header("x-aide-no-cache", "1")
+                            .json(&json!({
+                                "model": "qwen4",
+                                "prompt": format!("burst cmpl {i}"),
+                                "stream": false
+                            }))
+                            .send()
+                            .await
+                            .unwrap()
+                    }
+                    _ => {
+                        c.post(format!("{base}/api/chat"))
+                            .header("x-aide-no-cache", "1")
+                            .json(&json!({
+                                "model": "qwen4",
+                                "messages": [{ "role": "user", "content": format!("burst ollama {i}") }],
+                                "stream": false
+                            }))
+                            .send()
+                            .await
+                            .unwrap()
+                    }
+                };
+                let status = resp.status();
+                let text = resp.text().await.unwrap();
+                (i, status, text)
+            }));
+        }
+
+        // Kill remote worker mid-burst!
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        w_srv.abort();
+
+        for h in handles {
+            let (i, status, text) = h.await.unwrap();
+            assert_eq!(
+                status,
+                reqwest::StatusCode::OK,
+                "request {i} failed during mid-burst worker kill (must be 0 dropped requests): {text}"
+            );
+            assert!(!text.is_empty(), "request {i} returned empty body");
+        }
+
+        // Worker must now be degraded / circuitOpen in GET /internal/cluster/pool-stats.
+        let stats: Value = client
+            .get(format!("http://{router_addr}/internal/cluster/pool-stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let worker_stat = stats["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["nodeId"] == "host-1")
+            .unwrap();
+        assert_eq!(worker_stat["healthy"], false, "dead worker must be marked unhealthy");
+        assert_eq!(worker_stat["circuitOpen"], true, "dead worker circuit must be open");
+        assert!(
+            worker_stat["errorCount"].as_u64().unwrap_or(0) >= 1,
+            "dead worker must record errorCount >= 1"
+        );
+
+        // Part B: Post-first-token hard disconnect emits clean structured SSE error + [DONE]
+        // and immediately degrades worker so the very next request routes cleanly to primary.
+        let drop_worker_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(Bytes::from(
+                            "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first-tok\"}}]}\n\n",
+                        )))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let _ = tx
+                        .send(Err(std::io::Error::other("simulated ethernet unplug")))
+                        .await;
+                });
+                let s = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .body(Body::from_stream(s))
+                    .unwrap()
+            }),
+        );
+        let dw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dw_addr = dw_listener.local_addr().unwrap();
+        let dw_srv = tokio::spawn(async move {
+            let _ = axum::serve(dw_listener, drop_worker_app).await;
+        });
+
+        // New epoch with high-weight worker so the streaming request lands on it first.
+        let upd2 = client
+            .post(format!("http://{router_addr}/internal/cluster/backends"))
+            .json(&json!({
+                "clusterEpoch": 16,
+                "poolMode": "parallel_slots",
+                "rpcReconfiguring": false,
+                "primary": {
+                    "nodeId": "server-1",
+                    "baseUrl": format!("http://{p_addr}"),
+                    "maxSlots": 4,
+                    "weight": 1.0,
+                    "authToken": null,
+                    "linkClass": "loopback"
+                },
+                "workers": [{
+                    "nodeId": "host-drop",
+                    "baseUrl": format!("http://{dw_addr}"),
+                    "maxSlots": 4,
+                    "weight": 5.0,
+                    "authToken": "tok-drop",
+                    "linkClass": "ethernetDirect"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd2.status(), reqwest::StatusCode::OK);
+
+        let sse_resp = client
+            .post(format!("http://{router_addr}/v1/chat/completions"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4",
+                "messages": [{ "role": "user", "content": "trigger post-first-token drop" }],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+        let sse_body = sse_resp.text().await.unwrap();
+        assert!(
+            sse_body.contains("first-tok"),
+            "must deliver first token before disconnect: {sse_body}"
+        );
+        assert!(
+            sse_body.contains("backend_disconnected"),
+            "must emit clean structured SSE error chunk on post-first-token disconnect: {sse_body}"
+        );
+        assert!(
+            sse_body.contains("data: [DONE]"),
+            "must terminate SSE stream cleanly with data: [DONE]: {sse_body}"
+        );
+
+        let stats_after_drop: Value = client
+            .get(format!("http://{router_addr}/internal/cluster/pool-stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let drop_stat = stats_after_drop["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["nodeId"] == "host-drop")
+            .unwrap();
+        assert_eq!(drop_stat["healthy"], false);
+        assert_eq!(drop_stat["circuitOpen"], true);
+
+        // Very next request must route straight to primary and succeed 200 OK.
+        let next_resp = client
+            .post(format!("http://{router_addr}/v1/chat/completions"))
+            .header("x-aide-no-cache", "1")
+            .json(&json!({
+                "model": "qwen4",
+                "messages": [{ "role": "user", "content": "after drop route to primary" }],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(next_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            next_resp
+                .headers()
+                .get("x-oflo-backend-node")
+                .and_then(|v| v.to_str().ok()),
+            Some("server-1")
+        );
+
+        assert!(primary_hits.load(Ordering::SeqCst) >= 6);
+        router_srv.abort();
+        p_srv.abort();
+        dw_srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn multi_node_pool_rpc_reconfiguring_hold_queue_releases_on_clear() {
+        use std::sync::atomic::AtomicUsize;
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = Arc::clone(&primary_hits);
+        let primary_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let p_hits = Arc::clone(&p_hits);
+                async move {
+                    p_hits.fetch_add(1, Ordering::SeqCst);
+                    json_response(
+                        StatusCode::OK,
+                        json!({
+                            "id": "chatcmpl-after-reconfig",
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": { "role": "assistant", "content": "resumed-ok" }
+                            }],
+                            "usage": { "prompt_tokens": 5, "completion_tokens": 4 }
+                        }),
+                    )
+                }
+            }),
+        );
+
+        let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        let p_srv = tokio::spawn(async move {
+            let _ = axum::serve(p_listener, primary_app).await;
+        });
+
+        let tmp = env::temp_dir().join(format!("jstack-router-pool-hold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state(EngineConfig::default(), p_addr.port(), tmp.clone());
+
+        let router_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        let router_app = build_router_app(Arc::clone(&state));
+        let router_srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                router_listener,
+                router_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        // Enter rpcReconfiguring = true.
+        let enter_resp = client
+            .post(format!("http://{router_addr}/internal/cluster/backends"))
+            .json(&json!({
+                "clusterEpoch": 20,
+                "poolMode": "wired_rpc",
+                "rpcReconfiguring": true,
+                "primary": {
+                    "nodeId": "server-1",
+                    "baseUrl": format!("http://{p_addr}"),
+                    "maxSlots": 4,
+                    "weight": 1.0,
+                    "authToken": null,
+                    "linkClass": "loopback"
+                },
+                "workers": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enter_resp.status(), reqwest::StatusCode::OK);
+
+        let t0 = Instant::now();
+        // Fire 4 concurrent requests across /v1/chat/completions and /api/chat while rpcReconfiguring=true.
+        let mut handles = Vec::new();
+        for i in 0..4usize {
+            let c = client.clone();
+            let base = format!("http://{router_addr}");
+            handles.push(tokio::spawn(async move {
+                let resp = if i % 2 == 0 {
+                    c.post(format!("{base}/v1/chat/completions"))
+                        .header("x-aide-no-cache", "1")
+                        .json(&json!({
+                            "model": "qwen4",
+                            "messages": [{ "role": "user", "content": format!("held openai {i}") }],
+                            "stream": false
+                        }))
+                        .send()
+                        .await
+                        .unwrap()
+                } else {
+                    c.post(format!("{base}/api/chat"))
+                        .header("x-aide-no-cache", "1")
+                        .json(&json!({
+                            "model": "qwen4",
+                            "messages": [{ "role": "user", "content": format!("held ollama {i}") }],
+                            "stream": false
+                        }))
+                        .send()
+                        .await
+                        .unwrap()
+                };
+                (resp.status(), resp.text().await.unwrap())
+            }));
+        }
+
+        // Hold for 2 seconds; confirm none reached primary prematurely.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            0,
+            "incoming requests must be held while rpcReconfiguring == true"
+        );
+
+        // Flip rpcReconfiguring = false -> must release all waiting requests immediately.
+        let clear_resp = client
+            .post(format!("http://{router_addr}/internal/cluster/backends"))
+            .json(&json!({
+                "clusterEpoch": 20,
+                "poolMode": "wired_rpc",
+                "rpcReconfiguring": false,
+                "primary": {
+                    "nodeId": "server-1",
+                    "baseUrl": format!("http://{p_addr}"),
+                    "maxSlots": 4,
+                    "weight": 1.0,
+                    "authToken": null,
+                    "linkClass": "loopback"
+                },
+                "workers": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), reqwest::StatusCode::OK);
+
+        for h in handles {
+            let (status, body) = h.await.unwrap();
+            assert_eq!(status, reqwest::StatusCode::OK, "held request failed: {body}");
+            assert!(body.contains("resumed-ok"));
+        }
+
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1900),
+            "requests must have been held for ~2s, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "requests must release immediately on clear, elapsed={elapsed:?}"
+        );
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 4);
+
+        router_srv.abort();
+        p_srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn internal_cluster_backends_and_pool_stats_reject_non_loopback_with_403() {
+        let tmp = env::temp_dir().join(format!("jstack-router-pool-loopback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state(EngineConfig::default(), 11436, tmp.clone());
+
+        let valid_payload = json!({
+            "clusterEpoch": 14,
+            "poolMode": "parallel_slots",
+            "rpcReconfiguring": false,
+            "primary": {
+                "nodeId": "server-1",
+                "baseUrl": "http://127.0.0.1:11436",
+                "maxSlots": 4,
+                "weight": 1.0,
+                "authToken": null,
+                "linkClass": "loopback"
+            },
+            "workers": [{
+                "nodeId": "host-1",
+                "baseUrl": "http://192.168.137.2:11442",
+                "maxSlots": 3,
+                "weight": 0.75,
+                "authToken": "tok",
+                "linkClass": "ethernetDirect"
+            }]
+        });
+
+        // Non-loopback POST /internal/cluster/backends -> 403 Forbidden
+        let mut non_lb_post = Request::builder()
+            .method(Method::POST)
+            .uri("/internal/cluster/backends")
+            .body(Body::from(valid_payload.to_string()))
+            .unwrap();
+        non_lb_post
+            .extensions_mut()
+            .insert(ConnectInfo("192.168.137.2:54321".parse::<SocketAddr>().unwrap()));
+        let post_403 = handle_internal_cluster_backends(State(Arc::clone(&state)), non_lb_post).await;
+        assert_eq!(post_403.status(), StatusCode::FORBIDDEN);
+
+        // Non-loopback GET /internal/cluster/pool-stats -> 403 Forbidden
+        let mut non_lb_get = Request::builder()
+            .method(Method::GET)
+            .uri("/internal/cluster/pool-stats")
+            .body(Body::empty())
+            .unwrap();
+        non_lb_get
+            .extensions_mut()
+            .insert(ConnectInfo("10.0.0.5:43210".parse::<SocketAddr>().unwrap()));
+        let get_403 = handle_internal_cluster_pool_stats(State(Arc::clone(&state)), non_lb_get).await;
+        assert_eq!(get_403.status(), StatusCode::FORBIDDEN);
+
+        // Loopback POST + GET -> 200 OK with exact canonical JSON contract
+        let mut lb_post = Request::builder()
+            .method(Method::POST)
+            .uri("/internal/cluster/backends")
+            .body(Body::from(valid_payload.to_string()))
+            .unwrap();
+        lb_post
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:50001".parse::<SocketAddr>().unwrap()));
+        let post_ok = handle_internal_cluster_backends(State(Arc::clone(&state)), lb_post).await;
+        assert_eq!(post_ok.status(), StatusCode::OK);
+
+        let mut lb_get = Request::builder()
+            .method(Method::GET)
+            .uri("/internal/cluster/pool-stats")
+            .body(Body::empty())
+            .unwrap();
+        lb_get
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:50002".parse::<SocketAddr>().unwrap()));
+        let get_ok = handle_internal_cluster_pool_stats(State(Arc::clone(&state)), lb_get).await;
+        assert_eq!(get_ok.status(), StatusCode::OK);
+
+        let stats_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_ok.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stats_json["clusterEpoch"], 14);
+        assert_eq!(stats_json["poolMode"], "parallel_slots");
+        assert_eq!(stats_json["rpcReconfiguring"], false);
+        let backends = stats_json["backends"].as_array().unwrap();
+        assert_eq!(backends.len(), 2);
+        assert_eq!(backends[0]["nodeId"], "server-1");
+        assert_eq!(backends[0]["baseUrl"], "http://127.0.0.1:11436");
+        assert_eq!(backends[0]["isPrimary"], true);
+        assert_eq!(backends[0]["maxSlots"], 4);
+        assert_eq!(backends[0]["activeSlots"], 0);
+        assert_eq!(backends[0]["queuedRequests"], 0);
+        assert!(backends[0]["rollingTokPerSec"].is_number());
+        assert_eq!(backends[0]["errorCount"], 0);
+        assert_eq!(backends[0]["healthy"], true);
+        assert_eq!(backends[0]["circuitOpen"], false);
+        assert_eq!(backends[0]["linkClass"], "loopback");
+
+        assert_eq!(backends[1]["nodeId"], "host-1");
+        assert_eq!(backends[1]["baseUrl"], "http://192.168.137.2:11442");
+        assert_eq!(backends[1]["isPrimary"], false);
+        assert_eq!(backends[1]["maxSlots"], 3);
+        assert_eq!(backends[1]["linkClass"], "ethernetDirect");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

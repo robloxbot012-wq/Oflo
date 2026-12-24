@@ -368,6 +368,27 @@
                         </DockPanel>
                     </Border>
 
+                    <!-- Sub-row A3: Live Per-Node Cluster Training Worker Cards & Actionable Error Banner -->
+                    <WrapPanel x:Name="ClusterTrainWorkerCardsPanel"
+                               Orientation="Horizontal"
+                               Visibility="Collapsed"
+                               Margin="0,0,0,5"/>
+                    <Border x:Name="ClusterTrainWorkerErrorBanner"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource SurfaceControl}"
+                            BorderBrush="{DynamicResource SignalDanger}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="8,4"
+                            Margin="0,0,0,6">
+                        <TextBox x:Name="ClusterTrainWorkerErrorText"
+                                 Style="{DynamicResource SelectableReadOnlyText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="10.5"
+                                 Foreground="{DynamicResource SignalDanger}"
+                                 TextWrapping="Wrap"/>
+                    </Border>
+
                     <!-- Sub-row B: AUTO + Dataset Pack Toggle Chips + Mix Summary -->
                     <Grid>
                         <Grid.ColumnDefinitions>

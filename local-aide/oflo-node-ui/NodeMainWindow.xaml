@@ -31,7 +31,7 @@
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Border x:Name="StatusDot" Width="10" Height="10" Background="{StaticResource SignalWarning}" Margin="0,0,8,0"/>
                         <TextBlock Text="OFLONODE" Style="{StaticResource TypeSectionLabel}" Foreground="{StaticResource TextSecondary}"/>
-                        <TextBlock x:Name="NodeBrandVersionText" Text="[v2.4.9]" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextTertiary}" VerticalAlignment="Center" Margin="6,0,6,0"/>
+                        <TextBlock x:Name="NodeBrandVersionText" Text="[v2.5.0]" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextTertiary}" VerticalAlignment="Center" Margin="6,0,6,0"/>
                         <TextBlock Text="// DEDICATED CLUSTER APPLIANCE" Style="{StaticResource TypeSectionLabel}" Foreground="{StaticResource TextSecondary}"/>
                     </StackPanel>
                     <TextBlock x:Name="HeaderBannerText" Text="CLUSTER NODE STANDBY" Style="{StaticResource TypeHero}" Margin="0,4,0,2"/>

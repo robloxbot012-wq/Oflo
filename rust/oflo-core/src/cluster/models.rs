@@ -1131,6 +1131,10 @@ pub struct ClusterConfig {
     pub peer_overrides: Vec<ClusterPeerOverride>,
     #[serde(default)]
     pub manual_peer_ips: Vec<String>,
+    #[serde(default = "default_lease_ttl_sec")]
+    pub lease_ttl_sec: u64,
+    #[serde(default = "default_model_cache_cap_gb")]
+    pub model_cache_cap_gb: u64,
 }
 
 pub const DEFAULT_CLUSTER_DAEMON_PORT: u16 = 11438;
@@ -1138,7 +1142,13 @@ pub const DEFAULT_RPC_GUARD_PORT: u16 = 50052;
 pub const DEFAULT_RPC_BACKEND_PORT: u16 = 50053;
 pub const DEFAULT_HELPER_DRAFT_PORT: u16 = 11440;
 pub const DEFAULT_VERIFYD_PORT: u16 = 11441;
+pub const DEFAULT_SLOT_GUARD_PORT: u16 = 11442;
 pub const DEFAULT_CLUSTER_LEASE_TTL_MS: u64 = 15_000;
+pub const DEFAULT_HEARTBEAT_INTERVAL_SEC: u64 = 3;
+pub const MIN_LEASE_TTL_SEC: u64 = 6;
+pub const MAX_LEASE_TTL_SEC: u64 = 15;
+pub const DEFAULT_LEASE_TTL_SEC: u64 = 12;
+pub const DEFAULT_MODEL_CACHE_CAP_GB: u64 = 100;
 
 fn default_coordinator_port() -> u16 {
     DEFAULT_CLUSTER_DAEMON_PORT
@@ -1157,6 +1167,15 @@ fn default_verifyd_port() -> u16 {
 }
 fn default_lease_ttl_ms() -> u64 {
     DEFAULT_CLUSTER_LEASE_TTL_MS
+}
+fn default_lease_ttl_sec() -> u64 {
+    DEFAULT_LEASE_TTL_SEC
+}
+fn default_model_cache_cap_gb() -> u64 {
+    DEFAULT_MODEL_CACHE_CAP_GB
+}
+fn default_slot_guard_port() -> u16 {
+    DEFAULT_SLOT_GUARD_PORT
 }
 
 impl Default for ClusterConfig {
@@ -1185,6 +1204,8 @@ impl Default for ClusterConfig {
             lease_ttl_ms: DEFAULT_CLUSTER_LEASE_TTL_MS,
             peer_overrides: Vec::new(),
             manual_peer_ips: Vec::new(),
+            lease_ttl_sec: DEFAULT_LEASE_TTL_SEC,
+            model_cache_cap_gb: DEFAULT_MODEL_CACHE_CAP_GB,
         }
     }
 }
@@ -1590,4 +1611,499 @@ mod tests {
             report
         );
     }
+
+    #[test]
+    fn canonical_wire_enums_and_work_unit_spec_match_locked_contract() {
+        assert_eq!(serde_json::to_string(&WireLinkClass::EthernetDirect).unwrap(), "\"ethernetDirect\"");
+        assert_eq!(serde_json::to_string(&WireLinkClass::EthernetSwitch).unwrap(), "\"ethernetSwitch\"");
+        assert_eq!(serde_json::to_string(&WireLinkClass::LanWifi).unwrap(), "\"lanWifi\"");
+
+        assert_eq!(serde_json::to_string(&LeaseState::Active).unwrap(), "\"active\"");
+        assert_eq!(serde_json::to_string(&LeaseState::Draining).unwrap(), "\"draining\"");
+        assert_eq!(serde_json::to_string(&LeaseState::Expired).unwrap(), "\"expired\"");
+        assert_eq!(serde_json::to_string(&LeaseState::OptedOut).unwrap(), "\"opted_out\"");
+
+        assert_eq!(serde_json::to_string(&TrainingTier::FullGpu).unwrap(), "\"full_gpu\"");
+        assert_eq!(serde_json::to_string(&TrainingTier::CpuOffload).unwrap(), "\"cpu_offload\"");
+        assert_eq!(serde_json::to_string(&TrainingTier::EvalOffload).unwrap(), "\"eval_offload\"");
+        assert_eq!(serde_json::to_string(&TrainingTier::SoloExcluded).unwrap(), "\"solo_excluded\"");
+
+        assert_eq!(serde_json::to_string(&InferenceRole::Primary).unwrap(), "\"primary\"");
+        assert_eq!(serde_json::to_string(&InferenceRole::RpcBackend).unwrap(), "\"rpc_backend\"");
+        assert_eq!(serde_json::to_string(&InferenceRole::SlotWorker).unwrap(), "\"slot_worker\"");
+        assert_eq!(serde_json::to_string(&InferenceRole::DraftHelper).unwrap(), "\"draft_helper\"");
+        assert_eq!(serde_json::to_string(&InferenceRole::Offline).unwrap(), "\"offline\"");
+
+        assert_eq!(serde_json::to_string(&InferencePoolMode::Solo).unwrap(), "\"solo\"");
+        assert_eq!(serde_json::to_string(&InferencePoolMode::WiredRpc).unwrap(), "\"wired_rpc\"");
+        assert_eq!(serde_json::to_string(&InferencePoolMode::ParallelSlots).unwrap(), "\"parallel_slots\"");
+        assert_eq!(serde_json::to_string(&InferencePoolMode::Hybrid).unwrap(), "\"hybrid\"");
+
+        for (phase, expected) in [
+            (WorkerPhase::Idle, "\"idle\""),
+            (WorkerPhase::Probing, "\"probing\""),
+            (WorkerPhase::SyncingScripts, "\"syncing_scripts\""),
+            (WorkerPhase::ProvisioningVenv, "\"provisioning_venv\""),
+            (WorkerPhase::SyncingModel, "\"syncing_model\""),
+            (WorkerPhase::Ready, "\"ready\""),
+            (WorkerPhase::PullingShard, "\"pulling_shard\""),
+            (WorkerPhase::Training, "\"training\""),
+            (WorkerPhase::UploadingDelta, "\"uploading_delta\""),
+            (WorkerPhase::EvalOffload, "\"eval_offload\""),
+            (WorkerPhase::RpcServing, "\"rpc_serving\""),
+            (WorkerPhase::SlotServing, "\"slot_serving\""),
+            (WorkerPhase::Draining, "\"draining\""),
+            (WorkerPhase::OfflineSolo, "\"offline_solo\""),
+            (WorkerPhase::Error, "\"error\""),
+        ] {
+            assert_eq!(serde_json::to_string(&phase).unwrap(), expected);
+        }
+
+        let slot = WorkUnitSpec::SlotWorker {
+            model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            model_digest: "deadbeef".into(),
+            slot_guard_port: DEFAULT_SLOT_GUARD_PORT,
+            local_llama_port: 11436,
+            parallel_slots: 4,
+            ctx_size: 32768,
+            gpu_layers: 99,
+            coordinator_ip: "192.168.137.1".into(),
+        };
+        let slot_json = serde_json::to_string(&slot).unwrap();
+        assert!(slot_json.contains("\"kind\":\"slotWorker\""));
+        assert!(slot_json.contains("\"slotGuardPort\":11442"));
+        assert!(slot_json.contains("\"coordinatorIp\":\"192.168.137.1\""));
+        assert_eq!(serde_json::from_str::<WorkUnitSpec>(&slot_json).unwrap(), slot);
+
+        let shard = WorkUnitSpec::TrainShard {
+            session_id: "sess-1".into(),
+            round: 2,
+            tier: TrainingTier::CpuOffload,
+            base_model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            base_model_digest: "abc123".into(),
+            lora_r: 16,
+            lora_alpha: 32,
+            target_modules: vec!["q_proj".into(), "v_proj".into()],
+            batch_size: 2,
+            grad_accum_steps: 8,
+            max_seq_len: 2048,
+            offload_layers: 12,
+            offload_embedding: true,
+            sync_every_steps: 20,
+            shard_url: "http://192.168.137.1:11438/oflo/cluster/train/rounds/2/shard/host-1".into(),
+        };
+        let shard_json = serde_json::to_string(&shard).unwrap();
+        assert!(shard_json.contains("\"kind\":\"trainShard\""));
+        assert!(shard_json.contains("\"tier\":\"cpu_offload\""));
+        assert!(shard_json.contains("\"offloadLayers\":12"));
+        assert!(shard_json.contains("\"offloadEmbedding\":true"));
+        assert_eq!(serde_json::from_str::<WorkUnitSpec>(&shard_json).unwrap(), shard);
+
+        let router_push = RouterBackendsPushPayload {
+            cluster_epoch: 5,
+            pool_mode: InferencePoolMode::ParallelSlots,
+            rpc_reconfiguring: false,
+            primary: RouterBackendEntry {
+                node_id: "server-1".into(),
+                base_url: "http://127.0.0.1:11436".into(),
+                max_slots: 4,
+                weight: 1.5,
+                auth_token: String::new(),
+                link_class: WireLinkClass::EthernetDirect,
+            },
+            workers: vec![RouterBackendEntry {
+                node_id: "host-1".into(),
+                base_url: "http://192.168.137.2:11442".into(),
+                max_slots: 2,
+                weight: 1.0,
+                auth_token: "tok".into(),
+                link_class: WireLinkClass::EthernetDirect,
+            }],
+        };
+        let rp_json = serde_json::to_string(&router_push).unwrap();
+        assert!(rp_json.contains("\"clusterEpoch\":5"));
+        assert!(rp_json.contains("\"poolMode\":\"parallel_slots\""));
+        assert!(rp_json.contains("\"rpcReconfiguring\":false"));
+        assert!(rp_json.contains("\"linkClass\":\"ethernetDirect\""));
+    }
+}
+
+// ============================================================================
+// Unified Control Plane Canonical Wire Contract (v2 Elastic Cluster Compute)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum WireLinkClass {
+    EthernetDirect,
+    EthernetSwitch,
+    #[default]
+    LanWifi,
+}
+
+impl WireLinkClass {
+    pub fn is_wired(self) -> bool {
+        matches!(self, WireLinkClass::EthernetDirect | WireLinkClass::EthernetSwitch)
+    }
+
+    pub fn priority_rank(self) -> u8 {
+        match self {
+            WireLinkClass::EthernetDirect => 3,
+            WireLinkClass::EthernetSwitch => 2,
+            WireLinkClass::LanWifi => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerPhase {
+    #[default]
+    Idle,
+    Probing,
+    SyncingScripts,
+    ProvisioningVenv,
+    SyncingModel,
+    Ready,
+    PullingShard,
+    Training,
+    UploadingDelta,
+    EvalOffload,
+    RpcServing,
+    SlotServing,
+    Draining,
+    OfflineSolo,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseState {
+    #[default]
+    Active,
+    Draining,
+    Expired,
+    OptedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainingTier {
+    FullGpu,
+    CpuOffload,
+    EvalOffload,
+    #[default]
+    SoloExcluded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceRole {
+    Primary,
+    RpcBackend,
+    SlotWorker,
+    DraftHelper,
+    #[default]
+    Offline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InferencePoolMode {
+    #[default]
+    Solo,
+    WiredRpc,
+    ParallelSlots,
+    Hybrid,
+}
+
+/// Single-tenant tagged GPU workload assignment.
+/// Dual-workload VRAM collisions are unrepresentable in the type system.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum WorkUnitSpec {
+    #[default]
+    Standby,
+    RpcBackbone {
+        model_digest: String,
+        rpc_guard_port: u16,
+        rpc_backend_port: u16,
+        coordinator_ip: String,
+    },
+    SlotWorker {
+        model_tag: String,
+        model_digest: String,
+        slot_guard_port: u16,
+        local_llama_port: u16,
+        parallel_slots: u32,
+        ctx_size: u32,
+        gpu_layers: i32,
+        coordinator_ip: String,
+    },
+    TrainShard {
+        session_id: String,
+        round: u32,
+        tier: TrainingTier,
+        base_model_tag: String,
+        base_model_digest: String,
+        lora_r: u32,
+        lora_alpha: u32,
+        target_modules: Vec<String>,
+        batch_size: u32,
+        grad_accum_steps: u32,
+        max_seq_len: u32,
+        offload_layers: u32,
+        offload_embedding: bool,
+        sync_every_steps: u32,
+        shard_url: String,
+    },
+    TrainEvalOffload {
+        session_id: String,
+        round: u32,
+        base_model_tag: String,
+        base_model_digest: String,
+        task_kinds: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterNodeCapability {
+    pub node_id: String,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default = "default_true")]
+    pub contribute_hardware: bool,
+    #[serde(default = "default_true")]
+    pub online: bool,
+    #[serde(default)]
+    pub gpu_vendor: String,
+    #[serde(default)]
+    pub gpu_name: String,
+    #[serde(default)]
+    pub vram_total_mb: u64,
+    #[serde(default)]
+    pub vram_free_mb: u64,
+    #[serde(default)]
+    pub gpu_util_pct: f64,
+    #[serde(default)]
+    pub ram_total_mb: u64,
+    #[serde(default)]
+    pub ram_free_mb: u64,
+    #[serde(default)]
+    pub fastest_drive_path: String,
+    #[serde(default)]
+    pub free_disk_gb: f64,
+    #[serde(default)]
+    pub link_class: WireLinkClass,
+    #[serde(default)]
+    pub preferred_ip: String,
+    #[serde(default)]
+    pub estimated_bandwidth_mbps: f64,
+    #[serde(default)]
+    pub cached_model_digests: Vec<String>,
+    #[serde(default)]
+    pub training_venv_ready: bool,
+    #[serde(default)]
+    pub unsloth_available: bool,
+    #[serde(default)]
+    pub llama_cpp_ready: bool,
+    #[serde(default = "default_rpc_guard_port")]
+    pub rpc_server_port: u16,
+    #[serde(default = "default_slot_guard_port")]
+    pub local_inference_port: u16,
+    #[serde(default)]
+    pub worker_phase: WorkerPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_progress_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_steps_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_bw_gbps: Option<f64>,
+    #[serde(default = "Utc::now")]
+    pub last_heartbeat_utc: DateTime<Utc>,
+}
+
+impl Default for ClusterNodeCapability {
+    fn default() -> Self {
+        Self {
+            node_id: String::new(),
+            host_name: String::new(),
+            role: "host".to_string(),
+            contribute_hardware: true,
+            online: true,
+            gpu_vendor: String::new(),
+            gpu_name: String::new(),
+            vram_total_mb: 0,
+            vram_free_mb: 0,
+            gpu_util_pct: 0.0,
+            ram_total_mb: 0,
+            ram_free_mb: 0,
+            fastest_drive_path: String::new(),
+            free_disk_gb: 0.0,
+            link_class: WireLinkClass::LanWifi,
+            preferred_ip: String::new(),
+            estimated_bandwidth_mbps: 100.0,
+            cached_model_digests: Vec::new(),
+            training_venv_ready: false,
+            unsloth_available: false,
+            llama_cpp_ready: false,
+            rpc_server_port: DEFAULT_RPC_GUARD_PORT,
+            local_inference_port: DEFAULT_SLOT_GUARD_PORT,
+            worker_phase: WorkerPhase::Idle,
+            worker_error: None,
+            sync_progress_pct: None,
+            observed_steps_per_sec: None,
+            gpu_bw_gbps: None,
+            last_heartbeat_utc: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterLeaseRecord {
+    pub node_id: String,
+    pub lease_state: LeaseState,
+    pub cluster_epoch: u64,
+    pub issued_utc: DateTime<Utc>,
+    pub expires_utc: DateTime<Utc>,
+    pub lease_ttl_sec: u64,
+    pub assigned_training_tier: TrainingTier,
+    pub assigned_inference_role: InferenceRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_work_unit_id: Option<String>,
+    #[serde(default)]
+    pub assigned_work_unit: WorkUnitSpec,
+    pub capability: ClusterNodeCapability,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterErrorEntry {
+    pub node_id: String,
+    pub code: String,
+    pub message: String,
+    pub observed_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatRequest {
+    #[serde(default)]
+    pub cluster_epoch: Option<u64>,
+    #[serde(default)]
+    pub lease_ttl_sec: Option<u64>,
+    #[serde(default)]
+    pub capability: Option<ClusterNodeCapability>,
+    #[serde(flatten)]
+    pub flat_capability: Option<ClusterNodeCapability>,
+}
+
+impl HeartbeatRequest {
+    pub fn into_capability(self) -> Option<ClusterNodeCapability> {
+        self.capability.or(self.flat_capability)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatDirective {
+    pub ok: bool,
+    pub cluster_epoch: u64,
+    pub lease_state: LeaseState,
+    pub lease_ttl_sec: u64,
+    pub expires_utc: DateTime<Utc>,
+    pub next_heartbeat_sec: u64,
+    pub assigned_training_tier: TrainingTier,
+    pub assigned_inference_role: InferenceRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_unit_id: Option<String>,
+    pub work_unit: WorkUnitSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_bundle_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_model_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_model_tag: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseReleaseRequest {
+    pub node_id: String,
+    #[serde(default)]
+    pub cluster_epoch: Option<u64>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerWakeRequest {
+    #[serde(default)]
+    pub cluster_epoch: Option<u64>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterConfigPatchRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub contribute_host_hardware: Option<bool>,
+    #[serde(default)]
+    pub lease_ttl_sec: Option<u64>,
+    #[serde(default)]
+    pub model_cache_cap_gb: Option<u64>,
+    #[serde(default)]
+    pub desired_model_tag: Option<String>,
+    #[serde(default)]
+    pub desired_model_digest: Option<String>,
+    #[serde(default)]
+    pub coordinator_ip: Option<String>,
+    #[serde(default)]
+    pub transport_mode: Option<ClusterTransportMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerPhaseUpdateRequest {
+    pub phase: WorkerPhase,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub sync_progress_pct: Option<f64>,
+    #[serde(default)]
+    pub observed_steps_per_sec: Option<f64>,
+    #[serde(default)]
+    pub training_venv_ready: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterBackendEntry {
+    pub node_id: String,
+    pub base_url: String,
+    pub max_slots: u32,
+    pub weight: f64,
+    pub auth_token: String,
+    pub link_class: WireLinkClass,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterBackendsPushPayload {
+    pub cluster_epoch: u64,
+    pub pool_mode: InferencePoolMode,
+    pub rpc_reconfiguring: bool,
+    pub primary: RouterBackendEntry,
+    pub workers: Vec<RouterBackendEntry>,
 }

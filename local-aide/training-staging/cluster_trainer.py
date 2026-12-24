@@ -3312,6 +3312,7 @@ def run_cli(args: argparse.Namespace) -> int:
     ).strip()
     coordinator_url = (
         args.coordinator_url
+        or os.environ.get("OFLO_CLUSTER_COORDINATOR_URL")
         or os.environ.get("OFLO_CLUSTER_URL")
         or tcfg.coordinator_url
         or f"http://127.0.0.1:{DEFAULT_COORDINATOR_PORT}"

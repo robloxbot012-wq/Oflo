@@ -27,6 +27,13 @@ public sealed class CamelCaseEnumConverter<T> : JsonConverter<T> where T : struc
             {
                 return (T)(object)ClusterTrainSyncStrategy.SyncDdpGloo;
             }
+            if (typeof(T) == typeof(ClusterCapabilityLinkClass))
+            {
+                if (compact.Equals("wiredethernet", StringComparison.OrdinalIgnoreCase))
+                    return (T)(object)ClusterCapabilityLinkClass.EthernetSwitch;
+                if (compact.Equals("wifi", StringComparison.OrdinalIgnoreCase))
+                    return (T)(object)ClusterCapabilityLinkClass.LanWifi;
+            }
         }
         else if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int num))
         {
@@ -46,6 +53,57 @@ public sealed class CamelCaseEnumConverter<T> : JsonConverter<T> where T : struc
         }
         string camel = char.ToLowerInvariant(name[0]) + name.Substring(1);
         writer.WriteStringValue(camel);
+    }
+}
+
+/// <summary>
+/// Serializes enum values in strict snake_case (matching Rust <c>#[serde(rename_all = "snake_case")]</c>)
+/// while accepting snake_case, camelCase, and PascalCase during deserialization.
+/// </summary>
+public sealed class SnakeCaseEnumConverter<T> : JsonConverter<T> where T : struct, Enum
+{
+    public override T Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string raw = (reader.GetString() ?? "").Trim();
+            if (Enum.TryParse<T>(raw, ignoreCase: true, out var parsed))
+                return parsed;
+            string compact = raw.Replace("_", "").Replace("-", "");
+            if (Enum.TryParse<T>(compact, ignoreCase: true, out var compactParsed))
+                return compactParsed;
+        }
+        else if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int num))
+        {
+            if (Enum.IsDefined(typeof(T), num))
+                return (T)Enum.ToObject(typeof(T), num);
+        }
+        return default;
+    }
+
+    public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(ToSnakeCase(value.ToString()));
+    }
+
+    public static string ToSnakeCase(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return "";
+        var sb = new System.Text.StringBuilder(name.Length + 4);
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            if (char.IsUpper(c))
+            {
+                if (i > 0) sb.Append('_');
+                sb.Append(char.ToLowerInvariant(c));
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
     }
 }
 
@@ -90,6 +148,321 @@ public sealed record ContributingGpuNodeDto
     [JsonPropertyName("utilPct"), JsonConverter(typeof(RoundedInt32JsonConverter))] public int UtilPct { get; init; }
     [JsonPropertyName("online")] public bool Online { get; init; } = true;
     [JsonPropertyName("isLocalMachine")] public bool IsLocalMachine { get; init; }
+    [JsonPropertyName("workerPhase")] public string WorkerPhase { get; init; } = "";
+    [JsonPropertyName("workerError")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkerError { get; init; }
+    [JsonPropertyName("assignedTrainingTier")] public string AssignedTrainingTier { get; init; } = "";
+    [JsonPropertyName("assignedInferenceRole")] public string AssignedInferenceRole { get; init; } = "";
+    [JsonPropertyName("linkClass")] public string LinkClass { get; init; } = "";
+    [JsonPropertyName("throughputMetric")] public double ThroughputMetric { get; init; }
+    [JsonPropertyName("leaseState")] public string LeaseState { get; init; } = "";
+    [JsonPropertyName("preferredIp")] public string PreferredIp { get; init; } = "";
+    [JsonPropertyName("estimatedBandwidthMbps")] public double EstimatedBandwidthMbps { get; init; }
+    [JsonPropertyName("freeDiskGb")] public double FreeDiskGb { get; init; }
+}
+
+[JsonConverter(typeof(SnakeCaseEnumConverter<ClusterInferencePoolMode>))]
+public enum ClusterInferencePoolMode
+{
+    Solo,
+    WiredRpc,
+    ParallelSlots,
+    Hybrid
+}
+
+[JsonConverter(typeof(SnakeCaseEnumConverter<ClusterLeaseState>))]
+public enum ClusterLeaseState
+{
+    Active,
+    Draining,
+    Expired,
+    OptedOut
+}
+
+[JsonConverter(typeof(SnakeCaseEnumConverter<ClusterTrainingTier>))]
+public enum ClusterTrainingTier
+{
+    FullGpu,
+    CpuOffload,
+    EvalOffload,
+    SoloExcluded
+}
+
+[JsonConverter(typeof(SnakeCaseEnumConverter<ClusterInferenceRole>))]
+public enum ClusterInferenceRole
+{
+    Primary,
+    RpcBackend,
+    SlotWorker,
+    DraftHelper,
+    Offline
+}
+
+[JsonConverter(typeof(SnakeCaseEnumConverter<ClusterWorkerPhase>))]
+public enum ClusterWorkerPhase
+{
+    Idle,
+    Probing,
+    SyncingScripts,
+    ProvisioningVenv,
+    SyncingModel,
+    Ready,
+    PullingShard,
+    Training,
+    UploadingDelta,
+    EvalOffload,
+    RpcServing,
+    SlotServing,
+    Draining,
+    OfflineSolo,
+    Error
+}
+
+[JsonConverter(typeof(CamelCaseEnumConverter<ClusterCapabilityLinkClass>))]
+public enum ClusterCapabilityLinkClass
+{
+    EthernetDirect,
+    EthernetSwitch,
+    LanWifi
+}
+
+public sealed record ClusterNodeCapabilityDto
+{
+    [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
+    [JsonPropertyName("hostName")] public string HostName { get; init; } = "";
+    [JsonPropertyName("role")] public string Role { get; init; } = "host";
+    [JsonPropertyName("contributeHardware")] public bool ContributeHardware { get; init; }
+    [JsonPropertyName("online")] public bool Online { get; init; }
+    [JsonPropertyName("gpuVendor")] public string GpuVendor { get; init; } = "";
+    [JsonPropertyName("gpuName")] public string GpuName { get; init; } = "";
+    [JsonPropertyName("gpuCount")] public int GpuCount { get; init; }
+    [JsonPropertyName("vramTotalMb")] public long VramTotalMb { get; init; }
+    [JsonPropertyName("vramFreeMb")] public long VramFreeMb { get; init; }
+    [JsonPropertyName("gpuUtilPct"), JsonConverter(typeof(RoundedInt32JsonConverter))] public int GpuUtilPct { get; init; }
+    [JsonPropertyName("ramTotalMb")] public long RamTotalMb { get; init; }
+    [JsonPropertyName("ramFreeMb")] public long RamFreeMb { get; init; }
+    [JsonPropertyName("fastestDrivePath")] public string FastestDrivePath { get; init; } = "";
+    [JsonPropertyName("freeDiskGb")] public double FreeDiskGb { get; init; }
+    [JsonPropertyName("linkClass")] public ClusterCapabilityLinkClass LinkClass { get; init; } = ClusterCapabilityLinkClass.EthernetSwitch;
+    [JsonPropertyName("preferredIp")] public string PreferredIp { get; init; } = "";
+    [JsonPropertyName("estimatedBandwidthMbps")] public double EstimatedBandwidthMbps { get; init; }
+    [JsonPropertyName("cachedModelDigests")] public List<string> CachedModelDigests { get; init; } = new();
+    [JsonPropertyName("trainingVenvReady")] public bool TrainingVenvReady { get; init; }
+    [JsonPropertyName("llamaCppReady")] public bool LlamaCppReady { get; init; }
+    [JsonPropertyName("rpcServerPort")] public int RpcServerPort { get; init; }
+    [JsonPropertyName("localInferencePort")] public int LocalInferencePort { get; init; }
+    [JsonPropertyName("workerPhase")] public ClusterWorkerPhase WorkerPhase { get; init; } = ClusterWorkerPhase.Idle;
+    [JsonPropertyName("workerError")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkerError { get; init; }
+    [JsonPropertyName("throughputMetric")] public double ThroughputMetric { get; init; }
+    [JsonPropertyName("lastHeartbeatUtc")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastHeartbeatUtc { get; init; }
+}
+
+public sealed record ClusterLeaseRecordDto
+{
+    [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
+    [JsonPropertyName("leaseId")] public string LeaseId { get; init; } = "";
+    [JsonPropertyName("clusterEpoch")] public long ClusterEpoch { get; init; }
+    [JsonPropertyName("leaseState")] public ClusterLeaseState LeaseState { get; init; } = ClusterLeaseState.Active;
+    [JsonPropertyName("leaseTtlSec")] public int LeaseTtlSec { get; init; } = ClusterConfigDto.DefaultLeaseTtlSec;
+    [JsonPropertyName("issuedUtc")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? IssuedUtc { get; init; }
+    [JsonPropertyName("expiresUtc")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ExpiresUtc { get; init; }
+    [JsonPropertyName("assignedTrainingTier")] public ClusterTrainingTier AssignedTrainingTier { get; init; } = ClusterTrainingTier.SoloExcluded;
+    [JsonPropertyName("assignedInferenceRole")] public ClusterInferenceRole AssignedInferenceRole { get; init; } = ClusterInferenceRole.Offline;
+    [JsonPropertyName("activeWorkUnitId")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveWorkUnitId { get; init; }
+    [JsonPropertyName("capability")] public ClusterNodeCapabilityDto? Capability { get; init; }
+}
+
+public sealed record ClusterLocalConfigPushDto
+{
+    [JsonPropertyName("contributeHostHardware")] public bool ContributeHostHardware { get; init; } = true;
+    [JsonPropertyName("modelCacheCapGb")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ModelCacheCapGb { get; init; }
+    [JsonPropertyName("leaseTtlSec")] public int LeaseTtlSec { get; init; } = ClusterConfigDto.DefaultLeaseTtlSec;
+    [JsonPropertyName("transportMode")] public ClusterTransportMode TransportMode { get; init; } = ClusterTransportMode.Auto;
+    [JsonPropertyName("coordinatorIp")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CoordinatorIp { get; init; }
+}
+
+public static class ClusterTelemetryFormatter
+{
+    public static ContributingGpuNodeDto FromLease(
+        ClusterLeaseRecordDto lease,
+        string? localMachineName = null,
+        string? localNodeId = null)
+    {
+        var cap = lease.Capability ?? new ClusterNodeCapabilityDto();
+        string nodeId = !string.IsNullOrWhiteSpace(lease.NodeId) ? lease.NodeId.Trim() : cap.NodeId.Trim();
+        string hostName = !string.IsNullOrWhiteSpace(cap.HostName) ? cap.HostName.Trim() : nodeId;
+        string role = string.IsNullOrWhiteSpace(cap.Role) ? "host" : cap.Role.Trim().ToLowerInvariant();
+        long totalMb = Math.Max(0L, cap.VramTotalMb);
+        long freeMb = Math.Clamp(cap.VramFreeMb, 0L, totalMb);
+        long usedMb = totalMb > 0 && cap.VramFreeMb > 0 ? Math.Max(0L, totalMb - freeMb) : 0L;
+        bool isLocal = (!string.IsNullOrWhiteSpace(localNodeId) && string.Equals(nodeId, localNodeId.Trim(), StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(localMachineName) && string.Equals(hostName, localMachineName.Trim(), StringComparison.OrdinalIgnoreCase))
+            || string.Equals(cap.PreferredIp, "127.0.0.1", StringComparison.OrdinalIgnoreCase);
+
+        string linkWire = cap.LinkClass switch
+        {
+            ClusterCapabilityLinkClass.EthernetDirect => "ethernetDirect",
+            ClusterCapabilityLinkClass.LanWifi => "lanWifi",
+            _ => "ethernetSwitch"
+        };
+
+        return new ContributingGpuNodeDto
+        {
+            NodeId = nodeId,
+            MachineName = hostName,
+            Role = role,
+            GpuName = string.IsNullOrWhiteSpace(cap.GpuName)
+                ? (totalMb > 0 ? $"{totalMb / 1024.0:0.#} GB GPU" : "Cluster GPU")
+                : cap.GpuName.Trim(),
+            VramTotalMb = totalMb,
+            VramUsedMb = usedMb,
+            RamTotalMb = Math.Max(0L, cap.RamTotalMb),
+            UtilPct = Math.Clamp(cap.GpuUtilPct, 0, 100),
+            Online = cap.Online && lease.LeaseState is ClusterLeaseState.Active or ClusterLeaseState.Draining,
+            IsLocalMachine = isLocal,
+            WorkerPhase = SnakeCaseEnumConverter<ClusterWorkerPhase>.ToSnakeCase(cap.WorkerPhase.ToString()),
+            WorkerError = string.IsNullOrWhiteSpace(cap.WorkerError) ? null : cap.WorkerError.Trim(),
+            AssignedTrainingTier = SnakeCaseEnumConverter<ClusterTrainingTier>.ToSnakeCase(lease.AssignedTrainingTier.ToString()),
+            AssignedInferenceRole = SnakeCaseEnumConverter<ClusterInferenceRole>.ToSnakeCase(lease.AssignedInferenceRole.ToString()),
+            LinkClass = linkWire,
+            ThroughputMetric = double.IsFinite(cap.ThroughputMetric) && cap.ThroughputMetric > 0 ? cap.ThroughputMetric : 0,
+            LeaseState = SnakeCaseEnumConverter<ClusterLeaseState>.ToSnakeCase(lease.LeaseState.ToString()),
+            PreferredIp = (cap.PreferredIp ?? "").Trim(),
+            EstimatedBandwidthMbps = double.IsFinite(cap.EstimatedBandwidthMbps) && cap.EstimatedBandwidthMbps > 0 ? cap.EstimatedBandwidthMbps : 0,
+            FreeDiskGb = double.IsFinite(cap.FreeDiskGb) && cap.FreeDiskGb > 0 ? cap.FreeDiskGb : 0
+        };
+    }
+
+    public static string FormatWorkerPhase(string? phase)
+    {
+        if (string.IsNullOrWhiteSpace(phase)) return "READY";
+        return phase.Trim().ToLowerInvariant() switch
+        {
+            "idle" => "IDLE",
+            "probing" => "PROBING",
+            "syncing_scripts" => "SYNCING SCRIPTS",
+            "provisioning_venv" => "PROVISIONING VENV",
+            "syncing_model" => "SYNCING MODEL",
+            "ready" => "READY",
+            "pulling_shard" => "PULLING SHARD",
+            "training" => "TRAINING",
+            "uploading_delta" => "UPLOADING DELTA",
+            "eval_offload" => "EVAL OFFLOAD",
+            "rpc_serving" => "RPC SERVING",
+            "slot_serving" => "SLOT SERVING",
+            "draining" => "DRAINING",
+            "offline_solo" => "OFFLINE SOLO",
+            "error" => "ERROR",
+            _ => phase.Trim().Replace('_', ' ').ToUpperInvariant()
+        };
+    }
+
+    public static string FormatLinkClassBadge(string? linkClass, double bandwidthMbps = 0)
+    {
+        string raw = (linkClass ?? "").Trim();
+        string baseTag = raw.ToLowerInvariant() switch
+        {
+            "ethernetdirect" or "ethernet_direct" => "ETH DIRECT",
+            "ethernetswitch" or "ethernet_switch" or "wiredethernet" => "ETH SWITCH",
+            "lanwifi" or "lan_wifi" or "wifi" => "LAN WI-FI",
+            "loopback" => "LOCAL",
+            _ => ""
+        };
+        if (string.IsNullOrEmpty(baseTag)) return "";
+        if (bandwidthMbps >= 1000)
+            return $"{baseTag} {bandwidthMbps / 1000.0:0.#}G";
+        if (bandwidthMbps > 0)
+            return $"{baseTag} {bandwidthMbps:0}M";
+        return baseTag;
+    }
+
+    public static string FormatTrainingTierBadge(string? tier) => (tier ?? "").Trim().ToLowerInvariant() switch
+    {
+        "full_gpu" => "FULL GPU",
+        "cpu_offload" => "CPU OFFLOAD",
+        "eval_offload" => "EVAL OFFLOAD",
+        "solo_excluded" => "SOLO EXCL",
+        _ => ""
+    };
+
+    public static string FormatInferenceRoleBadge(string? role) => (role ?? "").Trim().ToLowerInvariant() switch
+    {
+        "primary" => "PRIMARY",
+        "rpc_backend" => "RPC BACKEND",
+        "slot_worker" => "SLOT WORKER",
+        "draft_helper" => "DRAFT HELPER",
+        "offline" => "OFFLINE",
+        _ => ""
+    };
+
+    public static string FormatInferencePoolMode(ClusterInferencePoolMode mode) => mode switch
+    {
+        ClusterInferencePoolMode.WiredRpc => "WIRED RPC",
+        ClusterInferencePoolMode.ParallelSlots => "PARALLEL SLOTS",
+        ClusterInferencePoolMode.Hybrid => "HYBRID POOL",
+        _ => "SOLO"
+    };
+
+    public static string FormatWorkerErrorBanner(
+        IEnumerable<ContributingGpuNodeDto>? nodes,
+        IEnumerable<string>? clusterErrors = null,
+        string? daemonLastError = null)
+    {
+        var issues = new List<string>();
+        if (!string.IsNullOrWhiteSpace(daemonLastError))
+            issues.Add($"Daemon: {daemonLastError.Trim()}");
+
+        if (clusterErrors != null)
+        {
+            foreach (var err in clusterErrors)
+            {
+                if (!string.IsNullOrWhiteSpace(err))
+                    issues.Add(err.Trim());
+            }
+        }
+
+        if (nodes != null)
+        {
+            foreach (var node in nodes)
+            {
+                if (node == null) continue;
+                bool phaseError = string.Equals(node.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+                if (!string.IsNullOrWhiteSpace(node.WorkerError) || phaseError)
+                {
+                    string name = string.IsNullOrWhiteSpace(node.MachineName) ? node.NodeId : node.MachineName;
+                    string reason = !string.IsNullOrWhiteSpace(node.WorkerError)
+                        ? node.WorkerError!.Trim()
+                        : "Worker reported error phase";
+                    issues.Add($"{name}: {reason}");
+                }
+            }
+        }
+
+        if (issues.Count == 0) return "";
+        var distinct = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in issues)
+        {
+            if (seen.Add(item))
+                distinct.Add(item);
+        }
+        return string.Join("  |  ", distinct);
+    }
 }
 
 public sealed record HostContributionReportDto
@@ -466,16 +839,24 @@ public sealed record ClusterTrainingConfigDto
 public sealed record ClusterConfigDto
 {
     public const int DefaultCoordinatorPort = 11438;
+    public const int DefaultSlotGuardPort = 11442;
     public const int DefaultRpcGuardPort = 50052;
     public const int DefaultRpcBackendPort = 50053;
     public const int DefaultHelperDraftPort = 11440;
     public const int DefaultVerifydPort = 11441;
+    public const int MinLeaseTtlSec = 6;
+    public const int MaxLeaseTtlSec = 15;
+    public const int DefaultLeaseTtlSec = 12;
     public const long DefaultLeaseTtlMs = 15_000;
 
     private ClusterMachineRole _nodeMode = ClusterMachineRole.Server;
     private bool _isCoordinator = true;
     private ClusterTransportMode _transportMode = ClusterTransportMode.Auto;
     private ClusterNetworkLinkMode _networkLinkMode = ClusterNetworkLinkMode.Lan;
+    private int _leaseTtlSec = DefaultLeaseTtlSec;
+
+    public static int ClampLeaseTtlSec(int sec) =>
+        Math.Clamp(sec <= 0 ? DefaultLeaseTtlSec : sec, MinLeaseTtlSec, MaxLeaseTtlSec);
 
     [JsonPropertyName("enabled")] public bool Enabled { get; init; } = false;
 
@@ -539,6 +920,15 @@ public sealed record ClusterConfigDto
     [JsonPropertyName("rpcBackendPort")] public int RpcBackendPort { get; init; } = DefaultRpcBackendPort;
     [JsonPropertyName("helperDraftPort")] public int HelperDraftPort { get; init; } = DefaultHelperDraftPort;
     [JsonPropertyName("verifydPort")] public int VerifydPort { get; init; } = DefaultVerifydPort;
+    [JsonPropertyName("modelCacheCapGb")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ModelCacheCapGb { get; init; }
+    [JsonPropertyName("leaseTtlSec")]
+    public int LeaseTtlSec
+    {
+        get => _leaseTtlSec;
+        init => _leaseTtlSec = ClampLeaseTtlSec(value);
+    }
     [JsonPropertyName("leaseTtlMs")] public long LeaseTtlMs { get; init; } = DefaultLeaseTtlMs;
     [JsonPropertyName("peerOverrides")] public List<ClusterPeerOverrideDto> PeerOverrides { get; init; } = new();
     [JsonPropertyName("manualPeerIps")] public List<string> ManualPeerIps { get; init; } = new();
@@ -571,6 +961,9 @@ public sealed record ClusterStatusSnapshot
     [JsonPropertyName("activeLinkSpeedMbps")] public long ActiveLinkSpeedMbps { get; init; }
     [JsonPropertyName("peers")] public List<ClusterPeerDto> Peers { get; init; } = new();
     [JsonPropertyName("contributingNodes")] public List<ContributingGpuNodeDto> ContributingNodes { get; init; } = new();
+    [JsonPropertyName("leases")] public List<ClusterLeaseRecordDto> Leases { get; init; } = new();
+    [JsonPropertyName("inferencePoolMode")] public ClusterInferencePoolMode InferencePoolMode { get; init; } = ClusterInferencePoolMode.Solo;
+    [JsonPropertyName("clusterErrors")] public List<string> ClusterErrors { get; init; } = new();
     [JsonPropertyName("localDrives")] public List<StorageDriveProfileDto> LocalDrives { get; init; } = new();
     [JsonPropertyName("driveSelection")] public DriveSelectionResultDto? DriveSelection { get; init; }
     [JsonPropertyName("activePlan")] public PlacementPlanDto? ActivePlan { get; init; }

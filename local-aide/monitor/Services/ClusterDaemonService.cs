@@ -29,8 +29,11 @@ public sealed class ClusterDaemonService : IDisposable
     private bool _disposed;
 
     public Func<string?>? RustMcpExeResolverOverride { get; set; }
+    internal string? BaseUrlOverride { get; set; }
     public int DaemonPort { get; private set; } = DefaultDaemonPort;
-    public string BaseUrl => $"http://127.0.0.1:{DaemonPort}";
+    public string BaseUrl => !string.IsNullOrWhiteSpace(BaseUrlOverride)
+        ? BaseUrlOverride!.TrimEnd('/')
+        : $"http://127.0.0.1:{DaemonPort}";
     public string LastError { get; private set; } = "";
 
     public bool IsProcessAlive
@@ -71,12 +74,84 @@ public sealed class ClusterDaemonService : IDisposable
         }
     }
 
-    private static string BuildLaunchSignature(OfloConfig cfg, int port)
+    private string ResolveClusterStateDir()
+    {
+        return _configStore.StateDir;
+    }
+
+    private string? ResolveBundleSourceDir(OfloConfig cfg)
+    {
+        string repoStaging = Path.Combine(_configStore.ResolveRepoRoot(), "local-aide", "training-staging");
+        if (Directory.Exists(repoStaging))
+            return repoStaging;
+        string trainingDir = _configStore.ResolveTrainingDir(cfg);
+        if (!string.IsNullOrWhiteSpace(trainingDir) && Directory.Exists(trainingDir))
+            return trainingDir;
+        return null;
+    }
+
+    private string? ResolveDaemonToken(OfloConfig cfg, bool isServer)
+    {
+        if (!isServer)
+        {
+            string paired = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
+            if (!string.IsNullOrEmpty(paired))
+                return paired;
+        }
+        return _configStore.EnsureHostAuthToken();
+    }
+
+    public static System.Collections.Generic.List<string> BuildDaemonArguments(
+        OfloConfig cfg,
+        int port,
+        string? token,
+        string stateDir,
+        string? bundleSourceDir)
+    {
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        bool isServer = cluster.EffectiveIsServer();
+        var args = new System.Collections.Generic.List<string>
+        {
+            isServer ? "cluster-daemon" : "worker",
+            "--port",
+            port.ToString(),
+            "--bind-lan"
+        };
+
+        if (!isServer && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+        {
+            args.Add("--join");
+            args.Add(cfg.LanHost.Ip.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            args.Add("--token");
+            args.Add(token.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(stateDir))
+        {
+            args.Add("--state-dir");
+            args.Add(stateDir.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(bundleSourceDir))
+        {
+            args.Add("--bundle-source");
+            args.Add(bundleSourceDir.Trim());
+        }
+
+        return args;
+    }
+
+    private static string BuildLaunchSignature(OfloConfig cfg, int port, string? token, string stateDir, string? bundleSourceDir)
     {
         var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
         bool isServer = cluster.EffectiveIsServer();
         string joinIp = !isServer && cfg.LanHost != null ? (cfg.LanHost.Ip ?? "").Trim() : "";
-        return $"{(isServer ? "server" : "host")}|{port}|{joinIp}";
+        string tokTag = string.IsNullOrWhiteSpace(token) ? "" : token.Trim().GetHashCode(StringComparison.Ordinal).ToString("x");
+        return $"{(isServer ? "server" : "host")}|{port}|{joinIp}|{tokTag}|{stateDir}|{bundleSourceDir ?? ""}";
     }
 
     public async Task<(bool Ok, string Message)> EnsureStartedAsync(OfloConfig? cfg = null, CancellationToken ct = default)
@@ -89,7 +164,10 @@ public sealed class ClusterDaemonService : IDisposable
         DaemonPort = cluster.CoordinatorPort is >= 1024 and <= 65535
             ? cluster.CoordinatorPort
             : DefaultDaemonPort;
-        string desiredSig = BuildLaunchSignature(cfg, DaemonPort);
+        string stateDir = ResolveClusterStateDir();
+        string? bundleSource = ResolveBundleSourceDir(cfg);
+        string? daemonToken = ResolveDaemonToken(cfg, isServer);
+        string desiredSig = BuildLaunchSignature(cfg, DaemonPort, daemonToken, stateDir, bundleSource);
 
         bool signatureChanged = false;
         lock (_procLock)
@@ -103,6 +181,18 @@ public sealed class ClusterDaemonService : IDisposable
         if (signatureChanged)
         {
             Stop();
+        }
+
+        bool hasOwnedProcess;
+        lock (_procLock)
+        {
+            hasOwnedProcess = _daemonProcess != null && !_daemonProcess.HasExited;
+        }
+        if (!hasOwnedProcess)
+        {
+            // On cold boot, recycle any orphaned pre-update oflo-mcp cluster-daemon/worker holding DaemonPort
+            // so we never adopt a stale binary or mismatched flags from an older Oflo version.
+            TryStopOrphanedSidecarOnPort(DaemonPort);
         }
 
         if (!signatureChanged && await ProbeHealthAsync(ct))
@@ -149,22 +239,10 @@ public sealed class ClusterDaemonService : IDisposable
                 WorkingDirectory = Path.GetDirectoryName(mcpExe) ?? Environment.CurrentDirectory
             };
 
-            if (isServer)
+            try { Directory.CreateDirectory(stateDir); } catch { }
+            foreach (string arg in BuildDaemonArguments(cfg, DaemonPort, daemonToken, stateDir, bundleSource))
             {
-                psi.ArgumentList.Add("cluster-daemon");
-                psi.ArgumentList.Add("--port");
-                psi.ArgumentList.Add(DaemonPort.ToString());
-            }
-            else
-            {
-                psi.ArgumentList.Add("worker");
-                psi.ArgumentList.Add("--port");
-                psi.ArgumentList.Add(DaemonPort.ToString());
-                if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
-                {
-                    psi.ArgumentList.Add("--join");
-                    psi.ArgumentList.Add(cfg.LanHost.Ip);
-                }
+                psi.ArgumentList.Add(arg);
             }
 
             try
@@ -172,7 +250,7 @@ public sealed class ClusterDaemonService : IDisposable
                 _daemonProcess = Process.Start(psi);
                 if (_daemonProcess == null)
                 {
-                    LastError = "Failed to spawn oflo-mcp.exe cluster-daemon.";
+                    LastError = $"Failed to spawn oflo-mcp.exe {(isServer ? "cluster-daemon" : "worker")}.";
                     return (false, LastError);
                 }
                 _activeLaunchSignature = desiredSig;
@@ -201,6 +279,108 @@ public sealed class ClusterDaemonService : IDisposable
     }
 
     /// <summary>
+    /// Immediately pushes local cluster settings (<c>contributeHostHardware</c>, <c>modelCacheCapGb</c>,
+    /// <c>leaseTtlSec</c>, <c>transportMode</c>, <c>coordinatorIp</c>) to the local Rust daemon
+    /// (<c>POST http://127.0.0.1:11438/oflo/cluster/config</c>).
+    /// Never silently swallows failures: populates <see cref="LastError"/> on any non-2xx or network error.
+    /// </summary>
+    public async Task<(bool Ok, string Message)> PushLocalConfigAsync(OfloConfig? cfg = null, CancellationToken ct = default)
+    {
+        if (_disposed) return (false, "ClusterDaemonService disposed.");
+        cfg ??= _configStore.Load();
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        DaemonPort = cluster.CoordinatorPort is >= 1024 and <= 65535
+            ? cluster.CoordinatorPort
+            : DefaultDaemonPort;
+
+        var payload = BuildLocalConfigPushDto(cfg);
+        string json = JsonSerializer.Serialize(payload);
+        string? token = _configStore.EnsureHostAuthToken();
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/oflo/cluster/config")
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+            {
+                LastError = "";
+                return (true, $"Pushed cluster config to {BaseUrl}/oflo/cluster/config.");
+            }
+            string detail = "";
+            try { detail = (await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false)).Trim(); } catch { }
+            LastError = string.IsNullOrWhiteSpace(detail)
+                ? $"Push cluster config failed: HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase})."
+                : $"Push cluster config failed: HTTP {(int)resp.StatusCode} — {detail}";
+            return (false, LastError);
+        }
+        catch (Exception ex)
+        {
+            LastError = $"Push cluster config failed ({BaseUrl}): {ex.Message}";
+            return (false, LastError);
+        }
+    }
+
+    public static ClusterLocalConfigPushDto BuildLocalConfigPushDto(OfloConfig cfg)
+    {
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        string? coordIp = !cluster.EffectiveIsServer() && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip)
+            ? cfg.LanHost.Ip.Trim()
+            : null;
+        return new ClusterLocalConfigPushDto
+        {
+            ContributeHostHardware = cluster.EffectiveIsServer() || cluster.ContributeHostHardware,
+            ModelCacheCapGb = cluster.ModelCacheCapGb,
+            LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(cluster.LeaseTtlSec),
+            TransportMode = cluster.TransportMode,
+            CoordinatorIp = coordIp
+        };
+    }
+
+    public async Task<(ClusterStatusSnapshot? Status, string Error)> GetLocalStatusAsync(CancellationToken ct = default)
+    {
+        if (_disposed) return (null, "ClusterDaemonService disposed.");
+        string? token = _configStore.EnsureHostAuthToken();
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/oflo/cluster/status");
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                LastError = $"Cluster daemon status HTTP {(int)resp.StatusCode}: {body}";
+                return (null, LastError);
+            }
+            var parsed = JsonSerializer.Deserialize<ClusterStatusSnapshot>(body, new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true
+            });
+            if (parsed == null)
+            {
+                LastError = "Cluster daemon returned empty status JSON.";
+                return (null, LastError);
+            }
+            if (parsed.ClusterErrors is { Count: > 0 })
+                LastError = string.Join(" | ", parsed.ClusterErrors);
+            else
+                LastError = "";
+            return (parsed, LastError);
+        }
+        catch (Exception ex)
+        {
+            LastError = $"Cluster daemon unreachable ({BaseUrl}): {ex.Message}";
+            return (null, LastError);
+        }
+    }
+
+    /// <summary>
     /// Ensures the cluster daemon is running AND automatically activates cluster pooling
     /// (<c>POST /oflo/cluster/start</c>) whenever Cluster mode is enabled so users never need
     /// a manual Start Cluster click.
@@ -217,6 +397,8 @@ public sealed class ClusterDaemonService : IDisposable
 
             var (started, startMsg) = await EnsureStartedAsync(cfg, ct);
             if (!started) return (false, startMsg);
+
+            await PushLocalConfigAsync(cfg, ct).ConfigureAwait(false);
 
             if (OfloConfigStore.IsClusterConsumerHost(cfg) && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
                 return (true, $"Cluster Host daemon active (paired to {cfg.LanHost.Ip}).");
@@ -259,7 +441,8 @@ public sealed class ClusterDaemonService : IDisposable
                 {
                     return (true, "Cluster paused while LoRA training holds the GPU.");
                 }
-                return (false, $"Cluster auto-activate returned HTTP {(int)activateResp.StatusCode}.");
+                LastError = $"Cluster auto-activate returned HTTP {(int)activateResp.StatusCode}.";
+                return (false, LastError);
             }
             catch (Exception ex)
             {
@@ -271,6 +454,29 @@ public sealed class ClusterDaemonService : IDisposable
         {
             _activateGate.Release();
         }
+    }
+
+    private static void TryStopOrphanedSidecarOnPort(int port)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add(
+                $"Get-CimInstance Win32_Process -Filter \"Name='oflo-mcp.exe'\" -ErrorAction SilentlyContinue | " +
+                $"Where-Object {{ $_.CommandLine -match '\\b(cluster-daemon|worker)\\b' -and $_.CommandLine -match '--port\\s+{port}\\b' }} | " +
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }");
+            using var p = Process.Start(psi);
+            p?.WaitForExit(3000);
+        }
+        catch { }
     }
 
     public void Stop()

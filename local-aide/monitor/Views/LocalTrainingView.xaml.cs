@@ -255,8 +255,105 @@ public partial class LocalTrainingView : UserControl
         return $"Cluster Pool · {strat} ({roundLabel})";
     }
 
+    public static string FormatTrainingWorkerCardLine(ContributingGpuNodeDto node)
+    {
+        string phaseTag = ClusterTelemetryFormatter.FormatWorkerPhase(node.WorkerPhase);
+        string tierTag = ClusterTelemetryFormatter.FormatTrainingTierBadge(node.AssignedTrainingTier);
+        if (string.IsNullOrEmpty(tierTag))
+            tierTag = node.Role.ToUpperInvariant();
+        string linkTag = ClusterTelemetryFormatter.FormatLinkClassBadge(node.LinkClass, node.EstimatedBandwidthMbps);
+        string linkPart = string.IsNullOrEmpty(linkTag) ? "" : $" · {linkTag}";
+        string vram = node.VramTotalMb > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.0}/{node.VramTotalMb / 1024.0:0.0}G")
+            : "0G";
+        string speed = node.ThroughputMetric > 0.005
+            ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.00} st/s")
+            : "";
+        return $"{node.MachineName} [{tierTag}] · {phaseTag}{linkPart} · GPU {node.UtilPct}% · VRAM {vram}{speed}";
+    }
+
+    private void RenderClusterTrainingWorkerCards(IReadOnlyList<ContributingGpuNodeDto>? nodes)
+    {
+        var list = nodes ?? Array.Empty<ContributingGpuNodeDto>();
+        if (ClusterTrainWorkerCardsPanel != null)
+        {
+            ClusterTrainWorkerCardsPanel.Children.Clear();
+            bool showCards = list.Count > 1 || list.Any(n =>
+                !string.IsNullOrWhiteSpace(n.WorkerPhase)
+                || !string.IsNullOrWhiteSpace(n.AssignedTrainingTier)
+                || !string.IsNullOrWhiteSpace(n.WorkerError));
+            if (showCards && list.Count > 0)
+            {
+                ClusterTrainWorkerCardsPanel.Visibility = Visibility.Visible;
+                foreach (var n in list)
+                {
+                    bool isErr = !string.IsNullOrWhiteSpace(n.WorkerError)
+                        || string.Equals(n.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+                    var card = new Border
+                    {
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(0),
+                        Padding = new Thickness(7, 3, 7, 3),
+                        Margin = new Thickness(0, 0, 6, 3)
+                    };
+                    card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
+                    card.SetResourceReference(Border.BorderBrushProperty, isErr ? "SignalDanger" : (n.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
+
+                    var stack = new StackPanel();
+                    var line = new TextBlock
+                    {
+                        Text = FormatTrainingWorkerCardLine(n),
+                        FontFamily = (FontFamily)FindResource("MonoFontFamily"),
+                        FontSize = 9.5
+                    };
+                    line.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : "TextPrimary");
+                    stack.Children.Add(line);
+
+                    double vramPct = n.VramTotalMb > 0 ? Math.Clamp(n.VramUsedMb * 100.0 / n.VramTotalMb, 0, 100) : 0;
+                    var bar = new ProgressBar
+                    {
+                        Minimum = 0,
+                        Maximum = 100,
+                        Value = vramPct,
+                        Height = 3,
+                        Margin = new Thickness(0, 2, 0, 0),
+                        BorderThickness = new Thickness(0)
+                    };
+                    bar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
+                    bar.SetResourceReference(ProgressBar.ForegroundProperty, isErr ? "SignalDanger" : "SignalLocal");
+                    stack.Children.Add(bar);
+
+                    card.Child = stack;
+                    ClusterTrainWorkerCardsPanel.Children.Add(card);
+                }
+            }
+            else
+            {
+                ClusterTrainWorkerCardsPanel.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        if (ClusterTrainWorkerErrorBanner != null && ClusterTrainWorkerErrorText != null)
+        {
+            string errMsg = ClusterTelemetryFormatter.FormatWorkerErrorBanner(
+                list,
+                daemonLastError: App.Instance?.ClusterDaemonService?.LastError);
+            if (!string.IsNullOrEmpty(errMsg))
+            {
+                ClusterTrainWorkerErrorText.Text = $"CLUSTER WORKER ERROR: {errMsg}";
+                ClusterTrainWorkerErrorBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ClusterTrainWorkerErrorText.Text = "";
+                ClusterTrainWorkerErrorBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+    }
+
     private void UpdateClusterTrainingPoolPill(OfloConfig? cfg, TrainingStatus? ts)
     {
+        RenderClusterTrainingWorkerCards(_lastSnap.ContributingNodes);
         if (!IsInitialized || ClusterTrainingPoolPill == null || ClusterPoolSummaryText == null || ClusterPoolStrategyText == null)
             return;
 

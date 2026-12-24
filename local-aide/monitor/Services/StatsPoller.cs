@@ -274,176 +274,190 @@ public sealed class StatsPoller : IDisposable
         return false;
     }
 
-    private readonly object _localClusterWorkerLock = new();
-    private Process? _localClusterWorkerProcess;
-    private bool _localClusterWorkerActive;
+    public ClusterDaemonService? ClusterDaemon { get; set; }
+    public ClusterStatusSnapshot? LatestClusterStatus { get; private set; }
+    public string LastClusterDaemonError { get; private set; } = "";
+    private DateTime _lastClusterStatusFetchUtc = DateTime.MinValue;
 
-    private bool IsLocalClusterWorkerAliveLocked()
+    private ClusterDaemonService? ResolveClusterDaemon() =>
+        ClusterDaemon ?? App.Instance?.ClusterDaemonService;
+
+    /// <summary>
+    /// Pushes current cluster config/toggles immediately to the local Rust <c>:11438</c> daemon
+    /// (<c>POST /oflo/cluster/config</c>). Never silently swallows failures: captures any error in
+    /// <see cref="LastClusterDaemonError"/> so the UI renders actionable banners.
+    /// </summary>
+    public async Task<(bool Ok, string Message)> PushLocalClusterConfigAsync(OfloConfig? cfg = null, CancellationToken ct = default)
     {
-        try
-        {
-            if (_localClusterWorkerProcess == null) return false;
-            if (_localClusterWorkerProcess.HasExited)
-            {
-                _localClusterWorkerProcess.Dispose();
-                _localClusterWorkerProcess = null;
-                return false;
-            }
-            return true;
-        }
-        catch
-        {
-            _localClusterWorkerProcess = null;
-            return false;
-        }
+        var daemon = ResolveClusterDaemon();
+        if (daemon == null)
+            return (false, "Cluster daemon service is not attached.");
+        var effectiveCfg = cfg ?? _ofloStore.Load();
+        var (ok, msg) = await daemon.PushLocalConfigAsync(effectiveCfg, ct).ConfigureAwait(false);
+        LastClusterDaemonError = ok ? "" : (string.IsNullOrWhiteSpace(daemon.LastError) ? msg : daemon.LastError);
+        return (ok, msg);
     }
 
     /// <summary>
-    /// Starts or stops the local GPU as a DiLoCo Cluster Training worker when this PC is a
-    /// contributing Cluster Host (e.g. RTX 5080 joining ServerPC's RTX PRO 4000 Blackwell).
-    /// Works directly even when _hostServer is null (Cluster Consumer Host mode).
+    /// Merges live Rust <c>:11438</c> lease telemetry (<c>WorkerPhase</c>, <c>WorkerError</c>,
+    /// <c>AssignedTrainingTier</c>, <c>AssignedInferenceRole</c>, <c>LinkClass</c>,
+    /// <c>ThroughputMetric</c>, GPU %, and VRAM) into <paramref name="snap"/>.<see cref="StatsSnapshot.ContributingNodes"/>.
     /// </summary>
-    public bool TryLocalClusterWorkerAction(
-        bool start,
-        bool forceStop,
-        string coordinatorUrl,
-        string? authToken,
-        out string error)
+    public static void EnrichContributingNodesFromStatus(
+        StatsSnapshot snap,
+        ClusterStatusSnapshot? status,
+        OfloConfig? cfg = null)
     {
-        error = "";
-        if (_hostServer != null)
+        if (snap == null || status?.Leases is not { Count: > 0 } leases)
+            return;
+
+        string localMachine = !string.IsNullOrWhiteSpace(cfg?.MachineName)
+            ? cfg!.MachineName.Trim()
+            : Environment.MachineName;
+        string localHostNodeId = cfg != null ? BuildLocalHostNodeId(cfg) : "";
+        bool isClusterHost = cfg != null && OfloConfigStore.IsClusterConsumerHost(cfg);
+        bool hostContribute = (cfg?.Cluster ?? ClusterConfigDto.Default).ContributeHostHardware;
+
+        var existing = snap.ContributingNodes ?? new List<ContributingGpuNodeDto>();
+        var result = new List<ContributingGpuNodeDto>(Math.Max(existing.Count, leases.Count));
+        var leaseByNodeId = new Dictionary<string, ClusterLeaseRecordDto>(StringComparer.OrdinalIgnoreCase);
+        var leaseByHostName = new Dictionary<string, ClusterLeaseRecordDto>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var lease in leases)
         {
-            var (status, body) = start
-                ? _hostServer.HandleClusterWorkerStart(coordinatorUrl, authToken)
-                : _hostServer.HandleTrainStop(forceStop);
-            if (status.StartsWith("200", StringComparison.Ordinal) || status.StartsWith("409", StringComparison.Ordinal))
-            {
-                _localClusterWorkerActive = start;
-                return true;
-            }
-            error = $"{status}: {body}";
-            return false;
+            if (lease == null) continue;
+            if (!string.IsNullOrWhiteSpace(lease.NodeId))
+                leaseByNodeId[lease.NodeId.Trim()] = lease;
+            string host = (lease.Capability?.HostName ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(host))
+                leaseByHostName[host] = lease;
         }
 
-        // Direct standalone Cluster Consumer Host worker lifecycle (no local LanStatsServer required)
-        lock (_localClusterWorkerLock)
+        var matchedLeaseIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var node in existing)
         {
-            string trainingRoot = _ofloStore.ResolveTrainingDir();
-            string scriptPath = Path.Combine(trainingRoot, "run-training.ps1");
-            string stopFlagPath = Path.Combine(trainingRoot, "state", "stop-requested.flag");
+            if (node == null) continue;
+            ClusterLeaseRecordDto? matched = null;
+            if (!string.IsNullOrWhiteSpace(node.NodeId) && leaseByNodeId.TryGetValue(node.NodeId.Trim(), out var byId))
+                matched = byId;
+            else if (!string.IsNullOrWhiteSpace(node.MachineName) && leaseByHostName.TryGetValue(node.MachineName.Trim(), out var byHost))
+                matched = byHost;
 
-            if (!start)
+            if (matched != null)
             {
-                _localClusterWorkerActive = false;
-                try
+                if (!string.IsNullOrWhiteSpace(matched.NodeId))
+                    matchedLeaseIds.Add(matched.NodeId.Trim());
+                var projected = ClusterTelemetryFormatter.FromLease(matched, localMachine, localHostNodeId);
+                result.Add(node with
                 {
-                    var dir = Path.GetDirectoryName(stopFlagPath);
-                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                    File.WriteAllText(stopFlagPath, DateTimeOffset.UtcNow.ToString("o"), new UTF8Encoding(false));
-                }
-                catch { }
+                    VramTotalMb = node.VramTotalMb > 0 ? node.VramTotalMb : projected.VramTotalMb,
+                    VramUsedMb = node.VramUsedMb > 0 ? node.VramUsedMb : projected.VramUsedMb,
+                    UtilPct = node.UtilPct > 0 ? node.UtilPct : projected.UtilPct,
+                    WorkerPhase = projected.WorkerPhase,
+                    WorkerError = projected.WorkerError,
+                    AssignedTrainingTier = projected.AssignedTrainingTier,
+                    AssignedInferenceRole = projected.AssignedInferenceRole,
+                    LinkClass = projected.LinkClass,
+                    ThroughputMetric = projected.ThroughputMetric,
+                    LeaseState = projected.LeaseState,
+                    PreferredIp = projected.PreferredIp,
+                    EstimatedBandwidthMbps = projected.EstimatedBandwidthMbps,
+                    FreeDiskGb = projected.FreeDiskGb
+                });
+            }
+            else
+            {
+                result.Add(node);
+            }
+        }
 
-                if (forceStop && IsLocalClusterWorkerAliveLocked() && _localClusterWorkerProcess != null)
+        foreach (var lease in leases)
+        {
+            if (lease == null) continue;
+            string nid = (lease.NodeId ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(nid) && matchedLeaseIds.Contains(nid)) continue;
+            if (lease.LeaseState is ClusterLeaseState.Expired or ClusterLeaseState.OptedOut) continue;
+            var cap = lease.Capability;
+            if (cap != null && !cap.Online) continue;
+
+            var dto = ClusterTelemetryFormatter.FromLease(lease, localMachine, localHostNodeId);
+            if (isClusterHost && !hostContribute && MatchesLocalHostNode(dto, localHostNodeId, localMachine))
+                continue;
+            if (string.Equals(dto.Role, "host", StringComparison.OrdinalIgnoreCase) && cap != null && !cap.ContributeHardware)
+                continue;
+
+            bool dup = false;
+            foreach (var item in result)
+            {
+                if ((!string.IsNullOrWhiteSpace(dto.NodeId) && string.Equals(item.NodeId, dto.NodeId, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(dto.MachineName) && string.Equals(item.MachineName, dto.MachineName, StringComparison.OrdinalIgnoreCase)))
                 {
-                    try { _localClusterWorkerProcess.Kill(entireProcessTree: true); } catch { }
-                    try { _localClusterWorkerProcess.Dispose(); } catch { }
-                    _localClusterWorkerProcess = null;
+                    dup = true;
+                    break;
                 }
-                return true;
             }
+            if (!dup)
+                result.Add(dto);
+        }
 
-            if (IsLocalClusterWorkerAliveLocked())
-            {
-                _localClusterWorkerActive = true;
-                return true;
-            }
+        snap.ContributingNodes = result;
+    }
 
-            if (!File.Exists(scriptPath))
-            {
-                error = $"Local worker training script not found: {scriptPath}";
-                return false;
-            }
+    private async Task RefreshLiveClusterStatusForPollAsync(StatsSnapshot snap, OfloConfig cfg)
+    {
+        bool clusterRelevant = cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true;
+        if (!clusterRelevant) return;
 
+        var now = DateTime.UtcNow;
+        bool shouldFetch = LatestClusterStatus == null || (now - _lastClusterStatusFetchUtc).TotalSeconds >= 2.0;
+        if (shouldFetch)
+        {
+            _lastClusterStatusFetchUtc = now;
             try
             {
-                try { if (File.Exists(stopFlagPath)) File.Delete(stopFlagPath); } catch { }
-                var ofloCfg = _ofloStore.Load();
-                string scriptArgs = LanStatsServer.BuildTrainingScriptArguments(
-                    scriptPath,
-                    trainingRoot,
-                    enableContinuous: true,
-                    ofloCfg,
-                    activeParticipants: null,
-                    clusterRoleOverride: "worker");
-
-                var psi = new ProcessStartInfo
+                var daemon = ResolveClusterDaemon();
+                if (OfloConfigStore.IsClusterConsumerHost(cfg)
+                    && cfg.LanHost != null
+                    && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
                 {
-                    FileName = "powershell.exe",
-                    Arguments = scriptArgs,
-                    WorkingDirectory = Directory.Exists(trainingRoot) ? trainingRoot : Environment.CurrentDirectory,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                psi.Environment["OFLO_TRAINING_DIR"] = trainingRoot;
-                if (!string.IsNullOrWhiteSpace(coordinatorUrl))
-                    psi.Environment["OFLO_CLUSTER_URL"] = coordinatorUrl.Trim();
-                if (!string.IsNullOrWhiteSpace(authToken))
-                    psi.Environment["OFLO_CLUSTER_TOKEN"] = authToken.Trim();
-                psi.Environment["OFLO_CLUSTER_MAX_UTIL"] = "1";
-
-                var proc = Process.Start(psi);
-                if (proc == null)
-                {
-                    error = "Failed to launch local cluster worker process";
-                    return false;
+                    using var statusCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                    statusCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
+                    var res = await _controlClient.GetClusterStatusAsync(
+                        hostIp: cfg.LanHost.Ip,
+                        monitorPort: cfg.LanHost.MonitorPort,
+                        bearerToken: ResolveFreshRemoteToken(),
+                        ct: statusCts.Token).ConfigureAwait(false);
+                    if (res.Ok && res.Data != null)
+                    {
+                        LatestClusterStatus = res.Data;
+                        LastClusterDaemonError = res.Data.ClusterErrors is { Count: > 0 }
+                            ? string.Join(" | ", res.Data.ClusterErrors)
+                            : "";
+                    }
+                    else if (!string.IsNullOrWhiteSpace(res.Error))
+                    {
+                        LastClusterDaemonError = res.Error;
+                    }
                 }
-                _localClusterWorkerProcess = proc;
-                _localClusterWorkerActive = true;
-                return true;
+                else if (daemon != null)
+                {
+                    using var statusCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                    statusCts.CancelAfter(TimeSpan.FromMilliseconds(900));
+                    var (status, err) = await daemon.GetLocalStatusAsync(statusCts.Token).ConfigureAwait(false);
+                    if (status != null)
+                        LatestClusterStatus = status;
+                    LastClusterDaemonError = err;
+                }
             }
             catch (Exception ex)
             {
-                error = ex.Message;
-                return false;
+                LastClusterDaemonError = ex.Message;
             }
         }
-    }
 
-    private void SyncLocalClusterTrainingWorker(StatsSnapshot remoteSnap, OfloConfig ofloCfg, bool contributeHost, string serverIp)
-    {
-        var trainCfg = ofloCfg.Cluster?.Training ?? ClusterTrainingConfigDto.Default;
-        bool eligibleWorker = contributeHost && trainCfg.IncludeContributingHost;
-
-        var ts = remoteSnap.TrainingStatus;
-        string state = (ts?.State ?? "idle").Trim().ToLowerInvariant();
-        bool serverTrainingActive = ts != null
-            && ts.ClusterTrainingActive
-            && (state == "running" || state == "evaluating");
-
-        bool currentlyRunning;
-        lock (_localClusterWorkerLock)
+        if (LatestClusterStatus != null)
         {
-            currentlyRunning = _hostServer != null ? _localClusterWorkerActive : IsLocalClusterWorkerAliveLocked();
-        }
-
-        if (eligibleWorker && serverTrainingActive)
-        {
-            if (!currentlyRunning)
-            {
-                string coordUrl = !string.IsNullOrWhiteSpace(ts?.ClusterCoordinatorUrl)
-                    ? ts!.ClusterCoordinatorUrl.Trim()
-                    : $"http://{serverIp}:11439";
-                if (coordUrl.Contains("127.0.0.1", StringComparison.OrdinalIgnoreCase)
-                    || coordUrl.Contains("localhost", StringComparison.OrdinalIgnoreCase))
-                {
-                    coordUrl = $"http://{serverIp}:11439";
-                }
-                TryLocalClusterWorkerAction(true, false, coordUrl, ResolveFreshRemoteToken(), out _);
-            }
-        }
-        else if (currentlyRunning || _localClusterWorkerActive)
-        {
-            TryLocalClusterWorkerAction(false, false, "", null, out _);
+            EnrichContributingNodesFromStatus(snap, LatestClusterStatus, cfg);
         }
     }
 
@@ -788,8 +802,24 @@ public sealed class StatsPoller : IDisposable
         RefreshRemoteConfigIfNeeded();
 
         var effectiveCfg = cfg ?? _ofloStore.Load();
+
+        // Push config/toggle changes immediately to local Rust :11438 daemon (zero silent errors).
+        var localDaemon = ResolveClusterDaemon();
+        if (localDaemon != null)
+        {
+            try
+            {
+                var (pushed, pushMsg) = await localDaemon.PushLocalConfigAsync(effectiveCfg, ct).ConfigureAwait(false);
+                LastClusterDaemonError = pushed ? "" : (string.IsNullOrWhiteSpace(localDaemon.LastError) ? pushMsg : localDaemon.LastError);
+            }
+            catch (Exception ex)
+            {
+                LastClusterDaemonError = ex.Message;
+            }
+        }
+
         if (!OfloConfigStore.IsClusterConsumerHost(effectiveCfg))
-            return false;
+            return localDaemon != null && string.IsNullOrEmpty(LastClusterDaemonError);
 
         if (OfloConfigStore.ResolveEngineTargetMode(effectiveCfg) != EngineTargetMode.ClientPaired
             || effectiveCfg.LanHost == null)
@@ -1393,6 +1423,8 @@ public sealed class StatsPoller : IDisposable
                 }
             }
         }
+        var pollCfg = _ofloStore.Load();
+        await RefreshLiveClusterStatusForPollAsync(snap, pollCfg);
         var routerSnap = await ProbeRouterStatusAsync(snap);
         _latestRouterStatus = routerSnap;
         snap.RouterStatus = routerSnap;
@@ -1674,7 +1706,6 @@ public sealed class StatsPoller : IDisposable
                     remote.Source = $"lan-host ({serverIp})";
                     remote.SourceKind = SnapshotSourceKind.RemoteLanHost;
                     remote = ApplyClusterHostContributionProjection(remote, ofloCfg, contributeHost);
-                    SyncLocalClusterTrainingWorker(remote, ofloCfg, contributeHost, serverIp);
                     _lastRemoteSnap = remote;
                     _lastRemoteSnapUtc = DateTime.UtcNow;
                     TriggerBackgroundTelemetrySync(serverIp);

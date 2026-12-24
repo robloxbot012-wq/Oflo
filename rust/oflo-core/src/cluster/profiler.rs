@@ -1,7 +1,8 @@
 use crate::cluster::halda::{rank_drives_fastest_first, select_coordinator_drive};
 use crate::cluster::models::{
-    ClusterTransportMode, DriveSelectionResult, FastestDrivePolicy, GpuDeviceSpec, LinkClass,
-    NodeHardwareProfile, PeerLinkMetrics, StorageBusType, StorageDriveProfile,
+    ClusterNodeCapability, ClusterTransportMode, DriveSelectionResult, FastestDrivePolicy,
+    GpuDeviceSpec, LinkClass, NodeHardwareProfile, PeerLinkMetrics, StorageBusType,
+    StorageDriveProfile, WireLinkClass, WorkerPhase,
 };
 use crate::lan_policy;
 use crate::slots;
@@ -603,6 +604,149 @@ pub async fn probe_peer_link(
         goodput_mbps: (goodput_mbps * 10.0).round() / 10.0,
         measured_at_utc: Utc::now(),
     })
+}
+
+/// Probes live GPU `(vram_total_mb, vram_free_mb, gpu_util_pct, gpu_name)` via `nvidia-smi` with
+/// clean fallback to `probe_gpus()` so 3s heartbeats always report real utilization and free VRAM.
+pub fn probe_live_gpu_telemetry() -> (u64, u64, f64, String) {
+    let gpus = probe_gpus();
+    let total_mb: u64 = gpus.iter().map(|g| g.vram_total_mb).sum();
+    let free_mb: u64 = gpus.iter().map(|g| g.vram_free_mb).sum();
+    let name = gpus
+        .first()
+        .map(|g| g.name.clone())
+        .unwrap_or_default();
+
+    // Fast non-blocking nvidia-smi query for live GPU compute utilization %
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=utilization.gpu,memory.total,memory.free",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut smi_total = 0u64;
+            let mut smi_free = 0u64;
+            let mut util_sum = 0.0f64;
+            let mut count = 0usize;
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                if cols.len() >= 3 {
+                    if let (Ok(u), Ok(t), Ok(f)) = (
+                        cols[0].parse::<f64>(),
+                        cols[1].parse::<u64>(),
+                        cols[2].parse::<u64>(),
+                    ) {
+                        util_sum += u.clamp(0.0, 100.0);
+                        smi_total += t;
+                        smi_free += f;
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                return (
+                    smi_total.max(total_mb),
+                    smi_free,
+                    (util_sum / count as f64 * 10.0).round() / 10.0,
+                    name,
+                );
+            }
+        }
+    }
+    (total_mb, free_mb, 0.0, name)
+}
+
+/// SKU-free GPU bandwidth estimation based purely on VRAM tier when a live microbench isn't supplied.
+pub fn estimate_sku_free_gpu_bw_gbps(vram_total_mb: u64) -> f64 {
+    let vram_gb = (vram_total_mb as f64 / 1024.0).clamp(4.0, 96.0);
+    ((180.0 + vram_gb * 26.0) * 10.0).round() / 10.0
+}
+
+/// Builds a live `ClusterNodeCapability` snapshot for 3s heartbeats, verifying physical wired NICs
+/// before classifying `WireLinkClass::EthernetDirect`.
+pub fn build_local_node_capability(
+    node_id: &str,
+    host_name: &str,
+    role: &str,
+    contribute_hardware: bool,
+    preferred_nic_name: Option<&str>,
+    rpc_guard_port: u16,
+    slot_guard_port: u16,
+) -> ClusterNodeCapability {
+    let (vram_total_mb, vram_free_mb, gpu_util_pct, gpu_name) = probe_live_gpu_telemetry();
+    let (ram_total_mb, ram_free_mb, _, _) = probe_ram_profile(false);
+    let drives = probe_fixed_storage_drives(false);
+    let fastest_drive = drives.first();
+    let fastest_drive_path = fastest_drive
+        .map(|d| d.drive_root.clone())
+        .unwrap_or_default();
+    let free_disk_gb = fastest_drive
+        .map(|d| ((d.free_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0)
+        .unwrap_or(0.0);
+
+    let ifaces = lan_policy::get_local_cluster_interfaces(
+        ClusterTransportMode::Auto,
+        preferred_nic_name,
+    );
+    let (link_class, preferred_ip, est_bw_mbps) = if let Some(best) = ifaces.first() {
+        let ip = IpAddr::V4(best.iface.address);
+        let wlc = lan_policy::classify_wire_link_class(ip, best.iface.link_class);
+        let speed = if best.iface.link_speed_mbps > 0 {
+            best.iface.link_speed_mbps as f64
+        } else {
+            1000.0
+        };
+        (wlc, best.iface.address.to_string(), speed)
+    } else {
+        (WireLinkClass::LanWifi, "127.0.0.1".to_string(), 100.0)
+    };
+
+    ClusterNodeCapability {
+        node_id: node_id.to_string(),
+        host_name: host_name.to_string(),
+        role: role.to_string(),
+        contribute_hardware,
+        online: true,
+        gpu_vendor: if vram_total_mb > 0 {
+            "NVIDIA".to_string()
+        } else {
+            String::new()
+        },
+        gpu_name,
+        vram_total_mb,
+        vram_free_mb,
+        gpu_util_pct,
+        ram_total_mb,
+        ram_free_mb,
+        fastest_drive_path,
+        free_disk_gb,
+        link_class,
+        preferred_ip,
+        estimated_bandwidth_mbps: est_bw_mbps,
+        cached_model_digests: Vec::new(),
+        training_venv_ready: false,
+        unsloth_available: false,
+        llama_cpp_ready: false,
+        rpc_server_port: rpc_guard_port,
+        local_inference_port: slot_guard_port,
+        worker_phase: WorkerPhase::Idle,
+        worker_error: None,
+        sync_progress_pct: None,
+        observed_steps_per_sec: None,
+        gpu_bw_gbps: if vram_total_mb > 0 {
+            Some(estimate_sku_free_gpu_bw_gbps(vram_total_mb))
+        } else {
+            None
+        },
+        last_heartbeat_utc: Utc::now(),
+    }
 }
 
 #[cfg(test)]

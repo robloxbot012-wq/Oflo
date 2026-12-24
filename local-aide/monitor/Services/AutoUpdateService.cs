@@ -1382,7 +1382,16 @@ if ($stagedExe) {{
     Write-ApplyLog ""ERROR: No Oflo.exe found under $extractDir""
 }}
 
-# 3. Update all Rust cluster/router/MCP binaries in primary install root + ~/local-aide/bin
+# 3. Stop running Oflo cluster sidecars/router (never IDE stdio MCP servers) and update all Rust binaries
+try {{
+    Get-CimInstance Win32_Process -Filter ""Name='oflo-mcp.exe'"" -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.CommandLine -match '\b(cluster-daemon|worker)\b' }} |
+        ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+    foreach ($pn in @('jstack-router','oflo-node','oflo-verifyd')) {{
+        Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }}
+    Start-Sleep -Milliseconds 400
+}} catch {{ }}
 $rustBinNames = @('oflo-mcp.exe','jstack-router.exe','jstack-fast.exe','oflo-verifyd.exe','oflo-node.exe','jstack_graph_engine.dll')
 $primaryRustBin = Join-Path $primaryRoot 'rust\bin'
 foreach ($bn in $rustBinNames) {{
@@ -1435,7 +1444,7 @@ if ($tsEntry) {{
     }}
 }}
 
-foreach ($tf in @('cluster_trainer.py','continuous_trainer.py','train_lora.py','run-training.ps1','dataset_stream.py','status_writer.py','adapter_state.py','setup-venv.ps1','requirements-training.txt')) {{
+foreach ($tf in @('cluster_client.py','cluster_worker_runner.py','cluster_trainer.py','continuous_trainer.py','train_lora.py','run-training.ps1','dataset_stream.py','status_writer.py','adapter_state.py','setup-venv.ps1','requirements-training.txt')) {{
     $tSrc = Get-ChildItem -LiteralPath $extractDir -Filter $tf -Recurse -File | Select-Object -First 1
     if ($tSrc) {{
         [void](Copy-WithRetry $tSrc.FullName (Join-Path $primaryRoot (Join-Path 'local-aide\training-staging' $tf)))
@@ -1463,11 +1472,23 @@ foreach ($tf in @('cluster_trainer.py','continuous_trainer.py','train_lora.py','
     }}
 }}
 
-# Ensure Windows Firewall allows LAN/Ethernet DiLoCo Cluster Training Coordinator on TCP 11439
+# Ensure Windows Firewall allows direct-Ethernet & private-LAN Cluster ports (TCP 11438, 11442, 50052)
+# scoped strictly to RFC1918 + RFC3927 link-local subnets across -Profile Any (public internet IPs stay blocked).
 try {{
-    $fwRule = Get-NetFirewallRule -DisplayName 'Oflo Cluster Training Coordinator (11439)' -ErrorAction SilentlyContinue
-    if (-not $fwRule) {{
-        New-NetFirewallRule -DisplayName 'Oflo Cluster Training Coordinator (11439)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 11439 -Profile Private,Domain -ErrorAction SilentlyContinue | Out-Null
+    $clusterSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
+    $clusterFwRules = @(
+        @{{ Name = 'Oflo Cluster Control Plane (11438)'; Port = 11438 }},
+        @{{ Name = 'Oflo Cluster Slot Guard (11442)'; Port = 11442 }},
+        @{{ Name = 'Oflo Cluster RPC Guard (50052)'; Port = 50052 }}
+    )
+    foreach ($cRule in $clusterFwRules) {{
+        $existingFw = Get-NetFirewallRule -DisplayName $cRule.Name -ErrorAction SilentlyContinue
+        if (-not $existingFw) {{
+            New-NetFirewallRule -DisplayName $cRule.Name -Direction Inbound -Action Allow -Protocol TCP -LocalPort $cRule.Port -RemoteAddress $clusterSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        }} else {{
+            Set-NetFirewallRule -DisplayName $cRule.Name -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+            $existingFw | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction SilentlyContinue | Out-Null
+        }}
     }}
 }} catch {{ }}
 

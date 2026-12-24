@@ -41,7 +41,7 @@ $StageServerModeDir    = Join-Path $StageDir 'server-mode'
 $CargoProfile          = if ($DebugBuild) { 'debug' } else { 'release' }
 $DotnetConfig          = if ($DebugBuild) { 'Debug' } else { 'Release' }
 $AppUserModelId        = 'Oflo.Node'
-$DisplayVersion        = '2.4.9'
+$DisplayVersion        = '2.5.0'
 
 function Copy-BinarySafe {
     param(

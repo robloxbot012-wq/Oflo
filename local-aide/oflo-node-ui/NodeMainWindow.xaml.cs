@@ -69,16 +69,22 @@ public partial class NodeMainWindow : Window
     {
         _latestStatus = status;
 
+        string workerErr = NodeApplianceFormatting.FormatWorkerErrorText(status);
+        bool hasWorkerErr = !string.IsNullOrEmpty(workerErr);
         HeaderBannerText.Text = NodeApplianceFormatting.FormatHeaderBanner(status);
-        HeaderSubText.Text = $"{status.MachineName} · {status.StatusMessage}";
+        HeaderSubText.Text = hasWorkerErr
+            ? $"{status.MachineName} · {workerErr}"
+            : $"{status.MachineName} · {status.StatusMessage}";
 
         bool isActive = status.DaemonOnline &&
             status.OperatingState is NodeOperatingState.Ready or NodeOperatingState.ActiveBackbone or NodeOperatingState.ElasticHelper;
-        StatusDot.Background = isActive
-            ? (Brush)FindResource("SignalLocal")
-            : status.OperatingState == NodeOperatingState.Paused
-                ? (Brush)FindResource("SignalBlue")
-                : (Brush)FindResource("SignalWarning");
+        StatusDot.Background = hasWorkerErr
+            ? (Brush)FindResource("SignalDanger")
+            : isActive
+                ? (Brush)FindResource("SignalLocal")
+                : status.OperatingState == NodeOperatingState.Paused
+                    ? (Brush)FindResource("SignalBlue")
+                    : (Brush)FindResource("SignalWarning");
 
         // Transport mode & NIC details
         TransportBadgeText.Text = NodeApplianceFormatting.FormatTransportBadge(status.Network.TransportMode, status.Network);
@@ -136,7 +142,13 @@ public partial class NodeMainWindow : Window
             RamProgressBar.Value = 0;
         }
 
-        ActiveLeaseText.Text = NodeApplianceFormatting.FormatLeaseSummary(status.ActiveLease);
+        string leaseLine = NodeApplianceFormatting.FormatLeaseSummary(status.ActiveLease);
+        string workerTelemetry = NodeApplianceFormatting.FormatWorkerTelemetryLine(status);
+        ActiveLeaseText.Text = hasWorkerErr
+            ? $"{workerErr}  |  {leaseLine}"
+            : (!string.IsNullOrWhiteSpace(status.WorkerPhase) && !status.WorkerPhase.Equals("idle", StringComparison.OrdinalIgnoreCase)
+                ? $"{workerTelemetry}  ·  {leaseLine}"
+                : leaseLine);
 
         // Proprietary Server Mode status
         ServerModeHeaderText.Text = NodeApplianceFormatting.FormatServerModeHeader(status.ServerMode);

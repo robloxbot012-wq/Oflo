@@ -100,6 +100,25 @@
                              FontSize="11"
                              Foreground="{DynamicResource TextPrimary}"
                              Margin="0,2,0,0"/>
+                    <WrapPanel x:Name="ClusterInferenceWorkerCards"
+                               Orientation="Horizontal"
+                               Margin="0,4,0,0"
+                               Visibility="Collapsed"/>
+                    <Border x:Name="ClusterInferenceErrorBanner"
+                            Background="{DynamicResource SurfaceControl}"
+                            BorderBrush="{DynamicResource SignalDanger}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="7,3"
+                            Margin="0,4,0,0"
+                            Visibility="Collapsed">
+                        <TextBox x:Name="ClusterInferenceErrorText"
+                                 Style="{DynamicResource SelectableReadOnlyText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="10.5"
+                                 Foreground="{DynamicResource SignalDanger}"
+                                 TextWrapping="Wrap"/>
+                    </Border>
                 </StackPanel>
             </DockPanel>
         </Border>

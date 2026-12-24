@@ -415,15 +415,11 @@ public partial class LocalView : UserControl
                         {
                             lastError = null;
                             anyOk = true;
-                            // If this PC is a contributing Cluster Host (e.g. RTX 5080 paired with ServerPC),
-                            // also engage/stop our local GPU as a DiLoCo worker so ALL cluster GPUs maximize training.
-                            bool isContribHost = OfloConfigStore.IsClusterConsumerHost(cfg)
-                                && (cfg.Cluster?.ContributeHostHardware ?? false)
-                                && (cfg.Cluster?.Training?.IncludeContributingHost ?? true);
-                            if (isContribHost && !isLoopback)
+                            // Worker lifecycle is now owned exclusively by the unified Rust :11438 daemon.
+                            // Push current config to local daemon if attached so toggles take effect immediately.
+                            if (!isLoopback && OfloConfigStore.IsClusterConsumerHost(cfg))
                             {
-                                string coordUrl = $"http://{host}:11439";
-                                _poller.TryLocalClusterWorkerAction(startingNew, isFinalizing, coordUrl, token, out _);
+                                _ = _poller.PushLocalClusterConfigAsync(cfg);
                             }
                             break;
                         }

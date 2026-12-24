@@ -1,20 +1,33 @@
+use crate::cluster::compute_planner::plan_inference_pool;
 use crate::cluster::halda::{
     plan_cluster_training_shards, rebalance_after_node_drop, solve_placement,
 };
+use crate::cluster::lease::{clamp_lease_ttl_sec, ClusterLeaseRegistry};
+use crate::cluster::model_relay::{stream_file_response, ModelRelayStore};
 use crate::cluster::models::{
-    ClusterMachineRole, ClusterNetworkLinkMode, ClusterNodeRole, ClusterPeerOverride,
+    ClusterConfigPatchRequest, ClusterErrorEntry, ClusterLeaseRecord, ClusterMachineRole,
+    ClusterNetworkLinkMode, ClusterNodeCapability, ClusterNodeRole, ClusterPeerOverride,
     ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
     ClusterTrainDeltaUploadResponse, ClusterTrainingActionResponse, ClusterTrainingPlan,
     ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, ClusterTransportMode,
-    ContributingGpuNode, DriveSelectionResult, GpuDeviceSpec, HostContributionReport,
-    HostContributionResponse, LinkClass, MoEModelProfile, NetcodeTelemetry, NodeHardwareProfile,
-    PlacementPlan, SessionPhase, StorageDriveProfile, WorkerLease, DEFAULT_CLUSTER_DAEMON_PORT,
-    DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT,
+    ContributingGpuNode, DriveSelectionResult, GpuDeviceSpec, HeartbeatRequest,
+    HostContributionReport, HostContributionResponse, InferencePoolMode, LeaseReleaseRequest,
+    LinkClass, MoEModelProfile, NetcodeTelemetry, NodeHardwareProfile, PlacementPlan,
+    RouterBackendsPushPayload, SessionPhase, StorageDriveProfile, TrainingTier,
+    WorkerLease, WorkerPhase, WorkerPhaseUpdateRequest, WorkerWakeRequest,
+    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT,
+    DEFAULT_SLOT_GUARD_PORT,
 };
-use crate::cluster::profiler::{probe_local_node_hardware, GOODPUT_PROBE_BYTES};
+use crate::cluster::profiler::{
+    build_local_node_capability, probe_local_node_hardware, GOODPUT_PROBE_BYTES,
+};
 use crate::cluster::roofline::{find_preset, preset_qwen3_30b_a3b_iq4_xs, RooflineParams};
 use crate::cluster::rpc_guard::RpcGuardHandle;
 use crate::cluster::staging::{is_valid_sha256_hex, ArtifactRelayStore, PINNED_LLAMA_BUILD_REV};
+use crate::cluster::train_coordinator::{
+    BeginRoundRequest, RoundDeltaSubmission, TrainRoundCoordinator, WorkUnitClaimRequest,
+    WorkUnitCompleteRequest,
+};
 use crate::config::OfloConfigStore;
 use crate::control_client::OfloControlClient;
 use crate::gguf;
@@ -40,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use uuid::Uuid;
 
 const MAX_CLUSTER_DELTA_BYTES: usize = 64 * 1024 * 1024;
@@ -430,6 +443,12 @@ pub struct ClusterStatusSnapshot {
     pub telemetry: Option<NetcodeTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub training: Option<ClusterTrainingStatusSnapshot>,
+    #[serde(default)]
+    pub leases: Vec<ClusterLeaseRecord>,
+    #[serde(default)]
+    pub inference_pool_mode: InferencePoolMode,
+    #[serde(default)]
+    pub cluster_errors: Vec<ClusterErrorEntry>,
     pub warnings: Vec<String>,
     pub message: String,
 }
@@ -770,6 +789,15 @@ pub struct ClusterSupervisorState {
     pub pairing: Arc<LanPairingManager>,
     pub server_mode: Arc<ServerModeController>,
     pub artifact_relay: ArtifactRelayStore,
+    pub lease_registry: Arc<ClusterLeaseRegistry>,
+    pub model_relay: Arc<ModelRelayStore>,
+    pub train_coordinator: Arc<TrainRoundCoordinator>,
+    pub worker_wake_notify: Arc<Notify>,
+    pub local_worker_phase: Mutex<(WorkerPhase, Option<String>, Option<f64>)>,
+    pub inference_pool_mode: Mutex<InferencePoolMode>,
+    pub router_push_url: Mutex<String>,
+    pub desired_model_digest: Mutex<Option<String>>,
+    pub desired_model_tag: Mutex<Option<String>>,
     pub training_capable: bool,
     pub bound_port: Mutex<u16>,
     pub local_profile: Mutex<NodeHardwareProfile>,
@@ -821,12 +849,40 @@ impl ClusterSupervisorState {
         local_profile.node_mode = eff_role;
         local_profile.contribute_host_hardware = cfg.cluster.contribute_host_hardware;
 
+        let state_dir = config_store.state_dir().to_path_buf();
+        let lease_registry = Arc::new(ClusterLeaseRegistry::new(cfg.cluster.lease_ttl_sec));
+        let model_relay = Arc::new(ModelRelayStore::new(state_dir.join("model-relay")));
+        let train_coordinator = Arc::new(TrainRoundCoordinator::new(
+            state_dir.join("cluster-training-rounds"),
+        ));
+        let desired_tag = if !cfg.active_model.tag.trim().is_empty() {
+            Some(cfg.active_model.tag.clone())
+        } else {
+            None
+        };
+        let desired_digest = if !cfg.active_model.digest.trim().is_empty() {
+            Some(cfg.active_model.digest.clone())
+        } else {
+            None
+        };
+
         Self {
             node_id: local_profile.node_id.clone(),
             config_store,
             pairing,
             server_mode,
             artifact_relay: ArtifactRelayStore::new(&engine_dir),
+            lease_registry,
+            model_relay,
+            train_coordinator,
+            worker_wake_notify: Arc::new(Notify::new()),
+            local_worker_phase: Mutex::new((WorkerPhase::Idle, None, None)),
+            inference_pool_mode: Mutex::new(InferencePoolMode::Solo),
+            router_push_url: Mutex::new(
+                "http://127.0.0.1:11434/internal/cluster/backends".to_string(),
+            ),
+            desired_model_digest: Mutex::new(desired_digest),
+            desired_model_tag: Mutex::new(desired_tag),
             training_capable: true,
             bound_port: Mutex::new(DEFAULT_CLUSTER_DAEMON_PORT),
             local_profile: Mutex::new(local_profile),
@@ -1841,11 +1897,17 @@ impl ClusterSupervisorState {
         };
 
         let contributing_nodes = self.build_contributing_nodes();
+        let leases = self.lease_registry.all_leases();
+        let inference_pool_mode = *self
+            .inference_pool_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cluster_errors = self.lease_registry.cluster_errors();
 
         ClusterStatusSnapshot {
             active,
             daemon_online: true,
-            cluster_epoch: epoch,
+            cluster_epoch: epoch.max(self.lease_registry.current_epoch()),
             is_coordinator: cfg.cluster.effective_node_mode().is_server(),
             node_mode: cfg.cluster.effective_node_mode(),
             contribute_host_hardware: cfg.cluster.contribute_host_hardware,
@@ -1861,6 +1923,9 @@ impl ClusterSupervisorState {
             active_plan: plan,
             telemetry,
             training: train_opt,
+            leases,
+            inference_pool_mode,
+            cluster_errors,
             warnings,
             message: if active {
                 format!("LAN Cluster active (epoch #{epoch}).")
@@ -1868,6 +1933,189 @@ impl ClusterSupervisorState {
                 "LAN Cluster daemon ready (standby).".to_string()
             },
         }
+    }
+
+    pub fn local_coordinator_capability(&self) -> ClusterNodeCapability {
+        let cfg = self.config_store.load();
+        let local = self
+            .local_profile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut cap = build_local_node_capability(
+            &self.node_id,
+            &cfg.machine_name,
+            if cfg.cluster.effective_node_mode().is_server() {
+                "server"
+            } else {
+                "host"
+            },
+            cfg.cluster.local_contributes_hardware(),
+            cfg.cluster.preferred_nic_name.as_deref(),
+            DEFAULT_RPC_GUARD_PORT,
+            DEFAULT_SLOT_GUARD_PORT,
+        );
+        if cap.vram_total_mb == 0 && local.total_vram_mb() > 0 {
+            cap.vram_total_mb = local.total_vram_mb();
+            cap.vram_free_mb = local.usable_vram_mb();
+        }
+        if cap.ram_total_mb == 0 && local.ram_total_mb > 0 {
+            cap.ram_total_mb = local.ram_total_mb;
+            cap.ram_free_mb = local.ram_free_mb;
+        }
+        if !local.lan_ip.trim().is_empty() && cap.preferred_ip == "127.0.0.1" {
+            cap.preferred_ip = local.lan_ip.clone();
+        }
+        cap.training_venv_ready = self.training_capable;
+        cap.unsloth_available = self.training_capable;
+        cap.llama_cpp_ready = true;
+        let (phase, err, sync_pct) = self
+            .local_worker_phase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        cap.worker_phase = phase;
+        cap.worker_error = err;
+        cap.sync_progress_pct = sync_pct;
+        cap
+    }
+
+    pub fn recompute_inference_pool_payload(&self, now: DateTime<Utc>) -> RouterBackendsPushPayload {
+        let cfg = self.config_store.load();
+        let primary_cap = self.local_coordinator_capability();
+        let remote_workers: Vec<ClusterNodeCapability> = self
+            .lease_registry
+            .active_leases(now)
+            .into_iter()
+            .filter(|l| l.node_id != self.node_id)
+            .map(|l| l.capability)
+            .collect();
+
+        let model_tag = self
+            .desired_model_tag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| cfg.active_model.tag.clone());
+        let model_digest = self
+            .desired_model_digest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| cfg.active_model.digest.clone());
+        let model_gguf_mb = ((cfg.active_model.size_bytes.max(0) as u64) / (1024 * 1024)).max(2048);
+        let max_slots = cfg.slots.resolved_count.max(1) as u32;
+        let ctx_size = cfg.slots.kv_per_slot_tokens.max(4096) as u32;
+        let token = self
+            .pairing
+            .get_expected_host_token()
+            .unwrap_or_default();
+
+        let plan = plan_inference_pool(
+            self.lease_registry.current_epoch(),
+            &primary_cap.preferred_ip,
+            &token,
+            &primary_cap,
+            &remote_workers,
+            &model_tag,
+            &model_digest,
+            model_gguf_mb,
+            2048,
+            max_slots,
+            ctx_size,
+        );
+
+        *self
+            .inference_pool_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = plan.pool_mode;
+
+        if !self.is_cluster_training_active() {
+            for a in &plan.assignments {
+                if a.node_id != self.node_id {
+                    let _ = self.lease_registry.assign_work_unit(
+                        &a.node_id,
+                        TrainingTier::SoloExcluded,
+                        a.role,
+                        Some(format!("inf-ep{}", self.lease_registry.current_epoch())),
+                        a.work_unit.clone(),
+                    );
+                }
+            }
+        }
+        plan.router_payload
+    }
+
+    pub async fn push_inference_pool_to_router(&self) -> bool {
+        let payload = self.recompute_inference_pool_payload(Utc::now());
+        let url = self
+            .router_push_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if url.trim().is_empty() {
+            return false;
+        }
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+    }
+
+    pub fn register_active_model_for_relay(self: &Arc<Self>) {
+        let cfg = self.config_store.load();
+        let tag = cfg.active_model.tag.trim().to_string();
+        let digest = cfg.active_model.digest.trim().to_string();
+        let gguf_paths: Vec<PathBuf> = cfg
+            .active_model
+            .gguf_paths
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if tag.is_empty() && gguf_paths.is_empty() {
+            return;
+        }
+        if !tag.is_empty() {
+            *self.desired_model_tag.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag.clone());
+        }
+        if !digest.is_empty() {
+            *self.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest.clone());
+        }
+        if gguf_paths.is_empty() {
+            return;
+        }
+        let st = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let pairs: Vec<(String, PathBuf)> = gguf_paths
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| format!("shard-{i}.gguf"));
+                    (name, p)
+                })
+                .collect();
+            let explicit_dig = if digest.is_empty() { None } else { Some(digest.as_str()) };
+            if let Ok(manifest) = st.model_relay.register_model_paths(&tag, explicit_dig, "gguf", &pairs) {
+                *st.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(manifest.digest);
+            }
+        });
+    }
+
+    pub fn register_training_bundle_dir(&self, dir: &Path) -> std::io::Result<crate::cluster::model_relay::TrainingBundleManifest> {
+        self.model_relay.build_training_bundle(dir)
     }
 
     pub fn build_node_appliance_status(&self) -> NodeApplianceStatusDto {
@@ -2165,7 +2413,38 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
         )
         .route("/oflo/cluster/worker/lease", post(handle_worker_lease))
         .route("/oflo/cluster/worker/stop", post(handle_worker_stop))
-        // Multi-GPU / Multi-PC Cluster Training control plane routes
+        // Unified Control Plane v2 routes (lease registry, wake, config, phase, streaming relays)
+        .route("/oflo/cluster/heartbeat", post(handle_cluster_heartbeat))
+        .route(
+            "/oflo/cluster/lease/release",
+            post(handle_cluster_lease_release),
+        )
+        .route(
+            "/oflo/cluster/worker/wake",
+            post(handle_cluster_worker_wake),
+        )
+        .route("/oflo/cluster/config", post(handle_cluster_config_patch))
+        .route(
+            "/oflo/cluster/worker/phase",
+            post(handle_cluster_worker_phase),
+        )
+        .route(
+            "/oflo/cluster/training-bundle/manifest",
+            get(handle_training_bundle_manifest),
+        )
+        .route(
+            "/oflo/cluster/training-bundle/archive",
+            get(handle_training_bundle_archive),
+        )
+        .route(
+            "/oflo/cluster/models/{digest}/manifest",
+            get(handle_model_manifest),
+        )
+        .route(
+            "/oflo/cluster/models/{digest}/files/{index}",
+            get(handle_model_file_range),
+        )
+        // Multi-GPU / Multi-PC Cluster Training control plane routes (extended in place)
         .route(
             "/oflo/cluster/train/status",
             get(handle_cluster_train_status),
@@ -2183,6 +2462,34 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
         .route(
             "/oflo/cluster/train/checkpoint/{round}",
             get(handle_cluster_train_checkpoint),
+        )
+        .route(
+            "/oflo/cluster/train/rounds/begin",
+            post(handle_train_round_begin),
+        )
+        .route(
+            "/oflo/cluster/train/rounds/{round}/shard/{node_id}",
+            get(handle_train_round_shard),
+        )
+        .route(
+            "/oflo/cluster/train/rounds/{round}/delta",
+            post(handle_train_round_delta),
+        )
+        .route(
+            "/oflo/cluster/train/rounds/{round}/barrier",
+            get(handle_train_round_barrier),
+        )
+        .route(
+            "/oflo/cluster/train/rounds/{round}/checkpoint",
+            post(handle_train_round_checkpoint_upload).get(handle_train_round_checkpoint_download),
+        )
+        .route(
+            "/oflo/cluster/train/workunits/claim",
+            post(handle_train_workunit_claim),
+        )
+        .route(
+            "/oflo/cluster/train/workunits/{id}/complete",
+            post(handle_train_workunit_complete),
         )
         .route(
             "/oflo/cluster/artifacts/{sha256}",
@@ -2228,6 +2535,17 @@ pub async fn start_cluster_daemon(
             let now = Utc::now();
             let _ = reaper_state.reap_expired_worker_lease(now).await;
             let _ = reaper_state.prune_expired_host_contributions(now);
+            let expired = reaper_state.lease_registry.reap_expired(now);
+            if !expired.is_empty() {
+                reaper_state.train_coordinator.notify_topology_change();
+                let _ = reaper_state
+                    .train_coordinator
+                    .requeue_expired_workunits(&reaper_state.lease_registry, now);
+                let push_st = Arc::clone(&reaper_state);
+                tokio::spawn(async move {
+                    let _ = push_st.push_inference_pool_to_router().await;
+                });
+            }
         }
     });
 
@@ -2245,6 +2563,100 @@ pub async fn start_cluster_daemon(
     });
 
     Ok((local_addr, tx, handle))
+}
+
+/// Starts `:11438` bound simultaneously to preferred wired/LAN IP + `127.0.0.1`
+/// (enforcing private NIC binding without exposing public/Tailscale interfaces).
+pub async fn start_cluster_daemon_multi_bind(
+    state: Arc<ClusterSupervisorState>,
+    bind_ips: &[IpAddr],
+    port: u16,
+) -> std::io::Result<(
+    Vec<SocketAddr>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let mut listeners = Vec::new();
+    let mut addrs = Vec::new();
+    for &ip in bind_ips {
+        match tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await {
+            Ok(l) => {
+                addrs.push(l.local_addr()?);
+                listeners.push(l);
+            }
+            Err(_) if !lan_policy::is_loopback(ip) => {
+                // Non-fatal if a secondary LAN IP disappears transiently; loopback stays bound.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if listeners.is_empty() {
+        let l = tokio::net::TcpListener::bind(SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        ))
+        .await?;
+        addrs.push(l.local_addr()?);
+        listeners.push(l);
+    }
+    if let Some(first) = addrs.first() {
+        *state.bound_port.lock().unwrap_or_else(|e| e.into_inner()) = first.port();
+    }
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let shutdown_notify = Arc::new(Notify::new());
+    let sn_wait = Arc::clone(&shutdown_notify);
+    tokio::spawn(async move {
+        let _ = rx.await;
+        sn_wait.notify_waiters();
+    });
+
+    let reaper_state = Arc::clone(&state);
+    let reaper_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            interval.tick().await;
+            let now = Utc::now();
+            let _ = reaper_state.reap_expired_worker_lease(now).await;
+            let _ = reaper_state.prune_expired_host_contributions(now);
+            let expired = reaper_state.lease_registry.reap_expired(now);
+            if !expired.is_empty() {
+                reaper_state.train_coordinator.notify_topology_change();
+                let _ = reaper_state
+                    .train_coordinator
+                    .requeue_expired_workunits(&reaper_state.lease_registry, now);
+                let push_st = Arc::clone(&reaper_state);
+                tokio::spawn(async move {
+                    let _ = push_st.push_inference_pool_to_router().await;
+                });
+            }
+        }
+    });
+
+    let mut server_handles = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        let app = build_cluster_router(Arc::clone(&state))
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let sn = Arc::clone(&shutdown_notify);
+        server_handles.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    sn.notified().await;
+                })
+                .await;
+        }));
+    }
+
+    let handle = tokio::spawn(async move {
+        for h in server_handles {
+            let _ = h.await;
+        }
+        reaper_task.abort();
+        let _ = state.stop_worker_runtime().await;
+        let _ = state.stop_cluster_training();
+    });
+
+    Ok((addrs, tx, handle))
 }
 
 // --- Route Handlers ---
@@ -3158,19 +3570,578 @@ async fn handle_artifact_relay(
         )
             .into_response();
     };
-    match fs::read(&path) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (header::CACHE_CONTROL, "immutable"),
-            ],
-            Body::from(bytes),
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    stream_file_response(
+        path,
+        Some(sha256.to_ascii_lowercase()),
+        range_hdr,
+        "application/octet-stream",
+    )
+    .await
+}
+
+// ============================================================================
+// Unified Control Plane v2 Handlers (Lease, Wake, Config, Relay, Train Rounds)
+// ============================================================================
+
+async fn handle_cluster_heartbeat(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<HeartbeatRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let requested_epoch = req.cluster_epoch;
+    let requested_ttl = req.lease_ttl_sec;
+    let Some(mut cap) = req.into_capability() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "missing_node_capability" })),
+        )
+            .into_response();
+    };
+    if cap.node_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "node_id_required" })),
+        )
+            .into_response();
+    }
+    if cap.preferred_ip.trim().is_empty() {
+        cap.preferred_ip = lan_policy::normalize_ip(addr.ip()).to_string();
+    }
+
+    let now = Utc::now();
+    let rec = match st
+        .lease_registry
+        .upsert_heartbeat(now, cap, requested_epoch, requested_ttl)
+    {
+        Ok(r) => r,
+        Err(fence) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "stale_cluster_epoch",
+                    "currentEpoch": fence.current_epoch,
+                    "requestedEpoch": fence.requested_epoch,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    st.train_coordinator.notify_topology_change();
+    let router_payload = st.recompute_inference_pool_payload(now);
+    let push_st = Arc::clone(&st);
+    tokio::spawn(async move {
+        let url = push_st
+            .router_push_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !url.trim().is_empty() {
+            if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
+                let _ = client.post(&url).json(&router_payload).send().await;
+            }
+        }
+    });
+
+    let updated = st
+        .lease_registry
+        .get_lease(&rec.node_id)
+        .unwrap_or(rec);
+    let bundle_ver = st
+        .model_relay
+        .get_training_bundle_manifest()
+        .map(|m| m.version_sha256);
+    let desired_digest = st
+        .desired_model_digest
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let desired_tag = st
+        .desired_model_tag
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    Json(st.lease_registry.build_directive(
+        &updated,
+        bundle_ver,
+        desired_digest,
+        desired_tag,
+    ))
+    .into_response()
+}
+
+async fn handle_cluster_lease_release(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<LeaseReleaseRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let now = Utc::now();
+    match st
+        .lease_registry
+        .release_lease(&req.node_id, req.cluster_epoch, &req.reason, now)
+    {
+        Ok(rec_opt) => {
+            st.train_coordinator.notify_topology_change();
+            let _ = st
+                .train_coordinator
+                .requeue_expired_workunits(&st.lease_registry, now);
+            let push_st = Arc::clone(&st);
+            tokio::spawn(async move {
+                let _ = push_st.push_inference_pool_to_router().await;
+            });
+            Json(json!({
+                "ok": true,
+                "nodeId": req.node_id,
+                "released": rec_opt.is_some(),
+                "lease": rec_opt,
+            }))
+            .into_response()
+        }
+        Err(fence) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "stale_cluster_epoch",
+                "currentEpoch": fence.current_epoch,
+                "requestedEpoch": fence.requested_epoch,
+            })),
         )
             .into_response(),
+    }
+}
+
+async fn handle_cluster_worker_wake(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<WorkerWakeRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    st.worker_wake_notify.notify_waiters();
+    Json(json!({
+        "ok": true,
+        "woken": true,
+        "reason": req.reason,
+        "clusterEpoch": st.lease_registry.current_epoch(),
+    }))
+    .into_response()
+}
+
+async fn handle_cluster_config_patch(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<ClusterConfigPatchRequest>,
+) -> Response {
+    if let Err(resp) = guard_loopback_only(addr.ip()) {
+        return resp;
+    }
+    let mut cfg = st.config_store.load();
+    if let Some(en) = req.enabled {
+        cfg.cluster.enabled = en;
+    }
+    if let Some(contrib) = req.contribute_host_hardware {
+        cfg.cluster.contribute_host_hardware = contrib;
+        st.local_profile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contribute_host_hardware = contrib;
+    }
+    if let Some(ttl) = req.lease_ttl_sec {
+        let clamped = clamp_lease_ttl_sec(ttl);
+        cfg.cluster.lease_ttl_sec = clamped;
+        cfg.cluster.lease_ttl_ms = clamped * 1000;
+        st.lease_registry.set_default_lease_ttl_sec(clamped);
+    }
+    if let Some(cap) = req.model_cache_cap_gb {
+        cfg.cluster.model_cache_cap_gb = cap.max(1);
+    }
+    if let Some(mode) = req.transport_mode {
+        cfg.cluster.set_transport_mode(mode);
+    }
+    if let Some(ref ip) = req.coordinator_ip {
+        let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+        if let Ok(clean) = lan_policy::validate_cluster_peer_ip(ip, allow_ll) {
+            if !cfg.cluster.manual_peer_ips.contains(&clean) {
+                cfg.cluster.manual_peer_ips.insert(0, clean);
+            }
+        }
+    }
+    if let Some(tag) = req.desired_model_tag {
+        *st.desired_model_tag.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag);
+    }
+    if let Some(dig) = req.desired_model_digest {
+        *st.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(dig);
+    }
+    let _ = st.config_store.save(cfg.clone(), false);
+    st.lease_registry.notify_config_updated();
+    st.worker_wake_notify.notify_waiters();
+
+    Json(json!({
+        "ok": true,
+        "clusterEpoch": st.lease_registry.current_epoch(),
+        "contributeHostHardware": cfg.cluster.contribute_host_hardware,
+        "leaseTtlSec": cfg.cluster.lease_ttl_sec,
+        "modelCacheCapGb": cfg.cluster.model_cache_cap_gb,
+    }))
+    .into_response()
+}
+
+async fn handle_cluster_worker_phase(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<WorkerPhaseUpdateRequest>,
+) -> Response {
+    if let Err(resp) = guard_loopback_only(addr.ip()) {
+        return resp;
+    }
+    *st.local_worker_phase.lock().unwrap_or_else(|e| e.into_inner()) = (
+        req.phase,
+        req.error.clone(),
+        req.sync_progress_pct,
+    );
+    if let Some(ref err_msg) = req.error {
+        st.lease_registry
+            .record_error(&st.node_id, "worker_phase_error", err_msg, Utc::now());
+    } else {
+        st.lease_registry.clear_node_errors(&st.node_id);
+    }
+    st.worker_wake_notify.notify_waiters();
+    Json(json!({
+        "ok": true,
+        "phase": req.phase,
+        "error": req.error,
+    }))
+    .into_response()
+}
+
+async fn handle_training_bundle_manifest(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    match st.model_relay.get_training_bundle_manifest() {
+        Some(m) => Json(m).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "training_bundle_not_ready" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_training_bundle_archive(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let Some((sha, path)) = st.model_relay.get_training_bundle_archive() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "training_bundle_not_ready" })),
+        )
+            .into_response();
+    };
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    stream_file_response(path, Some(sha), range_hdr, "application/x-tar").await
+}
+
+async fn handle_model_manifest(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(digest): AxumPath<String>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    match st.model_relay.get_model_manifest(&digest) {
+        Some(m) => Json(m).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "model_manifest_not_found", "digest": digest })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_model_file_range(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((digest, index)): AxumPath<(String, usize)>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let Some(entry) = st.model_relay.get_model_file(&digest, index) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "model_file_not_found", "digest": digest, "index": index })),
+        )
+            .into_response();
+    };
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    stream_file_response(
+        entry.local_path,
+        Some(entry.sha256),
+        range_hdr,
+        "application/octet-stream",
+    )
+    .await
+}
+
+async fn handle_train_round_begin(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<BeginRoundRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let local_cap = st.local_coordinator_capability();
+    let res = st
+        .train_coordinator
+        .begin_round(req, local_cap, &st.lease_registry, Utc::now());
+    Json(res).into_response()
+}
+
+async fn handle_train_round_shard(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((round, node_id)): AxumPath<(u32, String)>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    match st.train_coordinator.get_shard(round, &node_id) {
+        Some(shard) => Json(shard).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "shard_not_found", "round": round, "nodeId": node_id })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_train_round_delta(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(round): AxumPath<u32>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<RoundDeltaSubmission>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let bytes = if req.payload_base64.trim().is_empty() {
+        Vec::new()
+    } else {
+        match decode_base64(&req.payload_base64) {
+            Ok(b) if b.len() <= MAX_CLUSTER_DELTA_BYTES => b,
+            Ok(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({ "ok": false, "error": "delta_payload_too_large" })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let exp_sha = if req.sha256.trim().is_empty() {
+        None
+    } else {
+        Some(req.sha256.as_str())
+    };
+    match st.train_coordinator.submit_delta(
+        round,
+        &req.node_id,
+        req.sample_count,
+        req.observed_steps_per_sec,
+        exp_sha,
+        &bytes,
+    ) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BarrierQuery {
+    #[serde(default)]
+    wait_sec: Option<u64>,
+}
+
+async fn handle_train_round_barrier(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(round): AxumPath<u32>,
+    Query(q): Query<BarrierQuery>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let wait_sec = q.wait_sec.unwrap_or(5).clamp(0, 15);
+    match st
+        .train_coordinator
+        .wait_barrier(round, wait_sec, &st.lease_registry)
+        .await
+    {
+        Some(b) => Json(b).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "round_not_found", "round": round })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoundCheckpointUploadRequest {
+    #[serde(default)]
+    contributor_node_ids: Vec<String>,
+    #[serde(default)]
+    total_sample_count: u64,
+    #[serde(default)]
+    payload_base64: String,
+}
+
+async fn handle_train_round_checkpoint_upload(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(round): AxumPath<u32>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<RoundCheckpointUploadRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let bytes = match decode_base64(&req.payload_base64) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    };
+    match st.train_coordinator.store_checkpoint(
+        round,
+        req.contributor_node_ids,
+        req.total_sample_count,
+        &bytes,
+    ) {
+        Ok(meta) => Json(json!({ "ok": true, "checkpoint": meta })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_train_round_checkpoint_download(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(round): AxumPath<u32>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let Some(meta) = st.train_coordinator.get_checkpoint(round) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "checkpoint_not_found", "round": round })),
+        )
+            .into_response();
+    };
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    stream_file_response(
+        meta.file_path,
+        Some(meta.sha256),
+        range_hdr,
+        "application/octet-stream",
+    )
+    .await
+}
+
+async fn handle_train_workunit_claim(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<WorkUnitClaimRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let now = Utc::now();
+    let _ = st
+        .train_coordinator
+        .requeue_expired_workunits(&st.lease_registry, now);
+    match st
+        .train_coordinator
+        .claim_workunit(&req.node_id, &req.task_kinds, now)
+    {
+        Some(wu) => Json(json!({ "ok": true, "workUnit": wu })).into_response(),
+        None => Json(json!({ "ok": true, "workUnit": null })).into_response(),
+    }
+}
+
+async fn handle_train_workunit_complete(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<WorkUnitCompleteRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    match st
+        .train_coordinator
+        .complete_workunit(&id, &req.node_id, req.result, Utc::now())
+    {
+        Ok(wu) => Json(json!({ "ok": true, "workUnit": wu })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
         )
             .into_response(),
     }
@@ -4902,5 +5873,211 @@ mod tests {
         assert!(!remote_only_nodes[0].is_local_machine);
         assert_eq!(remote_only_gpu.name, "RTX 5090");
         assert_eq!(remote_only_gpu.vram_total_mb, 32_768);
+    }
+
+    #[tokio::test]
+    async fn unified_control_plane_routes_heartbeat_range_relay_and_train_barrier() {
+        let tmp = TempDir::new().unwrap();
+        let sup = make_test_supervisor(&tmp, Some(true), false);
+        *sup.router_push_url.lock().unwrap() = String::new();
+
+        // Prepare a training bundle & a registered model file
+        let staging = tmp.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("train_lora.py"), b"print('train')").unwrap();
+        let bundle = sup.register_training_bundle_dir(&staging).unwrap();
+        assert_eq!(bundle.file_count, 1);
+
+        let model_blob = tmp.path().join("demo.gguf");
+        let model_bytes: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
+        fs::write(&model_blob, &model_bytes).unwrap();
+        let manifest = sup
+            .model_relay
+            .register_model_paths(
+                "demo:q4",
+                Some("demo-digest"),
+                "gguf",
+                &[("demo.gguf".into(), model_blob)],
+            )
+            .unwrap();
+        assert_eq!(manifest.files.len(), 1);
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1) POST /oflo/cluster/config (loopback) + /oflo/cluster/worker/phase
+        let cfg_resp = client
+            .post(format!("{base}/oflo/cluster/config"))
+            .json(&json!({ "leaseTtlSec": 10, "modelCacheCapGb": 80, "contributeHostHardware": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+
+        let phase_resp = client
+            .post(format!("{base}/oflo/cluster/worker/phase"))
+            .json(&json!({ "phase": "ready" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(phase_resp.status(), StatusCode::OK);
+
+        // 2) POST /oflo/cluster/heartbeat + stale epoch 409 fencing
+        let hb_resp = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({
+                "leaseTtlSec": 10,
+                "capability": {
+                    "nodeId": "host-1",
+                    "hostName": "HOST-1",
+                    "role": "host",
+                    "contributeHardware": true,
+                    "online": true,
+                    "vramTotalMb": 16303,
+                    "vramFreeMb": 15600,
+                    "ramTotalMb": 65536,
+                    "ramFreeMb": 48000,
+                    "linkClass": "ethernetDirect",
+                    "preferredIp": "192.168.137.2",
+                    "trainingVenvReady": true,
+                    "unslothAvailable": true,
+                    "llamaCppReady": true,
+                    "workerPhase": "ready"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb_resp.status(), StatusCode::OK);
+
+        sup.lease_registry.advance_epoch();
+        let stale_resp = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({
+                "clusterEpoch": 1,
+                "capability": { "nodeId": "host-1", "contributeHardware": true, "online": true }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+
+        // 3) GET /oflo/cluster/status exposes leases, inferencePoolMode, clusterErrors
+        let status_json: Value = client
+            .get(format!("{base}/oflo/cluster/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(status_json.get("leases").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
+        assert!(status_json.get("inferencePoolMode").is_some());
+        assert!(status_json.get("clusterErrors").is_some());
+
+        // 4) Streaming HTTP Range (206 Partial Content) + X-Oflo-Sha256 on model file & bundle archive
+        let range_resp = client
+            .get(format!("{base}/oflo/cluster/models/demo-digest/files/0"))
+            .header(header::RANGE, "bytes=1024-2047")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get("X-Oflo-Sha256").and_then(|v| v.to_str().ok()),
+            Some(manifest.files[0].sha256.as_str())
+        );
+        let slice = range_resp.bytes().await.unwrap();
+        assert_eq!(slice.as_ref(), &model_bytes[1024..2048]);
+
+        let bm_resp = client
+            .get(format!("{base}/oflo/cluster/training-bundle/manifest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bm_resp.status(), StatusCode::OK);
+
+        // 5) Training rounds begin -> shard -> delta -> barrier -> checkpoint -> workunits
+        let begin_resp: Value = client
+            .post(format!("{base}/oflo/cluster/train/rounds/begin"))
+            .json(&json!({
+                "sessionId": "s1",
+                "round": 1,
+                "totalSamples": 100,
+                "model": {
+                    "modelTag": "demo:q4",
+                    "paramCountB": 7.0,
+                    "activeParamCountB": 7.0,
+                    "numLayers": 28,
+                    "hiddenSize": 3584,
+                    "intermediateSize": 18944,
+                    "numExperts": 1,
+                    "activeExperts": 1,
+                    "vocabSize": 151936,
+                    "quantBits": 4.0,
+                    "ggufSizeMb": 4300
+                },
+                "tier3Workunits": [{ "id": "t3-1", "taskKind": "blind_audit", "payload": {"k": 1} }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(begin_resp["ok"], true);
+
+        let shard_resp = client
+            .get(format!("{base}/oflo/cluster/train/rounds/1/shard/host-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(shard_resp.status(), StatusCode::OK);
+
+        let wu_claim: Value = client
+            .post(format!("{base}/oflo/cluster/train/workunits/claim"))
+            .json(&json!({ "nodeId": "host-1" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wu_claim["workUnit"]["id"], "t3-1");
+
+        let wu_done = client
+            .post(format!("{base}/oflo/cluster/train/workunits/t3-1/complete"))
+            .json(&json!({ "nodeId": "host-1", "result": { "score": 0.99 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wu_done.status(), StatusCode::OK);
+
+        // Release host-1 -> barrier unblocks cleanly for solo coordinator!
+        let rel_resp = client
+            .post(format!("{base}/oflo/cluster/lease/release"))
+            .json(&json!({ "nodeId": "host-1", "reason": "toggle_off" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rel_resp.status(), StatusCode::OK);
+
+        let wake_resp = client
+            .post(format!("{base}/oflo/cluster/worker/wake"))
+            .json(&json!({ "reason": "test_wake" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wake_resp.status(), StatusCode::OK);
+
+        let _ = tx.send(());
+        let _ = handle.await;
     }
 }

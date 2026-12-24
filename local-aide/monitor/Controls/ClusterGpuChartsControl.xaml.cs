@@ -27,6 +27,13 @@ public sealed class NodeGpuChartCardState
     public long VramUsedMb { get; set; }
     public int UtilPct { get; set; }
     public bool IsLocalMachine { get; set; }
+    public string WorkerPhase { get; set; } = "";
+    public string? WorkerError { get; set; }
+    public string AssignedTrainingTier { get; set; } = "";
+    public string AssignedInferenceRole { get; set; } = "";
+    public string LinkClass { get; set; } = "";
+    public double ThroughputMetric { get; set; }
+    public double EstimatedBandwidthMbps { get; set; }
     public List<double> GpuHistory { get; } = new(128);
     public List<double> VramHistory { get; } = new(128);
 
@@ -46,7 +53,7 @@ public partial class ClusterGpuChartsControl : UserControl
 
     private readonly Dictionary<string, NodeGpuChartCardState> _seriesByNode = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _orderedKeys = new();
-    private readonly List<(string Key, Canvas Canvas, TextBlock TitleText, TextBlock StatText)> _cardVisuals = new();
+    private readonly List<(string Key, Canvas Canvas, TextBlock TitleText, TextBlock StatText, TextBlock MetaText, ProgressBar VramBar, Border ErrorBanner, TextBlock ErrorText)> _cardVisuals = new();
 
     private StatsSnapshot _lastSnap = new();
     private string _cardStructureFingerprint = "";
@@ -132,6 +139,13 @@ public partial class ClusterGpuChartsControl : UserControl
             series.VramUsedMb = Math.Clamp(n.VramUsedMb, 0L, series.VramTotalMb);
             series.UtilPct = Math.Clamp(n.UtilPct, 0, 100);
             series.IsLocalMachine = n.IsLocalMachine;
+            series.WorkerPhase = n.WorkerPhase ?? "";
+            series.WorkerError = string.IsNullOrWhiteSpace(n.WorkerError) ? null : n.WorkerError.Trim();
+            series.AssignedTrainingTier = n.AssignedTrainingTier ?? "";
+            series.AssignedInferenceRole = n.AssignedInferenceRole ?? "";
+            series.LinkClass = n.LinkClass ?? "";
+            series.ThroughputMetric = n.ThroughputMetric;
+            series.EstimatedBandwidthMbps = n.EstimatedBandwidthMbps;
 
             series.GpuHistory.Add(series.UtilPct);
             if (series.GpuHistory.Count > MaxSamples) series.GpuHistory.RemoveAt(0);
@@ -182,9 +196,12 @@ public partial class ClusterGpuChartsControl : UserControl
 
             var grid = new Grid();
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
+            var hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 2) };
             var statText = new TextBlock
             {
                 FontFamily = (FontFamily)FindResource("MonoFontFamily"),
@@ -210,24 +227,89 @@ public partial class ClusterGpuChartsControl : UserControl
             Grid.SetRow(hdr, 0);
             grid.Children.Add(hdr);
 
+            var metaText = new TextBlock
+            {
+                FontFamily = (FontFamily)FindResource("MonoFontFamily"),
+                FontSize = 8.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 0, 2),
+                Visibility = Visibility.Collapsed
+            };
+            metaText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            Grid.SetRow(metaText, 1);
+            grid.Children.Add(metaText);
+
+            var vramBar = new ProgressBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                Height = 3,
+                Margin = new Thickness(0, 0, 0, 3),
+                BorderThickness = new Thickness(0)
+            };
+            vramBar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
+            vramBar.SetResourceReference(ProgressBar.ForegroundProperty, "SignalLocal");
+            Grid.SetRow(vramBar, 2);
+            grid.Children.Add(vramBar);
+
             var canvas = new Canvas
             {
                 ClipToBounds = true,
-                MinHeight = isCompactScroll ? 68 : 54
+                MinHeight = isCompactScroll ? 54 : 44
             };
             canvas.SizeChanged += Charts_SizeChanged;
-            Grid.SetRow(canvas, 1);
+            Grid.SetRow(canvas, 3);
             grid.Children.Add(canvas);
+
+            var errText = new TextBlock
+            {
+                FontFamily = (FontFamily)FindResource("MonoFontFamily"),
+                FontSize = 8.5,
+                TextWrapping = TextWrapping.Wrap
+            };
+            errText.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
+            var errBanner = new Border
+            {
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(0),
+                Padding = new Thickness(4, 2, 4, 2),
+                Margin = new Thickness(0, 3, 0, 0),
+                Visibility = Visibility.Collapsed,
+                Child = errText
+            };
+            errBanner.SetResourceReference(Border.BorderBrushProperty, "SignalDanger");
+            errBanner.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
+            Grid.SetRow(errBanner, 4);
+            grid.Children.Add(errBanner);
 
             card.Child = grid;
             MultiNodeGrid.Children.Add(card);
-            _cardVisuals.Add((key, canvas, titleText, statText));
+            _cardVisuals.Add((key, canvas, titleText, statText, metaText, vramBar, errBanner, errText));
         }
+    }
+
+    public static string FormatNodeTelemetryMetaLine(NodeGpuChartCardState st)
+    {
+        var parts = new List<string>(4);
+        if (!string.IsNullOrWhiteSpace(st.WorkerPhase))
+            parts.Add(ClusterTelemetryFormatter.FormatWorkerPhase(st.WorkerPhase));
+        string tier = ClusterTelemetryFormatter.FormatTrainingTierBadge(st.AssignedTrainingTier);
+        string infRole = ClusterTelemetryFormatter.FormatInferenceRoleBadge(st.AssignedInferenceRole);
+        if (!string.IsNullOrEmpty(tier) && !string.Equals(st.AssignedTrainingTier, "solo_excluded", StringComparison.OrdinalIgnoreCase))
+            parts.Add(tier);
+        else if (!string.IsNullOrEmpty(infRole) && !string.Equals(st.AssignedInferenceRole, "offline", StringComparison.OrdinalIgnoreCase))
+            parts.Add(infRole);
+        string link = ClusterTelemetryFormatter.FormatLinkClassBadge(st.LinkClass, st.EstimatedBandwidthMbps);
+        if (!string.IsNullOrEmpty(link))
+            parts.Add(link);
+        if (st.ThroughputMetric > 0.05)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{st.ThroughputMetric:0.0}/s"));
+        return string.Join(" · ", parts);
     }
 
     private void UpdateCardHeaders()
     {
-        foreach (var (key, _, titleText, statText) in _cardVisuals)
+        foreach (var (key, _, titleText, statText, metaText, vramBar, errBanner, errText) in _cardVisuals)
         {
             if (!_seriesByNode.TryGetValue(key, out var st)) continue;
             string roleTag = st.Role.ToLowerInvariant() switch
@@ -241,6 +323,34 @@ public partial class ClusterGpuChartsControl : UserControl
             statText.Text = string.Create(
                 CultureInfo.InvariantCulture,
                 $"G {st.UtilPct}% · V {st.VramUsedMb / 1024.0:0.0}/{st.VramTotalMb / 1024.0:0.0}G");
+            vramBar.Value = st.VramPct;
+
+            string meta = FormatNodeTelemetryMetaLine(st);
+            if (!string.IsNullOrEmpty(meta))
+            {
+                metaText.Text = meta;
+                metaText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                metaText.Text = "";
+                metaText.Visibility = Visibility.Collapsed;
+            }
+
+            bool hasErr = !string.IsNullOrWhiteSpace(st.WorkerError)
+                || string.Equals(st.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+            if (hasErr)
+            {
+                errText.Text = !string.IsNullOrWhiteSpace(st.WorkerError)
+                    ? $"ERR: {st.WorkerError}"
+                    : "ERR: Worker reported error phase";
+                errBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                errText.Text = "";
+                errBanner.Visibility = Visibility.Collapsed;
+            }
         }
     }
 
@@ -256,7 +366,7 @@ public partial class ClusterGpuChartsControl : UserControl
             return;
         }
 
-        foreach (var (key, canvas, _, _) in _cardVisuals)
+        foreach (var (key, canvas, _, _, _, _, _, _) in _cardVisuals)
         {
             if (!_seriesByNode.TryGetValue(key, out var st)) continue;
             List<double> plotGpu = st.GpuHistory.Count == 1 ? new List<double> { st.GpuHistory[0], st.GpuHistory[0] } : st.GpuHistory;

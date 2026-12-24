@@ -296,4 +296,46 @@ public sealed class NodeApplianceTests
         Assert.Contains("MixedLan", report.SupportedTransports);
         Assert.Equal("http://127.0.0.1:11438/oflo/node/status", report.StatusEndpoint);
     }
+
+    [Fact]
+    public void WorkerTelemetryAndErrorBanner_FormatsLivePhaseTierRoleAndErrorWithoutSwallowing()
+    {
+        const string rustPayload = @"{
+            ""schemaVersion"": 1,
+            ""nodeId"": ""node-rtx5080"",
+            ""machineName"": ""OFLO-NODE-02"",
+            ""daemonOnline"": true,
+            ""operatingState"": ""ActiveBackbone"",
+            ""workerPhase"": ""training"",
+            ""assignedTrainingTier"": ""cpu_offload"",
+            ""assignedInferenceRole"": ""slot_worker"",
+            ""throughputMetric"": 2.8,
+            ""estimatedBandwidthMbps"": 2500.0,
+            ""modelCacheCapGb"": 80.0,
+            ""leaseTtlSec"": 12,
+            ""gpu"": { ""available"": true, ""name"": ""RTX 5080"", ""vramTotalMb"": 16303, ""vramUsedMb"": 14800, ""vramFreeMb"": 1503, ""utilPct"": 96 }
+        }";
+
+        var active = JsonSerializer.Deserialize<NodeApplianceStatus>(rustPayload, NodeJson.Options);
+        Assert.NotNull(active);
+        Assert.Equal("training", active!.WorkerPhase);
+        Assert.Equal("cpu_offload", active.AssignedTrainingTier);
+        Assert.Equal("slot_worker", active.AssignedInferenceRole);
+        Assert.Equal(80.0, active.ModelCacheCapGb);
+        Assert.Equal(12, active.LeaseTtlSec);
+        Assert.Equal("TRAINING", NodeApplianceFormatting.FormatHeaderBanner(active));
+        Assert.Equal(string.Empty, NodeApplianceFormatting.FormatWorkerErrorText(active));
+
+        string telemetryLine = NodeApplianceFormatting.FormatWorkerTelemetryLine(active);
+        Assert.Contains("TRAINING", telemetryLine);
+        Assert.Contains("TRAIN:CPU OFFLOAD", telemetryLine);
+        Assert.Contains("INF:SLOT WORKER", telemetryLine);
+        Assert.Contains("GPU 96%", telemetryLine);
+        Assert.Contains("2.8/s", telemetryLine);
+
+        active.WorkerPhase = "error";
+        active.WorkerError = "SHA-256 mismatch while syncing base model";
+        Assert.Equal("WORKER ERROR", NodeApplianceFormatting.FormatHeaderBanner(active));
+        Assert.Equal("ERROR: SHA-256 mismatch while syncing base model", NodeApplianceFormatting.FormatWorkerErrorText(active));
+    }
 }

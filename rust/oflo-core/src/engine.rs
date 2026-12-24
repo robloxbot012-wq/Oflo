@@ -1184,6 +1184,179 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcPoolReconfigureOutcome {
+    pub ok: bool,
+    pub rolled_back: bool,
+    pub rpc_endpoints: Vec<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+}
+
+/// Atomically reconfigures ServerPC `llama-server` between Solo and Wired `--rpc` pooling:
+/// 1. Notifies `jstack-router` (`rpcReconfiguring = true`) to hold incoming requests in its 15s queue.
+/// 2. Updates `engine-config.json` with `.bak` backup (writing or clearing `rpcEndpoints`/`splitMode`/`tensorSplit`).
+/// 3. Restarts `llama-server` on `127.0.0.1:11436` and waits for `/health`.
+/// 4. On success, clears `rpcReconfiguring = false`. On failure, restores `.bak` and restarts solo fallback.
+pub async fn reconfigure_rpc_pool_atomic(
+    state_dir: &Path,
+    engine_dir: &Path,
+    rpc_endpoints: &[String],
+    tensor_split: Option<&[f64]>,
+    router_backends_url: Option<&str>,
+) -> Result<RpcPoolReconfigureOutcome, String> {
+    let config_path = state_dir.join("engine-config.json");
+    let sd = state_dir.to_path_buf();
+    let ed = engine_dir.to_path_buf();
+    let router_url = router_backends_url.map(str::to_string);
+
+    reconfigure_rpc_pool_atomic_with_hooks(
+        &config_path,
+        rpc_endpoints,
+        tensor_split,
+        move |reconfiguring| {
+            let url = router_url.clone();
+            async move {
+                if let Some(u) = url {
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(2))
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
+                    let _ = client
+                        .post(&u)
+                        .json(&json!({ "rpcReconfiguring": reconfiguring }))
+                        .send()
+                        .await;
+                }
+            }
+        },
+        move |cfg_val| {
+            let sd = sd.clone();
+            let ed = ed.clone();
+            async move {
+                let model_path = cfg_val
+                    .get("modelPath")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "engine-config.json missing modelPath".to_string())?
+                    .to_string();
+                let llama_exe = resolve_llama_server_exe(&ed);
+                if !llama_exe.is_file() {
+                    return Err(format!("llama-server not found at {}", llama_exe.display()));
+                }
+                stop_engine_stack();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let args = build_llama_server_args(&cfg_val, DEFAULT_ENGINE_HOST, DEFAULT_ENGINE_PORT, &model_path);
+                let mut cmd = Command::new(&llama_exe);
+                cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
+                hide_window(&mut cmd);
+                let child = cmd.spawn().map_err(|e| format!("Failed spawning llama-server: {e}"))?;
+                let pid = child.id();
+                let _ = fs::write(sd.join("llama-server.pid"), pid.to_string());
+                let healthy = wait_for_health_or_exit(
+                    &format!("http://{DEFAULT_ENGINE_HOST}:{DEFAULT_ENGINE_PORT}/health"),
+                    Some(pid),
+                    Duration::from_secs(14),
+                )
+                .await;
+                if matches!(healthy, Ok(true)) {
+                    Ok(())
+                } else {
+                    kill_pid_best_effort(pid);
+                    Err("llama-server failed health check during RPC pool reconfigure".to_string())
+                }
+            }
+        },
+    )
+    .await
+}
+
+/// Testable core of `reconfigure_rpc_pool_atomic` with injectable router notification & engine restart hooks.
+pub async fn reconfigure_rpc_pool_atomic_with_hooks<N, NFut, S, SFut>(
+    engine_config_path: &Path,
+    rpc_endpoints: &[String],
+    tensor_split: Option<&[f64]>,
+    mut notify_router: N,
+    mut restart_engine: S,
+) -> Result<RpcPoolReconfigureOutcome, String>
+where
+    N: FnMut(bool) -> NFut,
+    NFut: Future<Output = ()>,
+    S: FnMut(Value) -> SFut,
+    SFut: Future<Output = Result<(), String>>,
+{
+    let raw = fs::read_to_string(engine_config_path)
+        .map_err(|e| format!("Failed reading {}: {e}", engine_config_path.display()))?;
+    let mut next_cfg: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid engine-config.json: {e}"))?;
+    let obj = next_cfg
+        .as_object_mut()
+        .ok_or_else(|| "engine-config.json root must be a JSON object".to_string())?;
+
+    let cleaned: Vec<String> = rpc_endpoints
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        obj.remove("rpcEndpoints");
+        obj.remove("splitMode");
+        obj.remove("tensorSplit");
+    } else {
+        obj.insert(
+            "rpcEndpoints".to_string(),
+            Value::Array(cleaned.iter().cloned().map(Value::String).collect()),
+        );
+        obj.insert("splitMode".to_string(), Value::String("layer".to_string()));
+        if let Some(ts) = tensor_split.filter(|s| !s.is_empty()) {
+            obj.insert(
+                "tensorSplit".to_string(),
+                Value::Array(ts.iter().copied().map(|v| json!(v)).collect()),
+            );
+        }
+    }
+
+    notify_router(true).await;
+    write_engine_config_with_backup(engine_config_path, &next_cfg)
+        .map_err(|e| format!("Failed writing engine-config.json backup: {e}"))?;
+
+    match restart_engine(next_cfg).await {
+        Ok(()) => {
+            notify_router(false).await;
+            Ok(RpcPoolReconfigureOutcome {
+                ok: true,
+                rolled_back: false,
+                rpc_endpoints: cleaned.clone(),
+                message: if cleaned.is_empty() {
+                    "Reconfigured llama-server atomically to Solo mode.".to_string()
+                } else {
+                    format!(
+                        "Reconfigured llama-server atomically with {} RPC endpoints.",
+                        cleaned.len()
+                    )
+                },
+                error_detail: None,
+            })
+        }
+        Err(err) => {
+            let restored = restore_engine_config_backup(engine_config_path).unwrap_or(false);
+            notify_router(false).await;
+            Ok(RpcPoolReconfigureOutcome {
+                ok: false,
+                rolled_back: restored,
+                rpc_endpoints: Vec::new(),
+                message: if restored {
+                    format!("RPC pool reconfigure failed ({err}); restored prior engine-config.json.")
+                } else {
+                    format!("RPC pool reconfigure failed ({err}); no .bak available.")
+                },
+                error_detail: Some(err),
+            })
+        }
+    }
+}
+
 // ============================================================================
 // Structured Rust Doctor Diagnostics
 // ============================================================================
@@ -1799,5 +1972,51 @@ mod cluster_engine_tests {
         let modern = bin_dir.join(modern_name);
         fs::write(&modern, b"stub").unwrap();
         assert_eq!(resolve_rpc_server_exe(tmp.path()), modern);
+    }
+
+    #[tokio::test]
+    async fn reconfigure_rpc_pool_atomic_toggles_hold_queue_and_rolls_back_on_error() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("engine-config.json");
+        fs::write(&cfg_path, r#"{"modelPath":"C:\\models\\test.gguf","nParallel":4}"#).unwrap();
+
+        let hold_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let he1 = std::sync::Arc::clone(&hold_events);
+        let ok_res = reconfigure_rpc_pool_atomic_with_hooks(
+            &cfg_path,
+            &["192.168.137.2:50052".to_string()],
+            Some(&[0.6, 0.4]),
+            move |flag| {
+                let h = std::sync::Arc::clone(&he1);
+                async move { h.lock().unwrap().push(flag); }
+            },
+            |val| async move {
+                assert_eq!(val["rpcEndpoints"][0], "192.168.137.2:50052");
+                assert_eq!(val["splitMode"], "layer");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ok_res.ok && !ok_res.rolled_back);
+        assert_eq!(*hold_events.lock().unwrap(), vec![true, false]);
+
+        let he2 = std::sync::Arc::clone(&hold_events);
+        let fail_res = reconfigure_rpc_pool_atomic_with_hooks(
+            &cfg_path,
+            &[],
+            None,
+            move |flag| {
+                let h = std::sync::Arc::clone(&he2);
+                async move { h.lock().unwrap().push(flag); }
+            },
+            |_val| async move { Err("simulated restart error".to_string()) },
+        )
+        .await
+        .unwrap();
+        assert!(!fail_res.ok && fail_res.rolled_back);
+        let restored: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(restored["rpcEndpoints"][0], "192.168.137.2:50052");
+        assert_eq!(*hold_events.lock().unwrap(), vec![true, false, true, false]);
     }
 }

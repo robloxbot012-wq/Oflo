@@ -172,6 +172,102 @@ public partial class LocalInferenceView : UserControl
         return "";
     }
 
+    public static string FormatInferenceWorkerCardLine(ContributingGpuNodeDto node)
+    {
+        string roleTag = string.IsNullOrWhiteSpace(node.AssignedInferenceRole)
+            ? node.Role.ToUpperInvariant()
+            : ClusterTelemetryFormatter.FormatInferenceRoleBadge(node.AssignedInferenceRole);
+        string phaseTag = ClusterTelemetryFormatter.FormatWorkerPhase(node.WorkerPhase);
+        string linkTag = ClusterTelemetryFormatter.FormatLinkClassBadge(node.LinkClass, node.EstimatedBandwidthMbps);
+        string vram = node.VramTotalMb > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.0}/{node.VramTotalMb / 1024.0:0.0}G")
+            : "0G";
+        string tps = node.ThroughputMetric > 0.05
+            ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.0} tok/s")
+            : "";
+        string linkPart = string.IsNullOrEmpty(linkTag) ? "" : $" · {linkTag}";
+        return $"{node.MachineName} [{roleTag}] · {phaseTag}{linkPart} · GPU {node.UtilPct}% · VRAM {vram}{tps}";
+    }
+
+    private void RenderInferenceWorkerCardsAndErrors(IReadOnlyList<ContributingGpuNodeDto> contribNodes, NetcodeTelemetryDto? cluster)
+    {
+        if (ClusterInferenceWorkerCards != null)
+        {
+            ClusterInferenceWorkerCards.Children.Clear();
+            bool hasTelemetryNodes = contribNodes.Any(n =>
+                !string.IsNullOrWhiteSpace(n.WorkerPhase)
+                || !string.IsNullOrWhiteSpace(n.AssignedInferenceRole)
+                || !string.IsNullOrWhiteSpace(n.LinkClass)
+                || !string.IsNullOrWhiteSpace(n.WorkerError));
+            if (hasTelemetryNodes && contribNodes.Count > 0)
+            {
+                ClusterInferenceWorkerCards.Visibility = Visibility.Visible;
+                foreach (var n in contribNodes)
+                {
+                    bool isErr = !string.IsNullOrWhiteSpace(n.WorkerError)
+                        || string.Equals(n.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+                    var card = new Border
+                    {
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(0),
+                        Padding = new Thickness(6, 2, 6, 2),
+                        Margin = new Thickness(0, 0, 6, 3)
+                    };
+                    card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
+                    card.SetResourceReference(Border.BorderBrushProperty, isErr ? "SignalDanger" : (n.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
+
+                    var stack = new StackPanel();
+                    var line = new TextBlock
+                    {
+                        Text = FormatInferenceWorkerCardLine(n),
+                        FontFamily = (FontFamily)FindResource("MonoFontFamily"),
+                        FontSize = 9.5
+                    };
+                    line.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : "TextPrimary");
+                    stack.Children.Add(line);
+
+                    double vramPct = n.VramTotalMb > 0 ? Math.Clamp(n.VramUsedMb * 100.0 / n.VramTotalMb, 0, 100) : 0;
+                    var bar = new ProgressBar
+                    {
+                        Minimum = 0,
+                        Maximum = 100,
+                        Value = vramPct,
+                        Height = 3,
+                        Margin = new Thickness(0, 2, 0, 0),
+                        BorderThickness = new Thickness(0)
+                    };
+                    bar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
+                    bar.SetResourceReference(ProgressBar.ForegroundProperty, isErr ? "SignalDanger" : "SignalLocal");
+                    stack.Children.Add(bar);
+
+                    card.Child = stack;
+                    ClusterInferenceWorkerCards.Children.Add(card);
+                }
+            }
+            else
+            {
+                ClusterInferenceWorkerCards.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        if (ClusterInferenceErrorBanner != null && ClusterInferenceErrorText != null)
+        {
+            string errBanner = ClusterTelemetryFormatter.FormatWorkerErrorBanner(
+                contribNodes,
+                !string.IsNullOrWhiteSpace(cluster?.DegradedReason) ? new[] { cluster!.DegradedReason! } : null);
+            if (!string.IsNullOrEmpty(errBanner))
+            {
+                SetText(ClusterInferenceErrorText, $"CLUSTER WORKER ERROR: {errBanner}");
+                ClusterInferenceErrorBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                SetText(ClusterInferenceErrorText, "");
+                ClusterInferenceErrorBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+    }
+
     private void RenderClusterTelemetryStrip(StatsSnapshot s)
     {
         if (ClusterTelemetryStrip == null) return;
@@ -179,16 +275,18 @@ public partial class LocalInferenceView : UserControl
         var contribNodes = s.ContributingNodes ?? new List<ContributingGpuNodeDto>();
         bool meshActive = cluster != null && cluster.Active;
         bool hasContrib = contribNodes.Count > 0;
+        bool hasNodeErrors = !string.IsNullOrEmpty(ClusterTelemetryFormatter.FormatWorkerErrorBanner(contribNodes));
         bool isClusterWaiting = !s.Gpu.Available
             && (s.Source ?? "").StartsWith("cluster-", StringComparison.OrdinalIgnoreCase);
 
-        if (!meshActive && !hasContrib && !isClusterWaiting)
+        if (!meshActive && !hasContrib && !isClusterWaiting && !hasNodeErrors)
         {
             ClusterTelemetryStrip.Visibility = Visibility.Collapsed;
             return;
         }
 
         ClusterTelemetryStrip.Visibility = Visibility.Visible;
+        RenderInferenceWorkerCardsAndErrors(contribNodes, cluster);
         if (meshActive && cluster != null)
         {
             bool degraded = !string.IsNullOrWhiteSpace(cluster.DegradedReason);

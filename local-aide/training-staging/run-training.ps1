@@ -1450,7 +1450,7 @@ try {
         } -IncludeLogTail
         $finalWritten = $true
         $exitCode = 1
-    } elseif ($IsClusterTraining) {
+    } elseif ($IsClusterTraining -and -not ($IsContinuousMode -and -not $DryRun -and ([string]::IsNullOrWhiteSpace($EffectiveClusterRole) -or $EffectiveClusterRole -ieq "server"))) {
         $tmpNodesFile = ""
         try {
             $ClusterTrainerScript = Join-Path $ScriptsDir "cluster_trainer.py"
@@ -1503,9 +1503,15 @@ try {
 
             $currentStage = "cluster_train"
             $bindHostEnv = if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_BIND_HOST)) { $env:OFLO_CLUSTER_BIND_HOST.Trim() } else { "0.0.0.0" }
-            $bindPortEnv = if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_COORD_PORT)) { $env:OFLO_CLUSTER_COORD_PORT.Trim() } else { "11439" }
+            $bindPortEnv = if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_COORD_PORT)) { $env:OFLO_CLUSTER_COORD_PORT.Trim() } else { "11438" }
+            if ([string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl) -and -not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_COORDINATOR_URL)) {
+                $EffectiveCoordinatorUrl = $env:OFLO_CLUSTER_COORDINATOR_URL.Trim()
+            }
             if ([string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl) -and -not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_URL)) {
                 $EffectiveCoordinatorUrl = $env:OFLO_CLUSTER_URL.Trim()
+            }
+            if ([string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl)) {
+                $EffectiveCoordinatorUrl = "http://127.0.0.1:11438"
             }
             $clusterArgs = @(
                 $ClusterTrainerScript,
@@ -1537,6 +1543,7 @@ try {
 
             $clusterPyEnv = @{
                 "OFLO_TRAINING_DIR"               = $BaseDir
+                "OFLO_CLUSTER_COORDINATOR_URL"    = $EffectiveCoordinatorUrl
                 "HF_HOME"                         = $HfHome
                 "HUGGINGFACE_HUB_CACHE"           = (Join-Path $HfHome "hub")
                 "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
@@ -1551,6 +1558,9 @@ try {
                 "PYTHONUNBUFFERED"                = "1"
                 "PYTHONUTF8"                      = "1"
                 "PYTHONIOENCODING"                = "utf-8"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_TOKEN)) {
+                $clusterPyEnv["OFLO_CLUSTER_TOKEN"] = $env:OFLO_CLUSTER_TOKEN.Trim()
             }
 
             Invoke-ProcessClean -Tag "cluster_trainer" -FilePath $PythonExe -ArgumentList $clusterArgs -ExtraEnv $clusterPyEnv -TimeoutSec 28800 -IgnoreExitCode -UpdateChildPid
@@ -1613,7 +1623,10 @@ try {
     } elseif ($IsContinuousMode -and -not $DryRun) {
         $didRunContinuous = $true
         try {
-            Write-Log "Starting CONTINUOUS Oflo training supervisor (method=$TrainingMethod, model=$OllamaLiveTag, PID=$PID, MaxRounds=$MaxRounds)"
+            Write-Log "Starting CONTINUOUS Oflo training supervisor (method=$TrainingMethod, model=$OllamaLiveTag, cluster=$IsClusterTraining, PID=$PID, MaxRounds=$MaxRounds)"
+            if ($Continuous -and -not (Test-Path -LiteralPath $StopFlagFile)) {
+                Set-ContinuousModeState $true "continuous_start"
+            }
             $crashRetries = 0
             $continuousProfileIdx = 0
             $maxProfileIdx = if ($cfg -and $cfg.gpu_saturation_profiles) { [Math]::Max(0, $cfg.gpu_saturation_profiles.Count - 1) } else { 4 }
@@ -1652,6 +1665,8 @@ try {
                     startedUtc        = $StartedUtc
                     continuousEnabled = $true
                     stopRequested     = $false
+                    cluster_training_active = $IsClusterTraining
+                    clusterTrainingActive   = $IsClusterTraining
                     pid               = $PID
                     childPid          = 0
                 } -IncludeLogTail
@@ -1663,6 +1678,18 @@ try {
                 if ($MaxRounds -gt 0) { $pyArgs += @("--max-rounds", "$MaxRounds") }
                 if ($StageOnExit) { $pyArgs += "--stage-on-exit" }
                 if ($winEndEpoch -gt 0) { $pyArgs += @("--window-end-epoch", "$winEndEpoch") }
+
+                $contCoordUrl = ""
+                if (-not [string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl)) {
+                    $contCoordUrl = $EffectiveCoordinatorUrl.Trim()
+                } elseif (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_COORDINATOR_URL)) {
+                    $contCoordUrl = $env:OFLO_CLUSTER_COORDINATOR_URL.Trim()
+                } elseif ($IsClusterTraining) {
+                    $contCoordUrl = "http://127.0.0.1:11438"
+                }
+                if (-not [string]::IsNullOrWhiteSpace($contCoordUrl)) {
+                    $pyArgs += @("--coordinator-url", $contCoordUrl)
+                }
 
                 $pyEnv = @{
                     "OFLO_TRAINING_DIR"               = $BaseDir
@@ -1680,6 +1707,12 @@ try {
                     "PYTHONUNBUFFERED"                = "1"
                     "PYTHONUTF8"                      = "1"
                     "PYTHONIOENCODING"                = "utf-8"
+                }
+                if (-not [string]::IsNullOrWhiteSpace($contCoordUrl)) {
+                    $pyEnv["OFLO_CLUSTER_COORDINATOR_URL"] = $contCoordUrl
+                }
+                if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_TOKEN)) {
+                    $pyEnv["OFLO_CLUSTER_TOKEN"] = $env:OFLO_CLUSTER_TOKEN.Trim()
                 }
                 Invoke-ProcessClean -Tag "continuous_trainer" -FilePath $PythonExe -ArgumentList $pyArgs -ExtraEnv $pyEnv -TimeoutSec 28800 -IgnoreExitCode -UpdateChildPid
                 $rc = [int]$script:LastChildExitCode
@@ -1815,10 +1848,20 @@ try {
                         $finalMsg = "Paused for interactive query ($pqReason); checkpoint saved cleanly"
                         break
                     }
-                    if ($MaxRounds -gt 0) { Set-ContinuousModeState $false "max_rounds_complete" }
-                    $finalState = "stopped"
-                    $finalMsg = "Stopped cleanly"
-                    break
+                    if ($MaxRounds -gt 0) {
+                        Set-ContinuousModeState $false "max_rounds_complete"
+                        $finalState = "done"
+                        $finalMsg = "Completed $MaxRounds round(s) cleanly"
+                        break
+                    }
+                    if ((Test-Path -LiteralPath $StopFlagFile) -or -not (Test-ContinuousEnabled)) {
+                        $finalState = "stopped"
+                        $finalMsg = "Stopped cleanly"
+                        break
+                    }
+                    Write-Log "continuous_trainer completed a cycle cleanly (exit 0); starting next continuous cycle with fresh dataset..."
+                    Start-Sleep -Seconds 2
+                    continue
                 }
 
                 if (Test-PauseForQueryRequested) {

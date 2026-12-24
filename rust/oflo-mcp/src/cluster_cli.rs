@@ -17,8 +17,10 @@ use oflo_core::cluster::roofline::{
 };
 use oflo_core::cluster::staging::PINNED_LLAMA_BUILD_REV;
 use oflo_core::cluster::supervisor::{
-    start_cluster_daemon, ClusterPlanRequest, ClusterRebalanceRequest, ClusterSupervisorState,
+    start_cluster_daemon, start_cluster_daemon_multi_bind, ClusterPlanRequest,
+    ClusterRebalanceRequest, ClusterSupervisorState,
 };
+use oflo_core::cluster::worker_agent::{spawn_worker_agent, WorkerAgentConfig};
 use oflo_core::{
     gguf, lan_policy, LanPairingManager, OfloConfigStore, OfloControlClient, ServerModeController,
 };
@@ -933,16 +935,32 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
 }
 
 /// Runs `oflo-mcp cluster-daemon` or headless `oflo-mcp worker` hosting the `:11438` control plane.
+/// In worker mode, spawns the exact same shared `worker_agent` FSM used by `oflo-node`.
 pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
     let port = flag_value(args, "--port")
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
-    let bind_ip: IpAddr = flag_value(args, "--bind")
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let bind_lan = has_flag(args, "--bind-lan");
+    let explicit_bind: Option<IpAddr> = flag_value(args, "--bind")
+        .and_then(|s| s.parse::<IpAddr>().ok());
+    let state_dir = flag_value(args, "--state-dir")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(OfloConfigStore::default_state_dir);
 
-    let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
+    let store = Arc::new(OfloConfigStore::new(state_dir.clone(), None));
+    if let Some(tok) = flag_value(args, "--token").filter(|s| !s.trim().is_empty()) {
+        let mut sec = store.load_secrets();
+        sec.host_auth_token = tok;
+        let _ = store.save_secrets(&sec);
+    }
     let _ = store.ensure_host_auth_token();
+
+    if let Some(cap_gb) = flag_value(args, "--cache-cap-gb").and_then(|s| s.parse::<u64>().ok()) {
+        let mut cfg = store.load();
+        cfg.cluster.model_cache_cap_gb = cap_gb.max(1);
+        let _ = store.save(cfg, false);
+    }
+
     if is_worker {
         if let Some(join_ip) = flag_value(args, "--join") {
             let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
@@ -954,7 +972,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
             cfg.cluster.enabled = true;
             cfg.cluster.set_node_mode(ClusterMachineRole::Host);
             if !cfg.cluster.manual_peer_ips.contains(&join_ip) {
-                cfg.cluster.manual_peer_ips.push(join_ip);
+                cfg.cluster.manual_peer_ips.insert(0, join_ip);
             }
             let _ = store.save(cfg, false);
         }
@@ -962,20 +980,91 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
 
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
     let sm = Arc::new(ServerModeController::new(None, None).with_repo_root(store.resolve_repo_root()));
-    let sup = Arc::new(ClusterSupervisorState::new(store, pairing, sm));
+    let sup = Arc::new(ClusterSupervisorState::new(Arc::clone(&store), Arc::clone(&pairing), sm));
 
-    let (addr, tx, handle) = match start_cluster_daemon(sup, bind_ip, port).await {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("Failed starting cluster daemon on {bind_ip}:{port}: {e}");
-            return 1;
+    // Register training-staging bundle and active base model on coordinator when available
+    let bundle_dir = flag_value(args, "--bundle-source")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| store.resolve_repo_root().join("local-aide").join("training-staging"));
+    if bundle_dir.is_dir() {
+        let _ = sup.register_training_bundle_dir(&bundle_dir);
+    }
+    if !is_worker {
+        sup.register_active_model_for_relay();
+    }
+
+    // Bind preferred wired/LAN IP + 127.0.0.1 when --bind-lan is passed (never public/Tailscale)
+    let (bound_label, tx, handle) = if bind_lan && explicit_bind.is_none() {
+        let cfg = store.load();
+        let ips = lan_policy::resolve_cluster_bind_ips(
+            cfg.cluster.transport_mode,
+            cfg.cluster.preferred_nic_name.as_deref(),
+        );
+        match start_cluster_daemon_multi_bind(Arc::clone(&sup), &ips, port).await {
+            Ok((addrs, tx, handle)) => {
+                let label = addrs
+                    .iter()
+                    .map(|a| format!("http://{a}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (label, tx, handle)
+            }
+            Err(e) => {
+                eprintln!("Failed starting cluster daemon (--bind-lan) on :{port}: {e}");
+                return 1;
+            }
+        }
+    } else {
+        let bind_ip = explicit_bind.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        match start_cluster_daemon(Arc::clone(&sup), bind_ip, port).await {
+            Ok((addr, tx, handle)) => (format!("http://{addr}"), tx, handle),
+            Err(e) => {
+                eprintln!("Failed starting cluster daemon on {bind_ip}:{port}: {e}");
+                return 1;
+            }
         }
     };
+
+    // Spawn shared persistent WorkerAgent in worker mode
+    let worker_handle = if is_worker {
+        let cfg = store.load();
+        let coord_url = flag_value(args, "--coordinator-url").or_else(|| {
+            cfg.cluster
+                .manual_peer_ips
+                .first()
+                .map(|ip| format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"))
+        });
+        coord_url.map(|url| {
+            let token = pairing.get_expected_host_token().unwrap_or_default();
+            let mut wcfg = WorkerAgentConfig::default_for_node(
+                url,
+                token,
+                sup.node_id.clone(),
+                cfg.machine_name.clone(),
+                "host".to_string(),
+                state_dir.clone(),
+                store.resolve_engine_dir(),
+            );
+            wcfg.bundle_source_dir = Some(bundle_dir.clone());
+            wcfg.contribute_hardware = cfg.cluster.contribute_host_hardware;
+            wcfg.lease_ttl_sec = cfg.cluster.lease_ttl_sec;
+            wcfg.model_cache_cap_gb = cfg.cluster.model_cache_cap_gb;
+            spawn_worker_agent(wcfg, Arc::clone(&sup.worker_wake_notify))
+        })
+    } else {
+        None
+    };
+
     eprintln!(
-        "oflo-mcp {} listening on http://{addr}",
-        if is_worker { "worker" } else { "cluster-daemon" }
+        "oflo-mcp {} listening on {}",
+        if is_worker { "worker" } else { "cluster-daemon" },
+        bound_label
     );
     let _ = tokio::signal::ctrl_c().await;
+    if let Some((_agent, wtx, wh)) = worker_handle {
+        let _ = wtx.send(());
+        let _ = wh.await;
+    }
     let _ = tx.send(());
     let _ = handle.await;
     0

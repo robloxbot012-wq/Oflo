@@ -1,4 +1,4 @@
-use crate::cluster::models::{ClusterTransportMode, LinkClass};
+use crate::cluster::models::{ClusterTransportMode, LinkClass, WireLinkClass};
 use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,63 @@ pub fn is_rfc3927_link_local(ip: IpAddr) -> bool {
         }
         IpAddr::V6(_) => false,
     }
+}
+
+/// Returns true for Windows ICS direct-Ethernet subnet `192.168.137.0/24`.
+/// NOTE: Must ALWAYS be combined with a physical wired NIC check (`LinkClass::WiredEthernet`)
+/// before ranking as `WireLinkClass::EthernetDirect` so Wi-Fi routers are never misclassified.
+pub fn is_ics_direct_ethernet(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            let b = v4.octets();
+            b[0] == 192 && b[1] == 168 && b[2] == 137
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Returns true iff `ip` is a direct-cable subnet (`169.254.0.0/16` or `192.168.137.0/24`)
+/// verified on a physical wired Ethernet adapter (`LinkClass::WiredEthernet`).
+pub fn is_physical_wired_direct_ethernet_ip(ip: IpAddr, adapter_link_class: LinkClass) -> bool {
+    if adapter_link_class != LinkClass::WiredEthernet {
+        return false;
+    }
+    let norm = normalize_ip(ip);
+    is_rfc3927_link_local(norm) || is_ics_direct_ethernet(norm)
+}
+
+/// Classifies an interface into the canonical `WireLinkClass` (`ethernetDirect` > `ethernetSwitch` > `lanWifi`),
+/// strictly enforcing a physical wired NIC check for both `169.254.0.0/16` and `192.168.137.0/24`.
+pub fn classify_wire_link_class(ip: IpAddr, adapter_link_class: LinkClass) -> WireLinkClass {
+    let norm = normalize_ip(ip);
+    if is_physical_wired_direct_ethernet_ip(norm, adapter_link_class) {
+        WireLinkClass::EthernetDirect
+    } else if adapter_link_class == LinkClass::WiredEthernet {
+        WireLinkClass::EthernetSwitch
+    } else {
+        WireLinkClass::LanWifi
+    }
+}
+
+/// Resolves the set of private bind IPs for `:11438` when binding LAN + loopback:
+/// returns preferred wired/LAN IP (if present) plus `127.0.0.1` without ever binding public or Tailscale IPs.
+pub fn resolve_cluster_bind_ips(
+    mode: ClusterTransportMode,
+    preferred_nic_name: Option<&str>,
+) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    let ifaces = get_local_cluster_interfaces(mode, preferred_nic_name);
+    if let Some(best) = ifaces.first() {
+        let ip = IpAddr::V4(best.iface.address);
+        if is_trusted_cluster_lan_ip(ip, best.iface.link_class) && !is_loopback(ip) {
+            ips.push(ip);
+        }
+    }
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    if !ips.contains(&lo) {
+        ips.push(lo);
+    }
+    ips
 }
 
 /// Permits loopback and RFC1918 private LAN; explicitly rejects Tailscale `100.64.0.0/10`,
@@ -327,14 +384,13 @@ pub fn select_ethernet_first_interface(
         }
     }
 
-    // In EthernetDirect mode, prefer a physical wired link-local NIC if present alongside no RFC1918
-    // or if both exist, direct-cable mode specifically favors wired NICs (already filtered above).
+    // In EthernetDirect mode, prefer a physical wired direct-cable NIC (`169.254/16` or wired `192.168.137/24`).
     if mode == ClusterTransportMode::EthernetDirect {
-        if let Some(ll) = candidates
+        if let Some(direct) = candidates
             .iter()
-            .find(|i| is_rfc3927_link_local(IpAddr::V4(i.address)))
+            .find(|i| is_physical_wired_direct_ethernet_ip(IpAddr::V4(i.address), i.link_class))
         {
-            return Some(*ll);
+            return Some(*direct);
         }
     }
 
@@ -809,5 +865,38 @@ mod tests {
         .expect("subnet pick");
         assert_eq!(peer_pick.address, Ipv4Addr::new(192, 168, 1, 20));
         assert_eq!(peer_pick.link_class, LinkClass::WiredEthernet);
+    }
+
+    #[test]
+    fn physical_wired_nic_check_gates_ethernet_direct_for_both_apipa_and_ics() {
+        let apipa: IpAddr = "169.254.10.2".parse().unwrap();
+        let ics: IpAddr = "192.168.137.1".parse().unwrap();
+        let switch_lan: IpAddr = "192.168.1.50".parse().unwrap();
+
+        // Physical wired NIC -> EthernetDirect for both 169.254/16 and 192.168.137/24
+        assert_eq!(
+            classify_wire_link_class(apipa, LinkClass::WiredEthernet),
+            WireLinkClass::EthernetDirect
+        );
+        assert_eq!(
+            classify_wire_link_class(ics, LinkClass::WiredEthernet),
+            WireLinkClass::EthernetDirect
+        );
+        assert_eq!(
+            classify_wire_link_class(switch_lan, LinkClass::WiredEthernet),
+            WireLinkClass::EthernetSwitch
+        );
+
+        // Wi-Fi NIC must NEVER be ranked as EthernetDirect even on 192.168.137.0/24 or 169.254.0.0/16
+        assert_eq!(
+            classify_wire_link_class(ics, LinkClass::Wifi),
+            WireLinkClass::LanWifi
+        );
+        assert_eq!(
+            classify_wire_link_class(apipa, LinkClass::Wifi),
+            WireLinkClass::LanWifi
+        );
+        assert!(!is_physical_wired_direct_ethernet_ip(ics, LinkClass::Wifi));
+        assert!(!is_physical_wired_direct_ethernet_ip(apipa, LinkClass::Unknown));
     }
 }

@@ -191,6 +191,7 @@ Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "server-mode") -DstDir (Join-Path
 
 # Worker training scripts so OfloNode can join DiLoCo multi-GPU cluster training out of the box
 $nodeTrainFiles = @(
+    "cluster_client.py", "cluster_worker_runner.py",
     "cluster_trainer.py", "train_lora.py", "run-training.ps1", "setup-venv.ps1",
     "status_writer.py", "adapter_state.py", "dataset_stream.py", "dataset_packs.py",
     "fit_control.py", "method_runners.py", "config.json", "gold.jsonl",

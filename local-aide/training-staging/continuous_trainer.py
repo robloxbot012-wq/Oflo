@@ -30,11 +30,12 @@ import math
 import os
 import re
 import shutil
+import socket
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     faulthandler.enable(all_threads=False)
@@ -58,6 +59,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import adapter_state
+import cluster_client
+import cluster_trainer
 import dataset_packs
 import dataset_stream
 import eval_metrics
@@ -73,10 +76,12 @@ from train_lora import (
     cleanup_cuda_memory,
     configure_hf_env,
     estimate_avg_tokens,
+    extract_peft_state_from_model,
     is_cuda_oom_error,
     load_config,
     load_jsonl_rows,
     load_model_unsloth_gguf,
+    load_peft_state_into_model,
 )
 
 EXIT_CLEAN_STOP = 0
@@ -962,6 +967,296 @@ def _build_method_dataset(method: str, rows: List[Dict[str, Any]], tokenizer: An
     return build_text_dataset(rows, tokenizer)
 
 
+class DynamicClusterRoundSession:
+    """Dynamic per-round cluster coordinator bridge talking to Rust `:11438`.
+
+    Per round:
+      1. `begin_round()` queries live `:11438` leases -> immediate full-utilization solo
+         when `isSolo` is True, or dynamic multi-node DiLoCo when `isSolo` is False.
+      2. After the server node trains its local shard, `finish_round_and_merge()` uploads its
+         delta, long-polls `/barrier?waitSec=5` (unblocking in <=15s if any worker lease drops),
+         executes DiLoCo Nesterov outer-momentum merge via `cluster_trainer.aggregate_lora_deltas`,
+         and publishes the merged checkpoint to `/rounds/{r}/checkpoint` for active & hot-rejoining workers.
+    """
+
+    def __init__(
+        self,
+        coordinator_url: str,
+        *,
+        auth_token: Optional[str] = None,
+        server_node_id: Optional[str] = None,
+        outer_lr: float = cluster_trainer.DEFAULT_OUTER_LR,
+        outer_momentum: float = cluster_trainer.DEFAULT_OUTER_MOMENTUM,
+        barrier_wait_sec: int = 5,
+        barrier_max_wait_sec: float = 300.0,
+        session_id: Optional[str] = None,
+    ) -> None:
+        self.client = cluster_client.ClusterControlClient(
+            coordinator_url=coordinator_url,
+            auth_token=auth_token,
+        )
+        self.server_node_id = str(server_node_id or os.environ.get("OFLO_CLUSTER_NODE_ID") or socket.gethostname()).strip()
+        self.outer_lr = float(outer_lr)
+        self.outer_momentum = float(outer_momentum)
+        self.barrier_wait_sec = max(1, int(barrier_wait_sec))
+        self.barrier_max_wait_sec = max(5.0, float(barrier_max_wait_sec))
+        self.session_id = str(session_id or f"cont-{int(time.time())}")
+        self.outer_momentum_state: Optional[Dict[str, Any]] = None
+        self.round_history: List[Dict[str, Any]] = []
+
+    def begin_round(
+        self,
+        round_num: int,
+        *,
+        base_model_tag: str = "",
+        base_model_digest: str = "",
+        dataset_path: Optional[Path] = None,
+        sample_count: Optional[int] = None,
+        lora_r: Optional[int] = None,
+        lora_alpha: Optional[int] = None,
+        target_modules: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        try:
+            info = self.client.begin_round(
+                round_num,
+                session_id=self.session_id,
+                base_model_tag=base_model_tag,
+                base_model_digest=base_model_digest,
+                dataset_path=dataset_path,
+                sample_count=sample_count,
+                lora_r=lora_r,
+                lora_alpha=lora_alpha,
+                target_modules=target_modules,
+            )
+            log(
+                f"Cluster :11438 round {round_num} begin: isSolo={info['isSolo']}, "
+                f"participants={len(info['participants'])}, tier3={len(info['tier3Nodes'])}"
+            )
+            return info
+        except Exception as exc:
+            log(
+                f"WARN: Cluster :11438 begin_round({round_num}) unreachable ({type(exc).__name__}: {exc}); "
+                f"falling back immediately to full solo server mode."
+            )
+            return {
+                "round": int(round_num),
+                "isSolo": True,
+                "serverProfile": {},
+                "participants": [{"nodeId": self.server_node_id, "nodeMode": "server"}],
+                "tier3Nodes": [],
+                "loraR": lora_r,
+                "loraAlpha": lora_alpha,
+                "targetModules": list(target_modules or []),
+                "fallbackSoloReason": str(exc),
+            }
+
+    def maybe_pull_server_shard(self, round_num: int, dest_path: Path) -> Optional[Path]:
+        try:
+            res = self.client.download_shard(round_num, self.server_node_id, dest_path=dest_path)
+            if int(res.get("sampleCount") or 0) > 0:
+                return Path(res["shardPath"])
+            return None
+        except cluster_client.ClusterHttpError as exc:
+            if exc.status == 404:
+                return None
+            log(f"WARN: server shard pull for round {round_num} failed (HTTP {exc.status}); using local round rows.")
+            return None
+        except Exception as exc:
+            log(f"WARN: server shard pull for round {round_num} failed ({exc}); using local round rows.")
+            return None
+
+    def finish_round_and_merge(
+        self,
+        round_num: int,
+        *,
+        base_weights: Mapping[str, Any],
+        local_weights: Mapping[str, Any],
+        local_sample_count: int,
+        steps_completed: int,
+        steps_per_sec: float,
+        adapter_config: Mapping[str, Any],
+        round_info: Mapping[str, Any],
+        stop_check: Optional[Callable[[], bool]] = None,
+        delta_format: str = "safetensors",
+        status_path: Optional[Path] = None,
+        base_model: str = "",
+    ) -> Dict[str, Any]:
+        if bool(round_info.get("isSolo", True)):
+            rec = {
+                "round": int(round_num),
+                "isSolo": True,
+                "merged": False,
+                "weights": dict(local_weights),
+                "momentum": self.outer_momentum_state,
+                "completedNodes": [self.server_node_id],
+                "droppedNodes": [],
+                "participatingNodes": 1,
+                "checkpointSha256": None,
+            }
+            self.round_history.append(
+                {"round": int(round_num), "isSolo": True, "completedNodes": [self.server_node_id], "droppedNodes": []}
+            )
+            return rec
+
+        local_bytes, local_sha, norm_fmt = cluster_trainer.serialize_weights_payload(
+            local_weights,
+            adapter_config=adapter_config,
+            fmt=delta_format,
+            metadata={"node_id": self.server_node_id, "round": str(int(round_num))},
+        )
+        self.client.upload_delta(
+            round_num,
+            node_id=self.server_node_id,
+            payload_bytes=local_bytes,
+            sample_count=max(1, int(local_sample_count)),
+            steps_completed=max(1, int(steps_completed)),
+            steps_per_sec=float(steps_per_sec),
+            fmt=norm_fmt,
+            sha256_hex=local_sha,
+        )
+
+        barrier = self.client.wait_for_barrier(
+            round_num,
+            wait_sec=self.barrier_wait_sec,
+            max_wait_sec=self.barrier_max_wait_sec,
+            stop_check=stop_check,
+        )
+        barrier_dropped = [
+            str(d.get("nodeId") if isinstance(d, Mapping) else d)
+            for d in (barrier.get("droppedNodes") or [])
+            if (d.get("nodeId") if isinstance(d, Mapping) else d)
+        ]
+        if barrier_dropped:
+            log(
+                f"Cluster round {round_num} barrier unblocked with dropped worker(s): {barrier_dropped}; "
+                f"merging surviving GPU(s) without stalling."
+            )
+
+        updates: List[Dict[str, Any]] = [
+            {
+                "nodeId": self.server_node_id,
+                "nodeMode": "server",
+                "sampleCount": max(1, int(local_sample_count)),
+                "weights": dict(local_weights),
+            }
+        ]
+        seen_ids = {self.server_node_id.lower()}
+
+        for d_entry in barrier.get("deltas") or []:
+            if not isinstance(d_entry, Mapping):
+                continue
+            nid = str(d_entry.get("nodeId") or "").strip()
+            if not nid or nid.lower() in seen_ids:
+                continue
+            seen_ids.add(nid.lower())
+            try:
+                raw_b, verified_sha, d_fmt = self.client.resolve_delta_payload_bytes(d_entry)
+                remote_w, _ = cluster_trainer.deserialize_weights_payload(
+                    raw_b,
+                    expected_sha256=verified_sha,
+                    fmt=d_fmt,
+                )
+                updates.append(
+                    {
+                        "nodeId": nid,
+                        "nodeMode": str(d_entry.get("nodeMode") or "worker"),
+                        "sampleCount": max(1, int(d_entry.get("sampleCount") or 1)),
+                        "vramTotalMb": float(d_entry.get("vramTotalMb") or 0.0),
+                        "weights": remote_w,
+                    }
+                )
+            except Exception as exc:
+                log(f"WARN: remote delta from node={nid} round {round_num} invalid ({exc}); treating as elastic drop.")
+                updates.append(
+                    {
+                        "nodeId": nid,
+                        "nodeMode": str(d_entry.get("nodeMode") or "worker"),
+                        "dropped": True,
+                        "dropReason": str(exc),
+                    }
+                )
+
+        for drop_id in barrier_dropped:
+            if drop_id.lower() not in seen_ids:
+                seen_ids.add(drop_id.lower())
+                updates.append(
+                    {
+                        "nodeId": drop_id,
+                        "nodeMode": "worker",
+                        "dropped": True,
+                        "dropReason": "lease_expired_or_dropped_at_barrier",
+                    }
+                )
+
+        expected_nodes: List[Dict[str, Any]] = []
+        for p in round_info.get("participants") or []:
+            if isinstance(p, Mapping):
+                expected_nodes.append(dict(p))
+            elif isinstance(p, str) and p.strip():
+                expected_nodes.append({"nodeId": p.strip(), "nodeMode": "worker"})
+
+        agg = cluster_trainer.aggregate_lora_deltas(
+            base_weights,
+            updates,
+            prev_momentum=self.outer_momentum_state,
+            outer_lr=self.outer_lr,
+            outer_momentum=self.outer_momentum,
+            round_num=round_num,
+            adapter_config=adapter_config,
+            status_path=status_path,
+            expected_nodes=expected_nodes or None,
+            sync_strategy=cluster_trainer.SYNC_STRATEGY_DILOCO,
+            base_model=base_model,
+            output_format=norm_fmt,
+        )
+        self.outer_momentum_state = agg["momentum"]
+        merged_weights = agg["newWeights"]
+
+        ckpt_bytes, ckpt_sha, ckpt_fmt = cluster_trainer.serialize_weights_payload(
+            merged_weights,
+            adapter_config=agg.get("adapterConfig") or adapter_config,
+            fmt=norm_fmt,
+            metadata={"round": str(int(round_num)), "merged": "true"},
+        )
+        self.client.upload_checkpoint(
+            round_num,
+            ckpt_bytes,
+            sha256_hex=ckpt_sha,
+            fmt=ckpt_fmt,
+            adapter_version=f"cluster-r{int(round_num)}",
+        )
+        completed_ids = [c["nodeId"] for c in agg["completedNodes"]]
+        dropped_ids = sorted(
+            set(barrier_dropped)
+            | {str(d.get("nodeId")) for d in agg.get("droppedNodes", []) if isinstance(d, Mapping) and d.get("nodeId")}
+        )
+        log(
+            f"Cluster round {round_num} DiLoCo merge complete: completed={completed_ids}, "
+            f"dropped={dropped_ids}, deltaL2={agg['deltaL2Norm']}, ckpt_sha={ckpt_sha[:12]}"
+        )
+        self.round_history.append(
+            {
+                "round": int(round_num),
+                "isSolo": False,
+                "completedNodes": completed_ids,
+                "droppedNodes": dropped_ids,
+                "checkpointSha256": ckpt_sha,
+            }
+        )
+        return {
+            "round": int(round_num),
+            "isSolo": False,
+            "merged": True,
+            "weights": merged_weights,
+            "momentum": agg["momentum"],
+            "completedNodes": completed_ids,
+            "droppedNodes": dropped_ids,
+            "participatingNodes": int(agg["participatingNodes"]),
+            "checkpointSha256": ckpt_sha,
+            "deltaL2Norm": agg["deltaL2Norm"],
+        }
+
+
 def run_continuous(args: argparse.Namespace) -> int:
     import unsloth  # noqa: F401 - must import before transformers/peft/trl for Blackwell patches
     import torch
@@ -1506,6 +1801,25 @@ def run_continuous(args: argparse.Namespace) -> int:
         loss_step_indices = [start_g + i for i in range(len(loss_history))]
     round_counter_session = 0
     prev_round_restored = bool(metrics.pop("pendingReloadRestored", False))
+    coord_url = (
+        str(getattr(args, "coordinator_url", None) or "").strip()
+        or os.environ.get("OFLO_CLUSTER_COORDINATOR_URL", "").strip()
+    )
+    cluster_session: Optional[DynamicClusterRoundSession] = None
+    if coord_url:
+        cluster_cfg_obj = cluster_trainer.ClusterTrainingConfig.from_dict(cfg)
+        cluster_session = DynamicClusterRoundSession(
+            coordinator_url=coord_url,
+            auth_token=getattr(args, "cluster_token", None),
+            server_node_id=getattr(args, "node_id", None),
+            outer_lr=cluster_cfg_obj.outer_lr,
+            outer_momentum=cluster_cfg_obj.outer_momentum,
+        )
+        log(
+            f"Unified dynamic cluster training enabled via :11438 coordinator={coord_url} "
+            f"(server_node_id={cluster_session.server_node_id}, outer_lr={cluster_session.outer_lr}, "
+            f"outer_momentum={cluster_session.outer_momentum})"
+        )
     prefetch_pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=1) if prefetch_enabled else None
     prefetch_future: Optional[Future] = None
     prefetched_round_num: Optional[int] = None
@@ -1618,6 +1932,9 @@ def run_continuous(args: argparse.Namespace) -> int:
             ran_steps = 0
             chunk_epochs: Optional[float] = None
             steps_this_round = round_steps
+            round_cluster_info: Optional[Dict[str, Any]] = None
+            theta_before_round: Optional[Dict[str, Any]] = None
+            round_train_t0 = time.time()
             try:
                 rows = load_jsonl_rows(round_path)
                 if training_method == "sft":
@@ -1625,6 +1942,55 @@ def run_continuous(args: argparse.Namespace) -> int:
                 if not rows:
                     log(f"WARN: Round {round_num} produced 0 rows after filtering; skipping round cleanly.")
                     continue
+                if cluster_session is not None:
+                    raw_targets_list = (
+                        list(target_plan.target_modules)
+                        if isinstance(target_plan.target_modules, (list, tuple))
+                        else list(cfg.get("target_modules", ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj"]))
+                    )
+                    round_cluster_info = cluster_session.begin_round(
+                        round_num,
+                        base_model_tag=base_model_tag,
+                        base_model_digest=base_model_digest,
+                        dataset_path=round_path,
+                        sample_count=len(rows),
+                        lora_r=lora_r,
+                        lora_alpha=lora_alpha,
+                        target_modules=raw_targets_list,
+                    )
+                    srv_prof = round_cluster_info.get("serverProfile") or {}
+                    if srv_prof.get("syncEverySteps") or srv_prof.get("steps"):
+                        steps_this_round = max(1, int(srv_prof.get("syncEverySteps") or srv_prof.get("steps")))
+                    if not round_cluster_info.get("isSolo", True):
+                        theta_before_round = extract_peft_state_from_model(model)
+                        srv_shard_tmp = state_dir / f"server_shard_r{round_num}.jsonl"
+                        pulled_shard = cluster_session.maybe_pull_server_shard(round_num, srv_shard_tmp)
+                        if pulled_shard is not None and pulled_shard.is_file():
+                            shard_rows = load_jsonl_rows(pulled_shard)
+                            if shard_rows:
+                                rows = shard_rows
+                            try:
+                                pulled_shard.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                        participant_ids = [
+                            str(p.get("nodeId") if isinstance(p, Mapping) else p)
+                            for p in (round_cluster_info.get("participants") or [])
+                        ]
+                        update_status(
+                            status_path,
+                            clusterTrainingActive=True,
+                            cluster_training_active=True,
+                            participatingNodes=participant_ids,
+                            tier3Nodes=list(round_cluster_info.get("tier3Nodes") or []),
+                        )
+                    else:
+                        update_status(
+                            status_path,
+                            clusterTrainingActive=False,
+                            cluster_training_active=False,
+                            participatingNodes=[cluster_session.server_node_id],
+                        )
                 train_dataset = _build_method_dataset(training_method, rows, tokenizer)
                 if len(train_dataset) == 0:
                     log(f"WARN: Round {round_num} produced empty {training_method} dataset; skipping round cleanly.")
@@ -1636,13 +2002,17 @@ def run_continuous(args: argparse.Namespace) -> int:
                 )
 
                 effective_bs = batch_size
+                if round_cluster_info and isinstance(round_cluster_info.get("serverProfile"), Mapping):
+                    sp_bs = round_cluster_info["serverProfile"].get("batchSize") or round_cluster_info["serverProfile"].get("batch_size")
+                    if sp_bs:
+                        effective_bs = max(1, int(sp_bs))
                 effective_ga = max(1, (8 // effective_bs))
                 if torch.cuda.is_available():
                     torch.cuda.reset_peak_memory_stats(0)
                 ckpt_tmp_dir = checkpoints_dir
                 ckpt_tmp_dir.mkdir(parents=True, exist_ok=True)
 
-                steps_this_round = round_steps
+                round_train_t0 = time.time()
 
                 class ContinuousCallback(TrainerCallback):
                     def __init__(self, r_begin_step: int, r_steps: int, eff_bs: int, eff_ga: int) -> None:
@@ -1871,6 +2241,47 @@ def run_continuous(args: argparse.Namespace) -> int:
                     peak_alloc = torch.cuda.max_memory_allocated(0) / (1024**3)
                     peak_res = torch.cuda.max_memory_reserved(0) / (1024**3)
                     log(f"Round {round_num} GPU peak VRAM: alloc={peak_alloc:.2f} GiB, reserved={peak_res:.2f} GiB ({gpu_layers_tag}, bs={effective_bs}x{effective_ga})")
+                if (
+                    cluster_session is not None
+                    and round_cluster_info is not None
+                    and not round_cluster_info.get("isSolo", True)
+                    and theta_before_round is not None
+                    and ran_steps > 0
+                ):
+                    round_elapsed_s = max(1e-3, time.time() - round_train_t0)
+                    local_after_w = extract_peft_state_from_model(model)
+                    merge_res = cluster_session.finish_round_and_merge(
+                        round_num,
+                        base_weights=theta_before_round,
+                        local_weights=local_after_w,
+                        local_sample_count=len(rows),
+                        steps_completed=ran_steps,
+                        steps_per_sec=ran_steps / round_elapsed_s,
+                        adapter_config={
+                            "peft_type": "LORA",
+                            "r": lora_r,
+                            "lora_alpha": lora_alpha,
+                            "lora_dropout": lora_dropout,
+                            "use_rslora": use_rslora,
+                            "target_modules": (
+                                list(target_plan.target_modules)
+                                if isinstance(target_plan.target_modules, (list, tuple))
+                                else list(cfg.get("target_modules", []))
+                            ),
+                            "task_type": "CAUSAL_LM",
+                        },
+                        round_info=round_cluster_info,
+                        stop_check=lambda: is_stop_requested(cfg),
+                        status_path=status_path,
+                        base_model=base_model_tag,
+                    )
+                    if merge_res.get("merged") and merge_res.get("weights"):
+                        load_peft_state_into_model(model, merge_res["weights"])
+                        update_status(
+                            status_path,
+                            participatingNodes=list(merge_res.get("completedNodes") or []),
+                            droppedNodes=list(merge_res.get("droppedNodes") or []),
+                        )
                 global_step += ran_steps
                 metrics["globalStep"] = global_step
                 del train_dataset, rows
@@ -2335,6 +2746,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile-index", type=int, default=0, help="Starting index into gpu_saturation_profiles")
     p.add_argument("--stage-on-exit", action="store_true", help="Stage unpromoted best candidate for export/eval when --max-rounds exits")
     p.add_argument("--window-end-epoch", type=float, default=0.0, help="Unix epoch seconds when the scheduled training window closes")
+    p.add_argument("--coordinator-url", default=None, help="Rust :11438 cluster coordinator URL (default env OFLO_CLUSTER_COORDINATOR_URL)")
+    p.add_argument("--cluster-token", default=None, help="Cluster Bearer token (default env OFLO_CLUSTER_TOKEN)")
+    p.add_argument("--node-id", default=None, help="Server nodeId for cluster rounds")
     return p
 
 

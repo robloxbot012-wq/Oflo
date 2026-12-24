@@ -144,6 +144,14 @@ public sealed class NodeApplianceStatus
     public List<NodeStorageDrive> Drives { get; set; } = new();
     public NodeActiveLease? ActiveLease { get; set; }
     public NodeServerModeStatus ServerMode { get; set; } = new();
+    public string WorkerPhase { get; set; } = "idle";
+    public string? WorkerError { get; set; }
+    public string AssignedTrainingTier { get; set; } = string.Empty;
+    public string AssignedInferenceRole { get; set; } = string.Empty;
+    public double ThroughputMetric { get; set; }
+    public double EstimatedBandwidthMbps { get; set; }
+    public double? ModelCacheCapGb { get; set; }
+    public int LeaseTtlSec { get; set; } = 12;
     public string StatusMessage { get; set; } = "Cluster appliance standby";
     public string UpdatedUtc { get; set; } = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
@@ -273,6 +281,17 @@ public static class NodeApplianceFormatting
     public static string FormatHeaderBanner(NodeApplianceStatus status)
     {
         if (status == null) return "DAEMON STANDBY";
+        if (!string.IsNullOrWhiteSpace(status.WorkerError) ||
+            string.Equals(status.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase))
+        {
+            return "WORKER ERROR";
+        }
+        if (!string.IsNullOrWhiteSpace(status.WorkerPhase) &&
+            !status.WorkerPhase.Equals("idle", StringComparison.OrdinalIgnoreCase) &&
+            !status.WorkerPhase.Equals("ready", StringComparison.OrdinalIgnoreCase))
+        {
+            return status.WorkerPhase.Trim().Replace('_', ' ').ToUpperInvariant();
+        }
         if (!status.DaemonOnline && status.OperatingState == NodeOperatingState.Standby)
         {
             return "CLUSTER NODE STANDBY";
@@ -293,6 +312,45 @@ public static class NodeApplianceFormatting
             NodeOperatingState.Offline => "DAEMON OFFLINE",
             _ => "CLUSTER NODE STANDBY"
         };
+    }
+
+    public static string FormatWorkerTelemetryLine(NodeApplianceStatus? status)
+    {
+        if (status == null) return "IDLE";
+        var parts = new List<string>();
+        string phase = string.IsNullOrWhiteSpace(status.WorkerPhase)
+            ? "IDLE"
+            : status.WorkerPhase.Trim().Replace('_', ' ').ToUpperInvariant();
+        parts.Add(phase);
+        if (!string.IsNullOrWhiteSpace(status.AssignedTrainingTier) &&
+            !status.AssignedTrainingTier.Equals("solo_excluded", StringComparison.OrdinalIgnoreCase))
+        {
+            parts.Add($"TRAIN:{status.AssignedTrainingTier.Trim().Replace('_', ' ').ToUpperInvariant()}");
+        }
+        if (!string.IsNullOrWhiteSpace(status.AssignedInferenceRole) &&
+            !status.AssignedInferenceRole.Equals("offline", StringComparison.OrdinalIgnoreCase))
+        {
+            parts.Add($"INF:{status.AssignedInferenceRole.Trim().Replace('_', ' ').ToUpperInvariant()}");
+        }
+        if (status.Gpu.UtilPct.HasValue)
+        {
+            parts.Add($"GPU {status.Gpu.UtilPct.Value:0}%");
+        }
+        if (status.ThroughputMetric > 0.05)
+        {
+            parts.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{status.ThroughputMetric:0.0}/s"));
+        }
+        return string.Join(" · ", parts);
+    }
+
+    public static string FormatWorkerErrorText(NodeApplianceStatus? status)
+    {
+        if (status == null) return string.Empty;
+        if (!string.IsNullOrWhiteSpace(status.WorkerError))
+            return $"ERROR: {status.WorkerError.Trim()}";
+        if (string.Equals(status.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase))
+            return "ERROR: Worker entered error state";
+        return string.Empty;
     }
 
     public static string FormatTransportBadge(ClusterTransportMode mode, NodeNetworkInfo? network = null)

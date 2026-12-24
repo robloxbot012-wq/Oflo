@@ -63,26 +63,50 @@ if ($Remove) {
     $addedList = New-Object System.Collections.ArrayList
     foreach ($r in @($baseline['firewallRulesAdded'])) { if ($r) { [void]$addedList.Add([string]$r) } }
 
-    foreach ($port in $Ports) {
+    $clusterPrivateSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
+    $clusterDirectPorts = @(11438, 11442, 50052)
+    $effectivePorts = New-Object System.Collections.ArrayList
+    foreach ($p in $Ports) { if ($effectivePorts -notcontains [int]$p) { [void]$effectivePorts.Add([int]$p) } }
+    foreach ($cp in $clusterDirectPorts) { if ($effectivePorts -notcontains $cp) { [void]$effectivePorts.Add($cp) } }
+
+    foreach ($port in $effectivePorts) {
         $proto = if ($port -eq 11437) { 'UDP' } else { 'TCP' }
+        $isClusterDirect = $clusterDirectPorts -contains [int]$port
         $ruleName = "$RulePrefix-$port"
         $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
         if ($existing) { continue }
         if ($simOnly) {
-            Write-Host "[DryRun] Would add Private $proto firewall rule $ruleName (port $port)" -ForegroundColor Cyan
+            if ($isClusterDirect) {
+                Write-Host "[DryRun] Would add subnet-scoped direct-Ethernet $proto firewall rule $ruleName (port $port, Profile Any, RFC1918+169.254/16)" -ForegroundColor Cyan
+            } else {
+                Write-Host "[DryRun] Would add Private $proto firewall rule $ruleName (port $port)" -ForegroundColor Cyan
+            }
             $changes++
             continue
         }
         try {
-            New-NetFirewallRule `
-                -DisplayName $ruleName `
-                -Direction Inbound `
-                -Protocol $proto `
-                -LocalPort $port `
-                -Action Allow `
-                -Profile Private `
-                -Description "Offload Server Mode LAN access for $proto/$port" `
-                -ErrorAction Stop | Out-Null
+            if ($isClusterDirect) {
+                New-NetFirewallRule `
+                    -DisplayName $ruleName `
+                    -Direction Inbound `
+                    -Protocol $proto `
+                    -LocalPort $port `
+                    -RemoteAddress $clusterPrivateSubnets `
+                    -Action Allow `
+                    -Profile Any `
+                    -Description "Offload Cluster private-subnet LAN/direct-Ethernet access for $proto/$port" `
+                    -ErrorAction Stop | Out-Null
+            } else {
+                New-NetFirewallRule `
+                    -DisplayName $ruleName `
+                    -Direction Inbound `
+                    -Protocol $proto `
+                    -LocalPort $port `
+                    -Action Allow `
+                    -Profile Private `
+                    -Description "Offload Server Mode LAN access for $proto/$port" `
+                    -ErrorAction Stop | Out-Null
+            }
             if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
             $changes++
         } catch {

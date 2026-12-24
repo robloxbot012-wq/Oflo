@@ -739,6 +739,48 @@
                               Checked="AutoToggle_Changed"
                               Unchecked="AutoToggle_Changed"/>
                 </UniformGrid>
+
+                <!-- Portable Model Cache Cap (GB) & Lease TTL (6..15s) -->
+                <Grid Margin="0,10,0,2">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="180"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="MODEL CACHE CAP (GB) — BLANK = AUTO (MIN 100 GB / 65% FREE)"
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontSize="9.5"
+                                   Margin="0,0,0,4"/>
+                        <TextBox x:Name="ModelCacheCapBox"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 Padding="6,4"
+                                 Background="{DynamicResource SurfaceWindow}"
+                                 Foreground="{DynamicResource TextPrimary}"
+                                 BorderBrush="{DynamicResource BorderHairline}"
+                                 BorderThickness="1"
+                                 ToolTip="Maximum LRU disk cache size in GB for relayed base models on this PC. Leave blank for Auto."
+                                 LostFocus="CacheOrLeaseInput_LostFocus"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="LEASE TTL (6–15 SEC)"
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontSize="9.5"
+                                   Margin="0,0,0,4"/>
+                        <TextBox x:Name="LeaseTtlSecBox"
+                                 Text="12"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 Padding="6,4"
+                                 Background="{DynamicResource SurfaceWindow}"
+                                 Foreground="{DynamicResource TextPrimary}"
+                                 BorderBrush="{DynamicResource BorderHairline}"
+                                 BorderThickness="1"
+                                 ToolTip="Cluster lease failover timeout in seconds (clamped strictly to 6..=15s)."
+                                 LostFocus="CacheOrLeaseInput_LostFocus"/>
+                    </StackPanel>
+                </Grid>
             </StackPanel>
         </Border>
 
@@ -755,6 +797,29 @@
                                Style="{DynamicResource TypeCaption}"
                                VerticalAlignment="Center"/>
                 </DockPanel>
+
+                <!-- Actionable Cluster / Worker Error Banner (zero silent failure) -->
+                <Border x:Name="ClusterErrorsBanner"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource SignalDanger}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="8,5"
+                        Margin="0,0,0,8"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="ClusterErrorsBannerText"
+                               Text=""
+                               Style="{DynamicResource TypeCallout}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               Foreground="{DynamicResource SignalDanger}"
+                               FontSize="10.5"
+                               TextWrapping="Wrap"/>
+                </Border>
+
+                <!-- Live Per-Node Worker Telemetry Cards (from :11438 leases) -->
+                <StackPanel x:Name="ClusterWorkerLeasesPanel"
+                            Margin="0,0,0,8"
+                            Visibility="Collapsed"/>
 
                 <!-- Active Contributing GPU Pool Capacity Summary -->
                 <Border x:Name="ContributingPoolSummaryBanner"

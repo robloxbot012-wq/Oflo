@@ -117,10 +117,11 @@ public sealed class OfloConfigStore
 
         try
         {
-            foreach (var drive in DriveInfo.GetDrives())
+            foreach (var drive in DriveInfo.GetDrives()
+                .Where(d => d.IsReady && d.DriveType == DriveType.Fixed)
+                .OrderByDescending(d => d.AvailableFreeSpace))
             {
-                if (!drive.IsReady || drive.DriveType != DriveType.Fixed) continue;
-                candidates.Add(Path.Combine(drive.RootDirectory.FullName, "qwen4-lora"));
+                candidates.Add(Path.Combine(drive.RootDirectory.FullName, "oflo", "training"));
             }
         }
         catch { }
@@ -332,7 +333,9 @@ public sealed class OfloConfigStore
                 NodeMode = localCluster.NodeMode,
                 ContributeHostHardware = localCluster.ContributeHostHardware,
                 TransportMode = localCluster.TransportMode,
-                NetworkLinkMode = localCluster.NetworkLinkMode
+                NetworkLinkMode = localCluster.NetworkLinkMode,
+                ModelCacheCapGb = localCluster.ModelCacheCapGb,
+                LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(baseCluster.LeaseTtlSec)
             }
             : baseCluster;
 
@@ -630,6 +633,10 @@ public sealed class OfloConfigStore
                 ? Math.Clamp(rawClusterTrain.OuterMomentum, 0.0, 0.999)
                 : 0.9
         };
+        int clampedLeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(rawCluster.LeaseTtlSec);
+        double? cleanModelCacheCapGb = (rawCluster.ModelCacheCapGb is double cap && double.IsFinite(cap) && cap > 0)
+            ? Math.Round(Math.Clamp(cap, 1.0, 100_000.0), 1)
+            : null;
         var cleanCluster = rawCluster with
         {
             Enabled = cfg.Role == OfloRole.Cluster && rawCluster.Enabled,
@@ -643,7 +650,9 @@ public sealed class OfloConfigStore
             RpcBackendPort = rawCluster.RpcBackendPort is >= 1024 and <= 65535 ? rawCluster.RpcBackendPort : ClusterConfigDto.DefaultRpcBackendPort,
             HelperDraftPort = rawCluster.HelperDraftPort is >= 1024 and <= 65535 ? rawCluster.HelperDraftPort : ClusterConfigDto.DefaultHelperDraftPort,
             VerifydPort = rawCluster.VerifydPort is >= 1024 and <= 65535 ? rawCluster.VerifydPort : ClusterConfigDto.DefaultVerifydPort,
-            LeaseTtlMs = Math.Clamp(rawCluster.LeaseTtlMs > 0 ? rawCluster.LeaseTtlMs : ClusterConfigDto.DefaultLeaseTtlMs, 3_000, 120_000),
+            ModelCacheCapGb = cleanModelCacheCapGb,
+            LeaseTtlSec = clampedLeaseTtlSec,
+            LeaseTtlMs = Math.Clamp(rawCluster.LeaseTtlMs > 0 ? rawCluster.LeaseTtlMs : clampedLeaseTtlSec * 1000L, 3_000, 120_000),
             PeerOverrides = rawCluster.PeerOverrides ?? new List<ClusterPeerOverrideDto>(),
             ManualPeerIps = cleanManualPeers
         };

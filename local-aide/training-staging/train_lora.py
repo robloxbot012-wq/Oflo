@@ -23,7 +23,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 os.environ.setdefault(
     "PYTORCH_CUDA_ALLOC_CONF",
@@ -739,60 +739,211 @@ def run_dry_run(
     return 0
 
 
-def train(args: argparse.Namespace) -> int:
-    cfg = load_config(Path(args.config))
-    hf_home = configure_hf_env(cfg)
-
-    dataset_path = Path(args.dataset or cfg.get("dataset_train_path", r"A:\qwen4-lora\datasets\train.jsonl"))
-    holdout_path = Path(args.holdout or cfg.get("dataset_holdout_path", r"A:\qwen4-lora\datasets\holdout.jsonl"))
-    adapters_dir = Path(cfg.get("adapters_dir", r"A:\qwen4-lora\adapters"))
-    status_path = Path(cfg.get("status_file", r"A:\qwen4-lora\state\training-status.json"))
-    version = args.version or next_adapter_version(adapters_dir)
-    resume_from = None if args.no_resume else resolve_latest_peft(adapters_dir)
-
-    if args.dry_run:
-        return run_dry_run(
-            cfg=cfg,
-            dataset_path=dataset_path,
-            holdout_path=holdout_path,
-            adapters_dir=adapters_dir,
-            version=version,
-            resume_from=resume_from,
-            max_steps=args.max_steps,
-        )
-
-    # Import Unsloth FIRST when installed; fall back cleanly to standard transformers+PEFT on worker GPUs
-    _has_unsloth = False
-    FastLanguageModel = None  # type: ignore
+def _detect_unsloth() -> Tuple[bool, Any]:
+    """Import Unsloth FIRST when installed; return (False, None) cleanly when absent."""
     try:
         import unsloth  # noqa: F401
         from unsloth import FastLanguageModel  # type: ignore
-        _has_unsloth = True
+
+        return True, FastLanguageModel
     except ImportError:
+        return False, None
+
+
+def build_tier2_offload_plan(
+    cfg: Mapping[str, Any],
+    *,
+    tier: str = "full_gpu",
+    has_unsloth: bool = True,
+    offload_layers: Any = None,
+    offload_embedding: Optional[bool] = None,
+    unsloth_tiled_mlp: Optional[bool] = None,
+    max_gpu_vram_gb: Optional[float] = None,
+    max_cpu_ram_gb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute canonical Tier 1 (full_gpu) or Tier 2 (cpu_offload) model load settings.
+
+    Tier 2 (`cpu_offload`) ALWAYS drives native Unsloth `offload_layers`, `offload_embedding`,
+    `unsloth_tiled_mlp`, and `UNSLOTH_OFFLOAD_DISK=0` when Unsloth is installed, falling back
+    to HuggingFace `max_memory`/`device_map="auto"` ONLY when Unsloth is absent.
+    """
+    norm_tier = str(tier or "full_gpu").strip().lower().replace("-", "_")
+    if norm_tier in ("cpuoffload", "cpu_offload", "tier2"):
+        norm_tier = "cpu_offload"
+    elif norm_tier in ("evaloffload", "eval_offload", "tier3"):
+        norm_tier = "eval_offload"
+    else:
+        norm_tier = "full_gpu"
+
+    if norm_tier == "cpu_offload":
+        if has_unsloth:
+            resolved_offload = offload_layers
+            if resolved_offload is None:
+                cfg_off = cfg.get("offload_layers")
+                resolved_offload = cfg_off if (cfg_off not in (None, 0, False)) else "auto"
+            resolved_emb = True if offload_embedding is None else bool(offload_embedding)
+            resolved_tiled = True if unsloth_tiled_mlp is None else bool(unsloth_tiled_mlp)
+            return {
+                "tier": "cpu_offload",
+                "backend": "unsloth_native_offload",
+                "has_unsloth": True,
+                "offload_layers": resolved_offload,
+                "offload_embedding": resolved_emb,
+                "unsloth_tiled_mlp": resolved_tiled,
+                "env": {"UNSLOTH_OFFLOAD_DISK": "0"},
+                "hf_device_map": None,
+                "hf_max_memory": None,
+                "use_kernels": False,
+                "attn_implementation": "sdpa",
+            }
+        gpu_gb = float(max_gpu_vram_gb) if max_gpu_vram_gb is not None else 0.0
+        if gpu_gb <= 0.0:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    gpu_gb = max(1.0, (torch.cuda.get_device_properties(0).total_memory / (1024**3)) * 0.85)
+            except Exception:
+                gpu_gb = 0.0
+        cpu_gb = float(max_cpu_ram_gb) if max_cpu_ram_gb is not None else 0.0
+        if cpu_gb <= 0.0:
+            try:
+                import psutil
+
+                cpu_gb = max(4.0, (psutil.virtual_memory().available / (1024**3)) * 0.80)
+            except Exception:
+                cpu_gb = 24.0
+        hf_max_memory: Dict[Any, str] = {"cpu": f"{max(4, int(math.floor(cpu_gb)))}GiB"}
+        if gpu_gb > 0.0:
+            hf_max_memory[0] = f"{max(1, int(math.floor(gpu_gb)))}GiB"
+        return {
+            "tier": "cpu_offload",
+            "backend": "hf_device_map_offload",
+            "has_unsloth": False,
+            "offload_layers": offload_layers if offload_layers is not None else "auto",
+            "offload_embedding": True if offload_embedding is None else bool(offload_embedding),
+            "unsloth_tiled_mlp": False,
+            "env": {"UNSLOTH_OFFLOAD_DISK": "0"},
+            "hf_device_map": "auto",
+            "hf_max_memory": hf_max_memory,
+            "use_kernels": False,
+            "attn_implementation": "sdpa",
+        }
+
+    resolved_offload = cfg.get("offload_layers", 0) if offload_layers is None else offload_layers
+    resolved_emb = cfg.get("offload_embedding", None) if offload_embedding is None else bool(offload_embedding)
+    resolved_tiled = (
+        bool(cfg.get("unsloth_tiled_mlp", False))
+        if unsloth_tiled_mlp is None
+        else bool(unsloth_tiled_mlp)
+    )
+    env_map: Dict[str, str] = {}
+    if bool(cfg.get("forbid_disk_offload", False)):
+        env_map["UNSLOTH_OFFLOAD_DISK"] = "0"
+    return {
+        "tier": norm_tier,
+        "backend": "unsloth_full_gpu" if has_unsloth else "hf_full_gpu",
+        "has_unsloth": bool(has_unsloth),
+        "offload_layers": resolved_offload,
+        "offload_embedding": resolved_emb,
+        "unsloth_tiled_mlp": resolved_tiled,
+        "env": env_map,
+        "hf_device_map": "auto" if not has_unsloth else None,
+        "hf_max_memory": None,
+        "use_kernels": False,
+        "attn_implementation": "sdpa",
+    }
+
+
+def load_peft_state_into_model(
+    model: Any,
+    weights_or_path: Union[Mapping[str, Any], str, Path],
+) -> Dict[str, int]:
+    """Load LoRA weights in-memory into an already-loaded warm PEFT model."""
+    import torch
+    from peft import set_peft_model_state_dict
+
+    if isinstance(weights_or_path, (str, Path)):
+        p = Path(weights_or_path)
+        if p.is_dir():
+            p = p / "adapter_model.safetensors"
+        from safetensors.torch import load_file
+
+        sd = load_file(str(p))
+    elif isinstance(weights_or_path, Mapping):
+        sd = {
+            str(k): (v if isinstance(v, torch.Tensor) else torch.as_tensor(v))
+            for k, v in weights_or_path.items()
+        }
+    else:
+        raise TypeError(f"Unsupported PEFT weights input: {type(weights_or_path).__name__}")
+
+    incompatible = set_peft_model_state_dict(model, sd)
+    missing = len(getattr(incompatible, "missing_keys", []) or [])
+    unexpected = len(getattr(incompatible, "unexpected_keys", []) or [])
+    return {"loaded": len(sd), "missing": missing, "unexpected": unexpected}
+
+
+def extract_peft_state_from_model(model: Any) -> Dict[str, Any]:
+    """Snapshot LoRA trainable state dict from a warm PEFT model onto CPU tensors."""
+    try:
+        from peft import get_peft_model_state_dict
+
+        raw_sd = get_peft_model_state_dict(model)
+    except Exception:
+        raw_sd = {k: v for k, v in model.state_dict().items() if "lora_" in k}
+    out: Dict[str, Any] = {}
+    for k, v in raw_sd.items():
+        if hasattr(v, "detach"):
+            out[str(k)] = v.detach().cpu().clone()
+        else:
+            out[str(k)] = v
+    return out
+
+
+def load_model_and_tokenizer(
+    cfg: Mapping[str, Any],
+    *,
+    hf_home: Optional[Path] = None,
+    status_path: Optional[Path] = None,
+    run_start_ts: Optional[float] = None,
+    override_base_model: Optional[str] = None,
+    override_gguf_file: Optional[str] = None,
+    start_profile_idx: int = 0,
+    tier: str = "full_gpu",
+    offload_layers: Any = None,
+    offload_embedding: Optional[bool] = None,
+    unsloth_tiled_mlp: Optional[bool] = None,
+    lora_r: Optional[int] = None,
+    lora_alpha: Optional[int] = None,
+    target_modules: Optional[Sequence[str]] = None,
+    max_seq_len: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    grad_accum: Optional[int] = None,
+    resume_from: Optional[Union[Path, str, Mapping[str, Any]]] = None,
+    attach_peft: bool = True,
+    max_gpu_vram_gb: Optional[float] = None,
+    max_cpu_ram_gb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Load base model + tokenizer once (warm across rounds) and optionally attach PEFT LoRA.
+
+    Supports Tier 1 (`full_gpu`) and Tier 2 (`cpu_offload`, native Unsloth offload with
+    `UNSLOTH_OFFLOAD_DISK=0` when Unsloth is installed, or HF `max_memory`/`device_map`
+    fallback only when Unsloth is absent). Preserves `use_kernels=False` and
+    `attn_implementation="sdpa"`.
+    """
+    cfg_dict = dict(cfg)
+    resolved_hf_home = hf_home if hf_home is not None else configure_hf_env(cfg_dict)
+    resolved_status = status_path if status_path is not None else Path(
+        cfg_dict.get("status_file", str(Path(tempfile.gettempdir()) / "oflo-training-status.json"))
+    )
+    ts0 = float(run_start_ts) if run_start_ts is not None else time.time()
+
+    has_unsloth, FastLanguageModel = _detect_unsloth()
+    if not has_unsloth:
         log("Unsloth not installed on this PC; using native PyTorch CUDA + transformers + PEFT QLoRA backend.")
 
     import torch
-    from transformers import TrainerCallback
-    from trl import SFTConfig, SFTTrainer
-
-    run_start_ts = time.time()
-    rows = load_jsonl_rows(dataset_path)
-    if not rows:
-        raise SystemExit(f"No training rows found in {dataset_path}. Run prepare_dataset.py first.")
-    holdout_rows = load_jsonl_rows(holdout_path)
-
-    lora_r = int(cfg.get("lora_r", 16))
-    lora_alpha = int(cfg.get("lora_alpha", 16))
-    lora_dropout = float(cfg.get("lora_dropout", 0.0))
-    use_rslora = bool(cfg.get("use_rslora", True))
-    gguf_arch = str(cfg.get("gguf_arch", "qwen4exp")).lower()
-    skip_moe_routed = bool(cfg.get("skip_moe_routed_experts", True))
-    target_modules = list(
-        cfg.get("target_modules", ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj"])
-    )
-    max_seq_len = int(cfg.get("max_seq_len", 1024))
-    batch_size = int(cfg.get("batch_size", 1))
-    cfg_ga = int(cfg.get("gradient_accumulation_steps", 4))
 
     try:
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -800,79 +951,128 @@ def train(args: argparse.Namespace) -> int:
     except Exception:
         pass
 
-    profiles = cfg.get("gpu_saturation_profiles") or [
-        {
-            "name": "configured",
-            "offload_layers": cfg.get("offload_layers", 0),
-            "offload_embedding": cfg.get("offload_embedding", True),
-            "batch_size": batch_size,
-            "grad_accum": cfg_ga,
-            "max_seq_len": max_seq_len,
-        }
-    ]
-    start_profile_idx = max(0, min(int(getattr(args, "profile_index", 0) or 0), len(profiles) - 1))
-    lora_summary = f"{'rsLoRA' if use_rslora else 'LoRA'} r={lora_r}, alpha={lora_alpha}, seq={max_seq_len}, targets={len(target_modules)}"
-
-    existing_status = read_status(status_path)
-    started_utc = existing_status.get("startedUtc") or datetime.now(timezone.utc).isoformat()
-
-    update_status(
-        status_path,
-        state="running",
-        stage="train_lora",
-        stageIndex=3,
-        stageTotal=5,
-        stageDetail="Initializing Unsloth Direct-GGUF QLoRA trainer...",
-        startedUtc=started_utc,
-        elapsedSec=_elapsed_from_status(status_path, run_start_ts),
-        datasetRows=len(rows),
-        holdoutRows=len(holdout_rows),
-        adapterVersion=version,
-        loraConfigSummary=lora_summary,
+    eff_lora_r = int(lora_r if lora_r is not None else cfg_dict.get("lora_r", 16))
+    eff_lora_alpha = int(lora_alpha if lora_alpha is not None else cfg_dict.get("lora_alpha", 16))
+    lora_dropout = float(cfg_dict.get("lora_dropout", 0.0))
+    use_rslora = bool(cfg_dict.get("use_rslora", True))
+    gguf_arch = str(cfg_dict.get("gguf_arch", "qwen4exp")).lower()
+    skip_moe_routed = bool(cfg_dict.get("skip_moe_routed_experts", True))
+    explicit_targets = list(target_modules) if target_modules else None
+    eff_target_modules = list(
+        explicit_targets
+        if explicit_targets is not None
+        else cfg_dict.get("target_modules", ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj"])
     )
+    eff_max_seq_len = int(max_seq_len if max_seq_len is not None else cfg_dict.get("max_seq_len", 1024))
+    eff_batch_size = int(batch_size if batch_size is not None else cfg_dict.get("batch_size", 1))
+    eff_grad_accum = int(grad_accum if grad_accum is not None else cfg_dict.get("gradient_accumulation_steps", 4))
 
-    log(
-        f"Starting Unsloth Direct-GGUF QLoRA | version={version} | train_rows={len(rows)} "
-        f"| holdout_rows={len(holdout_rows)} | profile_start={start_profile_idx}/{len(profiles)} | {lora_summary}"
+    offload_plan = build_tier2_offload_plan(
+        cfg_dict,
+        tier=tier,
+        has_unsloth=has_unsloth,
+        offload_layers=offload_layers,
+        offload_embedding=offload_embedding,
+        unsloth_tiled_mlp=unsloth_tiled_mlp,
+        max_gpu_vram_gb=max_gpu_vram_gb,
+        max_cpu_ram_gb=max_cpu_ram_gb,
     )
+    for env_k, env_v in offload_plan.get("env", {}).items():
+        os.environ[str(env_k)] = str(env_v)
 
+    if offload_plan["tier"] == "cpu_offload":
+        profiles: List[Dict[str, Any]] = [
+            {
+                "name": "tier2-cpu-offload",
+                "offload_layers": offload_plan["offload_layers"],
+                "offload_embedding": offload_plan["offload_embedding"],
+                "unsloth_tiled_mlp": offload_plan["unsloth_tiled_mlp"],
+                "batch_size": eff_batch_size,
+                "grad_accum": eff_grad_accum,
+                "max_seq_len": eff_max_seq_len,
+            }
+        ]
+    else:
+        profiles = list(
+            cfg_dict.get("gpu_saturation_profiles")
+            or [
+                {
+                    "name": "configured",
+                    "offload_layers": offload_plan["offload_layers"],
+                    "offload_embedding": offload_plan["offload_embedding"],
+                    "unsloth_tiled_mlp": offload_plan["unsloth_tiled_mlp"],
+                    "batch_size": eff_batch_size,
+                    "grad_accum": eff_grad_accum,
+                    "max_seq_len": eff_max_seq_len,
+                }
+            ]
+        )
+
+    idx_start = max(0, min(int(start_profile_idx or 0), len(profiles) - 1))
     model = None
     tokenizer = None
     base_label = ""
-    active_profile_idx = start_profile_idx
-    active_profile = profiles[start_profile_idx]
+    active_profile_idx = idx_start
+    active_profile = profiles[idx_start]
     last_load_exc: Optional[Exception] = None
-    explicit_override = bool(args.base_model or args.gguf_file)
-    for idx_p in range(start_profile_idx, len(profiles)):
+    explicit_override = bool(override_base_model or override_gguf_file)
+    lora_summary = f"{'rsLoRA' if use_rslora else 'LoRA'} r={eff_lora_r}, alpha={eff_lora_alpha}, seq={eff_max_seq_len}, targets={len(eff_target_modules)}"
+
+    for idx_p in range(idx_start, len(profiles)):
         prof = profiles[idx_p]
         p_name = str(prof.get("name", f"profile-{idx_p}"))
-        p_offload = prof.get("offload_layers", cfg.get("offload_layers", 0))
-        p_offload_emb = prof.get("offload_embedding", cfg.get("offload_embedding", True))
-        log(f"Trying GPU saturation profile [{idx_p + 1}/{len(profiles)}]: {p_name} (offload_layers={p_offload}, offload_embedding={p_offload_emb})")
+        p_offload = offload_layers if offload_layers is not None else prof.get("offload_layers", offload_plan["offload_layers"])
+        p_offload_emb = (
+            bool(offload_embedding)
+            if offload_embedding is not None
+            else prof.get("offload_embedding", offload_plan["offload_embedding"])
+        )
+        p_tiled_mlp = (
+            bool(unsloth_tiled_mlp)
+            if unsloth_tiled_mlp is not None
+            else prof.get("unsloth_tiled_mlp", offload_plan["unsloth_tiled_mlp"])
+        )
+        log(
+            f"Trying GPU saturation profile [{idx_p + 1}/{len(profiles)}]: {p_name} "
+            f"(tier={offload_plan['tier']}, backend={offload_plan['backend']}, "
+            f"offload_layers={p_offload}, offload_embedding={p_offload_emb}, tiled_mlp={p_tiled_mlp})"
+        )
         try:
-            if _has_unsloth:
+            if has_unsloth:
+                load_cfg = dict(cfg_dict)
+                load_cfg["max_seq_len"] = int(max_seq_len if max_seq_len is not None else prof.get("max_seq_len", eff_max_seq_len))
+                if offload_plan["tier"] == "cpu_offload":
+                    load_cfg["forbid_disk_offload"] = True
                 model, tokenizer, base_label = load_model_unsloth_gguf(
-                    cfg=cfg,
-                    hf_home=hf_home,
-                    status_path=status_path,
-                    run_start_ts=run_start_ts,
-                    override_base_model=args.base_model,
-                    override_gguf_file=args.gguf_file,
+                    cfg=load_cfg,
+                    hf_home=resolved_hf_home,
+                    status_path=resolved_status,
+                    run_start_ts=ts0,
+                    override_base_model=override_base_model,
+                    override_gguf_file=override_gguf_file,
                     offload_layers_override=p_offload,
                     offload_embedding_override=p_offload_emb,
+                    unsloth_tiled_mlp_override=p_tiled_mlp,
                     disable_hf_fallback=not explicit_override,
                 )
             else:
                 import importlib.util
                 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
-                model_id = str(args.base_model or cfg.get("hf_base_model") or cfg.get("base_model") or "Qwen/Qwen2.5-0.5B-Instruct").strip()
+                model_id = str(
+                    override_base_model
+                    or cfg_dict.get("hf_base_model")
+                    or cfg_dict.get("base_model")
+                    or "Qwen/Qwen2.5-0.5B-Instruct"
+                ).strip()
                 base_label = model_id
                 tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
                 use_bf16_load = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
                 load_dtype = torch.bfloat16 if use_bf16_load else torch.float16
                 has_triton = importlib.util.find_spec("triton") is not None
-                use_4bit = bool(cfg.get("load_in_4bit", True)) and torch.cuda.is_available() and has_triton
+                use_4bit = bool(cfg_dict.get("load_in_4bit", True)) and torch.cuda.is_available() and has_triton
+                hf_max_mem = offload_plan.get("hf_max_memory")
+                hf_dev_map = offload_plan.get("hf_device_map") or ("auto" if torch.cuda.is_available() else None)
                 model = None
                 if use_4bit:
                     try:
@@ -881,14 +1081,17 @@ def train(args: argparse.Namespace) -> int:
                             bnb_4bit_quant_type="nf4",
                             bnb_4bit_use_double_quant=True,
                             bnb_4bit_compute_dtype=load_dtype,
+                            llm_int8_enable_fp32_cpu_offload=(offload_plan["tier"] == "cpu_offload"),
                         )
                         q_kwargs: Dict[str, Any] = {
                             "quantization_config": bnb_cfg,
-                            "device_map": "auto",
+                            "device_map": hf_dev_map or "auto",
                             "trust_remote_code": True,
                             "attn_implementation": "sdpa",
                             "use_kernels": False,
                         }
+                        if hf_max_mem:
+                            q_kwargs["max_memory"] = hf_max_mem
                         try:
                             model = AutoModelForCausalLM.from_pretrained(model_id, **q_kwargs)
                         except TypeError:
@@ -900,11 +1103,13 @@ def train(args: argparse.Namespace) -> int:
                 if model is None:
                     load_kwargs: Dict[str, Any] = {
                         "dtype": load_dtype,
-                        "device_map": "auto" if torch.cuda.is_available() else None,
+                        "device_map": hf_dev_map,
                         "trust_remote_code": True,
                         "attn_implementation": "sdpa",
                         "use_kernels": False,
                     }
+                    if hf_max_mem:
+                        load_kwargs["max_memory"] = hf_max_mem
                     try:
                         model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
                     except TypeError:
@@ -915,15 +1120,16 @@ def train(args: argparse.Namespace) -> int:
                         model.set_use_kernels(False)
                     except Exception:
                         pass
-                if hasattr(model, "gradient_checkpointing_enable") and bool(cfg.get("gradient_checkpointing", True)):
+                if hasattr(model, "gradient_checkpointing_enable") and bool(cfg_dict.get("gradient_checkpointing", True)):
                     model.gradient_checkpointing_enable()
+
             active_profile_idx = idx_p
             active_profile = prof
-            batch_size = int(prof.get("batch_size", batch_size))
-            cfg_ga = int(prof.get("grad_accum", cfg_ga))
-            max_seq_len = int(prof.get("max_seq_len", max_seq_len))
+            eff_batch_size = int(batch_size if batch_size is not None else prof.get("batch_size", eff_batch_size))
+            eff_grad_accum = int(grad_accum if grad_accum is not None else prof.get("grad_accum", eff_grad_accum))
+            eff_max_seq_len = int(max_seq_len if max_seq_len is not None else prof.get("max_seq_len", eff_max_seq_len))
             gpu_layers_tag = f"{40 - int(p_offload)}/40L" if isinstance(p_offload, int) else "autoL"
-            lora_summary = f"{'rsLoRA' if use_rslora else 'LoRA'} r={lora_r} {gpu_layers_tag} bs={batch_size}x{cfg_ga} seq={max_seq_len}"
+            lora_summary = f"{'rsLoRA' if use_rslora else 'LoRA'} r={eff_lora_r} {gpu_layers_tag} bs={eff_batch_size}x{eff_grad_accum} seq={eff_max_seq_len}"
             log(f"Activated profile '{p_name}': {lora_summary}")
             break
         except Exception as exc:
@@ -933,108 +1139,209 @@ def train(args: argparse.Namespace) -> int:
             cuda_ok = cleanup_cuda_memory()
             if not cuda_ok and idx_p + 1 < len(profiles):
                 update_status(
-                    status_path,
+                    resolved_status,
                     stage="train_lora",
                     stageDetail=f"CUDA OOM on profile '{p_name}'; restarting cleanly on next VRAM profile...",
-                    elapsedSec=_elapsed_from_status(status_path, run_start_ts),
+                    elapsedSec=_elapsed_from_status(resolved_status, ts0),
                 )
-                return EXIT_OOM_STEPDOWN
+                return {
+                    "model": None,
+                    "tokenizer": None,
+                    "base_label": base_label,
+                    "has_unsloth": has_unsloth,
+                    "active_profile_idx": idx_p,
+                    "active_profile": prof,
+                    "profiles": profiles,
+                    "batch_size": eff_batch_size,
+                    "grad_accum": eff_grad_accum,
+                    "max_seq_len": eff_max_seq_len,
+                    "lora_r": eff_lora_r,
+                    "lora_alpha": eff_lora_alpha,
+                    "lora_dropout": lora_dropout,
+                    "use_rslora": use_rslora,
+                    "target_modules": eff_target_modules,
+                    "tier": offload_plan["tier"],
+                    "offload_plan": offload_plan,
+                    "lora_summary": lora_summary,
+                    "oom_stepdown_requested": True,
+                }
 
     if model is None or tokenizer is None:
-        raise RuntimeError(f"All GPU saturation profiles failed to load Qwen4 GGUF (last error: {last_load_exc})")
+        raise RuntimeError(f"All GPU saturation profiles failed to load base model (last error: {last_load_exc})")
 
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    update_status(
-        status_path,
-        stage="train_lora",
-        stageIndex=3,
-        stageTotal=5,
-        stageDetail=f"Attaching LoRA adapters ({lora_summary})...",
-        baseModelLabel=base_label,
-        loraConfigSummary=lora_summary,
-        elapsedSec=_elapsed_from_status(status_path, run_start_ts),
-    )
-
-    peft_kwargs: Dict[str, Any] = {
-        "r": lora_r,
-        "lora_alpha": lora_alpha,
-        "lora_dropout": lora_dropout,
-        "use_rslora": use_rslora,
-        "bias": "none",
-        "use_gradient_checkpointing": "unsloth",
-        "max_seq_length": max_seq_len,
-        "random_state": 3407,
-    }
-    if gguf_arch == "qwen4exp" and skip_moe_routed:
-        # Target only Q8_0 Attention + all 40 shared_expert MLP layers; skip 256 routed MoE experts
-        # (prevents 1.87B-param VRAM explosion & guarantees 100% merge parity with export_adapter.py).
-        peft_kwargs["target_modules"] = QWEN4_TARGET_REGEX
-        peft_kwargs["target_parameters"] = []
-    else:
-        peft_kwargs["target_modules"] = target_modules
-
-    if _has_unsloth and FastLanguageModel is not None:
-        model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
-    else:
-        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-
-        if bool(cfg.get("load_in_4bit", True)) and torch.cuda.is_available():
-            try:
-                model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=bool(cfg.get("gradient_checkpointing", True)))
-            except Exception:
-                pass
-        lora_cfg = LoraConfig(
-            r=lora_r,
-            lora_alpha=lora_alpha,
-            lora_dropout=lora_dropout,
-            use_rslora=use_rslora,
-            bias="none",
-            task_type="CAUSAL_LM",
-            target_modules=target_modules,
+    if attach_peft:
+        update_status(
+            resolved_status,
+            stage="train_lora",
+            stageIndex=3,
+            stageTotal=5,
+            stageDetail=f"Attaching LoRA adapters ({lora_summary})...",
+            baseModelLabel=base_label,
+            loraConfigSummary=lora_summary,
+            elapsedSec=_elapsed_from_status(resolved_status, ts0),
         )
-        model = get_peft_model(model, lora_cfg)
+        peft_kwargs: Dict[str, Any] = {
+            "r": eff_lora_r,
+            "lora_alpha": eff_lora_alpha,
+            "lora_dropout": lora_dropout,
+            "use_rslora": use_rslora,
+            "bias": "none",
+            "use_gradient_checkpointing": "unsloth",
+            "max_seq_length": eff_max_seq_len,
+            "random_state": 3407,
+        }
+        if explicit_targets is not None:
+            peft_kwargs["target_modules"] = eff_target_modules
+        elif gguf_arch == "qwen4exp" and skip_moe_routed:
+            peft_kwargs["target_modules"] = QWEN4_TARGET_REGEX
+            peft_kwargs["target_parameters"] = []
+        else:
+            peft_kwargs["target_modules"] = eff_target_modules
 
-    if resume_from is not None:
-        prior_weights = resume_from / "adapter_model.safetensors"
-        if prior_weights.is_file():
+        if has_unsloth and FastLanguageModel is not None:
+            model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
+        else:
+            from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+            if bool(cfg_dict.get("load_in_4bit", True)) and torch.cuda.is_available():
+                try:
+                    model = prepare_model_for_kbit_training(
+                        model,
+                        use_gradient_checkpointing=bool(cfg_dict.get("gradient_checkpointing", True)),
+                    )
+                except Exception:
+                    pass
+            lora_cfg = LoraConfig(
+                r=eff_lora_r,
+                lora_alpha=eff_lora_alpha,
+                lora_dropout=lora_dropout,
+                use_rslora=use_rslora,
+                bias="none",
+                task_type="CAUSAL_LM",
+                target_modules=eff_target_modules,
+            )
+            model = get_peft_model(model, lora_cfg)
+
+        if resume_from is not None:
             try:
-                from safetensors.torch import load_file
-                from peft import set_peft_model_state_dict
-
-                sd = load_file(str(prior_weights))
-                incompatible = set_peft_model_state_dict(model, sd)
-                log(
-                    f"Resumed LoRA weights from {prior_weights} "
-                    f"(missing={len(getattr(incompatible, 'missing_keys', []))}, "
-                    f"unexpected={len(getattr(incompatible, 'unexpected_keys', []))})"
-                )
+                if isinstance(resume_from, Mapping):
+                    stats = load_peft_state_into_model(model, resume_from)
+                    log(f"Loaded initial LoRA weights in-memory ({stats['loaded']} tensors)")
+                else:
+                    prior_path = Path(resume_from)
+                    prior_weights = prior_path / "adapter_model.safetensors" if prior_path.is_dir() else prior_path
+                    if prior_weights.is_file():
+                        stats = load_peft_state_into_model(model, prior_weights)
+                        log(
+                            f"Resumed LoRA weights from {prior_weights} "
+                            f"(missing={stats['missing']}, unexpected={stats['unexpected']})"
+                        )
             except Exception as exc:
                 log(f"Could not resume prior LoRA weights from {resume_from} ({exc}); starting fresh.")
 
-    model.print_trainable_parameters()
+        if hasattr(model, "print_trainable_parameters"):
+            model.print_trainable_parameters()
 
-    train_dataset = build_text_dataset(rows, tokenizer)
-    eval_dataset = build_text_dataset(holdout_rows, tokenizer) if holdout_rows else None
-    avg_seq_tokens = estimate_avg_tokens(train_dataset, tokenizer, max_seq_len)
+    return {
+        "model": model,
+        "tokenizer": tokenizer,
+        "base_label": base_label,
+        "has_unsloth": has_unsloth,
+        "active_profile_idx": active_profile_idx,
+        "active_profile": active_profile,
+        "profiles": profiles,
+        "batch_size": eff_batch_size,
+        "grad_accum": eff_grad_accum,
+        "max_seq_len": eff_max_seq_len,
+        "lora_r": eff_lora_r,
+        "lora_alpha": eff_lora_alpha,
+        "lora_dropout": lora_dropout,
+        "use_rslora": use_rslora,
+        "target_modules": eff_target_modules,
+        "tier": offload_plan["tier"],
+        "offload_plan": offload_plan,
+        "lora_summary": lora_summary,
+        "oom_stepdown_requested": False,
+    }
+
+
+def run_lora_round_in_process(
+    model: Any,
+    tokenizer: Any,
+    cfg: Mapping[str, Any],
+    *,
+    rows: Optional[List[Dict[str, Any]]] = None,
+    dataset_path: Optional[Union[str, Path]] = None,
+    holdout_rows: Optional[List[Dict[str, Any]]] = None,
+    output_peft_dir: Optional[Union[str, Path]] = None,
+    work_tmp_dir: Optional[Union[str, Path]] = None,
+    max_steps: int = 0,
+    batch_size: Optional[int] = None,
+    grad_accum: Optional[int] = None,
+    max_seq_len: Optional[int] = None,
+    learning_rate: Optional[float] = None,
+    lora_r: Optional[int] = None,
+    lora_alpha: Optional[int] = None,
+    target_modules: Optional[Sequence[str]] = None,
+    status_path: Optional[Path] = None,
+    run_start_ts: Optional[float] = None,
+    version: str = "round",
+    base_label: str = "",
+    has_unsloth: bool = False,
+    active_profile_idx: int = 0,
+    profiles: Optional[Sequence[Mapping[str, Any]]] = None,
+    initial_weights: Optional[Union[Mapping[str, Any], str, Path]] = None,
+    stop_check: Optional[Callable[[], bool]] = None,
+    extra_callbacks: Optional[Sequence[Any]] = None,
+    seed: int = 3407,
+    update_dashboard_status: bool = True,
+) -> Dict[str, Any]:
+    """Execute one SFT LoRA round on an ALREADY-LOADED warm `(model, tokenizer)` in-process."""
+    import importlib.util as _ilu
+    import torch
+    from transformers import TrainerCallback
+    from trl import SFTConfig, SFTTrainer
+
+    cfg_dict = dict(cfg)
+    ts0 = float(run_start_ts) if run_start_ts is not None else time.time()
+    resolved_status = status_path if status_path is not None else Path(
+        cfg_dict.get("status_file", str(Path(tempfile.gettempdir()) / "oflo-training-status.json"))
+    )
+
+    if initial_weights is not None:
+        load_peft_state_into_model(model, initial_weights)
+
+    resolved_rows = list(rows) if rows is not None else (load_jsonl_rows(Path(dataset_path)) if dataset_path else [])
+    if not resolved_rows:
+        raise ValueError("No training rows provided to run_lora_round_in_process.")
+    resolved_holdout = list(holdout_rows) if holdout_rows else []
+
+    eff_bs = int(batch_size if batch_size is not None else cfg_dict.get("batch_size", 1))
+    cfg_ga = int(grad_accum if grad_accum is not None else cfg_dict.get("gradient_accumulation_steps", 4))
+    eff_ga = min(cfg_ga, max(1, len(resolved_rows) // 4)) if len(resolved_rows) >= 4 else max(1, min(cfg_ga, len(resolved_rows)))
+    eff_seq = int(max_seq_len if max_seq_len is not None else cfg_dict.get("max_seq_len", 1024))
+    eff_lr = float(learning_rate if learning_rate is not None else cfg_dict.get("learning_rate", 2e-4))
+    num_train_epochs = float(cfg_dict.get("num_train_epochs", 2))
+    min_steps = int(cfg_dict.get("min_steps", 8))
+    logging_steps = max(1, int(cfg_dict.get("logging_steps", 1)))
+    warmup_ratio = float(cfg_dict.get("warmup_ratio", 0.05))
+
+    train_dataset = build_text_dataset(resolved_rows, tokenizer)
+    eval_dataset = build_text_dataset(resolved_holdout, tokenizer) if resolved_holdout else None
+    avg_seq_tokens = estimate_avg_tokens(train_dataset, tokenizer, eff_seq)
     log(
         f"Prepared datasets: train={len(train_dataset)}, holdout={len(eval_dataset) if eval_dataset else 0}, "
         f"avg_tokens={avg_seq_tokens:.1f}"
     )
 
     use_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
-    grad_accum = min(cfg_ga, max(1, len(rows) // 4))
-    num_train_epochs = float(cfg.get("num_train_epochs", 2))
-    min_steps = int(cfg.get("min_steps", 8))
-    logging_steps = max(1, int(cfg.get("logging_steps", 1)))
-    learning_rate = float(cfg.get("learning_rate", 2e-4))
-    warmup_ratio = float(cfg.get("warmup_ratio", 0.05))
-
-    steps_per_epoch = max(1, math.ceil(len(rows) / max(1, batch_size * grad_accum)))
+    steps_per_epoch = max(1, math.ceil(len(resolved_rows) / max(1, eff_bs * eff_ga)))
     est_epoch_steps = max(1, int(math.ceil(steps_per_epoch * num_train_epochs)))
-    if args.max_steps > 0:
-        resolved_max_steps = int(args.max_steps)
+    if int(max_steps) > 0:
+        resolved_max_steps = int(max_steps)
     elif est_epoch_steps < min_steps:
         resolved_max_steps = min_steps
     else:
@@ -1047,26 +1354,23 @@ def train(args: argparse.Namespace) -> int:
         else num_train_epochs
     )
     log(
-        f"Schedule: batch_size={batch_size}, grad_accum={grad_accum} (cfg={cfg_ga}), "
+        f"Schedule: batch_size={eff_bs}, grad_accum={eff_ga} (cfg={cfg_ga}), "
         f"epochs={num_train_epochs}, min_steps={min_steps}, max_steps={resolved_max_steps}, "
-        f"planned_steps={planned_steps}, bf16={use_bf16}, lr={learning_rate}"
+        f"planned_steps={planned_steps}, bf16={use_bf16}, lr={eff_lr}"
     )
 
-    version_dir = adapters_dir / version
-    peft_dir = version_dir / "peft"
-    run_tmp_dir = version_dir / "_checkpoints"
-    peft_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_tmp = work_tmp_dir is None
+    run_tmp_dir = Path(work_tmp_dir) if work_tmp_dir is not None else Path(tempfile.mkdtemp(prefix="oflo_round_"))
     run_tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    import importlib.util as _ilu
-    _optim_name = "adamw_8bit" if (_has_unsloth or _ilu.find_spec("triton") is not None) else "adamw_torch"
+    _optim_name = "adamw_8bit" if (has_unsloth or _ilu.find_spec("triton") is not None) else "adamw_torch"
     sft_params = inspect.signature(SFTConfig.__init__).parameters
     sft_kwargs: Dict[str, Any] = {
         "output_dir": str(run_tmp_dir),
-        "per_device_train_batch_size": batch_size,
+        "per_device_train_batch_size": eff_bs,
         "per_device_eval_batch_size": 1,
-        "gradient_accumulation_steps": grad_accum,
-        "learning_rate": learning_rate,
+        "gradient_accumulation_steps": eff_ga,
+        "learning_rate": eff_lr,
         "num_train_epochs": num_train_epochs,
         "max_steps": resolved_max_steps,
         "logging_steps": logging_steps,
@@ -1074,13 +1378,13 @@ def train(args: argparse.Namespace) -> int:
         "lr_scheduler_type": "cosine",
         "weight_decay": 0.01,
         "bf16": use_bf16,
-        "fp16": not use_bf16,
+        "fp16": (not use_bf16) and torch.cuda.is_available(),
         "save_strategy": "no",
         "report_to": [],
         "dataset_text_field": "text",
         "packing": False,
         "dataloader_num_workers": 0,
-        "seed": 3407,
+        "seed": int(seed),
     }
     if "warmup_steps" in sft_params:
         sft_kwargs["warmup_steps"] = max(1, int(round(planned_steps * warmup_ratio)))
@@ -1088,9 +1392,9 @@ def train(args: argparse.Namespace) -> int:
         sft_kwargs["warmup_ratio"] = warmup_ratio
 
     if "max_length" in sft_params:
-        sft_kwargs["max_length"] = max_seq_len
+        sft_kwargs["max_length"] = eff_seq
     elif "max_seq_length" in sft_params:
-        sft_kwargs["max_seq_length"] = max_seq_len
+        sft_kwargs["max_seq_length"] = eff_seq
 
     has_eval = eval_dataset is not None and len(eval_dataset) > 0
     eval_key = "eval_strategy" if "eval_strategy" in sft_params else "evaluation_strategy"
@@ -1104,7 +1408,7 @@ def train(args: argparse.Namespace) -> int:
         def __init__(self) -> None:
             self.train_begin_ts: float = time.time()
             self.last_logged_eval: bool = False
-            self.samples_per_step = max(1, batch_size * grad_accum)
+            self.samples_per_step = max(1, eff_bs * eff_ga)
             self.loss_hist: List[float] = []
             self.eval_hist: List[float] = []
 
@@ -1122,14 +1426,16 @@ def train(args: argparse.Namespace) -> int:
                 sps = round((step * self.samples_per_step) / train_elapsed, 3)
                 if avg_seq_tokens > 0:
                     tps = round((step * self.samples_per_step * avg_seq_tokens) / train_elapsed, 1)
-            return _elapsed_from_status(status_path, run_start_ts), eta, sps, tps, pct
+            return _elapsed_from_status(resolved_status, ts0), eta, sps, tps, pct
 
         def on_train_begin(self, cb_args, state, control, **kwargs):
             self.train_begin_ts = time.time()
+            if not update_dashboard_status:
+                return
             total_steps = int(state.max_steps) if state.max_steps and state.max_steps > 0 else planned_steps
             total_ep = float(state.num_train_epochs) if state.num_train_epochs else effective_epochs
             update_status(
-                status_path,
+                resolved_status,
                 state="running",
                 stage="train_lora",
                 stageIndex=3,
@@ -1141,7 +1447,7 @@ def train(args: argparse.Namespace) -> int:
                 totalEpochs=round(total_ep, 2),
                 progressPct=0,
                 etaSec=None,
-                elapsedSec=_elapsed_from_status(status_path, run_start_ts),
+                elapsedSec=_elapsed_from_status(resolved_status, ts0),
             )
 
         def on_log(self, cb_args, state, control, logs=None, **kwargs):
@@ -1207,9 +1513,14 @@ def train(args: argparse.Namespace) -> int:
                 extra["evalLossHistory"] = list(self.eval_hist)
                 self.last_logged_eval = True
 
-            update_status(status_path, **extra)
+            if update_dashboard_status:
+                update_status(resolved_status, **extra)
 
         def on_step_end(self, cb_args, state, control, **kwargs):
+            if stop_check is not None and stop_check():
+                control.should_training_stop = True
+            if not update_dashboard_status:
+                return
             step = int(state.global_step)
             total_steps = int(state.max_steps) if state.max_steps and state.max_steps > 0 else planned_steps
             elapsed_sec, eta_sec, sps, tps, pct = self._timing(step, total_steps)
@@ -1227,7 +1538,7 @@ def train(args: argparse.Namespace) -> int:
                 fields["samplesPerSec"] = sps
             if tps is not None and _is_finite(tps):
                 fields["trainTokensPerSec"] = tps
-            update_status(status_path, **fields)
+            update_status(resolved_status, **fields)
 
         def on_evaluate(self, cb_args, state, control, metrics=None, **kwargs):
             if not isinstance(metrics, dict):
@@ -1240,35 +1551,41 @@ def train(args: argparse.Namespace) -> int:
                     self.eval_hist.append(ev)
                     if len(self.eval_hist) > 120:
                         self.eval_hist = self.eval_hist[-120:]
-                step = int(state.global_step)
-                total_steps = int(state.max_steps) if state.max_steps and state.max_steps > 0 else planned_steps
-                update_status(
-                    status_path,
-                    evalLoss=ev,
-                    evalLossHistory=list(self.eval_hist),
-                    stageDetail=f"Evaluated holdout at step {step}/{total_steps} (eval_loss={ev:.4f})",
-                    elapsedSec=_elapsed_from_status(status_path, run_start_ts),
-                )
+                if update_dashboard_status:
+                    step = int(state.global_step)
+                    total_steps = int(state.max_steps) if state.max_steps and state.max_steps > 0 else planned_steps
+                    update_status(
+                        resolved_status,
+                        evalLoss=ev,
+                        evalLossHistory=list(self.eval_hist),
+                        stageDetail=f"Evaluated holdout at step {step}/{total_steps} (eval_loss={ev:.4f})",
+                        elapsedSec=_elapsed_from_status(resolved_status, ts0),
+                    )
 
         def on_train_end(self, cb_args, state, control, **kwargs):
+            if not update_dashboard_status:
+                return
             step = int(state.global_step)
             total_steps = int(state.max_steps) if state.max_steps and state.max_steps > 0 else max(1, step)
             update_status(
-                status_path,
+                resolved_status,
                 step=step,
                 totalSteps=total_steps,
                 progressPct=100,
                 etaSec=0.0,
                 stageDetail=f"Training loop finished ({step} steps); saving PEFT adapter {version}...",
-                elapsedSec=_elapsed_from_status(status_path, run_start_ts),
+                elapsedSec=_elapsed_from_status(resolved_status, ts0),
             )
 
     metrics_cb = DashboardMetricsCallback()
+    callbacks_list: List[Any] = [metrics_cb]
+    if extra_callbacks:
+        callbacks_list.extend(list(extra_callbacks))
 
-    def _build_trainer(eff_bs: int, eff_ga: int):
+    def _build_trainer(cur_bs: int, cur_ga: int):
         cur_sft_kwargs = dict(sft_kwargs)
-        cur_sft_kwargs["per_device_train_batch_size"] = eff_bs
-        cur_sft_kwargs["gradient_accumulation_steps"] = eff_ga
+        cur_sft_kwargs["per_device_train_batch_size"] = cur_bs
+        cur_sft_kwargs["gradient_accumulation_steps"] = cur_ga
         cur_sft_config = SFTConfig(**cur_sft_kwargs)
 
         trainer_params = inspect.signature(SFTTrainer.__init__).parameters
@@ -1276,7 +1593,7 @@ def train(args: argparse.Namespace) -> int:
             "model": model,
             "args": cur_sft_config,
             "train_dataset": train_dataset,
-            "callbacks": [metrics_cb],
+            "callbacks": callbacks_list,
         }
         if has_eval:
             trainer_kwargs["eval_dataset"] = eval_dataset
@@ -1287,7 +1604,6 @@ def train(args: argparse.Namespace) -> int:
 
         tr = SFTTrainer(**trainer_kwargs)
 
-        # Apply train_on_responses_only with safety verification & fallback
         try:
             from unsloth.chat_templates import train_on_responses_only
 
@@ -1310,76 +1626,264 @@ def train(args: argparse.Namespace) -> int:
             log(f"train_on_responses_only unavailable/skipped ({type(exc).__name__}: {exc}); continuing with standard SFT.")
         return tr
 
+    prof_list = list(profiles) if profiles else []
+    active_prof_name = (
+        str(prof_list[active_profile_idx].get("name", f"profile-{active_profile_idx}"))
+        if 0 <= active_profile_idx < len(prof_list)
+        else "warm"
+    )
     train_started = time.time()
     trainer = None
     train_result = None
-    while True:
-        try:
-            trainer = _build_trainer(batch_size, grad_accum)
-            train_result = trainer.train()
-            break
-        except Exception as exc:
-            if not is_cuda_oom_error(exc):
-                raise
-            log(f"CUDA OOM caught during training ({type(exc).__name__}: {exc}) at profile='{active_profile.get('name')}', bs={batch_size}x{grad_accum}")
+    try:
+        while True:
             try:
-                if trainer is not None:
-                    del trainer
-            except Exception:
-                pass
-            trainer = None
-            cuda_healthy = cleanup_cuda_memory()
-            if cuda_healthy and batch_size > 1:
-                next_bs = max(1, batch_size // 2)
-                next_ga = max(1, min(8, (batch_size * grad_accum) // next_bs))
-                log(f"Retrying in-process with reduced batch_size={next_bs}, grad_accum={next_ga}...")
-                batch_size = next_bs
-                grad_accum = next_ga
-                update_status(
-                    status_path,
-                    stage="train_lora",
-                    stageDetail=f"VRAM OOM recovery: retrying at bs={batch_size}x{grad_accum}...",
-                    elapsedSec=_elapsed_from_status(status_path, run_start_ts),
-                )
-                continue
-            # Either already at bs=1 or CUDA context was poisoned by async AcceleratorError:
-            # request a clean process-level step-down in run-training.ps1 if another profile exists.
-            if active_profile_idx + 1 < len(profiles):
-                next_name = str(profiles[active_profile_idx + 1].get("name", f"profile-{active_profile_idx + 1}"))
-                log(f"Requesting clean process-level VRAM step-down to profile '{next_name}' (exit {EXIT_OOM_STEPDOWN}).")
-                update_status(
-                    status_path,
-                    stage="train_lora",
-                    stageDetail=f"CUDA OOM at '{active_profile.get('name')}'; stepping down to '{next_name}'...",
-                    elapsedSec=_elapsed_from_status(status_path, run_start_ts),
+                trainer = _build_trainer(eff_bs, eff_ga)
+                train_result = trainer.train()
+                break
+            except Exception as exc:
+                if not is_cuda_oom_error(exc):
+                    raise
+                log(
+                    f"CUDA OOM caught during training ({type(exc).__name__}: {exc}) "
+                    f"at profile='{active_prof_name}', bs={eff_bs}x{eff_ga}"
                 )
                 try:
-                    del model
+                    if trainer is not None:
+                        del trainer
                 except Exception:
                     pass
-                cleanup_cuda_memory()
-                return EXIT_OOM_STEPDOWN
-            raise
-    train_elapsed = round(time.time() - train_started, 1)
+                trainer = None
+                cuda_healthy = cleanup_cuda_memory()
+                if cuda_healthy and eff_bs > 1:
+                    next_bs = max(1, eff_bs // 2)
+                    next_ga = max(1, min(8, (eff_bs * eff_ga) // next_bs))
+                    log(f"Retrying in-process with reduced batch_size={next_bs}, grad_accum={next_ga}...")
+                    eff_bs = next_bs
+                    eff_ga = next_ga
+                    if update_dashboard_status:
+                        update_status(
+                            resolved_status,
+                            stage="train_lora",
+                            stageDetail=f"VRAM OOM recovery: retrying at bs={eff_bs}x{eff_ga}...",
+                            elapsedSec=_elapsed_from_status(resolved_status, ts0),
+                        )
+                    continue
+                if prof_list and active_profile_idx + 1 < len(prof_list):
+                    next_name = str(prof_list[active_profile_idx + 1].get("name", f"profile-{active_profile_idx + 1}"))
+                    log(f"Requesting clean process-level VRAM step-down to profile '{next_name}' (exit {EXIT_OOM_STEPDOWN}).")
+                    if update_dashboard_status:
+                        update_status(
+                            resolved_status,
+                            stage="train_lora",
+                            stageDetail=f"CUDA OOM at '{active_prof_name}'; stepping down to '{next_name}'...",
+                            elapsedSec=_elapsed_from_status(resolved_status, ts0),
+                        )
+                    return {
+                        "ok": False,
+                        "oomStepdownRequested": True,
+                        "stepsCompleted": 0,
+                        "sampleCount": len(resolved_rows),
+                        "trainingLoss": None,
+                        "evalLoss": None,
+                        "elapsedSec": round(time.time() - train_started, 3),
+                        "stepsPerSec": 0.0,
+                        "batchSize": eff_bs,
+                        "gradAccum": eff_ga,
+                        "peftDir": None,
+                        "weights": {},
+                        "adapterConfig": {},
+                    }
+                raise
 
-    final_eval_loss: Optional[float] = None
-    if has_eval and not metrics_cb.last_logged_eval and trainer is not None:
+        train_elapsed = max(1e-3, time.time() - train_started)
+        final_eval_loss: Optional[float] = None
+        if has_eval and not metrics_cb.last_logged_eval and trainer is not None:
+            try:
+                log("Running final holdout evaluation...")
+                eval_metrics_dict = trainer.evaluate()
+                if isinstance(eval_metrics_dict, dict) and _is_finite(eval_metrics_dict.get("eval_loss")):
+                    final_eval_loss = float(eval_metrics_dict["eval_loss"])
+            except Exception as exc:
+                if is_cuda_oom_error(exc):
+                    log(f"Final holdout evaluation skipped due to CUDA OOM ({type(exc).__name__}: {exc}); preserving trained adapter.")
+                    cleanup_cuda_memory()
+                else:
+                    log(f"Final holdout evaluation warning: {exc}")
+
+        saved_peft_dir: Optional[Path] = None
+        if output_peft_dir is not None:
+            saved_peft_dir = Path(output_peft_dir)
+            saved_peft_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(str(saved_peft_dir))
+            tokenizer.save_pretrained(str(saved_peft_dir))
+
+        weights_sd = extract_peft_state_from_model(model)
+        steps_completed = int(getattr(train_result, "global_step", 0) or 0)
+        final_loss = (
+            float(train_result.training_loss)
+            if train_result is not None and _is_finite(getattr(train_result, "training_loss", None))
+            else None
+        )
+        steps_per_sec = round(steps_completed / train_elapsed, 4) if steps_completed > 0 else 0.0
+        adapter_cfg = {
+            "peft_type": "LORA",
+            "r": int(lora_r if lora_r is not None else cfg_dict.get("lora_r", 16)),
+            "lora_alpha": int(lora_alpha if lora_alpha is not None else cfg_dict.get("lora_alpha", 16)),
+            "lora_dropout": float(cfg_dict.get("lora_dropout", 0.0)),
+            "use_rslora": bool(cfg_dict.get("use_rslora", True)),
+            "target_modules": list(
+                target_modules
+                if target_modules is not None
+                else cfg_dict.get("target_modules", ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj"])
+            ),
+            "task_type": "CAUSAL_LM",
+        }
+        return {
+            "ok": True,
+            "oomStepdownRequested": False,
+            "stepsCompleted": steps_completed,
+            "sampleCount": len(resolved_rows),
+            "trainingLoss": final_loss,
+            "evalLoss": final_eval_loss if final_eval_loss is not None else (metrics_cb.eval_hist[-1] if metrics_cb.eval_hist else None),
+            "elapsedSec": round(train_elapsed, 2),
+            "stepsPerSec": steps_per_sec,
+            "batchSize": eff_bs,
+            "gradAccum": eff_ga,
+            "peftDir": str(saved_peft_dir) if saved_peft_dir is not None else None,
+            "weights": weights_sd,
+            "adapterConfig": adapter_cfg,
+            "baseModelLabel": base_label,
+        }
+    finally:
         try:
-            log("Running final holdout evaluation...")
-            eval_metrics = trainer.evaluate()
-            if isinstance(eval_metrics, dict) and _is_finite(eval_metrics.get("eval_loss")):
-                final_eval_loss = float(eval_metrics["eval_loss"])
-        except Exception as exc:
-            if is_cuda_oom_error(exc):
-                log(f"Final holdout evaluation skipped due to CUDA OOM ({type(exc).__name__}: {exc}); preserving trained adapter.")
-                cleanup_cuda_memory()
-            else:
-                log(f"Final holdout evaluation warning: {exc}")
+            if trainer is not None:
+                del trainer
+        except Exception:
+            pass
+        if cleanup_tmp:
+            shutil.rmtree(run_tmp_dir, ignore_errors=True)
+        gc.collect()
 
-    # Save PEFT adapter & tokenizer
-    model.save_pretrained(str(peft_dir))
-    tokenizer.save_pretrained(str(peft_dir))
+
+def train(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    hf_home = configure_hf_env(cfg)
+
+    dataset_path = Path(args.dataset or cfg.get("dataset_train_path", r"A:\qwen4-lora\datasets\train.jsonl"))
+    holdout_path = Path(args.holdout or cfg.get("dataset_holdout_path", r"A:\qwen4-lora\datasets\holdout.jsonl"))
+    adapters_dir = Path(cfg.get("adapters_dir", r"A:\qwen4-lora\adapters"))
+    status_path = Path(cfg.get("status_file", r"A:\qwen4-lora\state\training-status.json"))
+    version = args.version or next_adapter_version(adapters_dir)
+    resume_from = None if args.no_resume else resolve_latest_peft(adapters_dir)
+
+    if args.dry_run:
+        return run_dry_run(
+            cfg=cfg,
+            dataset_path=dataset_path,
+            holdout_path=holdout_path,
+            adapters_dir=adapters_dir,
+            version=version,
+            resume_from=resume_from,
+            max_steps=args.max_steps,
+        )
+
+    run_start_ts = time.time()
+    rows = load_jsonl_rows(dataset_path)
+    if not rows:
+        raise SystemExit(f"No training rows found in {dataset_path}. Run prepare_dataset.py first.")
+    holdout_rows = load_jsonl_rows(holdout_path)
+
+    start_profile_idx = max(0, int(getattr(args, "profile_index", 0) or 0))
+    lora_r = int(cfg.get("lora_r", 16))
+    lora_alpha = int(cfg.get("lora_alpha", 16))
+    lora_dropout = float(cfg.get("lora_dropout", 0.0))
+    use_rslora = bool(cfg.get("use_rslora", True))
+    target_modules = list(
+        cfg.get("target_modules", ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj"])
+    )
+    max_seq_len = int(cfg.get("max_seq_len", 1024))
+    lora_summary = f"{'rsLoRA' if use_rslora else 'LoRA'} r={lora_r}, alpha={lora_alpha}, seq={max_seq_len}, targets={len(target_modules)}"
+
+    existing_status = read_status(status_path)
+    started_utc = existing_status.get("startedUtc") or datetime.now(timezone.utc).isoformat()
+
+    update_status(
+        status_path,
+        state="running",
+        stage="train_lora",
+        stageIndex=3,
+        stageTotal=5,
+        stageDetail="Initializing Unsloth Direct-GGUF QLoRA trainer...",
+        startedUtc=started_utc,
+        elapsedSec=_elapsed_from_status(status_path, run_start_ts),
+        datasetRows=len(rows),
+        holdoutRows=len(holdout_rows),
+        adapterVersion=version,
+        loraConfigSummary=lora_summary,
+    )
+
+    log(
+        f"Starting Unsloth Direct-GGUF QLoRA | version={version} | train_rows={len(rows)} "
+        f"| holdout_rows={len(holdout_rows)} | profile_start={start_profile_idx} | {lora_summary}"
+    )
+
+    bundle = load_model_and_tokenizer(
+        cfg=cfg,
+        hf_home=hf_home,
+        status_path=status_path,
+        run_start_ts=run_start_ts,
+        override_base_model=args.base_model,
+        override_gguf_file=args.gguf_file,
+        start_profile_idx=start_profile_idx,
+        tier=str(getattr(args, "tier", "full_gpu") or "full_gpu"),
+        resume_from=resume_from,
+        attach_peft=True,
+    )
+    if bundle.get("oom_stepdown_requested"):
+        return EXIT_OOM_STEPDOWN
+
+    model = bundle["model"]
+    tokenizer = bundle["tokenizer"]
+    base_label = bundle["base_label"]
+    version_dir = adapters_dir / version
+    peft_dir = version_dir / "peft"
+    run_tmp_dir = version_dir / "_checkpoints"
+    peft_dir.mkdir(parents=True, exist_ok=True)
+    run_tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    round_res = run_lora_round_in_process(
+        model=model,
+        tokenizer=tokenizer,
+        cfg=cfg,
+        rows=rows,
+        holdout_rows=holdout_rows,
+        output_peft_dir=peft_dir,
+        work_tmp_dir=run_tmp_dir,
+        max_steps=int(args.max_steps),
+        batch_size=int(bundle["batch_size"]),
+        grad_accum=int(bundle["grad_accum"]),
+        max_seq_len=int(bundle["max_seq_len"]),
+        lora_r=int(bundle["lora_r"]),
+        lora_alpha=int(bundle["lora_alpha"]),
+        target_modules=bundle["target_modules"],
+        status_path=status_path,
+        run_start_ts=run_start_ts,
+        version=version,
+        base_label=base_label,
+        has_unsloth=bool(bundle["has_unsloth"]),
+        active_profile_idx=int(bundle["active_profile_idx"]),
+        profiles=bundle.get("profiles"),
+        update_dashboard_status=True,
+    )
     shutil.rmtree(run_tmp_dir, ignore_errors=True)
+    if round_res.get("oomStepdownRequested"):
+        try:
+            del model
+        except Exception:
+            pass
+        cleanup_cuda_memory()
+        return EXIT_OOM_STEPDOWN
 
     # Verify adapter_model.safetensors is non-empty and log sample layer keys
     safetensors_path = peft_dir / "adapter_model.safetensors"
@@ -1404,7 +1908,9 @@ def train(args: argparse.Namespace) -> int:
         f"Sample keys: {sample_keys}"
     )
 
-    final_loss = float(train_result.training_loss) if _is_finite(train_result.training_loss) else None
+    final_loss = round_res.get("trainingLoss")
+    final_eval_loss = round_res.get("evalLoss")
+    train_elapsed = round(float(round_res.get("elapsedSec", 0.0)), 1)
     cur_status = read_status(status_path)
     meta = {
         "version": version,
@@ -1413,14 +1919,14 @@ def train(args: argparse.Namespace) -> int:
         "dataset_path": str(dataset_path),
         "dataset_rows": len(rows),
         "holdout_rows": len(holdout_rows),
-        "lora_r": lora_r,
-        "lora_alpha": lora_alpha,
+        "lora_r": int(bundle["lora_r"]),
+        "lora_alpha": int(bundle["lora_alpha"]),
         "lora_dropout": lora_dropout,
-        "target_modules": target_modules,
-        "max_seq_len": max_seq_len,
-        "batch_size": batch_size,
-        "gradient_accumulation_steps": grad_accum,
-        "global_step": int(train_result.global_step),
+        "target_modules": list(bundle["target_modules"]),
+        "max_seq_len": int(bundle["max_seq_len"]),
+        "batch_size": int(round_res["batchSize"]),
+        "gradient_accumulation_steps": int(round_res["gradAccum"]),
+        "global_step": int(round_res["stepsCompleted"]),
         "training_loss": final_loss,
         "best_loss": cur_status.get("bestLoss"),
         "eval_loss": final_eval_loss if final_eval_loss is not None else cur_status.get("evalLoss"),

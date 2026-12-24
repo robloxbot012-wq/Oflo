@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -9,6 +10,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
@@ -285,6 +287,12 @@ public partial class ClusterSettingsPanel : UserControl
             AutoBinaryRelayBox.IsChecked = cluster.AutoBinaryRelay;
             AutoFastestDriveBox.IsChecked = cluster.FastestDriveAuto;
             ManualDriveCombo.IsEnabled = !cluster.FastestDriveAuto;
+            if (ModelCacheCapBox != null)
+                ModelCacheCapBox.Text = cluster.ModelCacheCapGb.HasValue
+                    ? cluster.ModelCacheCapGb.Value.ToString("0.#", CultureInfo.InvariantCulture)
+                    : "";
+            if (LeaseTtlSecBox != null)
+                LeaseTtlSecBox.Text = ClusterConfigDto.ClampLeaseTtlSec(cluster.LeaseTtlSec).ToString(CultureInfo.InvariantCulture);
             WifiOverrideAdvisoryBanner.Visibility = cluster.AllowWifiBackboneOverride
                 || cluster.PeerOverrides.Any(p => p.ManualWifiOverride)
                 ? Visibility.Visible
@@ -351,6 +359,22 @@ public partial class ClusterSettingsPanel : UserControl
             ? FastestDrivePolicyDto.AutoPolicy
             : FastestDrivePolicyDto.ManualPolicy(ReadSelectedDriveRoot());
 
+        double? parsedCacheCapGb = null;
+        if (ModelCacheCapBox != null && !string.IsNullOrWhiteSpace(ModelCacheCapBox.Text))
+        {
+            if (double.TryParse(ModelCacheCapBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double capVal)
+                && double.IsFinite(capVal) && capVal > 0)
+            {
+                parsedCacheCapGb = Math.Round(Math.Clamp(capVal, 1.0, 100_000.0), 1);
+            }
+        }
+        int parsedLeaseTtlSec = curCluster.LeaseTtlSec;
+        if (LeaseTtlSecBox != null && !string.IsNullOrWhiteSpace(LeaseTtlSecBox.Text)
+            && int.TryParse(LeaseTtlSecBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ttlVal))
+        {
+            parsedLeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(ttlVal);
+        }
+
         var nextCluster = curCluster with
         {
             NodeMode = _nodeMode,
@@ -361,11 +385,190 @@ public partial class ClusterSettingsPanel : UserControl
             AutoRoleAssignment = AutoRolesBox.IsChecked != false,
             AutoHaldaPlacement = AutoHaldaBox.IsChecked != false,
             AutoSpeculativeNetcode = AutoNetcodeBox.IsChecked != false,
-            AutoBinaryRelay = AutoBinaryRelayBox.IsChecked != false
+            AutoBinaryRelay = AutoBinaryRelayBox.IsChecked != false,
+            ModelCacheCapGb = parsedCacheCapGb,
+            LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(parsedLeaseTtlSec)
         };
 
         var (saved, changed) = _configStore.SaveConfig(cur with { Cluster = nextCluster }, projectCompatFiles: true);
+        if (_daemonService != null)
+        {
+            var cfgToPush = changed ? saved : cur;
+            _ = Task.Run(async () =>
+            {
+                var (ok, errMsg) = await _daemonService.PushLocalConfigAsync(cfgToPush).ConfigureAwait(false);
+                if (!ok && !string.IsNullOrWhiteSpace(errMsg))
+                {
+                    _ = Dispatcher.BeginInvoke(() => UpdateClusterErrorsBanner(_lastStatus, errMsg));
+                }
+            });
+        }
         return changed ? saved : cur;
+    }
+
+    private void CacheOrLeaseInput_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _configStore == null) return;
+        _hasPendingLocalEdits = true;
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            _suppressUiEvents = true;
+            try
+            {
+                if (ModelCacheCapBox != null)
+                    ModelCacheCapBox.Text = saved.Cluster.ModelCacheCapGb.HasValue
+                        ? saved.Cluster.ModelCacheCapGb.Value.ToString("0.#", CultureInfo.InvariantCulture)
+                        : "";
+                if (LeaseTtlSecBox != null)
+                    LeaseTtlSecBox.Text = saved.Cluster.LeaseTtlSec.ToString(CultureInfo.InvariantCulture);
+            }
+            finally { _suppressUiEvents = false; }
+            ConfigUpdated?.Invoke(saved);
+            string capLabel = saved.Cluster.ModelCacheCapGb.HasValue
+                ? $"{saved.Cluster.ModelCacheCapGb.Value:0.#} GB"
+                : "Auto";
+            SetFeedback($"Cluster storage & lease settings saved (Model Cache Cap: {capLabel}, Lease TTL: {saved.Cluster.LeaseTtlSec}s).", isError: false);
+        }
+    }
+
+    private void UpdateClusterErrorsBanner(ClusterStatusSnapshot? status, string? extraError = null)
+    {
+        if (ClusterErrorsBanner == null || ClusterErrorsBannerText == null) return;
+        var nodes = new List<ContributingGpuNodeDto>();
+        if (status?.Leases is { Count: > 0 } leases)
+        {
+            foreach (var l in leases)
+                nodes.Add(ClusterTelemetryFormatter.FromLease(l));
+        }
+        else if (status?.ContributingNodes is { Count: > 0 } cn)
+        {
+            nodes.AddRange(cn);
+        }
+        string daemonErr = !string.IsNullOrWhiteSpace(extraError) ? extraError! : (_daemonService?.LastError ?? "");
+        string combined = ClusterTelemetryFormatter.FormatWorkerErrorBanner(nodes, status?.ClusterErrors, daemonErr);
+        if (!string.IsNullOrEmpty(combined))
+        {
+            ClusterErrorsBannerText.Text = $"[ CLUSTER ERROR ] {combined}";
+            ClusterErrorsBanner.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ClusterErrorsBannerText.Text = "";
+            ClusterErrorsBanner.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void RenderWorkerLeasesPanel(ClusterStatusSnapshot status)
+    {
+        if (ClusterWorkerLeasesPanel == null) return;
+        ClusterWorkerLeasesPanel.Children.Clear();
+
+        var nodes = new List<ContributingGpuNodeDto>();
+        if (status.Leases is { Count: > 0 } leases)
+        {
+            foreach (var l in leases)
+                nodes.Add(ClusterTelemetryFormatter.FromLease(l));
+        }
+        else if (status.ContributingNodes is { Count: > 0 } cn && cn.Any(n => !string.IsNullOrWhiteSpace(n.WorkerPhase) || !string.IsNullOrWhiteSpace(n.WorkerError)))
+        {
+            nodes.AddRange(cn);
+        }
+
+        if (nodes.Count == 0)
+        {
+            ClusterWorkerLeasesPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ClusterWorkerLeasesPanel.Visibility = Visibility.Visible;
+        foreach (var node in nodes)
+        {
+            bool hasErr = !string.IsNullOrWhiteSpace(node.WorkerError)
+                || string.Equals(node.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+
+            var card = new Border
+            {
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(0),
+                Padding = new Thickness(8, 5, 8, 5),
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+            card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
+            card.SetResourceReference(Border.BorderBrushProperty, hasErr ? "SignalDanger" : (node.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
+
+            var stack = new StackPanel();
+            var topDock = new DockPanel();
+
+            string phaseBadge = ClusterTelemetryFormatter.FormatWorkerPhase(node.WorkerPhase);
+            string tierBadge = ClusterTelemetryFormatter.FormatTrainingTierBadge(node.AssignedTrainingTier);
+            string roleBadge = ClusterTelemetryFormatter.FormatInferenceRoleBadge(node.AssignedInferenceRole);
+            string linkBadge = ClusterTelemetryFormatter.FormatLinkClassBadge(node.LinkClass, node.EstimatedBandwidthMbps);
+            string badgeLine = string.Join(" · ", new[] { phaseBadge, tierBadge, roleBadge, linkBadge }.Where(s => !string.IsNullOrEmpty(s)));
+
+            var rightBadges = new TextBlock
+            {
+                Text = badgeLine,
+                FontFamily = (FontFamily)FindResource("MonoFontFamily"),
+                FontSize = 9.5,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            rightBadges.SetResourceReference(TextBlock.ForegroundProperty, hasErr ? "SignalDanger" : "SignalLocal");
+            DockPanel.SetDock(rightBadges, Dock.Right);
+            topDock.Children.Add(rightBadges);
+
+            string vramLabel = node.VramTotalMb > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.1}/{node.VramTotalMb / 1024.0:0.1} GB")
+                : "0 GB";
+            string tpsLabel = node.ThroughputMetric > 0.05
+                ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.0}/s")
+                : "";
+            var title = new TextBlock
+            {
+                Text = $"{node.MachineName} [{node.Role.ToUpperInvariant()}] · {node.GpuName} · GPU {node.UtilPct}% · VRAM {vramLabel}{tpsLabel}",
+                FontFamily = (FontFamily)FindResource("MonoFontFamily"),
+                FontSize = 10,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+            topDock.Children.Add(title);
+            stack.Children.Add(topDock);
+
+            double vramPct = node.VramTotalMb > 0 ? Math.Clamp(node.VramUsedMb * 100.0 / node.VramTotalMb, 0, 100) : 0;
+            var bar = new ProgressBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                Value = vramPct,
+                Height = 4,
+                Margin = new Thickness(0, 4, 0, 0),
+                BorderThickness = new Thickness(0)
+            };
+            bar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
+            bar.SetResourceReference(ProgressBar.ForegroundProperty, hasErr ? "SignalDanger" : "SignalLocal");
+            stack.Children.Add(bar);
+
+            if (hasErr)
+            {
+                var errTxt = new TextBlock
+                {
+                    Text = $"ERROR: {(string.IsNullOrWhiteSpace(node.WorkerError) ? "Worker entered error state" : node.WorkerError)}",
+                    FontFamily = (FontFamily)FindResource("MonoFontFamily"),
+                    FontSize = 9.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 3, 0, 0)
+                };
+                errTxt.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
+                stack.Children.Add(errTxt);
+            }
+
+            card.Child = stack;
+            ClusterWorkerLeasesPanel.Children.Add(card);
+        }
     }
 
     private static void StyleChoiceCard(
@@ -1420,6 +1623,7 @@ public partial class ClusterSettingsPanel : UserControl
         RooflineBottleneckText.Text = string.IsNullOrWhiteSpace(detail)
             ? "Cluster daemon (:11438) starting automatically..."
             : $"Cluster daemon (:11438) reconnecting automatically ({detail}).";
+        UpdateClusterErrorsBanner(null, !string.IsNullOrWhiteSpace(_daemonService?.LastError) ? _daemonService!.LastError : detail);
     }
 
     public void RenderLiveStatus(ClusterStatusSnapshot status)
@@ -1457,7 +1661,9 @@ public partial class ClusterSettingsPanel : UserControl
             RenderDrives(status.LocalDrives, cfg.Cluster.FastestDrivePolicy, status.DriveSelection, cfg.ActiveModel?.SizeBytes ?? 0);
 
         RenderPeers(status.Peers ?? new List<ClusterPeerDto>());
+        RenderWorkerLeasesPanel(status);
         RenderContributingPoolSummary(status.ContributingNodes, status.Peers);
+        UpdateClusterErrorsBanner(status);
 
         var roof = status.ActivePlan?.Roofline;
         var tel = status.Telemetry;

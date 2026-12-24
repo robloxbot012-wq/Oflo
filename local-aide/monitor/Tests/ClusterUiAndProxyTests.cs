@@ -2488,6 +2488,424 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal(3, JStackWorkflowCoordinator.ResolveDisplaySlotCount(autoSnap, autoCfg));
     }
 
+    [Fact]
+    public void ClusterWireContract_RoundTripsLeasesCapabilityPoolModeAndClusterErrors1To1()
+    {
+        const string rustStatusJson = @"{
+            ""active"": true,
+            ""daemonOnline"": true,
+            ""clusterEpoch"": 7,
+            ""isCoordinator"": true,
+            ""inferencePoolMode"": ""parallel_slots"",
+            ""clusterErrors"": [""DESKTOP-UG77E1I: CUDA driver mismatch""],
+            ""leases"": [
+                {
+                    ""nodeId"": ""host-5080"",
+                    ""leaseId"": ""lease-001"",
+                    ""clusterEpoch"": 7,
+                    ""leaseState"": ""active"",
+                    ""leaseTtlSec"": 12,
+                    ""issuedUtc"": ""2026-12-23T17:00:00Z"",
+                    ""expiresUtc"": ""2026-12-23T17:00:12Z"",
+                    ""assignedTrainingTier"": ""cpu_offload"",
+                    ""assignedInferenceRole"": ""slot_worker"",
+                    ""activeWorkUnitId"": ""wu-42"",
+                    ""capability"": {
+                        ""nodeId"": ""host-5080"",
+                        ""hostName"": ""DESKTOP-UG77E1I"",
+                        ""role"": ""host"",
+                        ""contributeHardware"": true,
+                        ""online"": true,
+                        ""gpuVendor"": ""nvidia"",
+                        ""gpuName"": ""NVIDIA GeForce RTX 5080"",
+                        ""gpuCount"": 1,
+                        ""vramTotalMb"": 16303,
+                        ""vramFreeMb"": 2303,
+                        ""gpuUtilPct"": 97,
+                        ""ramTotalMb"": 65536,
+                        ""ramFreeMb"": 42000,
+                        ""fastestDrivePath"": ""D:\\"",
+                        ""freeDiskGb"": 612.5,
+                        ""linkClass"": ""ethernetDirect"",
+                        ""preferredIp"": ""192.168.137.2"",
+                        ""estimatedBandwidthMbps"": 2500.0,
+                        ""cachedModelDigests"": [""sha256:abc123""],
+                        ""trainingVenvReady"": true,
+                        ""llamaCppReady"": true,
+                        ""rpcServerPort"": 50052,
+                        ""localInferencePort"": 11442,
+                        ""workerPhase"": ""syncing_model"",
+                        ""workerError"": ""Disk cache 95% full"",
+                        ""throughputMetric"": 42.5,
+                        ""lastHeartbeatUtc"": ""2026-12-23T17:00:09Z""
+                    }
+                }
+            ]
+        }";
+
+        var parsed = JsonSerializer.Deserialize<ClusterStatusSnapshot>(rustStatusJson);
+        Assert.NotNull(parsed);
+        Assert.Equal(ClusterInferencePoolMode.ParallelSlots, parsed!.InferencePoolMode);
+        Assert.Single(parsed.ClusterErrors);
+        Assert.Single(parsed.Leases);
+
+        var lease = parsed.Leases[0];
+        Assert.Equal("host-5080", lease.NodeId);
+        Assert.Equal("lease-001", lease.LeaseId);
+        Assert.Equal(7, lease.ClusterEpoch);
+        Assert.Equal(ClusterLeaseState.Active, lease.LeaseState);
+        Assert.Equal(12, lease.LeaseTtlSec);
+        Assert.Equal(ClusterTrainingTier.CpuOffload, lease.AssignedTrainingTier);
+        Assert.Equal(ClusterInferenceRole.SlotWorker, lease.AssignedInferenceRole);
+        Assert.Equal("wu-42", lease.ActiveWorkUnitId);
+        Assert.NotNull(lease.Capability);
+        Assert.Equal(ClusterCapabilityLinkClass.EthernetDirect, lease.Capability!.LinkClass);
+        Assert.Equal(ClusterWorkerPhase.SyncingModel, lease.Capability.WorkerPhase);
+        Assert.Equal("Disk cache 95% full", lease.Capability.WorkerError);
+        Assert.Equal(97, lease.Capability.GpuUtilPct);
+        Assert.Equal(42.5, lease.Capability.ThroughputMetric);
+
+        string roundTrip = JsonSerializer.Serialize(parsed);
+        Assert.Contains("\"inferencePoolMode\":\"parallel_slots\"", roundTrip);
+        Assert.Contains("\"leaseState\":\"active\"", roundTrip);
+        Assert.Contains("\"assignedTrainingTier\":\"cpu_offload\"", roundTrip);
+        Assert.Contains("\"assignedInferenceRole\":\"slot_worker\"", roundTrip);
+        Assert.Contains("\"linkClass\":\"ethernetDirect\"", roundTrip);
+        Assert.Contains("\"workerPhase\":\"syncing_model\"", roundTrip);
+        Assert.Contains("\"clusterErrors\":[\"DESKTOP-UG77E1I: CUDA driver mismatch\"]", roundTrip);
+    }
+
+    [Fact]
+    public void ClusterConfig_LeaseTtlSecClampsStrictlyTo6Through15_AndPersistsModelCacheCapGb()
+    {
+        Assert.Equal(6, new ClusterConfigDto { LeaseTtlSec = 1 }.LeaseTtlSec);
+        Assert.Equal(12, new ClusterConfigDto { LeaseTtlSec = 0 }.LeaseTtlSec);
+        Assert.Equal(12, new ClusterConfigDto { LeaseTtlSec = 12 }.LeaseTtlSec);
+        Assert.Equal(15, new ClusterConfigDto { LeaseTtlSec = 99 }.LeaseTtlSec);
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), "oflo-cfg-lease-test-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            var store = new OfloConfigStore(tmpDir);
+            var cfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    LeaseTtlSec = 42,
+                    ModelCacheCapGb = 85.5
+                }
+            };
+            var (saved, _) = store.SaveConfig(cfg, projectCompatFiles: false);
+            Assert.Equal(15, saved.Cluster.LeaseTtlSec);
+            Assert.Equal(85.5, saved.Cluster.ModelCacheCapGb);
+
+            var reloaded = store.Load();
+            Assert.Equal(15, reloaded.Cluster.LeaseTtlSec);
+            Assert.Equal(85.5, reloaded.Cluster.ModelCacheCapGb);
+
+            // Auto/null & lower bound clamp
+            var (savedAuto, _) = store.SaveConfig(reloaded with
+            {
+                Cluster = reloaded.Cluster with { LeaseTtlSec = 2, ModelCacheCapGb = -5 }
+            }, projectCompatFiles: false);
+            Assert.Equal(6, savedAuto.Cluster.LeaseTtlSec);
+            Assert.Null(savedAuto.Cluster.ModelCacheCapGb);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ProxyClusterStreamAsync_ForwardsRange206HeadersAndChunkedBodyWithoutBuffering()
+    {
+        var upstreamListener = new TcpListener(IPAddress.Loopback, 0);
+        upstreamListener.Start();
+        int upstreamPort = ((IPEndPoint)upstreamListener.LocalEndpoint).Port;
+        string tmpDir = Path.Combine(Path.GetTempPath(), "oflo-proxy-stream-" + Guid.NewGuid().ToString("N")[..8]);
+
+        try
+        {
+            string capturedRangeHeader = "";
+            byte[] slicePayload = Encoding.ASCII.GetBytes("0123456789ABCDEF");
+
+            var serverTask = Task.Run(async () =>
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    using var client = await upstreamListener.AcceptTcpClientAsync();
+                    using var ns = client.GetStream();
+                    byte[] buf = new byte[4096];
+                    int n = await ns.ReadAsync(buf, 0, buf.Length);
+                    string reqText = Encoding.ASCII.GetString(buf, 0, n);
+                    if (reqText.Contains("/models/blob-range", StringComparison.Ordinal))
+                    {
+                        foreach (var line in reqText.Split("\r\n"))
+                        {
+                            if (line.StartsWith("Range:", StringComparison.OrdinalIgnoreCase))
+                                capturedRangeHeader = line["Range:".Length..].Trim();
+                        }
+                        string hdr =
+                            "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Type: application/octet-stream\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "Content-Range: bytes 10-25/100\r\n" +
+                            "X-Oflo-Sha256: deadbeef0123456789\r\n" +
+                            $"Content-Length: {slicePayload.Length}\r\n" +
+                            "Connection: close\r\n\r\n";
+                        byte[] hBytes = Encoding.ASCII.GetBytes(hdr);
+                        await ns.WriteAsync(hBytes);
+                        await ns.WriteAsync(slicePayload);
+                    }
+                    else
+                    {
+                        string hdr =
+                            "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/octet-stream\r\n" +
+                            "X-Oflo-Sha256: cafebabe99\r\n" +
+                            "Transfer-Encoding: chunked\r\n" +
+                            "Connection: close\r\n\r\n" +
+                            "5\r\nhello\r\n6\r\n-chunk\r\n0\r\n\r\n";
+                        await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                    }
+                }
+            });
+
+            using var srv = new LanStatsServer(new TelemetryStore(tmpDir), port: 0, enableBackgroundServices: false)
+            {
+                ClusterDaemonBaseUrlOverride = $"http://127.0.0.1:{upstreamPort}"
+            };
+
+            // 1) Range 206 pass-through
+            using (var outMs = new MemoryStream())
+            {
+                var reqHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Range"] = "bytes=10-25"
+                };
+                await srv.ProxyClusterStreamAsync(outMs, "GET", "/oflo/cluster/models/blob-range", "", reqHeaders, CancellationToken.None);
+                string rawResp = Encoding.ASCII.GetString(outMs.ToArray());
+                Assert.Equal("bytes=10-25", capturedRangeHeader);
+                Assert.StartsWith("HTTP/1.1 206 Partial Content\r\n", rawResp);
+                Assert.Contains("Content-Range: bytes 10-25/100\r\n", rawResp);
+                Assert.Contains("Accept-Ranges: bytes\r\n", rawResp);
+                Assert.Contains("X-Oflo-Sha256: deadbeef0123456789\r\n", rawResp);
+                Assert.Contains("Content-Length: 16\r\n", rawResp);
+                Assert.EndsWith("\r\n\r\n0123456789ABCDEF", rawResp);
+            }
+
+            // 2) Chunked streaming pass-through when upstream omits Content-Length
+            using (var outMs2 = new MemoryStream())
+            {
+                await srv.ProxyClusterStreamAsync(outMs2, "GET", "/oflo/cluster/models/blob-chunked", "", new Dictionary<string, string>(), CancellationToken.None);
+                string rawResp2 = Encoding.ASCII.GetString(outMs2.ToArray());
+                Assert.StartsWith("HTTP/1.1 200 OK\r\n", rawResp2);
+                Assert.Contains("Transfer-Encoding: chunked\r\n", rawResp2);
+                Assert.Contains("X-Oflo-Sha256: cafebabe99\r\n", rawResp2);
+                Assert.Contains("hello", rawResp2);
+                Assert.Contains("-chunk", rawResp2);
+                Assert.EndsWith("0\r\n\r\n", rawResp2);
+            }
+
+            await serverTask;
+        }
+        finally
+        {
+            upstreamListener.Stop();
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ClusterDaemonService_BuildArgumentsAndPushLocalConfig_SurfacesErrorsWithZeroSwallowing()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "oflo-daemon-test-" + Guid.NewGuid().ToString("N")[..8]);
+        var stubListener = new TcpListener(IPAddress.Loopback, 0);
+        try
+        {
+            var store = new OfloConfigStore(tmpDir);
+            var serverCfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Server }
+            };
+            var srvArgs = ClusterDaemonService.BuildDaemonArguments(serverCfg, 11438, "tok-abc", @"C:\state", @"C:\bundle");
+            Assert.Equal("cluster-daemon", srvArgs[0]);
+            Assert.Contains("--bind-lan", srvArgs);
+            Assert.Contains("--token", srvArgs);
+            Assert.Contains("--state-dir", srvArgs);
+            Assert.Contains("--bundle-source", srvArgs);
+
+            var hostCfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                LanHost = new LanHostBinding("192.168.137.1", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow),
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Host,
+                    ContributeHostHardware = true,
+                    ModelCacheCapGb = 64.0,
+                    LeaseTtlSec = 10,
+                    TransportMode = ClusterTransportMode.EthernetDirect
+                }
+            };
+            var hostArgs = ClusterDaemonService.BuildDaemonArguments(hostCfg, 11438, "tok-xyz", @"C:\state", @"C:\bundle");
+            Assert.Equal("worker", hostArgs[0]);
+            Assert.Contains("--bind-lan", hostArgs);
+            Assert.Contains("--join", hostArgs);
+            Assert.Contains("192.168.137.1", hostArgs);
+
+            stubListener.Start();
+            int stubPort = ((IPEndPoint)stubListener.LocalEndpoint).Port;
+            string capturedBody = "";
+
+            var stubTask = Task.Run(async () =>
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    using var c = await stubListener.AcceptTcpClientAsync();
+                    using var s = c.GetStream();
+                    byte[] buf = new byte[4096];
+                    int n = await s.ReadAsync(buf, 0, buf.Length);
+                    string req = Encoding.UTF8.GetString(buf, 0, n);
+                    int idx = req.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (i == 0 && idx >= 0) capturedBody = req[(idx + 4)..];
+                    string resp = i == 0
+                        ? "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                        : "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":\"invalid_lease_state\"}";
+                    await s.WriteAsync(Encoding.ASCII.GetBytes(resp));
+                }
+            });
+
+            using var daemon = new ClusterDaemonService(store)
+            {
+                BaseUrlOverride = $"http://127.0.0.1:{stubPort}"
+            };
+
+            var (ok1, _) = await daemon.PushLocalConfigAsync(hostCfg);
+            Assert.True(ok1);
+            Assert.Equal("", daemon.LastError);
+            Assert.Contains("\"contributeHostHardware\":true", capturedBody);
+            Assert.Contains("\"modelCacheCapGb\":64", capturedBody);
+            Assert.Contains("\"leaseTtlSec\":10", capturedBody);
+            Assert.Contains("\"transportMode\":\"ethernetDirect\"", capturedBody);
+            Assert.Contains("\"coordinatorIp\":\"192.168.137.1\"", capturedBody);
+
+            var (ok2, err2) = await daemon.PushLocalConfigAsync(hostCfg);
+            Assert.False(ok2);
+            Assert.Contains("500", err2);
+            Assert.Contains("invalid_lease_state", daemon.LastError);
+
+            await stubTask;
+        }
+        finally
+        {
+            stubListener.Stop();
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ZeroSwallowTelemetryFormatting_EnrichesLeasesAndDeletesLegacyStatsPollerMethods()
+    {
+        // Verify deleted broken methods are completely gone from StatsPoller
+        const BindingFlags AnyFlags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        Assert.Null(typeof(StatsPoller).GetMethod("SyncLocalClusterTrainingWorker", AnyFlags));
+        Assert.Null(typeof(StatsPoller).GetMethod("TryLocalClusterWorkerAction", AnyFlags));
+
+        var status = new ClusterStatusSnapshot
+        {
+            Active = true,
+            DaemonOnline = true,
+            InferencePoolMode = ClusterInferencePoolMode.Hybrid,
+            ClusterErrors = new List<string> { "Relay checksum retry on worker-1" },
+            Leases = new List<ClusterLeaseRecordDto>
+            {
+                new()
+                {
+                    NodeId = "host-5080",
+                    LeaseId = "l-1",
+                    LeaseState = ClusterLeaseState.Active,
+                    AssignedTrainingTier = ClusterTrainingTier.FullGpu,
+                    AssignedInferenceRole = ClusterInferenceRole.SlotWorker,
+                    Capability = new ClusterNodeCapabilityDto
+                    {
+                        NodeId = "host-5080",
+                        HostName = "DESKTOP-UG77E1I",
+                        Role = "host",
+                        ContributeHardware = true,
+                        Online = true,
+                        GpuName = "NVIDIA RTX 5080",
+                        VramTotalMb = 16303,
+                        VramFreeMb = 1303,
+                        GpuUtilPct = 98,
+                        LinkClass = ClusterCapabilityLinkClass.EthernetDirect,
+                        EstimatedBandwidthMbps = 2500,
+                        WorkerPhase = ClusterWorkerPhase.Training,
+                        WorkerError = "Thermal throttle at 87C",
+                        ThroughputMetric = 3.45
+                    }
+                }
+            }
+        };
+
+        var snap = new StatsSnapshot();
+        StatsPoller.EnrichContributingNodesFromStatus(snap, status, OfloConfig.Default);
+        Assert.Single(snap.ContributingNodes);
+        var node = snap.ContributingNodes[0];
+        Assert.Equal("training", node.WorkerPhase);
+        Assert.Equal("Thermal throttle at 87C", node.WorkerError);
+        Assert.Equal("full_gpu", node.AssignedTrainingTier);
+        Assert.Equal("slot_worker", node.AssignedInferenceRole);
+        Assert.Equal("ethernetDirect", node.LinkClass);
+        Assert.Equal(98, node.UtilPct);
+
+        string banner = ClusterTelemetryFormatter.FormatWorkerErrorBanner(snap.ContributingNodes, status.ClusterErrors, "Daemon bind warning");
+        Assert.Contains("Daemon: Daemon bind warning", banner);
+        Assert.Contains("Relay checksum retry on worker-1", banner);
+        Assert.Contains("DESKTOP-UG77E1I: Thermal throttle at 87C", banner);
+
+        string trainLine = LocalTrainingView.FormatTrainingWorkerCardLine(node);
+        Assert.Contains("FULL GPU", trainLine);
+        Assert.Contains("TRAINING", trainLine);
+        Assert.Contains("ETH DIRECT 2.5G", trainLine);
+        Assert.Contains("GPU 98%", trainLine);
+
+        string infLine = LocalInferenceView.FormatInferenceWorkerCardLine(node);
+        Assert.Contains("SLOT WORKER", infLine);
+        Assert.Contains("ETH DIRECT 2.5G", infLine);
+    }
+
+    [Fact]
+    public void FirewallScripts_ContainSubnetScopedDirectEthernetRulesForClusterPorts()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
+        string[] files =
+        {
+            Path.Combine(repoRoot, "scripts", "install-dependencies.ps1"),
+            Path.Combine(repoRoot, "server-mode", "scripts", "configure-firewall.ps1"),
+            Path.Combine(repoRoot, "local-aide", "monitor", "Services", "AutoUpdateService.cs")
+        };
+
+        foreach (string path in files)
+        {
+            Assert.True(File.Exists(path), $"Expected firewall file to exist: {path}");
+            string src = File.ReadAllText(path);
+            Assert.Contains("11438", src);
+            Assert.Contains("11442", src);
+            Assert.Contains("50052", src);
+            Assert.Contains("10.0.0.0/8", src);
+            Assert.Contains("172.16.0.0/12", src);
+            Assert.Contains("192.168.0.0/16", src);
+            Assert.Contains("169.254.0.0/16", src);
+            Assert.Contains("-Profile Any", src);
+        }
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

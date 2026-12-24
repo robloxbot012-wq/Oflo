@@ -1,0 +1,1185 @@
+//! Dual-mode multi-node cluster inference slot pool for `jstack-router`.
+//!
+//! Responsibilities:
+//! - Atomic backend pool updates (`POST /internal/cluster/backends`) without interrupting
+//!   in-flight streams.
+//! - Weighted least-loaded backend selection across `primary` + all healthy `workers`
+//!   with sticky `X-Aide-Prefix-Hash` affinity across `(node_id, id_slot)`.
+//! - Worker `Authorization: Bearer <authToken>` forwarding.
+//! - Pre-first-token transparent retry onto `primary` on remote worker connect/5xx/timeout/empty-EOF
+//!   errors with instant circuit-open degradation (0 dropped HTTP requests).
+//! - Post-first-token hard disconnect handling: clean structured SSE/NDJSON error termination
+//!   + immediate backend eviction/degradation so the next request routes cleanly to `primary`.
+//! - Bounded 15-second (`15_000 ms`) `rpcReconfiguring` hold queue that wakes all waiting
+//!   requests immediately when `rpcReconfiguring` transitions from `true` -> `false`.
+
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use reqwest::header::{HeaderMap as ReqwestHeaderMap, AUTHORIZATION};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{watch, Notify};
+
+pub const DEFAULT_RECONFIG_HOLD_TIMEOUT: Duration = Duration::from_millis(15_000);
+pub const MAX_HOLD_QUEUE_DEPTH: usize = 256;
+pub const DEFAULT_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+pub const DEFAULT_WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+pub const DEFAULT_WORKER_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_PREFIX_AFFINITY_ENTRIES: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolMode {
+    #[default]
+    Solo,
+    WiredRpc,
+    ParallelSlots,
+    Hybrid,
+}
+
+fn default_weight() -> f64 {
+    1.0
+}
+
+fn default_link_class() -> String {
+    "lan".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendSpec {
+    pub node_id: String,
+    pub base_url: String,
+    pub max_slots: usize,
+    #[serde(default = "default_weight")]
+    pub weight: f64,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default = "default_link_class")]
+    pub link_class: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterBackendsUpdate {
+    pub cluster_epoch: u64,
+    #[serde(default)]
+    pub pool_mode: PoolMode,
+    #[serde(default)]
+    pub rpc_reconfiguring: bool,
+    pub primary: BackendSpec,
+    #[serde(default)]
+    pub workers: Vec<BackendSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendStatsDto {
+    pub node_id: String,
+    pub base_url: String,
+    pub is_primary: bool,
+    pub max_slots: usize,
+    pub active_slots: usize,
+    pub queued_requests: usize,
+    pub rolling_tok_per_sec: f64,
+    pub error_count: u64,
+    pub healthy: bool,
+    pub circuit_open: bool,
+    pub link_class: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolStatsDto {
+    pub cluster_epoch: u64,
+    pub pool_mode: PoolMode,
+    pub rpc_reconfiguring: bool,
+    pub backends: Vec<BackendStatsDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolSlotStatusDto {
+    pub id: usize,
+    pub busy: bool,
+    pub lane: Option<String>,
+    pub has_prefix: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SlotEntry {
+    id: usize,
+    busy: bool,
+    lane: Option<String>,
+    last_prefix_hash: Option<String>,
+    last_used_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct BackendMeta {
+    weight: f64,
+    auth_token: Option<String>,
+    link_class: String,
+}
+
+#[derive(Debug, Clone)]
+struct BackendHealth {
+    healthy: bool,
+    circuit_open: bool,
+    circuit_opened_at: Option<Instant>,
+    error_count: u64,
+    rolling_tok_per_sec: f64,
+}
+
+impl Default for BackendHealth {
+    fn default() -> Self {
+        Self {
+            healthy: true,
+            circuit_open: false,
+            circuit_opened_at: None,
+            error_count: 0,
+            rolling_tok_per_sec: 0.0,
+        }
+    }
+}
+
+pub struct BackendRuntime {
+    node_id: String,
+    base_url: String,
+    is_primary: bool,
+    max_slots: usize,
+    meta: Mutex<BackendMeta>,
+    slots: Mutex<Vec<SlotEntry>>,
+    health: Mutex<BackendHealth>,
+    queued_requests: AtomicUsize,
+    dispatch_seq: AtomicU64,
+    pool_notify: Arc<Notify>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn normalize_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("backend baseUrl must not be empty".to_string());
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(format!(
+            "backend baseUrl must start with http:// or https://: {trimmed}"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_weight(w: f64) -> f64 {
+    if w.is_finite() && w > 0.0 {
+        w
+    } else {
+        1.0
+    }
+}
+
+impl BackendRuntime {
+    fn new(spec: &BackendSpec, is_primary: bool, pool_notify: Arc<Notify>) -> Result<Arc<Self>, String> {
+        let base_url = normalize_base_url(&spec.base_url)?;
+        let node_id = if spec.node_id.trim().is_empty() {
+            if is_primary {
+                "primary".to_string()
+            } else {
+                base_url.clone()
+            }
+        } else {
+            spec.node_id.trim().to_string()
+        };
+        let max_slots = spec.max_slots.max(1);
+        let slots = (0..max_slots)
+            .map(|id| SlotEntry {
+                id,
+                busy: false,
+                lane: None,
+                last_prefix_hash: None,
+                last_used_ms: 0,
+            })
+            .collect();
+        let auth_token = spec
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let link_class = if spec.link_class.trim().is_empty() {
+            if is_primary {
+                "loopback".to_string()
+            } else {
+                "lan".to_string()
+            }
+        } else {
+            spec.link_class.trim().to_string()
+        };
+        Ok(Arc::new(Self {
+            node_id,
+            base_url,
+            is_primary,
+            max_slots,
+            meta: Mutex::new(BackendMeta {
+                weight: sanitize_weight(spec.weight),
+                auth_token,
+                link_class,
+            }),
+            slots: Mutex::new(slots),
+            health: Mutex::new(BackendHealth::default()),
+            queued_requests: AtomicUsize::new(0),
+            dispatch_seq: AtomicU64::new(0),
+            pool_notify,
+        }))
+    }
+
+    fn update_mutable_meta(&self, spec: &BackendSpec, reset_circuit: bool) {
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.weight = sanitize_weight(spec.weight);
+        meta.auth_token = spec
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if !spec.link_class.trim().is_empty() {
+            meta.link_class = spec.link_class.trim().to_string();
+        }
+        drop(meta);
+
+        if reset_circuit {
+            let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            h.healthy = true;
+            h.circuit_open = false;
+            h.circuit_opened_at = None;
+        }
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.is_primary
+    }
+
+    pub fn auth_token(&self) -> Option<String> {
+        self.meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .auth_token
+            .clone()
+    }
+
+    fn weight(&self) -> f64 {
+        self.meta.lock().unwrap_or_else(|e| e.into_inner()).weight
+    }
+
+    fn is_eligible(&self, now: Instant, circuit_cooldown: Duration) -> bool {
+        if self.is_primary {
+            return true;
+        }
+        let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        if !h.circuit_open && h.healthy {
+            return true;
+        }
+        if let Some(opened_at) = h.circuit_opened_at {
+            if now.duration_since(opened_at) >= circuit_cooldown {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn active_slots(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|s| s.busy)
+            .count()
+    }
+
+    fn has_free_prefix_slot(&self, prefix_hash: &str) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|s| !s.busy && s.last_prefix_hash.as_deref() == Some(prefix_hash))
+    }
+
+    fn try_acquire_slot(
+        self: &Arc<Self>,
+        lane: &str,
+        prefix_hash: Option<&str>,
+    ) -> Option<BackendSlotGuard> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot_id = Self::pick_free_slot(&slots, lane, prefix_hash)?;
+        let s = &mut slots[slot_id];
+        s.busy = true;
+        s.lane = Some(lane.to_string());
+        if let Some(ph) = prefix_hash {
+            s.last_prefix_hash = Some(ph.to_string());
+        }
+        s.last_used_ms = now_ms();
+        drop(slots);
+
+        Some(BackendSlotGuard {
+            backend: Arc::clone(self),
+            slot_id,
+            released: false,
+        })
+    }
+
+    fn pick_free_slot(slots: &[SlotEntry], lane: &str, prefix_hash: Option<&str>) -> Option<usize> {
+        let free: Vec<&SlotEntry> = slots.iter().filter(|s| !s.busy).collect();
+        if free.is_empty() {
+            return None;
+        }
+        if let Some(ph) = prefix_hash {
+            if let Some(exact) = free.iter().find(|s| s.last_prefix_hash.as_deref() == Some(ph)) {
+                return Some(exact.id);
+            }
+        }
+        if lane == "interactive" {
+            if let Some(s0) = free.iter().find(|s| s.id == 0) {
+                return Some(s0.id);
+            }
+        } else {
+            let mut non_zero: Vec<&SlotEntry> = free.iter().copied().filter(|s| s.id != 0).collect();
+            if !non_zero.is_empty() {
+                non_zero.sort_by_key(|s| s.last_used_ms);
+                return Some(non_zero[0].id);
+            }
+        }
+        let mut sorted = free;
+        sorted.sort_by_key(|s| s.last_used_ms);
+        Some(sorted[0].id)
+    }
+
+    fn release_slot(&self, slot_id: usize) {
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slot_id < slots.len() {
+                slots[slot_id].busy = false;
+                slots[slot_id].lane = None;
+                slots[slot_id].last_used_ms = now_ms();
+            }
+        }
+        self.pool_notify.notify_waiters();
+    }
+
+    pub fn mark_degraded(&self) {
+        {
+            let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            h.error_count = h.error_count.saturating_add(1);
+            if !self.is_primary {
+                h.healthy = false;
+                h.circuit_open = true;
+                h.circuit_opened_at = Some(Instant::now());
+            }
+        }
+        self.pool_notify.notify_waiters();
+    }
+
+    pub fn mark_healthy(&self) {
+        let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        h.healthy = true;
+        h.circuit_open = false;
+        h.circuit_opened_at = None;
+    }
+
+    pub fn record_tok_per_sec(&self, tok_per_sec: f64) {
+        if !tok_per_sec.is_finite() || tok_per_sec <= 0.0 {
+            return;
+        }
+        let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        if h.rolling_tok_per_sec <= 0.0 {
+            h.rolling_tok_per_sec = tok_per_sec;
+        } else {
+            h.rolling_tok_per_sec = 0.7 * h.rolling_tok_per_sec + 0.3 * tok_per_sec;
+        }
+        h.healthy = true;
+        h.circuit_open = false;
+        h.circuit_opened_at = None;
+    }
+
+    fn stats(&self) -> BackendStatsDto {
+        let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let active_slots = self.active_slots();
+        let h = self.health.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rounded_tps = (h.rolling_tok_per_sec * 100.0).round() / 100.0;
+        BackendStatsDto {
+            node_id: self.node_id.clone(),
+            base_url: self.base_url.clone(),
+            is_primary: self.is_primary,
+            max_slots: self.max_slots,
+            active_slots,
+            queued_requests: self.queued_requests.load(Ordering::Relaxed),
+            rolling_tok_per_sec: rounded_tps,
+            error_count: h.error_count,
+            healthy: h.healthy,
+            circuit_open: h.circuit_open,
+            link_class: meta.link_class,
+        }
+    }
+
+    fn slot_snapshot(&self) -> (usize, usize, Vec<PoolSlotStatusDto>) {
+        let slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| PoolSlotStatusDto {
+                id: s.id,
+                busy: s.busy,
+                lane: s.lane.clone(),
+                has_prefix: s.last_prefix_hash.is_some(),
+            })
+            .collect();
+        (
+            self.max_slots,
+            self.queued_requests.load(Ordering::Relaxed),
+            slots,
+        )
+    }
+}
+
+pub struct BackendSlotGuard {
+    backend: Arc<BackendRuntime>,
+    slot_id: usize,
+    released: bool,
+}
+
+impl BackendSlotGuard {
+    pub fn slot_id(&self) -> usize {
+        self.slot_id
+    }
+
+    pub fn node_id(&self) -> &str {
+        self.backend.node_id()
+    }
+
+    pub fn base_url(&self) -> &str {
+        self.backend.base_url()
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.backend.is_primary()
+    }
+
+    pub fn auth_token(&self) -> Option<String> {
+        self.backend.auth_token()
+    }
+
+    pub fn mark_degraded(&self) {
+        self.backend.mark_degraded();
+    }
+
+    pub fn mark_healthy(&self) {
+        self.backend.mark_healthy();
+    }
+
+    pub fn record_tok_per_sec(&self, tok_per_sec: f64) {
+        self.backend.record_tok_per_sec(tok_per_sec);
+    }
+}
+
+impl Drop for BackendSlotGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.backend.release_slot(self.slot_id);
+        }
+    }
+}
+
+struct QueuedCounterGuard {
+    backend: Arc<BackendRuntime>,
+}
+
+impl QueuedCounterGuard {
+    fn enter(backend: Arc<BackendRuntime>) -> Self {
+        backend.queued_requests.fetch_add(1, Ordering::Relaxed);
+        Self { backend }
+    }
+}
+
+impl Drop for QueuedCounterGuard {
+    fn drop(&mut self) {
+        self.backend.queued_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct HoldQueueGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> Drop for HoldQueueGuard<'a> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct PoolInner {
+    cluster_epoch: u64,
+    pool_mode: PoolMode,
+    rpc_reconfiguring: bool,
+    primary: Arc<BackendRuntime>,
+    workers: Vec<Arc<BackendRuntime>>,
+    prefix_affinity: HashMap<String, String>,
+    dispatch_counter: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum PoolDispatchError {
+    ReconfigHoldTimeout,
+    ReconfigHoldQueueFull,
+    PrimaryUnavailable(String),
+}
+
+impl PoolDispatchError {
+    pub fn detail(&self) -> String {
+        match self {
+            Self::ReconfigHoldTimeout => {
+                "cluster RPC reconfiguration did not complete within 15000ms".to_string()
+            }
+            Self::ReconfigHoldQueueFull => {
+                "cluster RPC reconfiguration hold queue is full".to_string()
+            }
+            Self::PrimaryUnavailable(msg) => msg.clone(),
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ReconfigHoldTimeout => "rpc_reconfiguring_timeout",
+            Self::ReconfigHoldQueueFull => "rpc_reconfiguring_queue_full",
+            Self::PrimaryUnavailable(_) => "engine_restarting",
+        }
+    }
+}
+
+pub type UpstreamByteStream =
+    Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>;
+
+pub enum PoolUpstreamResponse {
+    Buffered {
+        guard: BackendSlotGuard,
+        status: reqwest::StatusCode,
+        headers: ReqwestHeaderMap,
+        body: Bytes,
+        elapsed: Duration,
+    },
+    Stream {
+        guard: BackendSlotGuard,
+        status: reqwest::StatusCode,
+        headers: ReqwestHeaderMap,
+        first_chunk: Option<Bytes>,
+        stream: UpstreamByteStream,
+        started_at: Instant,
+    },
+}
+
+pub struct MultiNodeSlotPool {
+    inner: Mutex<PoolInner>,
+    pool_notify: Arc<Notify>,
+    reconfig_tx: watch::Sender<bool>,
+    reconfig_hold_timeout: Duration,
+    held_requests: AtomicUsize,
+    circuit_cooldown: Duration,
+    worker_connect_timeout: Duration,
+    worker_first_byte_timeout: Duration,
+}
+
+impl MultiNodeSlotPool {
+    pub fn new_solo(engine_host: &str, engine_port: u16, max_slots: usize) -> Arc<Self> {
+        let pool_notify = Arc::new(Notify::new());
+        let primary_spec = BackendSpec {
+            node_id: "primary".to_string(),
+            base_url: format!("http://{engine_host}:{engine_port}"),
+            max_slots: max_slots.max(1),
+            weight: 1.0,
+            auth_token: None,
+            link_class: "loopback".to_string(),
+        };
+        let primary = BackendRuntime::new(&primary_spec, true, Arc::clone(&pool_notify))
+            .expect("solo primary spec must be valid");
+        let (reconfig_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            inner: Mutex::new(PoolInner {
+                cluster_epoch: 0,
+                pool_mode: PoolMode::Solo,
+                rpc_reconfiguring: false,
+                primary,
+                workers: Vec::new(),
+                prefix_affinity: HashMap::new(),
+                dispatch_counter: 0,
+            }),
+            pool_notify,
+            reconfig_tx,
+            reconfig_hold_timeout: DEFAULT_RECONFIG_HOLD_TIMEOUT,
+            held_requests: AtomicUsize::new(0),
+            circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
+            worker_connect_timeout: DEFAULT_WORKER_CONNECT_TIMEOUT,
+            worker_first_byte_timeout: DEFAULT_WORKER_FIRST_BYTE_TIMEOUT,
+        })
+    }
+
+    pub fn update_backends(&self, update: ClusterBackendsUpdate) -> Result<PoolStatsDto, String> {
+        let primary_url = normalize_base_url(&update.primary.base_url)?;
+        let mut normalized_workers = Vec::with_capacity(update.workers.len());
+        for w in &update.workers {
+            let url = normalize_base_url(&w.base_url)?;
+            normalized_workers.push((w, url));
+        }
+
+        let stats = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch_advanced = update.cluster_epoch > inner.cluster_epoch;
+
+            let new_primary = if inner.primary.node_id == update.primary.node_id.trim()
+                && inner.primary.base_url == primary_url
+                && inner.primary.max_slots == update.primary.max_slots.max(1)
+            {
+                inner
+                    .primary
+                    .update_mutable_meta(&update.primary, epoch_advanced);
+                Arc::clone(&inner.primary)
+            } else {
+                BackendRuntime::new(&update.primary, true, Arc::clone(&self.pool_notify))?
+            };
+
+            let mut new_workers = Vec::with_capacity(normalized_workers.len());
+            for (spec, norm_url) in &normalized_workers {
+                let target_id = if spec.node_id.trim().is_empty() {
+                    norm_url.as_str()
+                } else {
+                    spec.node_id.trim()
+                };
+                let target_slots = spec.max_slots.max(1);
+                if let Some(existing) = inner.workers.iter().find(|w| {
+                    w.node_id == target_id && w.base_url == *norm_url && w.max_slots == target_slots
+                }) {
+                    existing.update_mutable_meta(spec, epoch_advanced);
+                    new_workers.push(Arc::clone(existing));
+                } else {
+                    new_workers.push(BackendRuntime::new(
+                        spec,
+                        false,
+                        Arc::clone(&self.pool_notify),
+                    )?);
+                }
+            }
+
+            let mut valid_ids: HashSet<String> = HashSet::with_capacity(1 + new_workers.len());
+            valid_ids.insert(new_primary.node_id.clone());
+            for w in &new_workers {
+                valid_ids.insert(w.node_id.clone());
+            }
+            inner
+                .prefix_affinity
+                .retain(|_, nid| valid_ids.contains(nid));
+
+            inner.cluster_epoch = update.cluster_epoch;
+            inner.pool_mode = update.pool_mode;
+            inner.rpc_reconfiguring = update.rpc_reconfiguring;
+            inner.primary = new_primary;
+            inner.workers = new_workers;
+
+            Self::build_stats(&inner)
+        };
+
+        // Atomically publish new rpc_reconfiguring state; true -> false wakes all held requests immediately.
+        self.reconfig_tx.send_replace(update.rpc_reconfiguring);
+        self.pool_notify.notify_waiters();
+
+        Ok(stats)
+    }
+
+    pub fn stats(&self) -> PoolStatsDto {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::build_stats(&inner)
+    }
+
+    pub fn primary_slot_snapshot(&self) -> (usize, usize, Vec<PoolSlotStatusDto>) {
+        let primary = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&inner.primary)
+        };
+        primary.slot_snapshot()
+    }
+
+    fn build_stats(inner: &PoolInner) -> PoolStatsDto {
+        let mut backends = Vec::with_capacity(1 + inner.workers.len());
+        backends.push(inner.primary.stats());
+        for w in &inner.workers {
+            backends.push(w.stats());
+        }
+        PoolStatsDto {
+            cluster_epoch: inner.cluster_epoch,
+            pool_mode: inner.pool_mode,
+            rpc_reconfiguring: inner.rpc_reconfiguring,
+            backends,
+        }
+    }
+
+    fn try_enter_hold_queue(&self) -> Result<HoldQueueGuard<'_>, PoolDispatchError> {
+        let mut cur = self.held_requests.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_HOLD_QUEUE_DEPTH {
+                return Err(PoolDispatchError::ReconfigHoldQueueFull);
+            }
+            match self.held_requests.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(HoldQueueGuard {
+                        counter: &self.held_requests,
+                    })
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub async fn wait_if_reconfiguring(&self) -> Result<(), PoolDispatchError> {
+        let mut rx = self.reconfig_tx.subscribe();
+        if !*rx.borrow_and_update() {
+            return Ok(());
+        }
+        let _hold_guard = self.try_enter_hold_queue()?;
+        let res = tokio::time::timeout(self.reconfig_hold_timeout, async {
+            rx.wait_for(|reconfiguring| !*reconfiguring)
+                .await
+                .map(|_| ())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) | Ok(Err(_)) => Ok(()),
+            Err(_) => Err(PoolDispatchError::ReconfigHoldTimeout),
+        }
+    }
+
+    fn try_acquire_once(
+        &self,
+        lane: &str,
+        prefix_hash: Option<&str>,
+    ) -> Result<BackendSlotGuard, Arc<BackendRuntime>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+
+        let mut candidates: Vec<Arc<BackendRuntime>> = Vec::with_capacity(1 + inner.workers.len());
+        candidates.push(Arc::clone(&inner.primary));
+        for w in &inner.workers {
+            if w.is_eligible(now, self.circuit_cooldown) {
+                candidates.push(Arc::clone(w));
+            }
+        }
+
+        // 1. Sticky prefix affinity: if the backend previously serving this prefix has a free
+        //    slot with the matching prefix hash, reuse that exact (backend, id_slot).
+        if let Some(ph) = prefix_hash {
+            if let Some(aff_node) = inner.prefix_affinity.get(ph).cloned() {
+                if let Some(b) = candidates
+                    .iter()
+                    .find(|c| c.node_id == aff_node && c.has_free_prefix_slot(ph))
+                {
+                    if let Some(guard) = b.try_acquire_slot(lane, Some(ph)) {
+                        inner.dispatch_counter = inner.dispatch_counter.wrapping_add(1);
+                        b.dispatch_seq
+                            .store(inner.dispatch_counter, Ordering::Relaxed);
+                        return Ok(guard);
+                    }
+                }
+            }
+        }
+
+        // 2. Weighted least-loaded selection across all eligible backends with free capacity.
+        let mut best: Option<(f64, f64, bool, u64, Arc<BackendRuntime>)> = None;
+        for b in &candidates {
+            let active = b.active_slots();
+            if active >= b.max_slots {
+                continue;
+            }
+            let w = b.weight().max(0.05);
+            let load = (active as f64) / (b.max_slots as f64 * w);
+            let seq = b.dispatch_seq.load(Ordering::Relaxed);
+            let is_better = match &best {
+                None => true,
+                Some((best_load, best_w, best_primary, best_seq, _)) => {
+                    if (load - *best_load).abs() > 1e-9 {
+                        load < *best_load
+                    } else if (w - *best_w).abs() > 1e-9 {
+                        w > *best_w
+                    } else if b.is_primary != *best_primary {
+                        b.is_primary
+                    } else {
+                        seq < *best_seq
+                    }
+                }
+            };
+            if is_better {
+                best = Some((load, w, b.is_primary, seq, Arc::clone(b)));
+            }
+        }
+
+        if let Some((_, _, _, _, chosen)) = best {
+            if let Some(guard) = chosen.try_acquire_slot(lane, prefix_hash) {
+                inner.dispatch_counter = inner.dispatch_counter.wrapping_add(1);
+                chosen
+                    .dispatch_seq
+                    .store(inner.dispatch_counter, Ordering::Relaxed);
+                if let Some(ph) = prefix_hash {
+                    if inner.prefix_affinity.len() >= MAX_PREFIX_AFFINITY_ENTRIES
+                        && !inner.prefix_affinity.contains_key(ph)
+                    {
+                        inner.prefix_affinity.clear();
+                    }
+                    inner
+                        .prefix_affinity
+                        .insert(ph.to_string(), chosen.node_id.clone());
+                }
+                return Ok(guard);
+            }
+        }
+
+        // 3. All eligible backends are currently full: pick the least-loaded target to attribute
+        //    queued_requests telemetry while waiting on pool_notify.
+        let mut target = Arc::clone(&inner.primary);
+        let mut target_score = f64::INFINITY;
+        for b in &candidates {
+            let active = b.active_slots() + b.queued_requests.load(Ordering::Relaxed);
+            let w = b.weight().max(0.05);
+            let score = (active as f64) / (b.max_slots as f64 * w);
+            if score < target_score {
+                target_score = score;
+                target = Arc::clone(b);
+            }
+        }
+        Err(target)
+    }
+
+    pub async fn acquire(&self, lane: &str, prefix_hash: Option<&str>) -> BackendSlotGuard {
+        loop {
+            let notified = self.pool_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let target = match self.try_acquire_once(lane, prefix_hash) {
+                Ok(guard) => return guard,
+                Err(t) => t,
+            };
+
+            let _q_guard = QueuedCounterGuard::enter(target);
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+        }
+    }
+
+    pub async fn acquire_primary(
+        &self,
+        lane: &str,
+        prefix_hash: Option<&str>,
+    ) -> BackendSlotGuard {
+        loop {
+            let notified = self.pool_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let primary = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&inner.primary)
+            };
+            if let Some(guard) = primary.try_acquire_slot(lane, prefix_hash) {
+                return guard;
+            }
+            let _q_guard = QueuedCounterGuard::enter(primary);
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+        }
+    }
+
+    pub async fn dispatch_upstream<F>(
+        &self,
+        client: &reqwest::Client,
+        lane: &str,
+        prefix_hash: Option<&str>,
+        upstream_path: &str,
+        want_stream: bool,
+        build_payload: F,
+    ) -> Result<PoolUpstreamResponse, PoolDispatchError>
+    where
+        F: Fn(usize) -> Value,
+    {
+        self.wait_if_reconfiguring().await?;
+
+        let guard = self.acquire(lane, prefix_hash).await;
+        if !guard.is_primary() {
+            match self
+                .try_remote_worker(
+                    client,
+                    guard,
+                    upstream_path,
+                    want_stream,
+                    &build_payload,
+                )
+                .await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(()) => {
+                    // Remote worker failed pre-first-token (connect/5xx/timeout/empty-EOF).
+                    // Worker is already degraded & circuit-opened; transparently retry on primary.
+                    let primary_guard = self.acquire_primary(lane, prefix_hash).await;
+                    return self
+                        .send_to_primary(
+                            client,
+                            primary_guard,
+                            upstream_path,
+                            want_stream,
+                            &build_payload,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        self.send_to_primary(client, guard, upstream_path, want_stream, &build_payload)
+            .await
+    }
+
+    async fn try_remote_worker<F>(
+        &self,
+        client: &reqwest::Client,
+        guard: BackendSlotGuard,
+        upstream_path: &str,
+        want_stream: bool,
+        build_payload: &F,
+    ) -> Result<PoolUpstreamResponse, ()>
+    where
+        F: Fn(usize) -> Value,
+    {
+        let started_at = Instant::now();
+        let payload = build_payload(guard.slot_id());
+        let url = format!("{}{}", guard.base_url(), upstream_path);
+        let mut req = client.post(&url).json(&payload);
+        if let Some(tok) = guard.auth_token() {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+
+        let up_res = match tokio::time::timeout(self.worker_connect_timeout, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) | Err(_) => {
+                guard.mark_degraded();
+                drop(guard);
+                return Err(());
+            }
+        };
+
+        let status = up_res.status();
+        if status.is_server_error() {
+            guard.mark_degraded();
+            drop(guard);
+            return Err(());
+        }
+
+        let headers = up_res.headers().clone();
+
+        if !status.is_success() || !want_stream {
+            match up_res.bytes().await {
+                Ok(body) => {
+                    if status.is_success() {
+                        guard.mark_healthy();
+                    }
+                    return Ok(PoolUpstreamResponse::Buffered {
+                        guard,
+                        status,
+                        headers,
+                        body,
+                        elapsed: started_at.elapsed(),
+                    });
+                }
+                Err(_) => {
+                    guard.mark_degraded();
+                    drop(guard);
+                    return Err(());
+                }
+            }
+        }
+
+        // Streaming response from remote worker: peek first non-empty chunk BEFORE committing
+        // HTTP 200 headers to the client so any pre-first-token disconnect retries cleanly on primary.
+        let mut stream: UpstreamByteStream = Box::pin(up_res.bytes_stream());
+        let first_chunk = loop {
+            match tokio::time::timeout(self.worker_first_byte_timeout, stream.next()).await {
+                Ok(Some(Ok(chunk))) if chunk.is_empty() => continue,
+                Ok(Some(Ok(chunk))) => break chunk,
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+                    guard.mark_degraded();
+                    drop(guard);
+                    return Err(());
+                }
+            }
+        };
+
+        guard.mark_healthy();
+        Ok(PoolUpstreamResponse::Stream {
+            guard,
+            status,
+            headers,
+            first_chunk: Some(first_chunk),
+            stream,
+            started_at,
+        })
+    }
+
+    async fn send_to_primary<F>(
+        &self,
+        client: &reqwest::Client,
+        guard: BackendSlotGuard,
+        upstream_path: &str,
+        want_stream: bool,
+        build_payload: &F,
+    ) -> Result<PoolUpstreamResponse, PoolDispatchError>
+    where
+        F: Fn(usize) -> Value,
+    {
+        let started_at = Instant::now();
+        let payload = build_payload(guard.slot_id());
+        let url = format!("{}{}", guard.base_url(), upstream_path);
+        let auth_header = guard.auth_token().map(|tok| format!("Bearer {tok}"));
+
+        let up_res = match crate::send_upstream_with_retry(|| {
+            let mut req = client.post(&url).json(&payload);
+            if let Some(ref auth) = auth_header {
+                req = req.header(AUTHORIZATION, auth.as_str());
+            }
+            req
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                guard.mark_degraded();
+                return Err(PoolDispatchError::PrimaryUnavailable(e.to_string()));
+            }
+        };
+
+        let status = up_res.status();
+        let headers = up_res.headers().clone();
+
+        if !status.is_success() || !want_stream {
+            match up_res.bytes().await {
+                Ok(body) => {
+                    if status.is_success() {
+                        guard.mark_healthy();
+                    }
+                    return Ok(PoolUpstreamResponse::Buffered {
+                        guard,
+                        status,
+                        headers,
+                        body,
+                        elapsed: started_at.elapsed(),
+                    });
+                }
+                Err(e) => {
+                    guard.mark_degraded();
+                    return Err(PoolDispatchError::PrimaryUnavailable(e.to_string()));
+                }
+            }
+        }
+
+        guard.mark_healthy();
+        let stream: UpstreamByteStream = Box::pin(up_res.bytes_stream());
+        Ok(PoolUpstreamResponse::Stream {
+            guard,
+            status,
+            headers,
+            first_chunk: None,
+            stream,
+            started_at,
+        })
+    }
+}
+
+/// Extract measured tokens/sec from a JSON inference response (OpenAI or llama.cpp `timings`/`usage`).
+pub fn extract_tok_per_sec_from_json(val: &Value, elapsed: Duration) -> Option<f64> {
+    if let Some(tps) = val
+        .get("timings")
+        .and_then(|t| t.get("predicted_per_second"))
+        .and_then(Value::as_f64)
+    {
+        if tps.is_finite() && tps > 0.0 {
+            return Some(tps);
+        }
+    }
+    let completion_tokens = val
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            val.get("timings")
+                .and_then(|t| t.get("predicted_n"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    let secs = elapsed.as_secs_f64();
+    if completion_tokens > 0 && secs > 1e-4 {
+        Some(completion_tokens as f64 / secs)
+    } else {
+        None
+    }
+}
+
+/// Build a clean structured OpenAI SSE termination/error payload when a backend disconnects post-first-token.
+pub fn format_post_first_token_sse_error(node_id: &str, detail: &str) -> Bytes {
+    let payload = serde_json::json!({
+        "error": {
+            "message": format!("backend_disconnected ({node_id}): {detail}"),
+            "type": "server_error",
+            "code": "backend_disconnected",
+            "nodeId": node_id,
+            "retryable": true
+        }
+    });
+    Bytes::from(format!("data: {payload}\n\ndata: [DONE]\n\n"))
+}
+
+/// Build a clean structured Ollama NDJSON error termination line when a backend disconnects post-first-token.
+pub fn format_post_first_token_ollama_error(
+    model: &str,
+    created_at: &str,
+    node_id: &str,
+    detail: &str,
+) -> Bytes {
+    let payload = serde_json::json!({
+        "model": model,
+        "created_at": created_at,
+        "error": format!("backend_disconnected ({node_id}): {detail}"),
+        "done": true,
+        "done_reason": "error"
+    });
+    let mut line = serde_json::to_string(&payload).unwrap_or_default();
+    line.push('\n');
+    Bytes::from(line)
+}

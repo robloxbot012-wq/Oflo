@@ -54,7 +54,8 @@ public sealed class LanStatsServer : IDisposable
     internal string ClusterDaemonBaseUrlOverride { get; set; } = "http://127.0.0.1:11438";
     internal Func<IPAddress?, bool>? PhysicalWiredNicCheckOverride { get; set; }
     internal Func<IReadOnlyList<ClusterPeerDto>?>? ClusterPeersProviderOverride { get; set; }
-    private readonly HttpClient _clusterProxyHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
+    internal Func<ClusterStatusSnapshot?>? ClusterStatusProviderOverride { get; set; }
+    private readonly HttpClient _clusterProxyHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
     internal bool BackgroundServicesEnabled => _enableBackgroundServices;
     internal int BoundPort => (Volatile.Read(ref _listener)?.LocalEndpoint as IPEndPoint)?.Port ?? _port;
 
@@ -63,11 +64,13 @@ public sealed class LanStatsServer : IDisposable
         DateTimeOffset RecordedUtc);
 
     internal static readonly TimeSpan HostContributionTtl = TimeSpan.FromSeconds(30);
+    // Deprecated compatibility shim: Rust :11438 ClusterLeaseRegistry is authoritative; retained for legacy test callers.
     private readonly ConcurrentDictionary<string, RecordedHostContribution> _hostContributions =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _optedOutHosts =
         new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<ClusterPeerDto>? _cachedClusterPeers;
+    private ClusterStatusSnapshot? _cachedClusterStatus;
     private DateTimeOffset _lastClusterPeerRefreshUtc = DateTimeOffset.MinValue;
 
     public OfloConfigStore? OfloConfigStore { get; set; }
@@ -587,6 +590,97 @@ public sealed class LanStatsServer : IDisposable
         var seenHostIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenDedicatedNodeMachines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // Preferred authoritative source: live leases from Rust :11438 control plane
+        var liveClusterStatus = ClusterStatusProviderOverride != null
+            ? ClusterStatusProviderOverride()
+            : Volatile.Read(ref _cachedClusterStatus);
+        if (liveClusterStatus?.Leases is { Count: > 0 } liveLeases)
+        {
+            var leaseHosts = new List<ContributingGpuNodeDto>();
+            var leaseDedicated = new List<ContributingGpuNodeDto>();
+            ContributingGpuNodeDto? leaseServer = null;
+
+            foreach (var lease in liveLeases)
+            {
+                if (lease == null) continue;
+                if (lease.LeaseState is ClusterLeaseState.Expired or ClusterLeaseState.OptedOut) continue;
+                var cap = lease.Capability;
+                if (cap != null && !cap.Online) continue;
+                var nodeDto = ClusterTelemetryFormatter.FromLease(lease, serverMachine, serverNodeId);
+                bool isServerNode = string.Equals(nodeDto.Role, "server", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(nodeDto.NodeId, serverNodeId, StringComparison.OrdinalIgnoreCase);
+                if (!isServerNode && string.Equals(nodeDto.Role, "host", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (cap != null && !cap.ContributeHardware) continue;
+                    if (IsHostExplicitlyOptedOut(nodeDto.NodeId, nodeDto.MachineName, nodeDto.PreferredIp, now)) continue;
+                }
+                if (isServerNode)
+                {
+                    // Overlay fresh 1s local GPU telemetry on Server node while keeping live Rust worker phase/tier/errors
+                    leaseServer = (_latestGpu.Available || _latestGpu.VramTotalMb > 0)
+                        ? nodeDto with
+                        {
+                            MachineName = serverMachine,
+                            Role = "server",
+                            GpuName = !string.IsNullOrWhiteSpace(_latestGpu.Name) ? _latestGpu.Name.Trim() : nodeDto.GpuName,
+                            VramTotalMb = _latestGpu.VramTotalMb > 0 ? _latestGpu.VramTotalMb : nodeDto.VramTotalMb,
+                            VramUsedMb = _latestGpu.VramTotalMb > 0 ? Math.Clamp(_latestGpu.VramUsedMb, 0L, _latestGpu.VramTotalMb) : nodeDto.VramUsedMb,
+                            RamTotalMb = nodeDto.RamTotalMb > 0 ? nodeDto.RamTotalMb : GetLocalTotalRamMb(),
+                            UtilPct = Math.Clamp(_latestGpu.UtilizationPct, 0, 100),
+                            Online = true,
+                            IsLocalMachine = true
+                        }
+                        : nodeDto with { Role = "server", IsLocalMachine = true };
+                    seenNodeIds.Add(leaseServer.NodeId);
+                }
+                else
+                {
+                    if (!seenNodeIds.Add(nodeDto.NodeId)) continue;
+                    if (string.Equals(nodeDto.Role, "host", StringComparison.OrdinalIgnoreCase))
+                    {
+                        seenHostMachines.Add(nodeDto.MachineName);
+                        if (!string.IsNullOrEmpty(nodeDto.PreferredIp)) seenHostIps.Add(nodeDto.PreferredIp);
+                        leaseHosts.Add(nodeDto);
+                    }
+                    else
+                    {
+                        seenDedicatedNodeMachines.Add(nodeDto.MachineName);
+                        leaseDedicated.Add(nodeDto);
+                    }
+                }
+            }
+
+            if (leaseServer != null)
+            {
+                result.Add(leaseServer);
+            }
+            else if (_latestGpu.Available || _latestGpu.VramTotalMb > 0)
+            {
+                seenNodeIds.Add(serverNodeId);
+                result.Add(new ContributingGpuNodeDto
+                {
+                    NodeId = serverNodeId,
+                    MachineName = serverMachine,
+                    Role = "server",
+                    GpuName = !string.IsNullOrWhiteSpace(_latestGpu.Name) ? _latestGpu.Name.Trim() : "Server GPU",
+                    VramTotalMb = Math.Max(0L, _latestGpu.VramTotalMb),
+                    VramUsedMb = Math.Clamp(_latestGpu.VramUsedMb, 0, Math.Max(0, _latestGpu.VramTotalMb)),
+                    RamTotalMb = GetLocalTotalRamMb(),
+                    UtilPct = Math.Clamp(_latestGpu.UtilizationPct, 0, 100),
+                    Online = true,
+                    IsLocalMachine = true,
+                    LeaseState = "active"
+                });
+            }
+
+            leaseDedicated.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.MachineName, b.MachineName));
+            leaseHosts.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.MachineName, b.MachineName));
+            result.AddRange(leaseDedicated);
+            result.AddRange(leaseHosts);
+            return result;
+        }
+
+        // Compatibility fallback (when Rust :11438 leases are not yet populated or in legacy unit tests):
         // (a) Main Server PC (always included when GPU is available)
         if (_latestGpu.Available || _latestGpu.VramTotalMb > 0)
         {
@@ -965,15 +1059,18 @@ public sealed class LanStatsServer : IDisposable
             if (!resp.IsSuccessStatusCode)
             {
                 Volatile.Write(ref _cachedClusterPeers, null);
+                Volatile.Write(ref _cachedClusterStatus, null);
                 return;
             }
             string body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
             var parsed = JsonSerializer.Deserialize<ClusterStatusSnapshot>(body, _jsonOpts);
+            Volatile.Write(ref _cachedClusterStatus, parsed);
             Volatile.Write(ref _cachedClusterPeers, parsed?.Peers);
         }
         catch
         {
             Volatile.Write(ref _cachedClusterPeers, null);
+            Volatile.Write(ref _cachedClusterStatus, null);
         }
     }
 
@@ -1931,7 +2028,7 @@ public sealed class LanStatsServer : IDisposable
                 return;
 
             string scriptsSubDir = Path.Combine(trainingWorkDir, "scripts");
-            foreach (string fn in new[] { "run-training.ps1", "cluster_trainer.py", "continuous_trainer.py", "train_lora.py" })
+            foreach (string fn in new[] { "run-training.ps1", "cluster_client.py", "cluster_worker_runner.py", "cluster_trainer.py", "continuous_trainer.py", "train_lora.py" })
             {
                 string src = Path.Combine(bundledDir, fn);
                 if (!File.Exists(src)) continue;
@@ -2246,23 +2343,36 @@ public sealed class LanStatsServer : IDisposable
 
                     if (isClusterTraining)
                     {
-                        try
+                        var liveCluster = ClusterStatusProviderOverride != null
+                            ? ClusterStatusProviderOverride()
+                            : Volatile.Read(ref _cachedClusterStatus);
+                        bool hasLiveRustLeases = liveCluster?.Leases is { Count: > 0 };
+
+                        // Deprecated fallback: only write static cluster-training-nodes.json when
+                        // live Rust :11438 leases are absent; otherwise continuous_trainer queries :11438 directly.
+                        if (!hasLiveRustLeases)
                         {
-                            Directory.CreateDirectory(EffectiveTrainingStateDir);
-                            clusterNodesFilePath = Path.Combine(EffectiveTrainingStateDir, "cluster-training-nodes.json");
-                            string nodesJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(clusterPool.IncludedParticipants);
-                            string tmpNodes = clusterNodesFilePath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
-                            File.WriteAllText(tmpNodes, nodesJson, new UTF8Encoding(false));
-                            MoveFileAtomicWithRetry(tmpNodes, clusterNodesFilePath);
+                            try
+                            {
+                                Directory.CreateDirectory(EffectiveTrainingStateDir);
+                                clusterNodesFilePath = Path.Combine(EffectiveTrainingStateDir, "cluster-training-nodes.json");
+                                string nodesJson = ClusterTrainingParticipantPlanner.SerializeActiveParticipantsJson(clusterPool.IncludedParticipants);
+                                string tmpNodes = clusterNodesFilePath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
+                                File.WriteAllText(tmpNodes, nodesJson, new UTF8Encoding(false));
+                                MoveFileAtomicWithRetry(tmpNodes, clusterNodesFilePath);
+                            }
+                            catch { }
                         }
-                        catch { }
 
                         bool ethOnly = OfloConfigStore.IsEthernetOnlyMode(ofloCfg);
                         bool allowLl = OfloConfigStore.AllowsWiredLinkLocal(ofloCfg);
                         string advertiseIp = LanAddressPolicy.GetDiscoveryInterfaces(ethOnly, allowLl)
                             .Select(x => x.Address.ToString())
                             .FirstOrDefault() ?? "127.0.0.1";
-                        clusterCoordinatorUrl = $"http://{advertiseIp}:11439";
+                        int coordPort = ofloCfg.Cluster.CoordinatorPort is >= 1024 and <= 65535
+                            ? ofloCfg.Cluster.CoordinatorPort
+                            : ClusterConfigDto.DefaultCoordinatorPort;
+                        clusterCoordinatorUrl = $"http://{advertiseIp}:{coordPort}";
                     }
                 }
 
@@ -2296,10 +2406,10 @@ public sealed class LanStatsServer : IDisposable
                 {
                     psi.Environment["OFLO_CLUSTER_NODES_FILE"] = clusterNodesFilePath;
                 }
-                if (isClusterTraining)
+                string localClusterCoordinatorUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
+                psi.Environment["OFLO_CLUSTER_COORDINATOR_URL"] = localClusterCoordinatorUrl;
+                if (isClusterTraining || isClusterRole)
                 {
-                    psi.Environment["OFLO_CLUSTER_BIND_HOST"] = "0.0.0.0";
-                    psi.Environment["OFLO_CLUSTER_COORD_PORT"] = "11439";
                     string? tok = ResolveExpectedHostToken();
                     if (!string.IsNullOrWhiteSpace(tok))
                         psi.Environment["OFLO_CLUSTER_TOKEN"] = tok;
@@ -3996,7 +4106,61 @@ public sealed class LanStatsServer : IDisposable
         return (true, "200 OK", "");
     }
 
-    private async Task<(string HttpStatus, string JsonBody)> ProxyClusterRequestAsync(
+    private static readonly string[] PassthroughRequestHeaders =
+    {
+        "Range",
+        "If-Range",
+        "If-None-Match",
+        "X-Oflo-Sha256",
+        "Accept"
+    };
+
+    private static readonly string[] PassthroughResponseHeaders =
+    {
+        "Content-Range",
+        "Accept-Ranges",
+        "X-Oflo-Sha256",
+        "ETag",
+        "Content-Disposition"
+    };
+
+    private static async Task WriteStreamJsonErrorAsync(Stream clientStream, string status, string json, CancellationToken ct)
+    {
+        var bodyBytes = Encoding.UTF8.GetBytes(json);
+        var sb = new StringBuilder();
+        sb.Append("HTTP/1.1 ").Append(status).Append("\r\n");
+        sb.Append("Content-Type: application/json; charset=utf-8\r\n");
+        sb.Append("Content-Length: ").Append(bodyBytes.Length).Append("\r\n");
+        sb.Append("Connection: close\r\n\r\n");
+        var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
+        await clientStream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        await clientStream.WriteAsync(bodyBytes, ct).ConfigureAwait(false);
+    }
+
+    private static bool TryGetHeaderValues(HttpResponseMessage resp, string name, out string joined)
+    {
+        if (resp.Headers.TryGetValues(name, out var hVals))
+        {
+            joined = string.Join(", ", hVals);
+            return !string.IsNullOrWhiteSpace(joined);
+        }
+        if (resp.Content != null && resp.Content.Headers.TryGetValues(name, out var cVals))
+        {
+            joined = string.Join(", ", cVals);
+            return !string.IsNullOrWhiteSpace(joined);
+        }
+        joined = "";
+        return false;
+    }
+
+    /// <summary>
+    /// True zero-buffer chunked/streaming reverse-proxy for <c>/oflo/cluster/*</c> -> <c>127.0.0.1:11438</c>.
+    /// Uses <see cref="HttpCompletionOption.ResponseHeadersRead"/> and passes through HTTP <c>Range</c>,
+    /// <c>Content-Range</c>, <c>Accept-Ranges</c>, <c>X-Oflo-Sha256</c>, and <c>Content-Length</c> headers
+    /// so multi-GB GGUF/safetensors model relays stream in constant ~80 KB RAM.
+    /// </summary>
+    internal async Task ProxyClusterStreamAsync(
+        Stream clientStream,
         string method,
         string pathWithQuery,
         string bodyPart,
@@ -4008,7 +4172,8 @@ public sealed class LanStatsServer : IDisposable
             || !IPAddress.TryParse(targetUri.Host, out var targetIp)
             || !IsLoopbackIp(targetIp))
         {
-            return ("502 Bad Gateway", "{\"ok\":false,\"error\":\"invalid_cluster_daemon_upstream\"}");
+            await WriteStreamJsonErrorAsync(clientStream, "502 Bad Gateway", "{\"ok\":false,\"error\":\"invalid_cluster_daemon_upstream\"}", ct).ConfigureAwait(false);
+            return;
         }
 
         try
@@ -4019,24 +4184,97 @@ public sealed class LanStatsServer : IDisposable
             else if (headers.TryGetValue("Authorization", out var authVal) && !string.IsNullOrWhiteSpace(authVal))
                 req.Headers.TryAddWithoutValidation("Authorization", authVal);
 
+            foreach (string hdr in PassthroughRequestHeaders)
+            {
+                if (headers.TryGetValue(hdr, out var hv) && !string.IsNullOrWhiteSpace(hv))
+                    req.Headers.TryAddWithoutValidation(hdr, hv);
+            }
+
             if (!method.Equals("GET", StringComparison.OrdinalIgnoreCase)
                 && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
             {
-                req.Content = new StringContent(bodyPart ?? "", Encoding.UTF8, "application/json");
+                string mediaType = "application/json";
+                if (headers.TryGetValue("Content-Type", out var ctHeader) && !string.IsNullOrWhiteSpace(ctHeader))
+                {
+                    int semi = ctHeader.IndexOf(';');
+                    mediaType = (semi > 0 ? ctHeader[..semi] : ctHeader).Trim();
+                }
+                req.Content = new StringContent(bodyPart ?? "", Encoding.UTF8, mediaType);
             }
 
-            using var resp = await _clusterProxyHttp.SendAsync(req, ct);
-            string respBody = await resp.Content.ReadAsStringAsync(ct);
+            using var resp = await _clusterProxyHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             int code = (int)resp.StatusCode;
             string reason = string.IsNullOrWhiteSpace(resp.ReasonPhrase) ? "OK" : resp.ReasonPhrase;
-            string jsonOut = string.IsNullOrWhiteSpace(respBody)
-                ? $"{{\"ok\":{(resp.IsSuccessStatusCode ? "true" : "false")}}}"
-                : respBody;
-            return ($"{code} {reason}", jsonOut);
+
+            var sb = new StringBuilder(256);
+            sb.Append("HTTP/1.1 ").Append(code).Append(' ').Append(reason).Append("\r\n");
+
+            string contentType = resp.Content.Headers.ContentType?.ToString() ?? "";
+            if (string.IsNullOrWhiteSpace(contentType))
+            {
+                contentType = code == 206 ? "application/octet-stream" : "application/json; charset=utf-8";
+            }
+            sb.Append("Content-Type: ").Append(contentType).Append("\r\n");
+
+            foreach (string hdr in PassthroughResponseHeaders)
+            {
+                if (TryGetHeaderValues(resp, hdr, out var val))
+                    sb.Append(hdr).Append(": ").Append(val).Append("\r\n");
+            }
+
+            long? contentLength = resp.Content.Headers.ContentLength;
+            bool isHead = method.Equals("HEAD", StringComparison.OrdinalIgnoreCase);
+            bool useChunked = !contentLength.HasValue && !isHead && code != 204 && code != 304;
+            if (contentLength.HasValue)
+            {
+                sb.Append("Content-Length: ").Append(contentLength.Value).Append("\r\n");
+            }
+            else if (useChunked)
+            {
+                sb.Append("Transfer-Encoding: chunked\r\n");
+            }
+            sb.Append("Connection: close\r\n\r\n");
+
+            byte[] headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
+            await clientStream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+
+            if (isHead || code == 204 || code == 304)
+            {
+                await clientStream.FlushAsync(ct).ConfigureAwait(false);
+                return;
+            }
+
+            await using var upstreamStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            byte[] buffer = new byte[81920];
+            if (useChunked)
+            {
+                byte[] crlf = Encoding.ASCII.GetBytes("\r\n");
+                while (true)
+                {
+                    int read = await upstreamStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    byte[] sizeLine = Encoding.ASCII.GetBytes(read.ToString("X") + "\r\n");
+                    await clientStream.WriteAsync(sizeLine, ct).ConfigureAwait(false);
+                    await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    await clientStream.WriteAsync(crlf, ct).ConfigureAwait(false);
+                }
+                byte[] finalChunk = Encoding.ASCII.GetBytes("0\r\n\r\n");
+                await clientStream.WriteAsync(finalChunk, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                while (true)
+                {
+                    int read = await upstreamStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                }
+            }
+            await clientStream.FlushAsync(ct).ConfigureAwait(false);
         }
         catch (TaskCanceledException) when (!ct.IsCancellationRequested)
         {
-            return ("504 Gateway Timeout", "{\"ok\":false,\"error\":\"cluster_daemon_timeout\"}");
+            await WriteStreamJsonErrorAsync(clientStream, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"cluster_daemon_timeout\"}", CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -4047,8 +4285,30 @@ public sealed class LanStatsServer : IDisposable
                 detail = ex.Message,
                 upstream = baseUrl
             });
-            return ("503 Service Unavailable", errJson);
+            await WriteStreamJsonErrorAsync(clientStream, "503 Service Unavailable", errJson, CancellationToken.None).ConfigureAwait(false);
         }
+    }
+
+    private async Task<(string HttpStatus, string JsonBody)> ProxyClusterRequestAsync(
+        string method,
+        string pathWithQuery,
+        string bodyPart,
+        IReadOnlyDictionary<string, string> headers,
+        CancellationToken ct)
+    {
+        using var ms = new MemoryStream();
+        await ProxyClusterStreamAsync(ms, method, pathWithQuery, bodyPart, headers, ct).ConfigureAwait(false);
+        string raw = Encoding.UTF8.GetString(ms.ToArray());
+        int split = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        if (split < 0) return ("502 Bad Gateway", "{\"ok\":false,\"error\":\"malformed_proxy_response\"}");
+        string head = raw[..split];
+        string body = raw[(split + 4)..];
+        int firstCrlf = head.IndexOf("\r\n", StringComparison.Ordinal);
+        string statusLine = firstCrlf > 0 ? head[..firstCrlf] : head;
+        string status = statusLine.StartsWith("HTTP/1.1 ", StringComparison.OrdinalIgnoreCase)
+            ? statusLine["HTTP/1.1 ".Length..].Trim()
+            : "200 OK";
+        return (status, string.IsNullOrWhiteSpace(body) ? "{\"ok\":true}" : body);
     }
 
     internal static (bool Allowed, string HttpStatus, string ErrorJson) AuthorizeStrictOfloRequest(
@@ -4821,8 +5081,7 @@ public sealed class LanStatsServer : IDisposable
                         await WriteResponseAsync(stream, contribStatus, contribJson);
                         return;
                     }
-                    var (proxyStatus, proxyJson) = await ProxyClusterRequestAsync(method, path, bodyPart, req.Headers, _cts.Token);
-                    await WriteResponseAsync(stream, proxyStatus, proxyJson);
+                    await ProxyClusterStreamAsync(stream, method, path, bodyPart, req.Headers, _cts.Token);
                     return;
                 }
 

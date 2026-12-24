@@ -372,22 +372,31 @@ Add-DepResult "training_venv" "CUDA/CPU LoRA Training & Graphify Venv" $(if ($ve
 # 7. Optional Windows Firewall rules + Startup Registration (only when not -CheckOnly)
 if (-not $CheckOnly) {
     if (Test-IsElevated) {
+        $clusterPrivateSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
         $fwSpecs = @(
-            @{ Name = "Oflo Local Router (11434)"; Proto = "TCP"; Port = 11434 },
-            @{ Name = "Oflo LAN Monitor & Control (11435)"; Proto = "TCP"; Port = 11435 },
-            @{ Name = "Oflo LAN Discovery (11437)"; Proto = "UDP"; Port = 11437 },
-            @{ Name = "OfloNode Appliance (11438)"; Proto = "TCP"; Port = 11438 },
-            @{ Name = "Oflo Cluster Training Coordinator (11439)"; Proto = "TCP"; Port = 11439 },
-            @{ Name = "Oflo Cluster RPC Guard (50052)"; Proto = "TCP"; Port = 50052 }
+            @{ Name = "Oflo Local Router (11434)"; Proto = "TCP"; Port = 11434; DirectSubnetScoped = $false },
+            @{ Name = "Oflo LAN Monitor & Control (11435)"; Proto = "TCP"; Port = 11435; DirectSubnetScoped = $false },
+            @{ Name = "Oflo LAN Discovery (11437)"; Proto = "UDP"; Port = 11437; DirectSubnetScoped = $false },
+            @{ Name = "Oflo Cluster Control Plane (11438)"; Proto = "TCP"; Port = 11438; DirectSubnetScoped = $true },
+            @{ Name = "Oflo Cluster Slot Guard (11442)"; Proto = "TCP"; Port = 11442; DirectSubnetScoped = $true },
+            @{ Name = "Oflo Cluster RPC Guard (50052)"; Proto = "TCP"; Port = 50052; DirectSubnetScoped = $true }
         )
         foreach ($fw in $fwSpecs) {
             try {
-                if (-not (Get-NetFirewallRule -DisplayName $fw.Name -ErrorAction SilentlyContinue)) {
+                $existing = Get-NetFirewallRule -DisplayName $fw.Name -ErrorAction SilentlyContinue
+                if ($fw.DirectSubnetScoped) {
+                    if (-not $existing) {
+                        New-NetFirewallRule -DisplayName $fw.Name -Direction Inbound -Action Allow -Protocol $fw.Proto -LocalPort $fw.Port -RemoteAddress $clusterPrivateSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
+                    } else {
+                        Set-NetFirewallRule -DisplayName $fw.Name -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+                        $existing | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
+                    }
+                } elseif (-not $existing) {
                     New-NetFirewallRule -DisplayName $fw.Name -Direction Inbound -Action Allow -Protocol $fw.Proto -LocalPort $fw.Port -Profile Private,Domain -ErrorAction SilentlyContinue | Out-Null
                 }
             } catch {}
         }
-        Write-Ok "Verified Private/Domain Windows Firewall rules for Oflo LAN & Cluster ports."
+        Write-Ok "Verified Private/Domain & subnet-scoped direct-Ethernet Windows Firewall rules for Oflo LAN & Cluster ports."
     } else {
         Write-WarnMsg "Not elevated; skipping Private LAN Windows Firewall rules (re-run as Administrator on Server/Node PCs if needed)."
     }
