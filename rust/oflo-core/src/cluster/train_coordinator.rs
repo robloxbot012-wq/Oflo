@@ -18,9 +18,17 @@ use tokio::sync::Notify;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BeginRoundRequest {
+    #[serde(default)]
     pub session_id: String,
     pub round: u32,
-    pub model: ModelArchitectureSpec,
+    #[serde(default)]
+    pub model: Option<ModelArchitectureSpec>,
+    #[serde(default)]
+    pub base_model_tag: Option<String>,
+    #[serde(default)]
+    pub base_model_digest: Option<String>,
+    #[serde(default)]
+    pub dataset_path: Option<String>,
     #[serde(default = "default_lora_r")]
     pub lora_r: u32,
     #[serde(default = "default_lora_alpha")]
@@ -33,7 +41,10 @@ pub struct BeginRoundRequest {
     pub target_effective_batch: u32,
     #[serde(default = "default_sync_steps")]
     pub sync_every_steps: u32,
+    #[serde(default)]
     pub total_samples: u64,
+    #[serde(default)]
+    pub sample_count: Option<u64>,
     #[serde(default)]
     pub coordinator_node_id: Option<String>,
     #[serde(default)]
@@ -96,6 +107,16 @@ pub struct RoundDeltaResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StoredRoundDeltaMeta {
+    pub node_id: String,
+    pub sample_count: u64,
+    pub sha256: String,
+    pub format: String,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BarrierStatusResponse {
     pub ok: bool,
     pub round: u32,
@@ -104,7 +125,10 @@ pub struct BarrierStatusResponse {
     pub expected_node_ids: Vec<String>,
     pub received_node_ids: Vec<String>,
     pub evicted_node_ids: Vec<String>,
+    pub dropped_node_ids: Vec<String>,
     pub pending_node_ids: Vec<String>,
+    #[serde(default)]
+    pub deltas: Vec<StoredRoundDeltaMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +183,7 @@ pub struct WorkUnitClaimRequest {
 #[serde(rename_all = "camelCase")]
 pub struct WorkUnitCompleteRequest {
     pub node_id: String,
+    #[serde(default)]
     pub result: serde_json::Value,
 }
 
@@ -167,7 +192,8 @@ struct RoundState {
     plan: TrainingRoundPlan,
     expected_trainers: BTreeSet<String>,
     coordinator_node_id: String,
-    received_deltas: BTreeMap<String, (u64, String, PathBuf)>,
+    received_deltas: BTreeMap<String, (u64, String, String, PathBuf)>,
+    shard_files: BTreeMap<String, (PathBuf, String, u64)>,
 }
 
 pub struct TrainRoundCoordinator {
@@ -206,6 +232,43 @@ impl TrainRoundCoordinator {
         registry: &ClusterLeaseRegistry,
         now: DateTime<Utc>,
     ) -> BeginRoundResponse {
+        let session_id = if req.session_id.trim().is_empty() {
+            format!("session-r{}", req.round)
+        } else {
+            req.session_id.clone()
+        };
+        let model_spec = req.model.clone().unwrap_or_else(|| {
+            ModelArchitectureSpec::infer_from_tag_and_bytes(
+                req.base_model_tag.as_deref().unwrap_or(""),
+                req.base_model_digest.as_deref().unwrap_or(""),
+                0,
+            )
+        });
+        let dataset_lines: Vec<String> = req
+            .dataset_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|raw| {
+                raw.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let req_samples = if req.total_samples > 0 {
+            req.total_samples
+        } else {
+            req.sample_count.unwrap_or(0)
+        };
+        let effective_total_samples = if req_samples > 0 {
+            req_samples
+        } else if !dataset_lines.is_empty() {
+            dataset_lines.len() as u64
+        } else {
+            160
+        };
         let coord_id = req.coordinator_node_id.clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| local_coordinator_cap.node_id.clone());
@@ -221,17 +284,45 @@ impl TrainRoundCoordinator {
         let ema = self.ema_snapshot();
         let target_modules = if req.target_modules.is_empty() { default_lora_target_modules() } else { req.target_modules.clone() };
         let plan = plan_training_round(
-            &req.session_id, req.round, &coord_url, &participants_caps, &req.model,
+            &session_id, req.round, &coord_url, &participants_caps, &model_spec,
             req.lora_r, req.lora_alpha, target_modules, req.max_seq_len,
-            req.target_effective_batch, req.sync_every_steps, req.total_samples, &ema,
+            req.target_effective_batch, req.sync_every_steps, effective_total_samples, &ema,
         );
         let mut expected_trainers = BTreeSet::new();
+        let mut shard_files: BTreeMap<String, (PathBuf, String, u64)> = BTreeMap::new();
+        let round_dir = self.storage_dir.join(format!("round-{}", req.round));
+        let mut cursor: usize = 0;
+        let trainer_count = plan.participants.iter().filter(|p| matches!(p.fit.tier, TrainingTier::FullGpu | TrainingTier::CpuOffload)).count();
+        let mut trainer_seen: usize = 0;
         for p in &plan.participants {
             if matches!(p.fit.tier, TrainingTier::FullGpu | TrainingTier::CpuOffload) {
                 expected_trainers.insert(p.node_id.clone());
+                trainer_seen += 1;
+                if !dataset_lines.is_empty() {
+                    let take_n = if trainer_seen == trainer_count {
+                        dataset_lines.len().saturating_sub(cursor)
+                    } else {
+                        (p.sample_count as usize).min(dataset_lines.len().saturating_sub(cursor))
+                    };
+                    let slice = if take_n > 0 {
+                        &dataset_lines[cursor..cursor + take_n]
+                    } else {
+                        &dataset_lines[..dataset_lines.len().min(2)]
+                    };
+                    cursor = (cursor + take_n).min(dataset_lines.len());
+                    if fs::create_dir_all(&round_dir).is_ok() {
+                        let safe_id: String = p.node_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+                        let shard_path = round_dir.join(format!("shard-{safe_id}.jsonl"));
+                        let payload = format!("{}\n", slice.join("\n"));
+                        if fs::write(&shard_path, payload.as_bytes()).is_ok() {
+                            let sha = hex::encode(Sha256::digest(payload.as_bytes()));
+                            shard_files.insert(p.node_id.clone(), (shard_path, sha, slice.len() as u64));
+                        }
+                    }
+                }
             }
             if p.node_id != coord_id {
-                let work_id = format!("{}-r{}-{}", req.session_id, req.round, p.node_id);
+                let work_id = format!("{}-r{}-{}", session_id, req.round, p.node_id);
                 let _ = registry.assign_work_unit(&p.node_id, p.fit.tier, InferenceRole::Offline, Some(work_id), p.work_unit.clone());
             }
         }
@@ -247,7 +338,7 @@ impl TrainRoundCoordinator {
         }
         let expected_vec: Vec<String> = expected_trainers.iter().cloned().collect();
         self.rounds.lock().unwrap_or_else(|e| e.into_inner()).insert(req.round, RoundState {
-            plan: plan.clone(), expected_trainers, coordinator_node_id: coord_id, received_deltas: BTreeMap::new(),
+            plan: plan.clone(), expected_trainers, coordinator_node_id: coord_id, received_deltas: BTreeMap::new(), shard_files,
         });
         self.barrier_notify.notify_waiters();
         BeginRoundResponse { ok: true, round: req.round, solo_mode: plan.solo_mode, expected_trainer_node_ids: expected_vec, plan }
@@ -260,9 +351,22 @@ impl TrainRoundCoordinator {
         Some(ShardAssignmentResponse { ok: true, session_id: st.plan.session_id.clone(), round, participant })
     }
 
+    pub fn get_shard_file(&self, round: u32, node_id: &str) -> Option<(PathBuf, String, u64)> {
+        let rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
+        let st = rounds.get(&round)?;
+        st.shard_files.get(node_id).cloned()
+    }
+
     pub fn submit_delta(
         &self, round: u32, node_id: &str, sample_count: u64,
         observed_steps_per_sec: Option<f64>, expected_sha256: Option<&str>, payload_bytes: &[u8],
+    ) -> Result<RoundDeltaResponse, String> {
+        self.submit_delta_with_format(round, node_id, sample_count, observed_steps_per_sec, expected_sha256, "safetensors", payload_bytes)
+    }
+
+    pub fn submit_delta_with_format(
+        &self, round: u32, node_id: &str, sample_count: u64,
+        observed_steps_per_sec: Option<f64>, expected_sha256: Option<&str>, format: &str, payload_bytes: &[u8],
     ) -> Result<RoundDeltaResponse, String> {
         let actual_sha = hex::encode(Sha256::digest(payload_bytes));
         if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
@@ -285,10 +389,11 @@ impl TrainRoundCoordinator {
             ema.insert(node_id.to_string(), next);
             next
         });
+        let norm_fmt = if format.trim().is_empty() { "safetensors".to_string() } else { format.trim().to_ascii_lowercase() };
         let received_count = {
             let mut rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
             let st = rounds.get_mut(&round).ok_or_else(|| format!("Round {round} not initialized"))?;
-            st.received_deltas.insert(node_id.to_string(), (sample_count, actual_sha.clone(), file_path));
+            st.received_deltas.insert(node_id.to_string(), (sample_count, actual_sha.clone(), norm_fmt, file_path));
             st.received_deltas.len()
         };
         self.barrier_notify.notify_waiters();
@@ -318,13 +423,25 @@ impl TrainRoundCoordinator {
                 evicted.push(nid.clone());
             }
         }
+        let deltas: Vec<StoredRoundDeltaMeta> = st
+            .received_deltas
+            .iter()
+            .map(|(nid, (sc, sha, fmt, fp))| StoredRoundDeltaMeta {
+                node_id: nid.clone(),
+                sample_count: *sc,
+                sha256: sha.clone(),
+                format: fmt.clone(),
+                file_path: fp.to_string_lossy().to_string(),
+            })
+            .collect();
         let ready = pending.is_empty();
         let solo_fallback = !evicted.is_empty()
             && st.expected_trainers.iter().filter(|n| !evicted.contains(n)).count() <= 1;
         Some(BarrierStatusResponse {
             ok: true, round, ready, solo_fallback,
             expected_node_ids: expected, received_node_ids: received,
-            evicted_node_ids: evicted, pending_node_ids: pending,
+            dropped_node_ids: evicted.clone(), evicted_node_ids: evicted, pending_node_ids: pending,
+            deltas,
         })
     }
 
@@ -377,7 +494,7 @@ impl TrainRoundCoordinator {
 
     pub fn list_delta_paths(&self, round: u32) -> Vec<(String, u64, PathBuf)> {
         self.rounds.lock().unwrap_or_else(|e| e.into_inner()).get(&round)
-            .map(|r| r.received_deltas.iter().map(|(nid, (cnt, _, p))| (nid.clone(), *cnt, p.clone())).collect())
+            .map(|r| r.received_deltas.iter().map(|(nid, (cnt, _, _, p))| (nid.clone(), *cnt, p.clone())).collect())
             .unwrap_or_default()
     }
 
@@ -484,9 +601,11 @@ mod tests {
         reg.upsert_heartbeat(t0, eval_cap.clone(), None, Some(10)).unwrap();
 
         let make_req = |round: u32, wus: Vec<Tier3WorkUnitSpec>| BeginRoundRequest {
-            session_id: "sess-3r".into(), round, model: model_35b(), lora_r: 16, lora_alpha: 32,
+            session_id: "sess-3r".into(), round, model: Some(model_35b()),
+            base_model_tag: None, base_model_digest: None, dataset_path: None,
+            lora_r: 16, lora_alpha: 32,
             target_modules: vec![], max_seq_len: 2048, target_effective_batch: 8, sync_every_steps: 20,
-            total_samples: 400, coordinator_node_id: Some("server-pc".into()),
+            total_samples: 400, sample_count: None, coordinator_node_id: Some("server-pc".into()),
             coordinator_base_url: Some("http://192.168.137.1:11438".into()), tier3_workunits: wus,
         };
 

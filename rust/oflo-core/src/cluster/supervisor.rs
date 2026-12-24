@@ -3913,10 +3913,27 @@ async fn handle_train_round_begin(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     State(st): State<Arc<ClusterSupervisorState>>,
-    Json(req): Json<BeginRoundRequest>,
+    Json(mut req): Json<BeginRoundRequest>,
 ) -> Response {
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
+    }
+    if req.model.is_none() {
+        let cfg = st.config_store.load();
+        let tag = req
+            .base_model_tag
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&cfg.active_model.tag);
+        let digest = req
+            .base_model_digest
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&cfg.active_model.digest);
+        let size_bytes = cfg.active_model.size_bytes.max(0) as u64;
+        req.model = Some(crate::cluster::compute_planner::ModelArchitectureSpec::infer_from_tag_and_bytes(
+            tag, digest, size_bytes,
+        ));
     }
     let local_cap = st.local_coordinator_capability();
     let res = st
@@ -3925,14 +3942,32 @@ async fn handle_train_round_begin(
     Json(res).into_response()
 }
 
+#[derive(Deserialize, Default)]
+struct ShardQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
 async fn handle_train_round_shard(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath((round, node_id)): AxumPath<(u32, String)>,
+    Query(q): Query<ShardQuery>,
     State(st): State<Arc<ClusterSupervisorState>>,
 ) -> Response {
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
+    }
+    let want_json = q.format.as_deref().map(|f| f.eq_ignore_ascii_case("json")).unwrap_or(false);
+    if !want_json {
+        if let Some((path, sha, sample_count)) = st.train_coordinator.get_shard_file(round, &node_id) {
+            let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+            let mut resp = stream_file_response(path, Some(sha), range_hdr, "application/x-ndjson").await;
+            if let Ok(hv) = HeaderValue::from_str(&sample_count.to_string()) {
+                resp.headers_mut().insert(axum::http::header::HeaderName::from_static("x-oflo-sample-count"), hv);
+            }
+            return resp;
+        }
     }
     match st.train_coordinator.get_shard(round, &node_id) {
         Some(shard) => Json(shard).into_response(),
@@ -3949,45 +3984,105 @@ async fn handle_train_round_delta(
     headers: HeaderMap,
     AxumPath(round): AxumPath<u32>,
     State(st): State<Arc<ClusterSupervisorState>>,
-    Json(req): Json<RoundDeltaSubmission>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    let bytes = if req.payload_base64.trim().is_empty() {
-        Vec::new()
-    } else {
-        match decode_base64(&req.payload_base64) {
-            Ok(b) if b.len() <= MAX_CLUSTER_DELTA_BYTES => b,
-            Ok(_) => {
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(json!({ "ok": false, "error": "delta_payload_too_large" })),
-                )
-                    .into_response();
-            }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+
+    let (node_id, sample_count, observed_steps_per_sec, exp_sha, fmt, raw_bytes) = if is_json {
+        let req: RoundDeltaSubmission = match serde_json::from_slice(&body) {
+            Ok(r) => r,
             Err(e) => {
                 return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": e })),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "ok": false, "error": format!("Invalid delta JSON: {e}") })),
                 )
                     .into_response();
             }
+        };
+        let bytes = if req.payload_base64.trim().is_empty() {
+            Vec::new()
+        } else {
+            match decode_base64(&req.payload_base64) {
+                Ok(b) if b.len() <= MAX_CLUSTER_DELTA_BYTES => b,
+                Ok(_) => {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(json!({ "ok": false, "error": "delta_payload_too_large" })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": e })),
+                    )
+                        .into_response();
+                }
+            }
+        };
+        let sha = if req.sha256.trim().is_empty() { None } else { Some(req.sha256) };
+        (req.node_id, req.sample_count, req.observed_steps_per_sec, sha, "safetensors".to_string(), bytes)
+    } else {
+        if body.len() > MAX_CLUSTER_DELTA_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "ok": false, "error": "delta_payload_too_large" })),
+            )
+                .into_response();
         }
+        let node_id = headers
+            .get("x-oflo-node-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        if node_id.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "missing X-Oflo-Node-Id header" })),
+            )
+                .into_response();
+        }
+        let sample_count = headers
+            .get("x-oflo-sample-count")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(1);
+        let steps_per_sec = headers
+            .get("x-oflo-steps-per-sec")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let sha = headers
+            .get("x-oflo-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let fmt = headers
+            .get("x-oflo-format")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "safetensors".to_string());
+        (node_id, sample_count, steps_per_sec, sha, fmt, body.to_vec())
     };
 
-    let exp_sha = if req.sha256.trim().is_empty() {
-        None
-    } else {
-        Some(req.sha256.as_str())
-    };
-    match st.train_coordinator.submit_delta(
+    match st.train_coordinator.submit_delta_with_format(
         round,
-        &req.node_id,
-        req.sample_count,
-        req.observed_steps_per_sec,
-        exp_sha,
-        &bytes,
+        &node_id,
+        sample_count,
+        observed_steps_per_sec,
+        exp_sha.as_deref(),
+        &fmt,
+        &raw_bytes,
     ) {
         Ok(res) => Json(res).into_response(),
         Err(e) => (
@@ -4046,27 +4141,46 @@ async fn handle_train_round_checkpoint_upload(
     headers: HeaderMap,
     AxumPath(round): AxumPath<u32>,
     State(st): State<Arc<ClusterSupervisorState>>,
-    Json(req): Json<RoundCheckpointUploadRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    let bytes = match decode_base64(&req.payload_base64) {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": e })),
-            )
-                .into_response();
-        }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+
+    let (contributors, total_samples, bytes) = if is_json {
+        let req: RoundCheckpointUploadRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "ok": false, "error": format!("Invalid checkpoint JSON: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        let b = match decode_base64(&req.payload_base64) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        };
+        (req.contributor_node_ids, req.total_sample_count, b)
+    } else {
+        (Vec::new(), 0u64, body.to_vec())
     };
-    match st.train_coordinator.store_checkpoint(
-        round,
-        req.contributor_node_ids,
-        req.total_sample_count,
-        &bytes,
-    ) {
+    match st
+        .train_coordinator
+        .store_checkpoint(round, contributors, total_samples, &bytes)
+    {
         Ok(meta) => Json(json!({ "ok": true, "checkpoint": meta })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

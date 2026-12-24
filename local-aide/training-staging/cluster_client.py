@@ -310,9 +310,11 @@ class ClusterControlClient:
         target_modules: Optional[Sequence[str]] = None,
         extra: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"round": int(round_num)}
-        if session_id:
-            body["sessionId"] = str(session_id)
+        body: Dict[str, Any] = {
+            "sessionId": str(session_id or f"session-r{int(round_num)}"),
+            "round": int(round_num),
+            "totalSamples": int(sample_count) if sample_count is not None else 0,
+        }
         if base_model_tag:
             body["baseModelTag"] = str(base_model_tag)
         if base_model_digest:
@@ -320,7 +322,6 @@ class ClusterControlClient:
         if dataset_path is not None:
             body["datasetPath"] = str(dataset_path)
         if sample_count is not None:
-            body["sampleCount"] = int(sample_count)
             body["totalSamples"] = int(sample_count)
         if lora_r is not None:
             body["loraR"] = int(lora_r)
@@ -466,7 +467,7 @@ class ClusterControlClient:
             "readyToMerge": bool(resp.get("readyToMerge", resp.get("ready", False))),
             "pendingNodes": list(resp.get("pendingNodes") or resp.get("pendingNodeIds") or []),
             "completedNodes": list(resp.get("completedNodes") or resp.get("receivedNodeIds") or []),
-            "droppedNodes": list(resp.get("droppedNodes") or resp.get("droppedNodeIds") or []),
+            "droppedNodes": list(resp.get("droppedNodes") or resp.get("droppedNodeIds") or resp.get("evictedNodeIds") or []),
             "deltas": list(resp.get("deltas") or []),
             "raw": resp,
         }

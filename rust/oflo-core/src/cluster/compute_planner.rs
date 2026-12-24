@@ -120,6 +120,74 @@ impl ModelArchitectureSpec {
             (self.param_count_b * 1024.0 * (self.quant_bits / 8.0) * 1.08).round() as u64
         }
     }
+
+    /// Infers a reasonable hardware-agnostic architecture spec from model tag + optional byte size
+    /// when a caller omits the full `model` object (e.g. Python `begin_round` with `baseModelTag`).
+    pub fn infer_from_tag_and_bytes(tag: &str, digest: &str, size_bytes: u64) -> Self {
+        let low = tag.to_ascii_lowercase();
+        let mut param_count_b: f64 = 0.0;
+        let mut active_param_count_b: f64 = 0.0;
+        let mut num_experts: u32 = 1;
+        let mut active_experts: u32 = 1;
+
+        for tok in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+            if let Some(rest) = tok.strip_prefix('a').and_then(|s| s.strip_suffix('b')) {
+                if let Ok(v) = rest.parse::<f64>() {
+                    if v > 0.0 && v <= 200.0 {
+                        active_param_count_b = v;
+                        num_experts = 64;
+                        active_experts = 8;
+                    }
+                }
+            } else if let Some(num_s) = tok.strip_suffix('b') {
+                if let Ok(v) = num_s.parse::<f64>() {
+                    if v >= 0.1 && v <= 1000.0 && param_count_b <= 0.0 {
+                        param_count_b = v;
+                    }
+                }
+            }
+        }
+        if param_count_b <= 0.0 {
+            if size_bytes > 0 {
+                param_count_b = ((size_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 1.8).clamp(0.5, 400.0);
+            } else {
+                param_count_b = 7.0;
+            }
+        }
+        if active_param_count_b <= 0.0 {
+            active_param_count_b = param_count_b;
+        }
+        let num_layers = if param_count_b >= 60.0 { 80 }
+            else if param_count_b >= 25.0 { 40 }
+            else if param_count_b >= 12.0 { 40 }
+            else if param_count_b >= 6.0 { 32 }
+            else { 24 };
+        let hidden_size = if param_count_b >= 60.0 { 8192 }
+            else if param_count_b >= 25.0 { 4096 }
+            else if param_count_b >= 12.0 { 5120 }
+            else if param_count_b >= 6.0 { 3584 }
+            else { 1536 };
+        let intermediate_size = if num_experts > 1 { (hidden_size / 2).max(1024) } else { hidden_size * 3 };
+        let gguf_size_mb = if size_bytes > 0 {
+            (size_bytes / (1024 * 1024)).max(256)
+        } else {
+            (param_count_b * 560.0).round() as u64
+        };
+        Self {
+            model_tag: if tag.trim().is_empty() { "unknown-local-model".to_string() } else { tag.trim().to_string() },
+            model_digest: digest.trim().to_string(),
+            param_count_b,
+            active_param_count_b,
+            num_layers,
+            hidden_size,
+            intermediate_size,
+            num_experts,
+            active_experts,
+            vocab_size: 151_936,
+            quant_bits: 4.0,
+            gguf_size_mb,
+        }
+    }
 }
 
 /// Calibrated memory breakdown for a `(ModelArchitectureSpec, batch_size, seq_len, lora_r)` tuple.
