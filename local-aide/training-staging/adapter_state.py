@@ -20,7 +20,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
     import status_writer
@@ -29,10 +29,12 @@ except ImportError:
 
 
 _VERSION_RE = re.compile(r"^v(\d+)$", re.IGNORECASE)
-_REJECTED_VERSION_RE = re.compile(r"^v(\d+)-", re.IGNORECASE)
+_REJECTED_VERSION_RE = re.compile(r"^v(\d+)(?:$|[-_])", re.IGNORECASE)
 DEFAULT_TRAINING_DIR = Path(r"A:\qwen4-lora")
 DEFAULT_C_WARN_FREE_GB = 40.0
 DEFAULT_KEEP_REJECTED = 2
+VERSION_COUNTER_FILENAME = "version-counter.json"
+LOSS_HISTORY_FILENAME = "loss-history.json"
 
 
 def training_dir() -> Path:
@@ -92,6 +94,39 @@ def read_json_strict(path: Path) -> Optional[Dict[str, Any]]:
 def parse_version_num(version: str) -> int:
     m = _VERSION_RE.match((version or "").strip())
     return int(m.group(1)) if m else 0
+
+
+def _parse_rejected_version_num(name: str) -> int:
+    m = _REJECTED_VERSION_RE.match((name or "").strip())
+    return int(m.group(1)) if m else 0
+
+
+def _coerce_version_num(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return val if val > 0 else 0
+    if isinstance(val, float):
+        iv = int(val)
+        return iv if iv > 0 else 0
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            iv = int(s)
+            return iv if iv > 0 else 0
+        return parse_version_num(s)
+    return 0
+
+
+def version_sort_key(version: str) -> Tuple[int, str]:
+    """Numeric sort key for version labels so v2 < v10 < v20."""
+    text = (version or "").strip()
+    return (parse_version_num(text), text)
+
+
+def sort_versions(versions: Iterable[str], reverse: bool = False) -> List[str]:
+    """Return version labels sorted numerically by parse_version_num."""
+    return sorted(versions, key=version_sort_key, reverse=reverse)
 
 
 def _peft_dir_for(vdir: Path) -> Optional[Path]:
@@ -179,40 +214,155 @@ def resolve_promoted_adapter(
     return None, active_ver
 
 
-def max_version_in_dir(adapters_dir: Path) -> int:
+def _resolve_state_dir(adapters_dir: Path, state_dir: Optional[Path] = None) -> Path:
+    if state_dir is not None:
+        return Path(state_dir)
+    ad = Path(adapters_dir)
+    if ad.parent.name == "by-digest" and ad.parent.parent.name == "adapters":
+        return ad.parent.parent.parent / "state" / "by-digest" / ad.name
+    return ad.parent / "state"
+
+
+def _root_state_dir_if_scoped(adapters_dir: Path, state_dir: Optional[Path]) -> Optional[Path]:
+    if state_dir is not None:
+        return None
+    ad = Path(adapters_dir)
+    if ad.parent.name == "by-digest" and ad.parent.parent.name == "adapters":
+        return ad.parent.parent.parent / "state"
+    return None
+
+
+def read_version_counter(state_dir: Path) -> int:
+    """Read lastAllocatedVersion from <state_dir>/version-counter.json; 0 if absent/invalid."""
+    data = read_json_strict(Path(state_dir) / VERSION_COUNTER_FILENAME)
+    if not data:
+        return 0
+    return _coerce_version_num(data.get("lastAllocatedVersion"))
+
+
+def write_version_counter(state_dir: Path, version_num: int) -> int:
+    """Monotonically persist lastAllocatedVersion to <state_dir>/version-counter.json (never decrements)."""
+    sdir = Path(state_dir)
+    counter_path = sdir / VERSION_COUNTER_FILENAME
+    current = read_version_counter(sdir)
+    target = max(current, _coerce_version_num(version_num))
+    if target <= 0:
+        return current
+    if not counter_path.is_file() or target > current:
+        atomic_write_json(
+            counter_path,
+            {
+                "lastAllocatedVersion": target,
+                "updatedUtc": utc_now_iso(),
+            },
+        )
+    return target
+
+
+def max_version_in_loss_history(state_dir: Path) -> int:
+    """Scan <state_dir>/loss-history.json and return the highest v<N> session version."""
+    path = Path(state_dir) / LOSS_HISTORY_FILENAME
+    if not path.is_file():
+        return 0
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    sessions: List[Any] = []
+    if isinstance(raw, dict):
+        s_list = raw.get("sessions")
+        if isinstance(s_list, list):
+            sessions = s_list
+    elif isinstance(raw, list):
+        sessions = raw
     highest = 0
-    if adapters_dir.is_dir():
-        for entry in adapters_dir.iterdir():
+    for sess in sessions:
+        if not isinstance(sess, dict):
+            continue
+        for key in ("version", "adapterVersion", "candidateVersion", "activeVersion"):
+            val = sess.get(key)
+            if isinstance(val, str):
+                highest = max(highest, parse_version_num(val))
+    return highest
+
+
+def max_version_in_dir(adapters_dir: Path) -> int:
+    """Scan <adapters_dir>/v*, <adapters_dir>/rejected/v*, and <adapters_dir>/_rejected/v*."""
+    ad = Path(adapters_dir)
+    highest = 0
+    if ad.is_dir():
+        for entry in ad.iterdir():
             if not entry.is_dir():
                 continue
-            m = _VERSION_RE.match(entry.name)
-            if m:
-                highest = max(highest, int(m.group(1)))
-    rej_dir = adapters_dir / "_rejected"
-    if rej_dir.is_dir():
+            highest = max(highest, parse_version_num(entry.name))
+    for rej_name in ("_rejected", "rejected"):
+        rej_dir = ad / rej_name
+        if not rej_dir.is_dir():
+            continue
         for entry in rej_dir.iterdir():
             if not entry.is_dir():
                 continue
-            m = _REJECTED_VERSION_RE.match(entry.name)
-            if m:
-                highest = max(highest, int(m.group(1)))
+            highest = max(highest, _parse_rejected_version_num(entry.name))
     return highest
+
+
+def record_version_high_water(
+    adapters_dir: Path,
+    *extra_versions: Any,
+    state_dir: Optional[Path] = None,
+) -> int:
+    """Persist the monotonic high-water mark before pruning/quarantining adapters."""
+    ad = Path(adapters_dir)
+    sdir = _resolve_state_dir(ad, state_dir)
+    root_sdir = _root_state_dir_if_scoped(ad, state_dir)
+    high = max(
+        max_version_in_dir(ad),
+        read_version_counter(sdir),
+        max_version_in_loss_history(sdir),
+    )
+    if root_sdir is not None:
+        high = max(high, read_version_counter(root_sdir), max_version_in_loss_history(root_sdir))
+    for extra in extra_versions:
+        high = max(high, _coerce_version_num(extra))
+    if high > 0:
+        write_version_counter(sdir, high)
+        if root_sdir is not None and root_sdir.is_dir():
+            write_version_counter(root_sdir, high)
+    return high
 
 
 def next_candidate_version(
     adapters_dir: Path,
+    active_version: Optional[str] = None,
+    state_dir: Optional[Path] = None,
+    persist: bool = True,
+    *,
     metrics: Optional[Dict[str, Any]] = None,
-    active_version: str = "base",
 ) -> str:
-    """Allocate a strictly monotonic version string (e.g. 'v16') that never repeats."""
-    highest = max(
-        int((metrics or {}).get("highestVersionNum", 0) or 0),
-        parse_version_num(active_version),
-        max_version_in_dir(adapters_dir),
-    )
-    nxt = highest + 1
-    if metrics is not None:
-        metrics["highestVersionNum"] = nxt
+    """Allocate a strictly monotonic version string (e.g. 'v16') that never regresses or collides."""
+    ad = Path(adapters_dir)
+    sdir = _resolve_state_dir(ad, state_dir)
+    root_sdir = _root_state_dir_if_scoped(ad, state_dir)
+
+    disk_and_rej_max = max_version_in_dir(ad)
+    history_max = max_version_in_loss_history(sdir)
+    counter_max = read_version_counter(sdir)
+    active_file_ver, _, _ = read_active_model(sdir / "active-model.json")
+    active_num = max(parse_version_num(active_version or ""), parse_version_num(active_file_ver))
+    metrics_max = _coerce_version_num((metrics or {}).get("highestVersionNum", 0))
+
+    if root_sdir is not None:
+        history_max = max(history_max, max_version_in_loss_history(root_sdir))
+        counter_max = max(counter_max, read_version_counter(root_sdir))
+
+    high = max(disk_and_rej_max, history_max, active_num, counter_max, metrics_max)
+    nxt = high + 1
+    if persist:
+        write_version_counter(sdir, nxt)
+        if root_sdir is not None and root_sdir.is_dir():
+            write_version_counter(root_sdir, nxt)
+        if metrics is not None:
+            metrics["highestVersionNum"] = max(metrics_max, nxt)
     return f"v{nxt}"
 
 
@@ -263,9 +413,15 @@ def write_latest_pointer(adapters_dir: Path, version: str) -> None:
     _sync_latest_dir_atomic(adapters_dir, version)
 
 
-def prune_promoted_adapters(adapters_dir: Path, keep_version: str, keep_count: int = 2) -> float:
+def prune_promoted_adapters(
+    adapters_dir: Path,
+    keep_version: str,
+    keep_count: int = 2,
+    state_dir: Optional[Path] = None,
+) -> float:
     if not adapters_dir.is_dir():
         return 0.0
+    record_version_high_water(adapters_dir, keep_version, state_dir=state_dir)
     keep_count = max(1, int(keep_count))
     promoted_dirs: List[Tuple[int, Path]] = []
     for entry in adapters_dir.iterdir():
@@ -276,7 +432,7 @@ def prune_promoted_adapters(adapters_dir: Path, keep_version: str, keep_count: i
             continue
         if _is_promoted_marker_present(entry) or entry.name == keep_version:
             promoted_dirs.append((num, entry))
-    promoted_dirs.sort(key=lambda pair: pair[0], reverse=True)
+    promoted_dirs.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
     kept = {keep_version}
     for _, path in promoted_dirs:
         if len(kept) >= keep_count:
@@ -299,12 +455,14 @@ def promote_adapter_atomic(
     keep_promoted_count: int = 2,
     suite_hash: Optional[str] = None,
     eval_report: Optional[str] = None,
+    state_dir: Optional[Path] = None,
 ) -> float:
     digest = str(active_meta.get("digest") or "").replace("sha256:", "").strip()
     if not version or version == "base":
         raise ValueError(f"Cannot promote invalid version: {version!r}")
     if not digest:
         raise ValueError(f"Cannot promote {version}: missing verified model digest.")
+    record_version_high_water(adapters_dir, version, state_dir=state_dir)
     vdir = adapters_dir / version
     vdir.mkdir(parents=True, exist_ok=True)
     marker = {
@@ -318,7 +476,12 @@ def promote_adapter_atomic(
     for target in active_model_targets:
         atomic_write_json(target, active_meta)
     write_latest_pointer(adapters_dir, version)
-    return prune_promoted_adapters(adapters_dir, keep_version=version, keep_count=keep_promoted_count)
+    return prune_promoted_adapters(
+        adapters_dir,
+        keep_version=version,
+        keep_count=keep_promoted_count,
+        state_dir=state_dir,
+    )
 
 
 def _strip_large_ggufs(folder: Path, min_mb: float = 100.0) -> int:
@@ -335,12 +498,24 @@ def _strip_large_ggufs(folder: Path, min_mb: float = 100.0) -> int:
     return freed
 
 
-def prune_rejected_adapters(adapters_dir: Path, keep_rejected_count: int = DEFAULT_KEEP_REJECTED) -> float:
+def prune_rejected_adapters(
+    adapters_dir: Path,
+    keep_rejected_count: int = DEFAULT_KEEP_REJECTED,
+    state_dir: Optional[Path] = None,
+) -> float:
+    record_version_high_water(adapters_dir, state_dir=state_dir)
     rej_root = adapters_dir / "_rejected"
     if not rej_root.is_dir():
         return 0.0
     entries = [p for p in rej_root.iterdir() if p.is_dir()]
-    entries.sort(key=lambda p: (p.name.split("-", 1)[1] if "-" in p.name else "", p.stat().st_mtime), reverse=True)
+    entries.sort(
+        key=lambda p: (
+            _parse_rejected_version_num(p.name),
+            p.name.split("-", 1)[1] if "-" in p.name else "",
+            p.stat().st_mtime,
+        ),
+        reverse=True,
+    )
     keep_n = max(0, int(keep_rejected_count))
     freed_bytes = 0
     for old in entries[keep_n:]:
@@ -356,7 +531,9 @@ def quarantine_rejected_adapter(
     aa_diff: Optional[Dict[str, Any]] = None,
     keep_rejected_count: int = DEFAULT_KEEP_REJECTED,
     stamp: Optional[str] = None,
+    state_dir: Optional[Path] = None,
 ) -> Tuple[Optional[Path], float]:
+    record_version_high_water(adapters_dir, version, state_dir=state_dir)
     src = adapters_dir / version
     if not src.is_dir():
         return None, 0.0
@@ -388,7 +565,10 @@ def quarantine_rejected_adapter(
         atomic_write_json(dst / "aa_diff.json", aa_diff)
 
     freed_gb = round(freed_bytes / (1024**3), 3)
-    freed_gb = round(freed_gb + prune_rejected_adapters(adapters_dir, keep_rejected_count=keep_rejected_count), 3)
+    freed_gb = round(
+        freed_gb + prune_rejected_adapters(adapters_dir, keep_rejected_count=keep_rejected_count, state_dir=state_dir),
+        3,
+    )
     return dst, freed_gb
 
 

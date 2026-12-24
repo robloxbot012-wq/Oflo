@@ -32,7 +32,6 @@ use tokio::sync::{watch, Notify};
 pub const DEFAULT_RECONFIG_HOLD_TIMEOUT: Duration = Duration::from_millis(15_000);
 pub const MAX_HOLD_QUEUE_DEPTH: usize = 256;
 pub const DEFAULT_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
-pub const DEFAULT_WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 pub const DEFAULT_WORKER_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PREFIX_AFFINITY_ENTRIES: usize = 2048;
 
@@ -90,11 +89,15 @@ pub struct BackendStatsDto {
     pub max_slots: usize,
     pub active_slots: usize,
     pub queued_requests: usize,
+    #[serde(default = "default_weight")]
+    pub weight: f64,
     pub rolling_tok_per_sec: f64,
     pub error_count: u64,
     pub healthy: bool,
     pub circuit_open: bool,
     pub link_class: String,
+    #[serde(default)]
+    pub pool_mode: PoolMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,7 +426,7 @@ impl BackendRuntime {
         h.circuit_opened_at = None;
     }
 
-    fn stats(&self) -> BackendStatsDto {
+    fn stats(&self, pool_mode: PoolMode) -> BackendStatsDto {
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let active_slots = self.active_slots();
         let h = self.health.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -435,11 +438,13 @@ impl BackendRuntime {
             max_slots: self.max_slots,
             active_slots,
             queued_requests: self.queued_requests.load(Ordering::Relaxed),
+            weight: meta.weight,
             rolling_tok_per_sec: rounded_tps,
             error_count: h.error_count,
             healthy: h.healthy,
             circuit_open: h.circuit_open,
             link_class: meta.link_class,
+            pool_mode,
         }
     }
 
@@ -607,8 +612,15 @@ pub struct MultiNodeSlotPool {
     reconfig_hold_timeout: Duration,
     held_requests: AtomicUsize,
     circuit_cooldown: Duration,
-    worker_connect_timeout: Duration,
     worker_first_byte_timeout: Duration,
+}
+
+fn is_retryable_worker_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
 impl MultiNodeSlotPool {
@@ -640,7 +652,6 @@ impl MultiNodeSlotPool {
             reconfig_hold_timeout: DEFAULT_RECONFIG_HOLD_TIMEOUT,
             held_requests: AtomicUsize::new(0),
             circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
-            worker_connect_timeout: DEFAULT_WORKER_CONNECT_TIMEOUT,
             worker_first_byte_timeout: DEFAULT_WORKER_FIRST_BYTE_TIMEOUT,
         })
     }
@@ -731,9 +742,9 @@ impl MultiNodeSlotPool {
 
     fn build_stats(inner: &PoolInner) -> PoolStatsDto {
         let mut backends = Vec::with_capacity(1 + inner.workers.len());
-        backends.push(inner.primary.stats());
+        backends.push(inner.primary.stats(inner.pool_mode));
         for w in &inner.workers {
-            backends.push(w.stats());
+            backends.push(w.stats(inner.pool_mode));
         }
         PoolStatsDto {
             cluster_epoch: inner.cluster_epoch,
@@ -948,8 +959,10 @@ impl MultiNodeSlotPool {
             {
                 Ok(resp) => return Ok(resp),
                 Err(()) => {
-                    // Remote worker failed pre-first-token (connect/5xx/timeout/empty-EOF).
-                    // Worker is already degraded & circuit-opened; transparently retry on primary.
+                    // Remote worker failed pre-first-token (connect/5xx/401/403/timeout/empty-EOF).
+                    // Worker is already degraded & circuit-opened; wait if primary is reconfiguring,
+                    // then transparently retry on ServerPC primary.
+                    self.wait_if_reconfiguring().await?;
                     let primary_guard = self.acquire_primary(lane, prefix_hash).await;
                     return self
                         .send_to_primary(
@@ -987,7 +1000,12 @@ impl MultiNodeSlotPool {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
         }
 
-        let up_res = match tokio::time::timeout(self.worker_connect_timeout, req.send()).await {
+        let header_timeout = if want_stream {
+            self.worker_first_byte_timeout
+        } else {
+            self.worker_first_byte_timeout.saturating_mul(3)
+        };
+        let up_res = match tokio::time::timeout(header_timeout, req.send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) | Err(_) => {
                 guard.mark_degraded();
@@ -997,7 +1015,7 @@ impl MultiNodeSlotPool {
         };
 
         let status = up_res.status();
-        if status.is_server_error() {
+        if is_retryable_worker_status(status) {
             guard.mark_degraded();
             drop(guard);
             return Err(());
@@ -1008,6 +1026,11 @@ impl MultiNodeSlotPool {
         if !status.is_success() || !want_stream {
             match up_res.bytes().await {
                 Ok(body) => {
+                    if status.is_success() && body.is_empty() {
+                        guard.mark_degraded();
+                        drop(guard);
+                        return Err(());
+                    }
                     if status.is_success() {
                         guard.mark_healthy();
                     }
@@ -1031,7 +1054,15 @@ impl MultiNodeSlotPool {
         // HTTP 200 headers to the client so any pre-first-token disconnect retries cleanly on primary.
         let mut stream: UpstreamByteStream = Box::pin(up_res.bytes_stream());
         let first_chunk = loop {
-            match tokio::time::timeout(self.worker_first_byte_timeout, stream.next()).await {
+            let remaining = self
+                .worker_first_byte_timeout
+                .saturating_sub(started_at.elapsed());
+            if remaining.is_zero() {
+                guard.mark_degraded();
+                drop(guard);
+                return Err(());
+            }
+            match tokio::time::timeout(remaining, stream.next()).await {
                 Ok(Some(Ok(chunk))) if chunk.is_empty() => continue,
                 Ok(Some(Ok(chunk))) => break chunk,
                 Ok(Some(Err(_))) | Ok(None) | Err(_) => {
@@ -1182,4 +1213,370 @@ pub fn format_post_first_token_ollama_error(
     let mut line = serde_json::to_string(&payload).unwrap_or_default();
     line.push('\n');
     Bytes::from(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{header, HeaderMap, StatusCode},
+        response::Response,
+        routing::post,
+        Json, Router,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn worker_join_weighted_dispatch_and_worker_leave_zero_drop_fallback() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = Arc::clone(&primary_hits);
+        let primary_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(payload): Json<Value>| {
+                let p_hits = Arc::clone(&p_hits);
+                async move {
+                    p_hits.fetch_add(1, Ordering::SeqCst);
+                    let want_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                    if want_stream {
+                        let sse = concat!(
+                            "data: {\"id\":\"p1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"primary-fallback-stream\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                            .body(Body::from(sse))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "id": "p-ok",
+                                "choices": [{ "message": { "role": "assistant", "content": "served-by-primary" } }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        let p_srv = tokio::spawn(async move {
+            let _ = axum::serve(p_listener, primary_app).await;
+        });
+
+        // Controllable remote SlotWorker (gate lets us hold in-flight requests during worker leave!)
+        let worker_hits = Arc::new(AtomicUsize::new(0));
+        let worker_entered = Arc::new(Notify::new());
+        let worker_release = Arc::new(Notify::new());
+        let w_hits = Arc::clone(&worker_hits);
+        let w_entered = Arc::clone(&worker_entered);
+        let w_release = Arc::clone(&worker_release);
+        let worker_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let w_hits = Arc::clone(&w_hits);
+                let w_entered = Arc::clone(&w_entered);
+                let w_release = Arc::clone(&w_release);
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer host-secret" {
+                        return Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .body(Body::from("unauthorized"))
+                            .unwrap();
+                    }
+                    w_hits.fetch_add(1, Ordering::SeqCst);
+                    w_entered.notify_waiters();
+                    w_release.notified().await;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "id": "w-ok",
+                                "choices": [{ "message": { "role": "assistant", "content": "served-by-worker" } }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let w_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_addr = w_listener.local_addr().unwrap();
+        let w_srv = tokio::spawn(async move {
+            let _ = axum::serve(w_listener, worker_app).await;
+        });
+
+        let pool = MultiNodeSlotPool::new_solo("127.0.0.1", p_addr.port(), 2);
+        let init_stats = pool.stats();
+        assert_eq!(init_stats.pool_mode, PoolMode::Solo);
+        assert_eq!(init_stats.backends.len(), 1);
+        assert_eq!(init_stats.backends[0].weight, 1.0);
+        assert_eq!(init_stats.backends[0].pool_mode, PoolMode::Solo);
+        assert_eq!(init_stats.backends[0].max_slots, 2);
+        assert_eq!(init_stats.backends[0].active_slots, 0);
+        assert!(init_stats.backends[0].healthy);
+
+        // 1. Worker joins atomically with higher weight (3.0 vs primary 1.0)
+        let joined_stats = pool
+            .update_backends(ClusterBackendsUpdate {
+                cluster_epoch: 1,
+                pool_mode: PoolMode::ParallelSlots,
+                rpc_reconfiguring: false,
+                primary: BackendSpec {
+                    node_id: "server-1".into(),
+                    base_url: format!("http://{p_addr}"),
+                    max_slots: 2,
+                    weight: 1.0,
+                    auth_token: None,
+                    link_class: "loopback".into(),
+                },
+                workers: vec![BackendSpec {
+                    node_id: "host-1".into(),
+                    base_url: format!("http://{w_addr}"),
+                    max_slots: 2,
+                    weight: 3.0,
+                    auth_token: Some("host-secret".into()),
+                    link_class: "ethernetDirect".into(),
+                }],
+            })
+            .expect("worker join update succeeds");
+        assert_eq!(joined_stats.pool_mode, PoolMode::ParallelSlots);
+        assert_eq!(joined_stats.backends.len(), 2);
+        assert_eq!(joined_stats.backends[0].weight, 1.0);
+        assert_eq!(joined_stats.backends[0].pool_mode, PoolMode::ParallelSlots);
+        assert_eq!(joined_stats.backends[1].node_id, "host-1");
+        assert_eq!(joined_stats.backends[1].weight, 3.0);
+        assert_eq!(joined_stats.backends[1].max_slots, 2);
+        assert_eq!(joined_stats.backends[1].pool_mode, PoolMode::ParallelSlots);
+        assert!(joined_stats.backends[1].healthy);
+
+        // 2. Weighted dispatch: idle first request picks higher-weight host-1 (3.0 > 1.0);
+        //    keep it in-flight while verifying live activeSlots and then removing host-1 (entering training)!
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .tcp_nodelay(true)
+            .build()
+            .unwrap();
+
+        let pool_in_flight = Arc::clone(&pool);
+        let client_in_flight = client.clone();
+        let in_flight_task = tokio::spawn(async move {
+            pool_in_flight
+                .dispatch_upstream(
+                    &client_in_flight,
+                    "interactive",
+                    None,
+                    "/v1/chat/completions",
+                    false,
+                    |slot_id| json!({ "id_slot": slot_id, "stream": false }),
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), worker_entered.notified())
+            .await
+            .expect("weighted dispatch must route first request to higher-weight host-1");
+
+        let live_stats = pool.stats();
+        let host_live = live_stats
+            .backends
+            .iter()
+            .find(|b| b.node_id == "host-1")
+            .unwrap();
+        assert_eq!(host_live.active_slots, 1, "live stats must show activeSlots=1 on host-1");
+        assert_eq!(host_live.max_slots, 2);
+        assert_eq!(host_live.weight, 3.0);
+        assert_eq!(host_live.pool_mode, PoolMode::ParallelSlots);
+        assert!(host_live.healthy);
+
+        // 3. Worker leaves / enters training WHILE in-flight request is still running on host-1!
+        let left_stats = pool
+            .update_backends(ClusterBackendsUpdate {
+                cluster_epoch: 2,
+                pool_mode: PoolMode::Solo,
+                rpc_reconfiguring: false,
+                primary: BackendSpec {
+                    node_id: "server-1".into(),
+                    base_url: format!("http://{p_addr}"),
+                    max_slots: 2,
+                    weight: 1.0,
+                    auth_token: None,
+                    link_class: "loopback".into(),
+                },
+                workers: vec![],
+            })
+            .expect("worker leave update succeeds");
+        assert_eq!(left_stats.pool_mode, PoolMode::Solo);
+        assert_eq!(left_stats.backends.len(), 1);
+        assert_eq!(left_stats.backends[0].node_id, "server-1");
+
+        // Release in-flight worker request -> MUST finish cleanly with zero drop!
+        worker_release.notify_waiters();
+        let in_flight_resp = in_flight_task
+            .await
+            .unwrap()
+            .expect("in-flight request on leaving worker must complete without drop");
+        match in_flight_resp {
+            PoolUpstreamResponse::Buffered { guard, status, body, .. } => {
+                assert_eq!(guard.node_id(), "host-1");
+                assert_eq!(status, reqwest::StatusCode::OK);
+                assert!(String::from_utf8_lossy(&body).contains("served-by-worker"));
+            }
+            PoolUpstreamResponse::Stream { .. } => panic!("expected buffered response"),
+        }
+
+        // Next request after worker left routes straight to ServerPC primary
+        let solo_resp = pool
+            .dispatch_upstream(
+                &client,
+                "interactive",
+                None,
+                "/v1/chat/completions",
+                false,
+                |slot_id| json!({ "id_slot": slot_id, "stream": false }),
+            )
+            .await
+            .expect("solo request routes to primary");
+        match solo_resp {
+            PoolUpstreamResponse::Buffered { guard, status, body, .. } => {
+                assert_eq!(guard.node_id(), "server-1");
+                assert_eq!(status, reqwest::StatusCode::OK);
+                assert!(String::from_utf8_lossy(&body).contains("served-by-primary"));
+            }
+            PoolUpstreamResponse::Stream { .. } => panic!("expected buffered response"),
+        }
+
+        // 4. Pre-first-token retry fallback when remote SlotWorker stops (401 auth mismatch + hard stop)
+        pool.update_backends(ClusterBackendsUpdate {
+            cluster_epoch: 3,
+            pool_mode: PoolMode::ParallelSlots,
+            rpc_reconfiguring: false,
+            primary: BackendSpec {
+                node_id: "server-1".into(),
+                base_url: format!("http://{p_addr}"),
+                max_slots: 2,
+                weight: 1.0,
+                auth_token: None,
+                link_class: "loopback".into(),
+            },
+            workers: vec![BackendSpec {
+                node_id: "host-1".into(),
+                base_url: format!("http://{w_addr}"),
+                max_slots: 2,
+                weight: 5.0,
+                auth_token: Some("stale-token".into()),
+                link_class: "ethernetDirect".into(),
+            }],
+        })
+        .unwrap();
+
+        let auth_fallback = pool
+            .dispatch_upstream(
+                &client,
+                "interactive",
+                None,
+                "/v1/chat/completions",
+                false,
+                |slot_id| json!({ "id_slot": slot_id, "stream": false }),
+            )
+            .await
+            .expect("401 from remote worker must transparently fall back to ServerPC primary");
+        match auth_fallback {
+            PoolUpstreamResponse::Buffered { guard, status, body, .. } => {
+                assert_eq!(guard.node_id(), "server-1");
+                assert_eq!(status, reqwest::StatusCode::OK);
+                assert!(String::from_utf8_lossy(&body).contains("served-by-primary"));
+            }
+            PoolUpstreamResponse::Stream { .. } => panic!("expected buffered response"),
+        }
+        let stats_after_401 = pool.stats();
+        let w_401 = stats_after_401
+            .backends
+            .iter()
+            .find(|b| b.node_id == "host-1")
+            .unwrap();
+        assert!(!w_401.healthy);
+        assert!(w_401.circuit_open);
+
+        // Hard-stop worker server and re-enable at epoch 4 -> streaming request MUST fall back to primary!
+        w_srv.abort();
+        pool.update_backends(ClusterBackendsUpdate {
+            cluster_epoch: 4,
+            pool_mode: PoolMode::ParallelSlots,
+            rpc_reconfiguring: false,
+            primary: BackendSpec {
+                node_id: "server-1".into(),
+                base_url: format!("http://{p_addr}"),
+                max_slots: 2,
+                weight: 1.0,
+                auth_token: None,
+                link_class: "loopback".into(),
+            },
+            workers: vec![BackendSpec {
+                node_id: "host-1".into(),
+                base_url: format!("http://{w_addr}"),
+                max_slots: 2,
+                weight: 5.0,
+                auth_token: Some("host-secret".into()),
+                link_class: "ethernetDirect".into(),
+            }],
+        })
+        .unwrap();
+
+        let stream_fallback = pool
+            .dispatch_upstream(
+                &client,
+                "interactive",
+                None,
+                "/v1/chat/completions",
+                true,
+                |slot_id| json!({ "id_slot": slot_id, "stream": true }),
+            )
+            .await
+            .expect("stopped remote SlotWorker must fall back cleanly to ServerPC primary");
+        match stream_fallback {
+            PoolUpstreamResponse::Stream {
+                guard,
+                status,
+                first_chunk,
+                mut stream,
+                ..
+            } => {
+                assert_eq!(guard.node_id(), "server-1");
+                assert_eq!(status, reqwest::StatusCode::OK);
+                let mut collected = String::new();
+                if let Some(fc) = first_chunk {
+                    collected.push_str(&String::from_utf8_lossy(&fc));
+                }
+                while let Some(chunk) = stream.next().await {
+                    collected.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                }
+                assert!(collected.contains("primary-fallback-stream"));
+            }
+            PoolUpstreamResponse::Buffered { .. } => panic!("expected streaming response"),
+        }
+
+        let final_stats = pool.stats();
+        let dead_worker = final_stats
+            .backends
+            .iter()
+            .find(|b| b.node_id == "host-1")
+            .unwrap();
+        assert!(!dead_worker.healthy);
+        assert!(dead_worker.circuit_open);
+        assert!(primary_hits.load(Ordering::SeqCst) >= 3);
+        assert_eq!(worker_hits.load(Ordering::SeqCst), 1);
+
+        p_srv.abort();
+    }
 }

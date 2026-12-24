@@ -1442,49 +1442,54 @@ if ($tsEntry) {{
     Get-ChildItem -LiteralPath $tsSrcDir | Where-Object {{ $_.Name -notin @('.venv','__pycache__','tests','logs','state','reports') }} | ForEach-Object {{
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $tsDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
     }}
-}}
 
-foreach ($tf in @('cluster_client.py','cluster_worker_runner.py','cluster_trainer.py','continuous_trainer.py','train_lora.py','run-training.ps1','dataset_stream.py','status_writer.py','adapter_state.py','setup-venv.ps1','requirements-training.txt')) {{
-    $tSrc = Get-ChildItem -LiteralPath $extractDir -Filter $tf -Recurse -File | Select-Object -First 1
-    if ($tSrc) {{
-        [void](Copy-WithRetry $tSrc.FullName (Join-Path $primaryRoot (Join-Path 'local-aide\training-staging' $tf)))
-        # Also sync into ALL existing active training directories across every ready drive (including A:\qwen4-lora, subst/VHD drives, and ~/oflo/training)
-        $activeTrainDirs = New-Object 'System.Collections.Generic.List[string]'
-        $activeTrainDirs.Add((Join-Path $env:USERPROFILE 'oflo\training'))
-        $activeTrainDirs.Add('A:\qwen4-lora')
-        try {{
-            foreach ($drv in [System.IO.DriveInfo]::GetDrives()) {{
-                if ($drv.IsReady -and $drv.DriveType -ne [System.IO.DriveType]::CDRom -and $drv.DriveType -ne [System.IO.DriveType]::NoRootDirectory) {{
-                    $cand = Join-Path $drv.RootDirectory.FullName 'qwen4-lora'
-                    if (-not $activeTrainDirs.Contains($cand)) {{ $activeTrainDirs.Add($cand) }}
-                }}
+    $syncFiles = Get-ChildItem -LiteralPath $tsSrcDir -File | Where-Object {{
+        $_.Extension -in @('.py','.ps1','.json','.txt') -and $_.Name -notin @('config.json','gold.jsonl')
+    }} | ForEach-Object {{ $_.Name }}
+    $activeTrainDirs = New-Object 'System.Collections.Generic.List[string]'
+    $activeTrainDirs.Add((Join-Path $env:USERPROFILE 'oflo\training'))
+    $activeTrainDirs.Add('A:\qwen4-lora')
+    try {{
+        foreach ($drv in [System.IO.DriveInfo]::GetDrives()) {{
+            if ($drv.IsReady -and $drv.DriveType -ne [System.IO.DriveType]::CDRom -and $drv.DriveType -ne [System.IO.DriveType]::NoRootDirectory) {{
+                $cand = Join-Path $drv.RootDirectory.FullName 'qwen4-lora'
+                if (-not $activeTrainDirs.Contains($cand)) {{ $activeTrainDirs.Add($cand) }}
             }}
-        }} catch {{ }}
+        }}
+    }} catch {{ }}
+    foreach ($tf in $syncFiles) {{
+        $tSrcPath = Join-Path $tsSrcDir $tf
+        if (-not (Test-Path -LiteralPath $tSrcPath)) {{ continue }}
         foreach ($td in $activeTrainDirs) {{
             if (Test-Path -LiteralPath $td) {{
-                [void](Copy-WithRetry $tSrc.FullName (Join-Path $td $tf))
+                [void](Copy-WithRetry $tSrcPath (Join-Path $td $tf))
                 $tdScripts = Join-Path $td 'scripts'
                 if ($tf -ne 'run-training.ps1' -and (Test-Path -LiteralPath $tdScripts)) {{
-                    [void](Copy-WithRetry $tSrc.FullName (Join-Path $tdScripts $tf))
+                    [void](Copy-WithRetry $tSrcPath (Join-Path $tdScripts $tf))
                 }}
             }}
         }}
     }}
 }}
 
-# Ensure Windows Firewall allows direct-Ethernet & private-LAN Cluster ports (TCP 11438, 11442, 50052)
+# Ensure Windows Firewall allows direct-Ethernet & private-LAN Cluster ports
 # scoped strictly to RFC1918 + RFC3927 link-local subnets across -Profile Any (public internet IPs stay blocked).
 try {{
     $clusterSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
     $clusterFwRules = @(
-        @{{ Name = 'Oflo Cluster Control Plane (11438)'; Port = 11438 }},
-        @{{ Name = 'Oflo Cluster Slot Guard (11442)'; Port = 11442 }},
-        @{{ Name = 'Oflo Cluster RPC Guard (50052)'; Port = 50052 }}
+        @{{ Name = 'Oflo Router API (11434)'; Port = 11434; Proto = 'TCP' }},
+        @{{ Name = 'Oflo Monitor Control (11435)'; Port = 11435; Proto = 'TCP' }},
+        @{{ Name = 'Oflo LAN Discovery (11437 UDP)'; Port = 11437; Proto = 'UDP' }},
+        @{{ Name = 'Oflo Cluster Control Plane (11438)'; Port = 11438; Proto = 'TCP' }},
+        @{{ Name = 'Oflo Cluster Helper Draft (11440)'; Port = 11440; Proto = 'TCP' }},
+        @{{ Name = 'Oflo Cluster Slot Guard (11442)'; Port = 11442; Proto = 'TCP' }},
+        @{{ Name = 'Oflo Pipeline Rendezvous (29500)'; Port = 29500; Proto = 'TCP' }},
+        @{{ Name = 'Oflo Cluster RPC Guard (50052)'; Port = 50052; Proto = 'TCP' }}
     )
     foreach ($cRule in $clusterFwRules) {{
         $existingFw = Get-NetFirewallRule -DisplayName $cRule.Name -ErrorAction SilentlyContinue
         if (-not $existingFw) {{
-            New-NetFirewallRule -DisplayName $cRule.Name -Direction Inbound -Action Allow -Protocol TCP -LocalPort $cRule.Port -RemoteAddress $clusterSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
+            New-NetFirewallRule -DisplayName $cRule.Name -Direction Inbound -Action Allow -Protocol $cRule.Proto -LocalPort $cRule.Port -RemoteAddress $clusterSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
         }} else {{
             Set-NetFirewallRule -DisplayName $cRule.Name -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
             $existingFw | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterSubnets -ErrorAction SilentlyContinue | Out-Null

@@ -7,6 +7,8 @@ use crate::lan_policy;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -25,6 +27,123 @@ pub const PINNED_CUDART_WIN_CUDA12_ASSET: &str = "cudart-llama-bin-win-cuda-12.4
 pub const PINNED_CUDART_WIN_CUDA12_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b13642/cudart-llama-bin-win-cuda-12.4-x64.zip";
 pub const PINNED_CUDART_WIN_CUDA12_SHA256: &str =
     "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6";
+
+/// Accepted RPC server executable filenames across `llama.cpp` releases
+/// (modern rolling builds ship `ggml-rpc-server.exe`; legacy/custom builds ship `rpc-server.exe`).
+pub const RPC_SERVER_EXE_NAMES: &[&str] = &["ggml-rpc-server.exe", "rpc-server.exe"];
+pub const LLAMA_SERVER_EXE_NAME: &str = "llama-server.exe";
+
+/// Returns `true` if `file_name` matches either `rpc-server.exe` or `ggml-rpc-server.exe`
+/// (case-insensitive).
+pub fn is_valid_rpc_server_exe(file_name: &str) -> bool {
+    RPC_SERVER_EXE_NAMES
+        .iter()
+        .any(|candidate| file_name.eq_ignore_ascii_case(candidate))
+}
+
+/// Resolves a valid RPC server executable (`ggml-rpc-server.exe` or `rpc-server.exe`) inside
+/// `dir`, `dir/bin`, or `dir/llama.cpp`.
+pub fn find_rpc_server_exe(dir: &Path) -> Option<PathBuf> {
+    for base in [dir.to_path_buf(), dir.join("bin"), dir.join("llama.cpp")] {
+        for exe_name in RPC_SERVER_EXE_NAMES {
+            let candidate = base.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_dir_dedup_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let trimmed = raw.trim().trim_end_matches('\\');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns deduplicated candidate local `llama.cpp` engine directories in priority order:
+/// 1. `configured_engine_dir` (if provided)
+/// 2. `%USERPROFILE%\local-aide\engine` and `%USERPROFILE%\local-aide\engine\bin`
+/// 3. `%LOCALAPPDATA%\llama.cpp` and `%LOCALAPPDATA%\Programs\llama.cpp`
+/// 4. `C:\llama.cpp` and `A:\llama.cpp`
+/// 5. Any directory on `PATH` containing `llama-server.exe`, `rpc-server.exe`, or `ggml-rpc-server.exe`
+pub fn discover_local_llama_engine_dirs(configured_engine_dir: Option<&Path>) -> Vec<PathBuf> {
+    discover_local_llama_engine_dirs_with_env(
+        configured_engine_dir,
+        std::env::var("USERPROFILE").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+fn discover_local_llama_engine_dirs_with_env(
+    configured_engine_dir: Option<&Path>,
+    userprofile: Option<&str>,
+    localappdata: Option<&str>,
+    path_var: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |dir: PathBuf| {
+        let key = normalize_dir_dedup_key(&dir);
+        if !key.is_empty() && seen.insert(key) {
+            out.push(dir);
+        }
+    };
+
+    if let Some(cfg_dir) = configured_engine_dir {
+        if !cfg_dir.as_os_str().is_empty() {
+            push_unique(cfg_dir.to_path_buf());
+        }
+    }
+
+    if let Some(up) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        let up_path = PathBuf::from(up);
+        let engine = up_path.join("local-aide").join("engine");
+        let engine_bin = engine.join("bin");
+        push_unique(engine);
+        push_unique(engine_bin);
+        push_unique(up_path.join("local-aide").join("llama-cpp"));
+        push_unique(up_path.join("local-aide").join("llama-cpp").join("bin"));
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(repo_root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            push_unique(repo_root.join("local-aide").join("llama-cpp"));
+            push_unique(repo_root.join("local-aide").join("llama-cpp").join("bin"));
+        }
+    }
+
+    if let Some(la) = localappdata.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = PathBuf::from(la);
+        push_unique(base.join("llama.cpp"));
+        push_unique(base.join("Programs").join("llama.cpp"));
+    }
+
+    push_unique(PathBuf::from(r"C:\llama.cpp"));
+    push_unique(PathBuf::from(r"A:\llama.cpp"));
+
+    if let Some(path_os) = path_var {
+        for dir in std::env::split_paths(path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let has_engine_exe = dir.join(LLAMA_SERVER_EXE_NAME).is_file()
+                || RPC_SERVER_EXE_NAMES
+                    .iter()
+                    .any(|exe| dir.join(exe).is_file());
+            if has_engine_exe {
+                push_unique(dir);
+            }
+        }
+    }
+
+    out
+}
 
 /// Pinned upstream release archive descriptor with SHA-256 lock and build revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +194,25 @@ impl LlamaReleaseManifest {
                 "ggml-rpc.dll".to_string(),
             ],
         }
+    }
+
+    /// Returns any required binaries missing from `bin_dir`, accepting BOTH `rpc-server.exe` and
+    /// `ggml-rpc-server.exe` as valid RPC server executables.
+    pub fn missing_required_binaries(&self, bin_dir: &Path) -> Vec<String> {
+        let mut missing = Vec::new();
+        for req in &self.required_binaries {
+            let satisfied = if is_valid_rpc_server_exe(req) {
+                RPC_SERVER_EXE_NAMES
+                    .iter()
+                    .any(|exe| bin_dir.join(exe).is_file())
+            } else {
+                bin_dir.join(req).is_file()
+            };
+            if !satisfied {
+                missing.push(req.clone());
+            }
+        }
+        missing
     }
 }
 
@@ -558,5 +696,109 @@ mod tests {
         assert!(m.required_binaries.contains(&"llama-server-impl.dll".to_string()));
         assert!(m.required_binaries.contains(&"llama.dll".to_string()));
         assert!(m.required_binaries.contains(&"ggml-rpc.dll".to_string()));
+    }
+
+    #[test]
+    fn recognizes_both_rpc_server_exe_and_ggml_rpc_server_exe() {
+        assert!(is_valid_rpc_server_exe("rpc-server.exe"));
+        assert!(is_valid_rpc_server_exe("ggml-rpc-server.exe"));
+        assert!(is_valid_rpc_server_exe("RPC-SERVER.EXE"));
+        assert!(!is_valid_rpc_server_exe("llama-server.exe"));
+
+        let manifest = LlamaReleaseManifest::default_windows_cuda12();
+        for rpc_name in ["rpc-server.exe", "ggml-rpc-server.exe"] {
+            let tmp = TempDir::new().unwrap();
+            let bin = tmp.path().join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            for f in [
+                "llama-server.exe",
+                "llama-server-impl.dll",
+                rpc_name,
+                "llama.dll",
+                "ggml.dll",
+                "ggml-base.dll",
+                "ggml-rpc.dll",
+            ] {
+                fs::write(bin.join(f), b"stub").unwrap();
+            }
+            assert!(
+                manifest.missing_required_binaries(&bin).is_empty(),
+                "expected {rpc_name} to satisfy manifest"
+            );
+            assert_eq!(find_rpc_server_exe(tmp.path()), Some(bin.join(rpc_name)));
+        }
+    }
+
+    #[test]
+    fn discovers_and_deduplicates_local_llama_engine_dirs_including_path() {
+        let tmp = TempDir::new().unwrap();
+        let configured = tmp.path().join("configured-engine");
+        let path_rpc = tmp.path().join("path-rpc");
+        let path_ggml_rpc = tmp.path().join("path-ggml-rpc");
+        let path_llama = tmp.path().join("path-llama");
+        let path_unrelated = tmp.path().join("path-unrelated");
+        for d in [&path_rpc, &path_ggml_rpc, &path_llama, &path_unrelated] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(path_rpc.join("rpc-server.exe"), b"stub").unwrap();
+        fs::write(path_ggml_rpc.join("ggml-rpc-server.exe"), b"stub").unwrap();
+        fs::write(path_llama.join("llama-server.exe"), b"stub").unwrap();
+        fs::write(path_unrelated.join("notepad.exe"), b"stub").unwrap();
+
+        let fake_profile = tmp.path().join("UserHome");
+        let fake_local_app = tmp.path().join("LocalAppData");
+        let path_rpc_trailing = PathBuf::from(format!("{}\\", path_rpc.display()));
+        let joined_path = std::env::join_paths([
+            path_unrelated.as_path(),
+            path_rpc.as_path(),
+            path_ggml_rpc.as_path(),
+            path_llama.as_path(),
+            path_rpc_trailing.as_path(), // duplicate on PATH with trailing slash
+        ])
+        .unwrap();
+
+        let dirs = discover_local_llama_engine_dirs_with_env(
+            Some(&configured),
+            Some(&fake_profile.to_string_lossy()),
+            Some(&fake_local_app.to_string_lossy()),
+            Some(joined_path.as_os_str()),
+        );
+
+        assert_eq!(dirs[0], configured);
+        assert!(dirs.contains(&fake_profile.join("local-aide").join("engine")));
+        assert!(dirs.contains(&fake_profile.join("local-aide").join("engine").join("bin")));
+        assert!(dirs.contains(&fake_local_app.join("llama.cpp")));
+        assert!(dirs.contains(&fake_local_app.join("Programs").join("llama.cpp")));
+        assert!(dirs.contains(&PathBuf::from(r"C:\llama.cpp")));
+        assert!(dirs.contains(&PathBuf::from(r"A:\llama.cpp")));
+        assert!(dirs.contains(&path_rpc));
+        assert!(dirs.contains(&path_ggml_rpc));
+        assert!(dirs.contains(&path_llama));
+        assert!(!dirs.contains(&path_unrelated));
+
+        // Verify trailing-slash & case-insensitive deduplication against static C:\llama.cpp
+        let dedup_static = discover_local_llama_engine_dirs_with_env(
+            Some(Path::new(r"c:/llama.cpp/")),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            dedup_static
+                .iter()
+                .filter(|d| normalize_dir_dedup_key(d) == normalize_dir_dedup_key(Path::new(r"C:\llama.cpp")))
+                .count(),
+            1
+        );
+
+        // Verify exact deduplication
+        let unique_keys: HashSet<String> = dirs.iter().map(|d| normalize_dir_dedup_key(d)).collect();
+        assert_eq!(unique_keys.len(), dirs.len());
+
+        // Public wrapper always returns configured dir first plus static candidates
+        let pub_dirs = discover_local_llama_engine_dirs(Some(&configured));
+        assert_eq!(pub_dirs.first(), Some(&configured));
+        assert!(pub_dirs.contains(&PathBuf::from(r"C:\llama.cpp")));
+        assert!(pub_dirs.contains(&PathBuf::from(r"A:\llama.cpp")));
     }
 }

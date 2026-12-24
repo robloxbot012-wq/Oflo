@@ -1,5 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -136,6 +140,192 @@ public sealed class RoundedInt32JsonConverter : JsonConverter<int>
         => writer.WriteNumberValue(value);
 }
 
+/// <summary>
+/// Tolerantly deserializes <c>clusterErrors</c> whether the daemon emits plain strings
+/// or structured Rust <c>ClusterErrorEntry</c> objects (<c>{ nodeId, code, message, observedUtc }</c>).
+/// </summary>
+public sealed class FlexibleClusterErrorsConverter : JsonConverter<List<string>>
+{
+    public override List<string> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var result = new List<string>();
+        if (reader.TokenType == JsonTokenType.Null)
+            return result;
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            using var _ = JsonDocument.ParseValue(ref reader);
+            return result;
+        }
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+        {
+            if (reader.TokenType == JsonTokenType.String)
+            {
+                string s = (reader.GetString() ?? "").Trim();
+                if (!string.IsNullOrEmpty(s))
+                    result.Add(s);
+            }
+            else if (reader.TokenType == JsonTokenType.StartObject)
+            {
+                using var doc = JsonDocument.ParseValue(ref reader);
+                var el = doc.RootElement;
+                string nodeId = el.TryGetProperty("nodeId", out var nEl) && nEl.ValueKind == JsonValueKind.String
+                    ? (nEl.GetString() ?? "").Trim() : "";
+                string msg = el.TryGetProperty("message", out var mEl) && mEl.ValueKind == JsonValueKind.String
+                    ? (mEl.GetString() ?? "").Trim() : "";
+                string code = el.TryGetProperty("code", out var cEl) && cEl.ValueKind == JsonValueKind.String
+                    ? (cEl.GetString() ?? "").Trim() : "";
+                string summary = !string.IsNullOrEmpty(msg) ? msg : code;
+                if (!string.IsNullOrEmpty(summary))
+                    result.Add(string.IsNullOrEmpty(nodeId) ? summary : $"{nodeId}: {summary}");
+            }
+            else
+            {
+                using var _ = JsonDocument.ParseValue(ref reader);
+            }
+        }
+        return result;
+    }
+
+    public override void Write(Utf8JsonWriter writer, List<string> value, JsonSerializerOptions options)
+    {
+        writer.WriteStartArray();
+        if (value != null)
+        {
+            foreach (var item in value)
+            {
+                if (!string.IsNullOrWhiteSpace(item))
+                    writer.WriteStringValue(item);
+            }
+        }
+        writer.WriteEndArray();
+    }
+}
+
+/// <summary>
+/// Optional cluster training throughput/speedup metrics parsed from <c>training-status.json</c>
+/// (supports both camelCase and snake_case keys from Python trainers and remote <c>/stats</c>).
+/// </summary>
+public sealed record ClusterTrainingTelemetrySnapshot
+{
+    [JsonPropertyName("clusterSamplesPerSec")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterSamplesPerSec { get; init; }
+
+    [JsonPropertyName("clusterTokensPerSec")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterTokensPerSec { get; init; }
+
+    [JsonPropertyName("clusterSpeedupRatio")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterSpeedupRatio { get; init; }
+
+    [JsonPropertyName("participatingNodes")]
+    public List<string> ParticipatingNodes { get; init; } = new();
+
+    public bool HasAnyMetric =>
+        (ClusterSamplesPerSec is > 0.0001)
+        || (ClusterTokensPerSec is > 0.05)
+        || (ClusterSpeedupRatio is > 0.01);
+}
+
+public static class ClusterTrainingTelemetryStore
+{
+    private static readonly ConditionalWeakTable<TrainingStatus, ClusterTrainingTelemetrySnapshot> _byStatus = new();
+
+    public static void Attach(TrainingStatus? status, ClusterTrainingTelemetrySnapshot? telemetry)
+    {
+        if (status == null) return;
+        _byStatus.Remove(status);
+        if (telemetry != null && (telemetry.HasAnyMetric || telemetry.ParticipatingNodes.Count > 0))
+            _byStatus.Add(status, telemetry);
+    }
+
+    public static ClusterTrainingTelemetrySnapshot? Get(TrainingStatus? status)
+    {
+        if (status == null) return null;
+        return _byStatus.TryGetValue(status, out var val) ? val : null;
+    }
+
+    public static ClusterTrainingTelemetrySnapshot? TryParseFromJsonElement(JsonElement el)
+    {
+        if (el.ValueKind != JsonValueKind.Object) return null;
+
+        static double? ReadDouble(JsonElement root, string camel, string snake)
+        {
+            foreach (string key in new[] { camel, snake })
+            {
+                if (!root.TryGetProperty(key, out var p)) continue;
+                if (p.ValueKind == JsonValueKind.Number && p.TryGetDouble(out double d) && double.IsFinite(d))
+                    return d;
+                if (p.ValueKind == JsonValueKind.String
+                    && double.TryParse(p.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double ds)
+                    && double.IsFinite(ds))
+                    return ds;
+            }
+            return null;
+        }
+
+        double? samplesPerSec = ReadDouble(el, "clusterSamplesPerSec", "cluster_samples_per_sec");
+        double? tokensPerSec = ReadDouble(el, "clusterTokensPerSec", "cluster_tokens_per_sec");
+        double? speedupRatio = ReadDouble(el, "clusterSpeedupRatio", "cluster_speedup_ratio");
+
+        var nodes = new List<string>();
+        foreach (string key in new[] { "participatingNodes", "participating_nodes" })
+        {
+            if (el.TryGetProperty(key, out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in arr.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        string s = (item.GetString() ?? "").Trim();
+                        if (!string.IsNullOrEmpty(s)) nodes.Add(s);
+                    }
+                }
+                if (nodes.Count > 0) break;
+            }
+        }
+
+        if (!samplesPerSec.HasValue && !tokensPerSec.HasValue && !speedupRatio.HasValue && nodes.Count == 0)
+            return null;
+
+        return new ClusterTrainingTelemetrySnapshot
+        {
+            ClusterSamplesPerSec = samplesPerSec,
+            ClusterTokensPerSec = tokensPerSec,
+            ClusterSpeedupRatio = speedupRatio,
+            ParticipatingNodes = nodes
+        };
+    }
+
+    public static string FormatSpeedupBadge(
+        TrainingStatus? ts,
+        ClusterTrainingTelemetrySnapshot? telemetry = null,
+        int activeNodeCount = 0)
+    {
+        telemetry ??= Get(ts);
+        int gpuCount = Math.Max(
+            Math.Max(ts?.ParticipatingNodes?.Count ?? 0, telemetry?.ParticipatingNodes?.Count ?? 0),
+            activeNodeCount);
+        bool active = ts?.ClusterTrainingActive == true
+            || (telemetry?.HasAnyMetric == true && gpuCount >= 2);
+        if (!active && telemetry?.HasAnyMetric != true)
+            return "";
+
+        var parts = new List<string>(3);
+        if (gpuCount > 0)
+            parts.Add(gpuCount == 1 ? "1 GPU" : $"{gpuCount} GPUs");
+        if (telemetry?.ClusterSpeedupRatio is double ratio && double.IsFinite(ratio) && ratio > 0.05)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{ratio:0.0}x speedup"));
+        if (telemetry?.ClusterTokensPerSec is double tps && double.IsFinite(tps) && tps > 0.05)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{tps:0.0} tok/s"));
+        else if (telemetry?.ClusterSamplesPerSec is double sps && double.IsFinite(sps) && sps > 0.005)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{sps:0.00} samp/s"));
+
+        return string.Join(" · ", parts);
+    }
+}
+
 public sealed record ContributingGpuNodeDto
 {
     [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
@@ -158,6 +348,27 @@ public sealed record ContributingGpuNodeDto
     [JsonPropertyName("throughputMetric")] public double ThroughputMetric { get; init; }
     [JsonPropertyName("leaseState")] public string LeaseState { get; init; } = "";
     [JsonPropertyName("preferredIp")] public string PreferredIp { get; init; } = "";
+    [JsonPropertyName("observedPeerIp")] public string ObservedPeerIp { get; init; } = "";
+    [JsonPropertyName("coordinatorRouteIp")] public string CoordinatorRouteIp { get; init; } = "";
+    [JsonPropertyName("lastRttMs")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? LastRttMs { get; init; }
+    [JsonPropertyName("deviceSlotId")] public string DeviceSlotId { get; init; } = "";
+    [JsonPropertyName("isPendingLease")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsPendingLease { get; init; }
+    [JsonPropertyName("pipelineStageIndex")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PipelineStageIndex { get; init; }
+    [JsonPropertyName("pipelineTotalStages")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PipelineTotalStages { get; init; }
+    [JsonPropertyName("layerStart")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LayerStart { get; init; }
+    [JsonPropertyName("layerEnd")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LayerEnd { get; init; }
     [JsonPropertyName("estimatedBandwidthMbps")] public double EstimatedBandwidthMbps { get; init; }
     [JsonPropertyName("freeDiskGb")] public double FreeDiskGb { get; init; }
 }
@@ -280,6 +491,24 @@ public sealed record ClusterLeaseRecordDto
     [JsonPropertyName("activeWorkUnitId")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ActiveWorkUnitId { get; init; }
+    [JsonPropertyName("observedPeerIp")] public string ObservedPeerIp { get; init; } = "";
+    [JsonPropertyName("coordinatorRouteIp")] public string CoordinatorRouteIp { get; init; } = "";
+    [JsonPropertyName("lastRttMs")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? LastRttMs { get; init; }
+    [JsonPropertyName("deviceSlotId")] public string DeviceSlotId { get; init; } = "";
+    [JsonPropertyName("pipelineStageIndex")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PipelineStageIndex { get; init; }
+    [JsonPropertyName("pipelineTotalStages")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PipelineTotalStages { get; init; }
+    [JsonPropertyName("layerStart")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LayerStart { get; init; }
+    [JsonPropertyName("layerEnd")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LayerEnd { get; init; }
     [JsonPropertyName("capability")] public ClusterNodeCapabilityDto? Capability { get; init; }
 }
 
@@ -298,6 +527,480 @@ public sealed record ClusterLocalConfigPushDto
 
 public static class ClusterTelemetryFormatter
 {
+    private static readonly string[] CanonicalNodeIdPrefixes =
+    {
+        "server-", "host-", "node-", "local-", "worker-"
+    };
+
+    public static string StripNodeIdentityPrefix(string? value)
+    {
+        string norm = (value ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(norm)) return "";
+
+        bool stripped = true;
+        while (stripped)
+        {
+            stripped = false;
+            foreach (string prefix in CanonicalNodeIdPrefixes)
+            {
+                if (norm.StartsWith(prefix, StringComparison.Ordinal) && norm.Length > prefix.Length)
+                {
+                    norm = norm.Substring(prefix.Length).Trim();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+
+        return norm;
+    }
+
+    private static bool TryNormalizeNonLoopbackIp(string? raw, out string normalizedIp)
+    {
+        normalizedIp = "";
+        string s = (raw ?? "").Trim();
+        if (string.IsNullOrEmpty(s)) return false;
+        if (!IPAddress.TryParse(s, out var ip)) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
+            return false;
+        normalizedIp = ip.ToString();
+        return true;
+    }
+
+    private static bool IsIpLiteral(string? raw)
+    {
+        string s = (raw ?? "").Trim();
+        return !string.IsNullOrEmpty(s) && IPAddress.TryParse(s, out _);
+    }
+
+    private static string ExtractEffectiveNonLoopbackIp(ContributingGpuNodeDto node)
+    {
+        if (TryNormalizeNonLoopbackIp(node.PreferredIp, out var ip1)) return ip1;
+        if (TryNormalizeNonLoopbackIp(node.MachineName, out var ip2)) return ip2;
+        if (TryNormalizeNonLoopbackIp(node.NodeId, out var ip3)) return ip3;
+        return "";
+    }
+
+    /// <summary>
+    /// Computes a stable canonical physical-machine identity key so a single PC reported under
+    /// multiple prefixes (<c>node-*</c>, <c>server-*</c>, <c>host-*</c>, <c>local-*</c>,
+    /// <c>worker-*</c>) or raw hostname/IP collapses to one deterministic key.
+    /// </summary>
+    public static string GetCanonicalMachineKey(ContributingGpuNodeDto? node)
+    {
+        if (node == null) return "";
+        string baseKey = GetCanonicalBaseMachineKey(node);
+        string slot = (node.DeviceSlotId ?? "").Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(slot) && !string.IsNullOrEmpty(baseKey))
+            return $"{baseKey}#{slot}";
+        return baseKey;
+    }
+
+    public static string GetCanonicalBaseMachineKey(ContributingGpuNodeDto? node)
+    {
+        if (node == null) return "";
+
+        string machine = (node.MachineName ?? "").Trim();
+        if (!string.IsNullOrEmpty(machine) && !IsIpLiteral(machine))
+        {
+            string strippedMachine = StripNodeIdentityPrefix(machine);
+            if (!string.IsNullOrEmpty(strippedMachine))
+                return strippedMachine;
+            return machine.ToLowerInvariant();
+        }
+
+        string nodeId = (node.NodeId ?? "").Trim();
+        if (!string.IsNullOrEmpty(nodeId) && !IsIpLiteral(nodeId))
+        {
+            string strippedId = StripNodeIdentityPrefix(nodeId);
+            if (!string.IsNullOrEmpty(strippedId))
+                return strippedId;
+            return nodeId.ToLowerInvariant();
+        }
+
+        if (!string.IsNullOrEmpty(machine))
+            return machine.ToLowerInvariant();
+        if (!string.IsNullOrEmpty(nodeId))
+            return nodeId.ToLowerInvariant();
+
+        return (node.PreferredIp ?? "").Trim().ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Deduplicates contributing GPU nodes by canonical machine key AND non-loopback
+    /// <see cref="ContributingGpuNodeDto.PreferredIp"/>, merging duplicate entries into the
+    /// richest deterministic record and sorting stably (server/coordinator first, then
+    /// <see cref="ContributingGpuNodeDto.MachineName"/> ordinal ignore-case).
+    /// </summary>
+    public static List<ContributingGpuNodeDto> DeduplicateContributingNodes(IEnumerable<ContributingGpuNodeDto>? nodes)
+    {
+        var result = new List<ContributingGpuNodeDto>();
+        if (nodes == null) return result;
+
+        var slots = new List<ContributingGpuNodeDto?>();
+        var keyToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var ipToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        void RegisterAliases(int idx, ContributingGpuNodeDto entry, string extraKey, string extraIp)
+        {
+            if (!string.IsNullOrEmpty(extraKey)) keyToIndex[extraKey] = idx;
+            bool hasSlot = !string.IsNullOrWhiteSpace(entry.DeviceSlotId);
+            if (!hasSlot && !string.IsNullOrEmpty(extraIp)) ipToIndex[extraIp] = idx;
+
+            string mergedKey = GetCanonicalMachineKey(entry);
+            string mergedIp = ExtractEffectiveNonLoopbackIp(entry);
+            if (!string.IsNullOrEmpty(mergedKey)) keyToIndex[mergedKey] = idx;
+            if (!hasSlot && !string.IsNullOrEmpty(mergedIp)) ipToIndex[mergedIp] = idx;
+        }
+
+        void RepointIndex(int oldIdx, int newIdx)
+        {
+            foreach (var k in new List<string>(keyToIndex.Keys))
+            {
+                if (keyToIndex[k] == oldIdx) keyToIndex[k] = newIdx;
+            }
+            foreach (var k in new List<string>(ipToIndex.Keys))
+            {
+                if (ipToIndex[k] == oldIdx) ipToIndex[k] = newIdx;
+            }
+        }
+
+        foreach (var node in nodes)
+        {
+            if (node == null) continue;
+            string key = GetCanonicalMachineKey(node);
+            bool hasSlot = !string.IsNullOrWhiteSpace(node.DeviceSlotId);
+            string ip = hasSlot ? "" : ExtractEffectiveNonLoopbackIp(node);
+
+            int keyIdx = -1;
+            int ipIdx = -1;
+            bool hasKeyIdx = !string.IsNullOrEmpty(key) && keyToIndex.TryGetValue(key, out keyIdx);
+            bool hasIpIdx = !hasSlot && !string.IsNullOrEmpty(ip) && ipToIndex.TryGetValue(ip, out ipIdx);
+
+            if (!hasKeyIdx && !hasIpIdx)
+            {
+                int newIdx = slots.Count;
+                slots.Add(node);
+                RegisterAliases(newIdx, node, key, ip);
+            }
+            else if (hasKeyIdx && hasIpIdx && keyIdx != ipIdx)
+            {
+                int keepIdx = Math.Min(keyIdx, ipIdx);
+                int dropIdx = Math.Max(keyIdx, ipIdx);
+                var combined = MergeContributingNodes(slots[keepIdx]!, slots[dropIdx]!);
+                combined = MergeContributingNodes(combined, node);
+                slots[keepIdx] = combined;
+                slots[dropIdx] = null;
+                RepointIndex(dropIdx, keepIdx);
+                RegisterAliases(keepIdx, combined, key, ip);
+            }
+            else
+            {
+                int targetIdx = hasKeyIdx ? keyIdx : ipIdx;
+                var combined = MergeContributingNodes(slots[targetIdx]!, node);
+                slots[targetIdx] = combined;
+                RegisterAliases(targetIdx, combined, key, ip);
+            }
+        }
+
+        foreach (var item in slots)
+        {
+            if (item != null)
+                result.Add(item);
+        }
+
+        result.Sort((a, b) =>
+        {
+            bool aServer = string.Equals(a.Role, "server", StringComparison.OrdinalIgnoreCase);
+            bool bServer = string.Equals(b.Role, "server", StringComparison.OrdinalIgnoreCase);
+            if (aServer != bServer) return aServer ? -1 : 1;
+
+            string aName = string.IsNullOrWhiteSpace(a.MachineName) ? GetCanonicalMachineKey(a) : a.MachineName.Trim();
+            string bName = string.IsNullOrWhiteSpace(b.MachineName) ? GetCanonicalMachineKey(b) : b.MachineName.Trim();
+            int nameCmp = StringComparer.OrdinalIgnoreCase.Compare(aName, bName);
+            if (nameCmp != 0) return nameCmp;
+
+            int keyCmp = StringComparer.OrdinalIgnoreCase.Compare(GetCanonicalMachineKey(a), GetCanonicalMachineKey(b));
+            if (keyCmp != 0) return keyCmp;
+
+            return StringComparer.OrdinalIgnoreCase.Compare(a.NodeId ?? "", b.NodeId ?? "");
+        });
+
+        return result;
+    }
+
+    private static ContributingGpuNodeDto MergeContributingNodes(ContributingGpuNodeDto a, ContributingGpuNodeDto b)
+    {
+        bool online = a.Online || b.Online;
+        bool isLocal = a.IsLocalMachine || b.IsLocalMachine;
+
+        string role = PickRicherRole(a.Role, b.Role);
+        string machineName = PickRicherMachineName(a.MachineName, b.MachineName, a.IsLocalMachine, b.IsLocalMachine);
+        string nodeId = PickRicherNodeId(a.NodeId, b.NodeId, role);
+        string gpuName = PickRicherGpuName(a.GpuName, b.GpuName);
+        long vramTotal = Math.Max(Math.Max(0L, a.VramTotalMb), Math.Max(0L, b.VramTotalMb));
+        long ramTotal = Math.Max(Math.Max(0L, a.RamTotalMb), Math.Max(0L, b.RamTotalMb));
+
+        int utilPct;
+        long vramUsed;
+        bool aHasLiveLocal = a.IsLocalMachine && !b.IsLocalMachine && (a.VramTotalMb > 0 || a.VramUsedMb > 0 || a.UtilPct > 0);
+        bool bHasLiveLocal = b.IsLocalMachine && !a.IsLocalMachine && (b.VramTotalMb > 0 || b.VramUsedMb > 0 || b.UtilPct > 0);
+        if (aHasLiveLocal)
+        {
+            utilPct = Math.Clamp(a.UtilPct, 0, 100);
+            vramUsed = a.VramUsedMb > 0 || b.VramUsedMb <= 0 ? a.VramUsedMb : b.VramUsedMb;
+        }
+        else if (bHasLiveLocal)
+        {
+            utilPct = Math.Clamp(b.UtilPct, 0, 100);
+            vramUsed = b.VramUsedMb > 0 || a.VramUsedMb <= 0 ? b.VramUsedMb : a.VramUsedMb;
+        }
+        else
+        {
+            utilPct = Math.Clamp(Math.Max(a.UtilPct, b.UtilPct), 0, 100);
+            vramUsed = Math.Max(Math.Max(0L, a.VramUsedMb), Math.Max(0L, b.VramUsedMb));
+        }
+        vramUsed = Math.Clamp(vramUsed, 0L, vramTotal);
+
+        string workerPhase = PickRicherWorkerPhase(a.WorkerPhase, b.WorkerPhase, a.IsLocalMachine, b.IsLocalMachine);
+        string? workerError = PickRicherWorkerError(a.WorkerError, b.WorkerError, a.IsLocalMachine, b.IsLocalMachine);
+        string trainingTier = PickRicherTrainingTier(a.AssignedTrainingTier, b.AssignedTrainingTier);
+        string inferenceRole = PickRicherInferenceRole(a.AssignedInferenceRole, b.AssignedInferenceRole);
+        string linkClass = PickRicherLinkClass(a.LinkClass, b.LinkClass);
+        string leaseState = PickRicherLeaseState(a.LeaseState, b.LeaseState);
+        string preferredIp = PickRicherPreferredIp(a.PreferredIp, b.PreferredIp);
+
+        double aTps = double.IsFinite(a.ThroughputMetric) && a.ThroughputMetric > 0 ? a.ThroughputMetric : 0;
+        double bTps = double.IsFinite(b.ThroughputMetric) && b.ThroughputMetric > 0 ? b.ThroughputMetric : 0;
+        double aBw = double.IsFinite(a.EstimatedBandwidthMbps) && a.EstimatedBandwidthMbps > 0 ? a.EstimatedBandwidthMbps : 0;
+        double bBw = double.IsFinite(b.EstimatedBandwidthMbps) && b.EstimatedBandwidthMbps > 0 ? b.EstimatedBandwidthMbps : 0;
+        double aDisk = double.IsFinite(a.FreeDiskGb) && a.FreeDiskGb > 0 ? a.FreeDiskGb : 0;
+        double bDisk = double.IsFinite(b.FreeDiskGb) && b.FreeDiskGb > 0 ? b.FreeDiskGb : 0;
+
+        return new ContributingGpuNodeDto
+        {
+            NodeId = nodeId,
+            MachineName = machineName,
+            Role = role,
+            GpuName = gpuName,
+            VramTotalMb = vramTotal,
+            VramUsedMb = vramUsed,
+            RamTotalMb = ramTotal,
+            UtilPct = utilPct,
+            Online = online,
+            IsLocalMachine = isLocal,
+            WorkerPhase = workerPhase,
+            WorkerError = workerError,
+            AssignedTrainingTier = trainingTier,
+            AssignedInferenceRole = inferenceRole,
+            LinkClass = linkClass,
+            ThroughputMetric = Math.Max(aTps, bTps),
+            LeaseState = leaseState,
+            PreferredIp = preferredIp,
+            ObservedPeerIp = !string.IsNullOrWhiteSpace(a.ObservedPeerIp) ? a.ObservedPeerIp : b.ObservedPeerIp,
+            CoordinatorRouteIp = !string.IsNullOrWhiteSpace(a.CoordinatorRouteIp) ? a.CoordinatorRouteIp : b.CoordinatorRouteIp,
+            LastRttMs = a.LastRttMs ?? b.LastRttMs,
+            DeviceSlotId = !string.IsNullOrWhiteSpace(a.DeviceSlotId) ? a.DeviceSlotId : b.DeviceSlotId,
+            IsPendingLease = a.IsPendingLease && b.IsPendingLease,
+            PipelineStageIndex = a.PipelineStageIndex ?? b.PipelineStageIndex,
+            PipelineTotalStages = a.PipelineTotalStages ?? b.PipelineTotalStages,
+            LayerStart = a.LayerStart ?? b.LayerStart,
+            LayerEnd = a.LayerEnd ?? b.LayerEnd,
+            EstimatedBandwidthMbps = Math.Max(aBw, bBw),
+            FreeDiskGb = Math.Max(aDisk, bDisk)
+        };
+    }
+
+    private static string PickRicherRole(string? a, string? b)
+    {
+        static int Rank(string? r) => (r ?? "").Trim().ToLowerInvariant() switch
+        {
+            "server" => 3,
+            "host" => 2,
+            "node" => 1,
+            "" => -1,
+            _ => 0
+        };
+        int ra = Rank(a);
+        int rb = Rank(b);
+        string chosen = rb > ra ? (b ?? "") : (a ?? "");
+        string norm = chosen.Trim().ToLowerInvariant();
+        return string.IsNullOrEmpty(norm) ? "node" : norm;
+    }
+
+    private static string PickRicherMachineName(string? a, string? b, bool aLocal, bool bLocal)
+    {
+        static int Score(string? name)
+        {
+            string s = (name ?? "").Trim();
+            if (string.IsNullOrEmpty(s)) return 0;
+            if (IsIpLiteral(s)) return 1;
+            if (!string.Equals(StripNodeIdentityPrefix(s), s.ToLowerInvariant(), StringComparison.Ordinal)) return 2;
+            return 3;
+        }
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        int scoreA = Score(sa);
+        int scoreB = Score(sb);
+        if (scoreA != scoreB) return scoreB > scoreA ? sb : sa;
+        if (aLocal != bLocal) return aLocal ? sa : sb;
+        bool aHasUpper = sa.Any(char.IsUpper);
+        bool bHasUpper = sb.Any(char.IsUpper);
+        if (aHasUpper != bHasUpper) return aHasUpper ? sa : sb;
+        return string.CompareOrdinal(sa, sb) <= 0 ? sa : sb;
+    }
+
+    private static string PickRicherNodeId(string? a, string? b, string resolvedRole)
+    {
+        int Score(string? id)
+        {
+            string s = (id ?? "").Trim();
+            if (string.IsNullOrEmpty(s)) return 0;
+            if (IsIpLiteral(s)) return 1;
+            string low = s.ToLowerInvariant();
+            if (resolvedRole == "server" && low.StartsWith("server-", StringComparison.Ordinal)) return 4;
+            if (resolvedRole == "host" && low.StartsWith("host-", StringComparison.Ordinal)) return 4;
+            if (resolvedRole == "node" && low.StartsWith("node-", StringComparison.Ordinal)) return 4;
+            return 2;
+        }
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        int scoreA = Score(sa);
+        int scoreB = Score(sb);
+        if (scoreA != scoreB) return scoreB > scoreA ? sb : sa;
+        return string.Compare(sa, sb, StringComparison.OrdinalIgnoreCase) <= 0 ? sa : sb;
+    }
+
+    private static string PickRicherGpuName(string? a, string? b)
+    {
+        static int Score(string? name)
+        {
+            string s = (name ?? "").Trim();
+            if (string.IsNullOrEmpty(s)) return 0;
+            if (s.Equals("Cluster GPU", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("Server GPU", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("Host GPU", StringComparison.OrdinalIgnoreCase)
+                || s.Equals("Unavailable", StringComparison.OrdinalIgnoreCase)
+                || s.EndsWith(" GB GPU", StringComparison.OrdinalIgnoreCase))
+            {
+                return 1;
+            }
+            return 2;
+        }
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        int scoreA = Score(sa);
+        int scoreB = Score(sb);
+        if (scoreA != scoreB) return scoreB > scoreA ? sb : sa;
+        if (sa.Length != sb.Length) return sb.Length > sa.Length ? sb : sa;
+        return string.Compare(sa, sb, StringComparison.OrdinalIgnoreCase) <= 0 ? sa : sb;
+    }
+
+    private static string PickRicherWorkerPhase(string? a, string? b, bool aLocal, bool bLocal)
+    {
+        static int Rank(string? phase)
+        {
+            string norm = NormalizeWorkerPhaseKey(phase);
+            if (string.IsNullOrEmpty(norm)) return 0;
+            if (norm is "idle" or "offline_solo") return 1;
+            if (norm is "ready" or "probing") return 2;
+            if (norm == "error") return 4;
+            if (IsActiveTrainingPhase(norm)) return 4;
+            return 3;
+        }
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        int ra = Rank(sa);
+        int rb = Rank(sb);
+        if (ra != rb) return rb > ra ? sb : sa;
+        if (aLocal != bLocal) return aLocal && !string.IsNullOrEmpty(sa) ? sa : (!string.IsNullOrEmpty(sb) ? sb : sa);
+        return !string.IsNullOrEmpty(sa) ? sa : sb;
+    }
+
+    private static string? PickRicherWorkerError(string? a, string? b, bool aLocal, bool bLocal)
+    {
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        if (string.IsNullOrEmpty(sa) && string.IsNullOrEmpty(sb)) return null;
+        if (string.IsNullOrEmpty(sa)) return sb;
+        if (string.IsNullOrEmpty(sb)) return sa;
+        if (aLocal != bLocal) return aLocal ? sa : sb;
+        return sa;
+    }
+
+    private static string PickRicherTrainingTier(string? a, string? b)
+    {
+        static int Rank(string? t) => (t ?? "").Trim().ToLowerInvariant() switch
+        {
+            "" => 0,
+            "solo_excluded" => 1,
+            "eval_offload" => 2,
+            "cpu_offload" => 3,
+            "full_gpu" => 4,
+            _ => 2
+        };
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        return Rank(sb) > Rank(sa) ? sb : sa;
+    }
+
+    private static string PickRicherInferenceRole(string? a, string? b)
+    {
+        static int Rank(string? r) => (r ?? "").Trim().ToLowerInvariant() switch
+        {
+            "" => 0,
+            "offline" => 1,
+            "draft_helper" => 2,
+            "slot_worker" => 3,
+            "rpc_backend" => 3,
+            "primary" => 4,
+            _ => 2
+        };
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        return Rank(sb) > Rank(sa) ? sb : sa;
+    }
+
+    private static string PickRicherLinkClass(string? a, string? b)
+    {
+        static int Rank(string? lc) => (lc ?? "").Trim().ToLowerInvariant() switch
+        {
+            "" => 0,
+            "lanwifi" or "lan_wifi" => 1,
+            "ethernetswitch" or "ethernet_switch" => 2,
+            "ethernetdirect" or "ethernet_direct" => 3,
+            _ => 1
+        };
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        return Rank(sb) > Rank(sa) ? sb : sa;
+    }
+
+    private static string PickRicherLeaseState(string? a, string? b)
+    {
+        static int Rank(string? st) => (st ?? "").Trim().ToLowerInvariant() switch
+        {
+            "" => 0,
+            "expired" or "opted_out" or "optedout" => 1,
+            "draining" => 2,
+            "active" => 3,
+            _ => 2
+        };
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        return Rank(sb) > Rank(sa) ? sb : sa;
+    }
+
+    private static string PickRicherPreferredIp(string? a, string? b)
+    {
+        if (TryNormalizeNonLoopbackIp(a, out var ipA)) return ipA;
+        if (TryNormalizeNonLoopbackIp(b, out var ipB)) return ipB;
+        string sa = (a ?? "").Trim();
+        string sb = (b ?? "").Trim();
+        return !string.IsNullOrEmpty(sa) ? sa : sb;
+    }
+
     public static ContributingGpuNodeDto FromLease(
         ClusterLeaseRecordDto lease,
         string? localMachineName = null,
@@ -310,8 +1013,14 @@ public static class ClusterTelemetryFormatter
         long totalMb = Math.Max(0L, cap.VramTotalMb);
         long freeMb = Math.Clamp(cap.VramFreeMb, 0L, totalMb);
         long usedMb = totalMb > 0 && cap.VramFreeMb > 0 ? Math.Max(0L, totalMb - freeMb) : 0L;
+        string nodeCanonical = StripNodeIdentityPrefix(!string.IsNullOrWhiteSpace(cap.HostName) ? cap.HostName : nodeId);
+        string localMachineCanonical = StripNodeIdentityPrefix(localMachineName);
+        string localIdCanonical = StripNodeIdentityPrefix(localNodeId);
         bool isLocal = (!string.IsNullOrWhiteSpace(localNodeId) && string.Equals(nodeId, localNodeId.Trim(), StringComparison.OrdinalIgnoreCase))
             || (!string.IsNullOrWhiteSpace(localMachineName) && string.Equals(hostName, localMachineName.Trim(), StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(nodeCanonical)
+                && ((!string.IsNullOrEmpty(localMachineCanonical) && string.Equals(nodeCanonical, localMachineCanonical, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrEmpty(localIdCanonical) && string.Equals(nodeCanonical, localIdCanonical, StringComparison.OrdinalIgnoreCase))))
             || string.Equals(cap.PreferredIp, "127.0.0.1", StringComparison.OrdinalIgnoreCase);
 
         string linkWire = cap.LinkClass switch
@@ -343,6 +1052,15 @@ public static class ClusterTelemetryFormatter
             ThroughputMetric = double.IsFinite(cap.ThroughputMetric) && cap.ThroughputMetric > 0 ? cap.ThroughputMetric : 0,
             LeaseState = SnakeCaseEnumConverter<ClusterLeaseState>.ToSnakeCase(lease.LeaseState.ToString()),
             PreferredIp = (cap.PreferredIp ?? "").Trim(),
+            ObservedPeerIp = (lease.ObservedPeerIp ?? "").Trim(),
+            CoordinatorRouteIp = (lease.CoordinatorRouteIp ?? "").Trim(),
+            LastRttMs = lease.LastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0 ? rtt : null,
+            DeviceSlotId = (lease.DeviceSlotId ?? "").Trim(),
+            IsPendingLease = false,
+            PipelineStageIndex = lease.PipelineStageIndex,
+            PipelineTotalStages = lease.PipelineTotalStages,
+            LayerStart = lease.LayerStart,
+            LayerEnd = lease.LayerEnd,
             EstimatedBandwidthMbps = double.IsFinite(cap.EstimatedBandwidthMbps) && cap.EstimatedBandwidthMbps > 0 ? cap.EstimatedBandwidthMbps : 0,
             FreeDiskGb = double.IsFinite(cap.FreeDiskGb) && cap.FreeDiskGb > 0 ? cap.FreeDiskGb : 0
         };
@@ -372,6 +1090,86 @@ public static class ClusterTelemetryFormatter
         };
     }
 
+    public static bool IsActiveTrainingPhase(string? phase)
+    {
+        string norm = (phase ?? "").Trim().ToLowerInvariant();
+        return norm is "training" or "pulling_shard" or "uploading_delta" or "eval_offload";
+    }
+
+    public static bool ShouldSuppressInferenceRole(string? phase)
+    {
+        string norm = (phase ?? "").Trim().ToLowerInvariant();
+        return norm is "training" or "pulling_shard" or "uploading_delta" or "eval_offload"
+            or "syncing_scripts" or "provisioning_venv" or "syncing_model" or "error";
+    }
+
+    public static string NormalizeWorkerPhaseKey(string? phase)
+    {
+        if (string.IsNullOrWhiteSpace(phase)) return "";
+        string trimmed = phase.Trim();
+        if (trimmed.Contains('_') || trimmed.Equals(trimmed.ToLowerInvariant(), StringComparison.Ordinal))
+            return trimmed.ToLowerInvariant();
+        return SnakeCaseEnumConverter<ClusterWorkerPhase>.ToSnakeCase(trimmed);
+    }
+
+    /// <summary>
+    /// Formats a clean node status badge strip for GPU cards and cluster lease rows.
+    /// Strictly suppresses <c>assignedInferenceRole</c> (e.g. <c>RPC BACKEND</c>) whenever
+    /// the worker is in an active training, script/model sync, or error phase so the UI never
+    /// shows misleading combinations like <c>SYNCING SCRIPTS · RPC BACKEND</c> or
+    /// <c>TRAINING · RPC BACKEND</c>.
+    /// </summary>
+    public static string FormatNodePhaseAndRoleBadges(
+        string? workerPhase,
+        string? assignedTrainingTier,
+        string? assignedInferenceRole,
+        string? linkClass = null,
+        double estimatedBandwidthMbps = 0,
+        double throughputMetric = 0)
+    {
+        var parts = new List<string>(4);
+        string normPhase = NormalizeWorkerPhaseKey(workerPhase);
+        string phaseLabel = !string.IsNullOrWhiteSpace(normPhase) ? FormatWorkerPhase(normPhase) : "";
+        if (!string.IsNullOrEmpty(phaseLabel))
+            parts.Add(phaseLabel);
+
+        string tier = FormatTrainingTierBadge(assignedTrainingTier);
+        bool hasValidTier = !string.IsNullOrEmpty(tier)
+            && !string.Equals(assignedTrainingTier?.Trim(), "solo_excluded", StringComparison.OrdinalIgnoreCase);
+
+        if (IsActiveTrainingPhase(normPhase))
+        {
+            if (hasValidTier && !string.Equals(tier, phaseLabel, StringComparison.OrdinalIgnoreCase))
+                parts.Add(tier);
+        }
+        else if (ShouldSuppressInferenceRole(normPhase))
+        {
+            if (hasValidTier && !string.Equals(normPhase, "error", StringComparison.OrdinalIgnoreCase))
+                parts.Add(tier);
+        }
+        else
+        {
+            string infRole = FormatInferenceRoleBadge(assignedInferenceRole);
+            if (!string.IsNullOrEmpty(infRole)
+                && !string.Equals(assignedInferenceRole?.Trim(), "offline", StringComparison.OrdinalIgnoreCase))
+            {
+                parts.Add(infRole);
+            }
+            else if (hasValidTier)
+            {
+                parts.Add(tier);
+            }
+        }
+
+        string link = FormatLinkClassBadge(linkClass, estimatedBandwidthMbps);
+        if (!string.IsNullOrEmpty(link))
+            parts.Add(link);
+        if (double.IsFinite(throughputMetric) && throughputMetric > 0.05)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{throughputMetric:0.0}/s"));
+
+        return string.Join(" · ", parts);
+    }
+
     public static string FormatLinkClassBadge(string? linkClass, double bandwidthMbps = 0)
     {
         string raw = (linkClass ?? "").Trim();
@@ -393,12 +1191,28 @@ public static class ClusterTelemetryFormatter
 
     public static string FormatTrainingTierBadge(string? tier) => (tier ?? "").Trim().ToLowerInvariant() switch
     {
-        "full_gpu" => "FULL GPU",
-        "cpu_offload" => "CPU OFFLOAD",
-        "eval_offload" => "EVAL OFFLOAD",
+        "full_gpu" => "ACTIVE TIER 1 · FULL GPU",
+        "cpu_offload" => "ACTIVE TIER 2 · CPU OFFLOAD",
+        "eval_offload" => "ACTIVE TIER 3 · EVAL OFFLOAD",
         "solo_excluded" => "SOLO EXCL",
         _ => ""
     };
+
+    public static string FormatPipelineStageOrTierBadge(ContributingGpuNodeDto node)
+    {
+        if (node == null) return "";
+        if (node.IsPendingLease || string.Equals(node.LeaseState, "pending", StringComparison.OrdinalIgnoreCase))
+            return "WAITING FOR LEASE";
+        if (node.PipelineStageIndex is int stageIdx && node.PipelineTotalStages is int totalStages && totalStages > 0)
+        {
+            string layers = node.LayerStart is int ls && node.LayerEnd is int le
+                ? $" (Layers {ls}-{le})"
+                : "";
+            return $"Pipeline Stage {stageIdx}/{totalStages}{layers}";
+        }
+        string tier = FormatTrainingTierBadge(node.AssignedTrainingTier);
+        return !string.IsNullOrEmpty(tier) ? tier : node.Role.ToUpperInvariant();
+    }
 
     public static string FormatInferenceRoleBadge(string? role) => (role ?? "").Trim().ToLowerInvariant() switch
     {
@@ -508,8 +1322,44 @@ public enum ClusterTrainSyncStrategy
     SyncDdpGloo
 }
 
+[JsonConverter(typeof(CamelCaseEnumConverter<ClusterParallelismMode>))]
+public enum ClusterParallelismMode
+{
+    Auto,
+    DataParallel,
+    PipelineModelParallel,
+    Hybrid
+}
+
 public static class ClusterEnumExtensions
 {
+    public static string ToCliArg(this ClusterParallelismMode mode) => mode switch
+    {
+        ClusterParallelismMode.DataParallel => "dataParallel",
+        ClusterParallelismMode.PipelineModelParallel => "pipelineModelParallel",
+        ClusterParallelismMode.Hybrid => "hybrid",
+        _ => "auto"
+    };
+
+    public static string ToDisplayLabel(this ClusterParallelismMode mode) => mode switch
+    {
+        ClusterParallelismMode.DataParallel => "Data Parallel (DiLoCo)",
+        ClusterParallelismMode.PipelineModelParallel => "Model Parallel (Pipeline 1F1B)",
+        ClusterParallelismMode.Hybrid => "Hybrid (PP + DP + Tier-3)",
+        _ => "Auto"
+    };
+
+    public static ClusterParallelismMode ParseParallelismMode(string? raw)
+    {
+        string norm = (raw ?? "").Trim().Replace("_", "").Replace("-", "").ToLowerInvariant();
+        return norm switch
+        {
+            "dataparallel" or "dp" or "diloco" => ClusterParallelismMode.DataParallel,
+            "pipelinemodelparallel" or "pipeline" or "modelparallel" or "pp" or "1f1b" => ClusterParallelismMode.PipelineModelParallel,
+            "hybrid" or "2d" => ClusterParallelismMode.Hybrid,
+            _ => ClusterParallelismMode.Auto
+        };
+    }
     public static ClusterNetworkLinkMode ToNetworkLinkMode(this ClusterTransportMode mode) => mode switch
     {
         ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch => ClusterNetworkLinkMode.Ethernet,
@@ -824,6 +1674,9 @@ public sealed record ClusterTrainingConfigDto
 {
     [JsonPropertyName("enabled")] public bool Enabled { get; init; } = false;
     [JsonPropertyName("syncStrategy")] public ClusterTrainSyncStrategy SyncStrategy { get; init; } = ClusterTrainSyncStrategy.DiLoCo;
+    [JsonPropertyName("parallelismMode")] public ClusterParallelismMode ParallelismMode { get; init; } = ClusterParallelismMode.Auto;
+    [JsonPropertyName("requireCluster")] public bool RequireCluster { get; init; } = false;
+    [JsonPropertyName("freshSession")] public bool FreshSession { get; init; } = false;
     [JsonPropertyName("syncEverySteps")] public int SyncEverySteps { get; init; } = 8;
     [JsonPropertyName("outerLr")] public double OuterLr { get; init; } = 0.7;
     [JsonPropertyName("outerMomentum")] public double OuterMomentum { get; init; } = 0.9;
@@ -961,9 +1814,20 @@ public sealed record ClusterStatusSnapshot
     [JsonPropertyName("activeLinkSpeedMbps")] public long ActiveLinkSpeedMbps { get; init; }
     [JsonPropertyName("peers")] public List<ClusterPeerDto> Peers { get; init; } = new();
     [JsonPropertyName("contributingNodes")] public List<ContributingGpuNodeDto> ContributingNodes { get; init; } = new();
+    [JsonPropertyName("configuredPendingNodes")] public List<ContributingGpuNodeDto> ConfiguredPendingNodes { get; init; } = new();
+    [JsonPropertyName("combinedVramMb")] public long CombinedVramMb { get; init; }
     [JsonPropertyName("leases")] public List<ClusterLeaseRecordDto> Leases { get; init; } = new();
     [JsonPropertyName("inferencePoolMode")] public ClusterInferencePoolMode InferencePoolMode { get; init; } = ClusterInferencePoolMode.Solo;
-    [JsonPropertyName("clusterErrors")] public List<string> ClusterErrors { get; init; } = new();
+    [JsonPropertyName("clusterErrors"), JsonConverter(typeof(FlexibleClusterErrorsConverter))] public List<string> ClusterErrors { get; init; } = new();
+    [JsonPropertyName("localWorkerPhase")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LocalWorkerPhase { get; init; }
+    [JsonPropertyName("localWorkerError")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LocalWorkerError { get; init; }
+    [JsonPropertyName("localWorkerThroughput")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? LocalWorkerThroughput { get; init; }
     [JsonPropertyName("localDrives")] public List<StorageDriveProfileDto> LocalDrives { get; init; } = new();
     [JsonPropertyName("driveSelection")] public DriveSelectionResultDto? DriveSelection { get; init; }
     [JsonPropertyName("activePlan")] public PlacementPlanDto? ActivePlan { get; init; }

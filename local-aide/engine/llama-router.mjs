@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 /**
+ * [DEPRECATED LEGACY SHIM]
+ * Primary runtime: compiled Rust `jstack-router.exe` (zero Node.js dependency).
+ * Retained strictly for legacy script compatibility; do not add new runtime callers.
+ *
  * llama-router.mjs — Thin persistent HTTP gateway on 0.0.0.0:11434 fronting native C++ llama-server.exe.
  * Provides:
  * - Zero-copy OpenAI /v1/* + /slots + /metrics + /health pass-through

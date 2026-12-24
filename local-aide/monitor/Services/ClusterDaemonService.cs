@@ -95,9 +95,13 @@ public sealed class ClusterDaemonService : IDisposable
         if (!isServer)
         {
             string paired = (_configStore.LoadSecrets().PairedHostToken ?? "").Trim();
-            if (!string.IsNullOrEmpty(paired))
-                return paired;
+            return string.IsNullOrEmpty(paired) ? null : paired;
         }
+        return _configStore.EnsureHostAuthToken();
+    }
+
+    private string? ResolveLocalControlToken()
+    {
         return _configStore.EnsureHostAuthToken();
     }
 
@@ -145,13 +149,17 @@ public sealed class ClusterDaemonService : IDisposable
         return args;
     }
 
-    private static string BuildLaunchSignature(OfloConfig cfg, int port, string? token, string stateDir, string? bundleSourceDir)
+    internal static string BuildLaunchSignature(OfloConfig cfg, int port, string? token, string stateDir, string? bundleSourceDir)
     {
         var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
         bool isServer = cluster.EffectiveIsServer();
         string joinIp = !isServer && cfg.LanHost != null ? (cfg.LanHost.Ip ?? "").Trim() : "";
         string tokTag = string.IsNullOrWhiteSpace(token) ? "" : token.Trim().GetHashCode(StringComparison.Ordinal).ToString("x");
-        return $"{(isServer ? "server" : "host")}|{port}|{joinIp}|{tokTag}|{stateDir}|{bundleSourceDir ?? ""}";
+        string transport = cluster.TransportMode.ToString();
+        string nic = (cluster.PreferredNicName ?? "").Trim();
+        // NOTE: ContributeHostHardware is intentionally omitted so toggling it applies live via
+        // POST /oflo/cluster/config without causing a stale daemon restart.
+        return $"{(isServer ? "server" : "host")}|{port}|{joinIp}|{transport}|{nic}|{tokTag}|{stateDir}|{bundleSourceDir ?? ""}";
     }
 
     public async Task<(bool Ok, string Message)> EnsureStartedAsync(OfloConfig? cfg = null, CancellationToken ct = default)
@@ -295,7 +303,9 @@ public sealed class ClusterDaemonService : IDisposable
 
         var payload = BuildLocalConfigPushDto(cfg);
         string json = JsonSerializer.Serialize(payload);
-        string? token = _configStore.EnsureHostAuthToken();
+        // Local POST /oflo/cluster/config authenticates against the local node's host_auth_token
+        // without clobbering or substituting the coordinator's paired_host_token.
+        string? token = ResolveLocalControlToken();
 
         try
         {
@@ -345,7 +355,12 @@ public sealed class ClusterDaemonService : IDisposable
     public async Task<(ClusterStatusSnapshot? Status, string Error)> GetLocalStatusAsync(CancellationToken ct = default)
     {
         if (_disposed) return (null, "ClusterDaemonService disposed.");
-        string? token = _configStore.EnsureHostAuthToken();
+        var cfg = _configStore.Load();
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        DaemonPort = cluster.CoordinatorPort is >= 1024 and <= 65535
+            ? cluster.CoordinatorPort
+            : DefaultDaemonPort;
+        string? token = ResolveLocalControlToken();
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/oflo/cluster/status");
@@ -403,7 +418,7 @@ public sealed class ClusterDaemonService : IDisposable
             if (OfloConfigStore.IsClusterConsumerHost(cfg) && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
                 return (true, $"Cluster Host daemon active (paired to {cfg.LanHost.Ip}).");
 
-            string? token = _configStore.EnsureHostAuthToken();
+            string? token = ResolveLocalControlToken();
             try
             {
                 using var statusReq = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/oflo/cluster/status");
@@ -456,6 +471,40 @@ public sealed class ClusterDaemonService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Best-effort notification to the local Rust <c>:11438</c> coordinator that the active
+    /// training session has stopped (<c>POST /oflo/cluster/train/session/end</c>, 2s timeout)
+    /// so remote workers immediately exit training mode.
+    /// </summary>
+    public async Task<bool> NotifyTrainingSessionEndedAsync(CancellationToken ct = default)
+    {
+        if (_disposed) return false;
+        try
+        {
+            var cfg = _configStore.Load();
+            var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+            DaemonPort = cluster.CoordinatorPort is >= 1024 and <= 65535
+                ? cluster.CoordinatorPort
+                : DefaultDaemonPort;
+            string? token = ResolveLocalControlToken();
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/oflo/cluster/train/session/end")
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void TryStopOrphanedSidecarOnPort(int port)
     {
         try
@@ -470,8 +519,8 @@ public sealed class ClusterDaemonService : IDisposable
             psi.ArgumentList.Add("-NoProfile");
             psi.ArgumentList.Add("-Command");
             psi.ArgumentList.Add(
-                $"Get-CimInstance Win32_Process -Filter \"Name='oflo-mcp.exe'\" -ErrorAction SilentlyContinue | " +
-                $"Where-Object {{ $_.CommandLine -match '\\b(cluster-daemon|worker)\\b' -and $_.CommandLine -match '--port\\s+{port}\\b' }} | " +
+                $"Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | " +
+                $"Where-Object {{ ($_.Name -eq 'oflo-mcp.exe' -and $_.CommandLine -match '\\b(cluster-daemon|worker)\\b' -and $_.CommandLine -match '--port\\s+{port}\\b') -or $_.Name -eq 'oflo-node.exe' }} | " +
                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }");
             using var p = Process.Start(psi);
             p?.WaitForExit(3000);

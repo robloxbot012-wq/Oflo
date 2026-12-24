@@ -10,6 +10,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using LocalAideMonitor.Controls;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
@@ -28,6 +29,11 @@ public partial class LocalTrainingView : UserControl
     private string _lastLogFingerprint = "";
     private string _lastRunDetailsFingerprint = "";
     private string _lastAdvisorTelemetryFingerprint = "";
+    private string _cachedTestSessionKey = "";
+    private List<double> _cachedTestLosses = new();
+    private List<int> _cachedTestStepIndices = new();
+    private string _highestObservedVersion = "";
+    private string _lastVersionBaseModel = "";
 
     private OfloConfigStore? _configStore;
     private TrainingOrchestratorService? _orchestrator;
@@ -41,6 +47,9 @@ public partial class LocalTrainingView : UserControl
     private bool _autoDatasetPacks;
     private string _autoPackRationale = "";
     private TrainingAdvisorRecommendation? _lastRecommendation;
+    private ClusterParallelismMode _selectedParallelismMode = ClusterParallelismMode.Auto;
+    private bool _requireCluster;
+    private bool _freshSession;
     private bool _suppressSelectionEvents;
     private bool _saveInFlight;
 
@@ -189,6 +198,12 @@ public partial class LocalTrainingView : UserControl
                 ? tr.BaseModelTag
                 : (!string.IsNullOrWhiteSpace(cfg.ActiveModel.Tag) ? cfg.ActiveModel.Tag : "");
             UpdateActiveTrainingModelBadge(modelTag);
+
+            var ct = cfg.Cluster?.Training ?? ClusterTrainingConfigDto.Default;
+            _selectedParallelismMode = ct.ParallelismMode;
+            _requireCluster = ct.RequireCluster;
+            _freshSession = ct.FreshSession;
+            SyncClusterTrainingControlVisuals();
         }
         finally
         {
@@ -200,6 +215,103 @@ public partial class LocalTrainingView : UserControl
         UpdateScheduleStatusDisplay();
         UpdateClusterTrainingPoolPill(cfg, _lastSnap.TrainingStatus);
         RefreshAdvisorBanner();
+    }
+
+    private void SyncClusterTrainingControlVisuals()
+    {
+        if (ParallelismModeCombo != null)
+        {
+            string wantTag = _selectedParallelismMode.ToCliArg();
+            for (int i = 0; i < ParallelismModeCombo.Items.Count; i++)
+            {
+                if (ParallelismModeCombo.Items[i] is ComboBoxItem cbi
+                    && string.Equals(cbi.Tag as string, wantTag, StringComparison.OrdinalIgnoreCase))
+                {
+                    ParallelismModeCombo.SelectedIndex = i;
+                    break;
+                }
+            }
+        }
+        if (StrictClusterToggle != null)
+        {
+            StrictClusterToggle.IsChecked = _requireCluster;
+            StrictClusterToggle.Content = _requireCluster ? "STRICT CLUSTER: ON" : "STRICT CLUSTER: OFF";
+        }
+        if (RunOriginNewChip != null) RunOriginNewChip.IsChecked = _freshSession;
+        if (RunOriginResumeChip != null) RunOriginResumeChip.IsChecked = !_freshSession;
+    }
+
+    private void PersistClusterTrainingControls()
+    {
+        var cfgStore = ResolveConfigStore();
+        if (cfgStore == null) return;
+        try
+        {
+            var cur = cfgStore.Load();
+            var curCluster = cur.Cluster ?? ClusterConfigDto.Default;
+            var curTrain = curCluster.Training ?? ClusterTrainingConfigDto.Default;
+            var nextTrain = curTrain with
+            {
+                ParallelismMode = _selectedParallelismMode,
+                RequireCluster = _requireCluster,
+                FreshSession = _freshSession
+            };
+            var (saved, changed) = cfgStore.SaveConfig(cur with { Cluster = curCluster with { Training = nextTrain } }, projectCompatFiles: true);
+            if (changed)
+            {
+                TrainingConfigSaved?.Invoke(saved);
+                UpdateClusterTrainingPoolPill(saved, _lastSnap.TrainingStatus);
+            }
+        }
+        catch { }
+    }
+
+    private void ParallelismModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSelectionEvents || ParallelismModeCombo?.SelectedItem is not ComboBoxItem cbi) return;
+        _selectedParallelismMode = ClusterEnumExtensions.ParseParallelismMode(cbi.Tag as string);
+        PersistClusterTrainingControls();
+    }
+
+    private void StrictClusterToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSelectionEvents || StrictClusterToggle == null) return;
+        _requireCluster = StrictClusterToggle.IsChecked == true;
+        StrictClusterToggle.Content = _requireCluster ? "STRICT CLUSTER: ON" : "STRICT CLUSTER: OFF";
+        PersistClusterTrainingControls();
+    }
+
+    private void RunOriginNewChip_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSelectionEvents) return;
+        _freshSession = true;
+        _suppressSelectionEvents = true;
+        try { SyncClusterTrainingControlVisuals(); }
+        finally { _suppressSelectionEvents = false; }
+        PersistClusterTrainingControls();
+    }
+
+    private void RunOriginResumeChip_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSelectionEvents) return;
+        _freshSession = false;
+        _suppressSelectionEvents = true;
+        try { SyncClusterTrainingControlVisuals(); }
+        finally { _suppressSelectionEvents = false; }
+        PersistClusterTrainingControls();
+    }
+
+    public static string BuildClusterFaultAlertText(TrainingStatus? ts)
+    {
+        if (ts == null) return "";
+        string err = (ts.ClusterError ?? "").Trim();
+        string solo = (ts.DegradedSoloReason ?? "").Trim();
+        if (string.IsNullOrEmpty(err) && string.IsNullOrEmpty(solo)) return "";
+        if (!string.IsNullOrEmpty(err) && !string.IsNullOrEmpty(solo))
+            return $"CLUSTER FAULT: {err}  |  DEGRADED SOLO: {solo}";
+        if (!string.IsNullOrEmpty(err))
+            return $"CLUSTER FAULT: {err}";
+        return $"DEGRADED SOLO MODE: {solo}";
     }
 
     public static string FormatClusterTrainingPoolSummary(
@@ -257,47 +369,87 @@ public partial class LocalTrainingView : UserControl
 
     public static string FormatTrainingWorkerCardLine(ContributingGpuNodeDto node)
     {
+        string slotSuffix = !string.IsNullOrWhiteSpace(node.DeviceSlotId) ? $" ({node.DeviceSlotId.Trim()})" : "";
+        string badge = ClusterTelemetryFormatter.FormatPipelineStageOrTierBadge(node);
+        if (node.IsPendingLease || string.Equals(node.LeaseState, "pending", StringComparison.OrdinalIgnoreCase))
+        {
+            string pendVram = node.VramTotalMb > 0
+                ? string.Create(CultureInfo.InvariantCulture, $" · {node.VramTotalMb / 1024.0:0.0}G")
+                : "";
+            return $"{node.MachineName}{slotSuffix} [{badge}]{pendVram}";
+        }
         string phaseTag = ClusterTelemetryFormatter.FormatWorkerPhase(node.WorkerPhase);
-        string tierTag = ClusterTelemetryFormatter.FormatTrainingTierBadge(node.AssignedTrainingTier);
-        if (string.IsNullOrEmpty(tierTag))
-            tierTag = node.Role.ToUpperInvariant();
         string linkTag = ClusterTelemetryFormatter.FormatLinkClassBadge(node.LinkClass, node.EstimatedBandwidthMbps);
         string linkPart = string.IsNullOrEmpty(linkTag) ? "" : $" · {linkTag}";
+        string rttPart = node.LastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0
+            ? string.Create(CultureInfo.InvariantCulture, $" · {rtt:0.#}ms")
+            : "";
         string vram = node.VramTotalMb > 0
             ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.0}/{node.VramTotalMb / 1024.0:0.0}G")
             : "0G";
         string speed = node.ThroughputMetric > 0.005
-            ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.00} st/s")
+            ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.00} samp/s")
             : "";
-        return $"{node.MachineName} [{tierTag}] · {phaseTag}{linkPart} · GPU {node.UtilPct}% · VRAM {vram}{speed}";
+        return $"{node.MachineName}{slotSuffix} [{badge}] · {phaseTag}{linkPart}{rttPart} · GPU {node.UtilPct}% · VRAM {vram}{speed}";
     }
 
-    private void RenderClusterTrainingWorkerCards(IReadOnlyList<ContributingGpuNodeDto>? nodes)
+    private void RenderClusterTrainingWorkerCards(
+        IReadOnlyList<ContributingGpuNodeDto>? nodes,
+        IReadOnlyList<ContributingGpuNodeDto>? pendingNodes = null,
+        TrainingStatus? ts = null)
     {
-        var list = nodes ?? Array.Empty<ContributingGpuNodeDto>();
+        var activeList = nodes ?? Array.Empty<ContributingGpuNodeDto>();
+        var pendingList = pendingNodes ?? Array.Empty<ContributingGpuNodeDto>();
+        var list = activeList.Concat(pendingList.Select(p => p with { IsPendingLease = true, LeaseState = "pending" })).ToList();
+
+        if (ClusterFaultAlertBanner != null && ClusterFaultAlertText != null)
+        {
+            string faultMsg = BuildClusterFaultAlertText(ts);
+            if (!string.IsNullOrEmpty(faultMsg))
+            {
+                ClusterFaultAlertText.Text = faultMsg;
+                ClusterFaultAlertBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ClusterFaultAlertText.Text = "";
+                ClusterFaultAlertBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+
         if (ClusterTrainWorkerCardsPanel != null)
         {
             ClusterTrainWorkerCardsPanel.Children.Clear();
-            bool showCards = list.Count > 1 || list.Any(n =>
+            bool showCards = pendingList.Count > 0 || activeList.Count > 1 || activeList.Any(n =>
                 !string.IsNullOrWhiteSpace(n.WorkerPhase)
                 || !string.IsNullOrWhiteSpace(n.AssignedTrainingTier)
-                || !string.IsNullOrWhiteSpace(n.WorkerError));
+                || !string.IsNullOrWhiteSpace(n.WorkerError)
+                || n.PipelineStageIndex.HasValue);
             if (showCards && list.Count > 0)
             {
                 ClusterTrainWorkerCardsPanel.Visibility = Visibility.Visible;
                 foreach (var n in list)
                 {
-                    bool isErr = !string.IsNullOrWhiteSpace(n.WorkerError)
-                        || string.Equals(n.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+                    bool isPending = n.IsPendingLease || string.Equals(n.LeaseState, "pending", StringComparison.OrdinalIgnoreCase);
+                    bool isErr = !isPending && (!string.IsNullOrWhiteSpace(n.WorkerError)
+                        || string.Equals(n.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase));
+                    string conciseErr = !string.IsNullOrWhiteSpace(n.WorkerError)
+                        ? n.WorkerError!.Trim()
+                        : "Worker reported error phase";
                     var card = new Border
                     {
                         BorderThickness = new Thickness(1),
                         CornerRadius = new CornerRadius(0),
                         Padding = new Thickness(7, 3, 7, 3),
-                        Margin = new Thickness(0, 0, 6, 3)
+                        Margin = new Thickness(0, 0, 6, 3),
+                        ToolTip = isErr
+                            ? $"{n.MachineName} · {n.GpuName}\nERROR: {conciseErr}"
+                            : (isPending
+                                ? $"{n.MachineName} · {n.GpuName}\nWaiting for active :11438 lease heartbeat"
+                                : $"{n.MachineName} · {n.GpuName}")
                     };
-                    card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
-                    card.SetResourceReference(Border.BorderBrushProperty, isErr ? "SignalDanger" : (n.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
+                    card.SetResourceReference(Border.BackgroundProperty, isPending ? "TintWarningBg" : "SurfaceWindow");
+                    card.SetResourceReference(Border.BorderBrushProperty, isErr ? "SignalDanger" : (isPending ? "SignalWarning" : (n.IsLocalMachine ? "SignalLocal" : "BorderHairline")));
 
                     var stack = new StackPanel();
                     var line = new TextBlock
@@ -306,22 +458,41 @@ public partial class LocalTrainingView : UserControl
                         FontFamily = (FontFamily)FindResource("MonoFontFamily"),
                         FontSize = 9.5
                     };
-                    line.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : "TextPrimary");
+                    line.SetResourceReference(TextBlock.ForegroundProperty, isErr ? "SignalDanger" : (isPending ? "SignalWarning" : "TextPrimary"));
                     stack.Children.Add(line);
 
-                    double vramPct = n.VramTotalMb > 0 ? Math.Clamp(n.VramUsedMb * 100.0 / n.VramTotalMb, 0, 100) : 0;
-                    var bar = new ProgressBar
+                    if (!isPending)
                     {
-                        Minimum = 0,
-                        Maximum = 100,
-                        Value = vramPct,
-                        Height = 3,
-                        Margin = new Thickness(0, 2, 0, 0),
-                        BorderThickness = new Thickness(0)
-                    };
-                    bar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
-                    bar.SetResourceReference(ProgressBar.ForegroundProperty, isErr ? "SignalDanger" : "SignalLocal");
-                    stack.Children.Add(bar);
+                        double vramPct = n.VramTotalMb > 0 ? Math.Clamp(n.VramUsedMb * 100.0 / n.VramTotalMb, 0, 100) : 0;
+                        var bar = new ProgressBar
+                        {
+                            Minimum = 0,
+                            Maximum = 100,
+                            Value = vramPct,
+                            Height = 3,
+                            Margin = new Thickness(0, 2, 0, 0),
+                            BorderThickness = new Thickness(0)
+                        };
+                        bar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
+                        bar.SetResourceReference(ProgressBar.ForegroundProperty, isErr ? "SignalDanger" : "SignalLocal");
+                        stack.Children.Add(bar);
+                    }
+
+                    if (isErr)
+                    {
+                        var errLine = new TextBlock
+                        {
+                            Text = $"ERR: {conciseErr}",
+                            FontFamily = (FontFamily)FindResource("MonoFontFamily"),
+                            FontSize = 9,
+                            MaxWidth = 360,
+                            TextTrimming = TextTrimming.CharacterEllipsis,
+                            ToolTip = conciseErr,
+                            Margin = new Thickness(0, 2, 0, 0)
+                        };
+                        errLine.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
+                        stack.Children.Add(errLine);
+                    }
 
                     card.Child = stack;
                     ClusterTrainWorkerCardsPanel.Children.Add(card);
@@ -336,7 +507,7 @@ public partial class LocalTrainingView : UserControl
         if (ClusterTrainWorkerErrorBanner != null && ClusterTrainWorkerErrorText != null)
         {
             string errMsg = ClusterTelemetryFormatter.FormatWorkerErrorBanner(
-                list,
+                activeList,
                 daemonLastError: App.Instance?.ClusterDaemonService?.LastError);
             if (!string.IsNullOrEmpty(errMsg))
             {
@@ -353,7 +524,7 @@ public partial class LocalTrainingView : UserControl
 
     private void UpdateClusterTrainingPoolPill(OfloConfig? cfg, TrainingStatus? ts)
     {
-        RenderClusterTrainingWorkerCards(_lastSnap.ContributingNodes);
+        RenderClusterTrainingWorkerCards(_lastSnap.ContributingNodes, _lastSnap.ConfiguredPendingNodes, ts);
         if (!IsInitialized || ClusterTrainingPoolPill == null || ClusterPoolSummaryText == null || ClusterPoolStrategyText == null)
             return;
 
@@ -369,12 +540,42 @@ public partial class LocalTrainingView : UserControl
         long localVramMb = _lastSnap.Gpu?.Available == true ? _lastSnap.Gpu.VramTotalMb : 0;
         ClusterPoolSummaryText.Text = FormatClusterTrainingPoolSummary(cfg, ts, null, localGpuName, localVramMb);
 
-        string strat = !string.IsNullOrWhiteSpace(ts?.SyncStrategy)
-            ? (ts!.SyncStrategy.Contains("ddp", StringComparison.OrdinalIgnoreCase) ? "DDP" : "DiLoCo")
-            : (trainCfg.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "DDP" : "DiLoCo");
+        string strat = !string.IsNullOrWhiteSpace(ts?.ParallelismMode)
+            ? ts!.ParallelismMode
+            : (trainCfg.ParallelismMode != ClusterParallelismMode.Auto
+                ? trainCfg.ParallelismMode.ToDisplayLabel()
+                : (!string.IsNullOrWhiteSpace(ts?.SyncStrategy)
+                    ? (ts!.SyncStrategy.Contains("ddp", StringComparison.OrdinalIgnoreCase) ? "DDP" : "DiLoCo")
+                    : (trainCfg.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "DDP" : "DiLoCo")));
         int round = ts != null && ts.ClusterSyncRound > 0 ? ts.ClusterSyncRound : (ts?.Round ?? 0);
         string roundTag = round > 0 ? $"R{round}" : (ts?.ClusterTrainingActive == true ? "ACTIVE" : "READY");
-        ClusterPoolStrategyText.Text = $"{strat} · {trainCfg.SyncEverySteps}st · {roundTag}";
+        string strictTag = trainCfg.RequireCluster ? " · STRICT" : "";
+        ClusterPoolStrategyText.Text = $"{strat} · {trainCfg.SyncEverySteps}st{strictTag} · {roundTag}";
+
+        if (ClusterPoolSpeedupBadge != null && ClusterPoolSpeedupText != null)
+        {
+            var clusterTelemetry = ClusterTrainingTelemetryStore.Get(ts);
+            int activeNodes = _lastSnap.ContributingNodes?.Count(n => n != null && n.Online) ?? 0;
+            string speedupLabel = ClusterTrainingTelemetryStore.FormatSpeedupBadge(ts, clusterTelemetry, activeNodes);
+            if (!string.IsNullOrEmpty(speedupLabel))
+            {
+                ClusterPoolSpeedupText.Text = speedupLabel;
+                ClusterPoolSpeedupBadge.Visibility = Visibility.Visible;
+                var tipParts = new List<string>();
+                if (clusterTelemetry?.ClusterSamplesPerSec is > 0)
+                    tipParts.Add($"Cluster samples/s: {clusterTelemetry.ClusterSamplesPerSec.Value:0.00}");
+                if (clusterTelemetry?.ClusterTokensPerSec is > 0)
+                    tipParts.Add($"Cluster tok/s: {clusterTelemetry.ClusterTokensPerSec.Value:0.0}");
+                if (clusterTelemetry?.ClusterSpeedupRatio is > 0)
+                    tipParts.Add($"Speedup: {clusterTelemetry.ClusterSpeedupRatio.Value:0.00}x");
+                ClusterPoolSpeedupBadge.ToolTip = tipParts.Count > 0 ? string.Join(" · ", tipParts) : speedupLabel;
+            }
+            else
+            {
+                ClusterPoolSpeedupText.Text = "";
+                ClusterPoolSpeedupBadge.Visibility = Visibility.Collapsed;
+            }
+        }
 
         bool hostExcluded = cluster.NodeMode == ClusterMachineRole.Host && !cluster.ContributeHostHardware;
         string toneKey = hostExcluded ? "SignalWarning" : "SignalLocal";
@@ -398,7 +599,13 @@ public partial class LocalTrainingView : UserControl
     }
 
     private void OpenSavedLossGraphButton_Click(object sender, RoutedEventArgs e) => PopOutLossGraphRequested?.Invoke();
-    private void ResetLossGraphButton_Click(object sender, RoutedEventArgs e) => ResetLossGraphRequested?.Invoke();
+    private void ResetLossGraphButton_Click(object sender, RoutedEventArgs e)
+    {
+        _cachedTestSessionKey = "";
+        _cachedTestLosses.Clear();
+        _cachedTestStepIndices.Clear();
+        ResetLossGraphRequested?.Invoke();
+    }
     private void Charts_SizeChanged(object sender, SizeChangedEventArgs e) => DrawCharts(_lastSnap);
     private void TrainProgressTrack_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateTrainingProgressBar(_lastProgressPct, _lastProgressState, animate: false);
 
@@ -1339,10 +1546,14 @@ public partial class LocalTrainingView : UserControl
         double? startLoss = ts.StartLoss ?? (lossHist.Count > 0 ? lossHist[0] : null);
         double? bestLoss = ts.BestLoss ?? (lossHist.Count > 0 ? lossHist.Min() : null);
 
-        var testHist = ts.TestingLossHistory ?? new List<double>();
-        double? curTestLoss = ts.TestingLoss ?? (testHist.Count > 0 ? testHist[^1] : ts.LiveTestingLoss);
-        double? refBaseTest = ts.BaseTestingLoss ?? ts.LiveTestingLoss ?? (testHist.Count > 0 ? testHist[0] : null);
-        double? bestTestLoss = ts.BestTestingLoss ?? (testHist.Count > 0 ? testHist.Min() : curTestLoss);
+        var (testHist, _) = ResolveEffectiveTestingLossSeriesWithCache(ts);
+        double? curTestLoss = ResolveCurrentTestingLoss(ts)
+            ?? (testHist.Count > 0 ? testHist[^1] : null);
+        double? refBaseTest = ValidLossScalar(ts.BaseTestingLoss)
+            ?? ValidLossScalar(ts.LiveTestingLoss)
+            ?? (testHist.Count > 0 ? testHist[0] : null);
+        double? bestTestLoss = ValidLossScalar(ts.BestTestingLoss)
+            ?? (testHist.Count > 0 ? testHist.Min() : curTestLoss);
 
         string startLossStr = startLoss.HasValue ? $"{startLoss.Value:0.000}" : "—";
         string bestLossStr = bestLoss.HasValue ? $"{bestLoss.Value:0.000}" : "—";
@@ -1479,16 +1690,24 @@ public partial class LocalTrainingView : UserControl
         string etaStr = Formatters.FormatDuration(ts.EtaSec);
         TrainKpiStepSub.Text = $"Promoted {ts.PromotedCount} • {pct:0.#}% • ETA {etaStr}";
 
-        if (ts.TrainTokensPerSec > 0.05)
+        var clusterSpeedTel = ClusterTrainingTelemetryStore.Get(ts);
+        double effectiveTokPerSec = (ts.ClusterTrainingActive && clusterSpeedTel?.ClusterTokensPerSec is > 0.05)
+            ? clusterSpeedTel.ClusterTokensPerSec.Value
+            : ts.TrainTokensPerSec;
+        double effectiveSampPerSec = (ts.ClusterTrainingActive && clusterSpeedTel?.ClusterSamplesPerSec is > 0.001)
+            ? clusterSpeedTel.ClusterSamplesPerSec.Value
+            : ts.SamplesPerSec;
+
+        if (effectiveTokPerSec > 0.05)
         {
-            TrainKpiSpeed.Text = $"{ts.TrainTokensPerSec:0.0}";
+            TrainKpiSpeed.Text = $"{effectiveTokPerSec:0.0}";
             TrainKpiSpeedUnit.Text = " tok/s";
             TrainKpiSpeed.Foreground = (Brush)FindResource("SignalLocal");
         }
-        else if (ts.SamplesPerSec > 0.001)
+        else if (effectiveSampPerSec > 0.001)
         {
-            TrainKpiSpeed.Text = $"{ts.SamplesPerSec:0.00}";
-            TrainKpiSpeedUnit.Text = " it/s";
+            TrainKpiSpeed.Text = $"{effectiveSampPerSec:0.00}";
+            TrainKpiSpeedUnit.Text = ts.ClusterTrainingActive && clusterSpeedTel?.ClusterSamplesPerSec is > 0.001 ? " samp/s" : " it/s";
             TrainKpiSpeed.Foreground = (Brush)FindResource("SignalLocal");
         }
         else
@@ -1528,7 +1747,10 @@ public partial class LocalTrainingView : UserControl
 
         string lrStr = FormatLearningRate(ts.LearningRate);
         string gradStr = ts.GradNorm.HasValue ? $"{ts.GradNorm.Value:0.00}" : "—";
-        TrainKpiSpeedSub.Text = $"LR {lrStr} • Grad {gradStr}";
+        string speedupPrefix = (ts.ClusterTrainingActive && clusterSpeedTel?.ClusterSpeedupRatio is double sr && sr > 0.05)
+            ? string.Create(CultureInfo.InvariantCulture, $"{sr:0.0}x • ")
+            : "";
+        TrainKpiSpeedSub.Text = $"{speedupPrefix}LR {lrStr} • Grad {gradStr}";
 
         double vramPct = (s.Gpu.Available && s.Gpu.VramTotalMb > 0) ? (s.Gpu.VramUsedMb * 100.0 / s.Gpu.VramTotalMb) : 0;
         TrainKpiGpu.Text = s.Gpu.Available ? $"{s.Gpu.UtilizationPct}%" : "—";
@@ -1588,13 +1810,246 @@ public partial class LocalTrainingView : UserControl
         DrawCharts(s);
     }
 
+    private static double? ValidLossScalar(double? value) =>
+        value.HasValue && double.IsFinite(value.Value) && value.Value > 0 && value.Value < 1000
+            ? value.Value
+            : null;
+
+    private static double? LastFinitePositive(IReadOnlyList<double>? values)
+    {
+        if (values == null || values.Count == 0) return null;
+        for (int i = values.Count - 1; i >= 0; i--)
+        {
+            double v = values[i];
+            if (double.IsFinite(v) && v > 0 && v < 1000)
+                return v;
+        }
+        return null;
+    }
+
+    public static double? ResolveCurrentTestingLoss(TrainingStatus? ts)
+    {
+        if (ts == null) return null;
+        return ValidLossScalar(ts.TestingLoss)
+            ?? ValidLossScalar(ts.EvalLoss)
+            ?? LastFinitePositive(ts.TestingLossHistory)
+            ?? LastFinitePositive(ts.EvalLossHistory)
+            ?? ValidLossScalar(ts.LiveTestingLoss);
+    }
+
+    public static List<double> ResolveEffectiveTestingLossSeries(TrainingStatus? ts)
+    {
+        var result = new List<double>();
+        if (ts == null) return result;
+
+        void AddSanitized(IReadOnlyList<double>? src)
+        {
+            if (src == null) return;
+            foreach (double v in src)
+            {
+                if (double.IsFinite(v) && v > 0 && v < 1000)
+                    result.Add(v);
+            }
+        }
+
+        AddSanitized(ts.TestingLossHistory);
+        if (result.Count == 0)
+            AddSanitized(ts.EvalLossHistory);
+        if (result.Count == 0)
+        {
+            double? scalar = ValidLossScalar(ts.EvalLoss)
+                ?? ValidLossScalar(ts.TestingLoss)
+                ?? ValidLossScalar(ts.LiveTestingLoss);
+            if (scalar.HasValue)
+                result.Add(scalar.Value);
+        }
+        return result;
+    }
+
+    public static string ResolveMonotonicDisplayVersion(TrainingStatus? ts, string? previouslyObservedVersion = null)
+    {
+        string best = (previouslyObservedVersion ?? "").Trim();
+        if (string.Equals(best, "—", StringComparison.Ordinal))
+            best = "";
+
+        if (ts != null)
+        {
+            void Consider(string? raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                string trimmed = raw.Trim();
+                if (string.Equals(trimmed, "—", StringComparison.Ordinal)) return;
+                best = string.IsNullOrEmpty(best)
+                    ? trimmed
+                    : LossHistoryStore.ChooseMonotonicVersion(best, trimmed);
+            }
+
+            Consider(ts.CandidateVersion);
+            Consider(ts.AdapterVersion);
+            if (ts.HighestVersionNum > 0)
+                Consider($"v{ts.HighestVersionNum}");
+            Consider(ts.ActiveVersion);
+        }
+
+        return string.IsNullOrWhiteSpace(best) ? "—" : best;
+    }
+
+    private (List<double> Losses, List<int>? StepIndices) ResolveEffectiveTestingLossSeriesWithCache(TrainingStatus ts)
+    {
+        var live = ResolveEffectiveTestingLossSeries(ts);
+        var liveSteps = (ts.TestingLossStepIndices != null && ts.TestingLossStepIndices.Count == live.Count)
+            ? new List<int>(ts.TestingLossStepIndices)
+            : null;
+        string sessionKey = (ts.StartedUtc ?? "").Trim();
+
+        if (!string.IsNullOrEmpty(sessionKey))
+        {
+            if (!string.Equals(sessionKey, _cachedTestSessionKey, StringComparison.OrdinalIgnoreCase))
+            {
+                _cachedTestSessionKey = sessionKey;
+                _cachedTestLosses.Clear();
+                _cachedTestStepIndices.Clear();
+            }
+
+            if (live.Count == 0 && _cachedTestLosses.Count > 0)
+            {
+                return (
+                    new List<double>(_cachedTestLosses),
+                    _cachedTestStepIndices.Count == _cachedTestLosses.Count ? new List<int>(_cachedTestStepIndices) : null
+                );
+            }
+
+            if (live.Count > 0 && live.Count >= _cachedTestLosses.Count)
+            {
+                _cachedTestLosses = new List<double>(live);
+                _cachedTestStepIndices = liveSteps != null ? new List<int>(liveSteps) : new List<int>();
+            }
+            else if (live.Count > 0 && live.Count < _cachedTestLosses.Count)
+            {
+                return (
+                    new List<double>(_cachedTestLosses),
+                    _cachedTestStepIndices.Count == _cachedTestLosses.Count ? new List<int>(_cachedTestStepIndices) : null
+                );
+            }
+        }
+
+        return (live, liveSteps);
+    }
+
+    /// <summary>
+    /// Draws the testing/eval loss curve onto the loss canvas with guaranteed visibility:
+    /// - 1 point: draws BOTH a full-width dashed horizontal reference Line and a prominent marker Ellipse
+    ///   (since WPF Polyline renders nothing for a single point).
+    /// - 2+ points: draws a dashed Polyline connecting every eval point AND visible marker Ellipses at every point.
+    /// </summary>
+    public static void DrawTestingLossSeries(
+        Canvas canvas,
+        IReadOnlyList<double>? testLosses,
+        IReadOnlyList<int>? stepIndices,
+        int trainPointCount,
+        double yMax,
+        Color testColor)
+    {
+        if (canvas == null || testLosses == null || testLosses.Count == 0) return;
+
+        double totalW = canvas.ActualWidth > 0 ? canvas.ActualWidth : (double.IsFinite(canvas.Width) ? canvas.Width : 0);
+        double totalH = canvas.ActualHeight > 0 ? canvas.ActualHeight : (double.IsFinite(canvas.Height) ? canvas.Height : 0);
+        if (totalW < 60 || totalH < 40) return;
+
+        const double padL = 38, padR = 8, padT = 8, padB = 18;
+        double plotW = totalW - padL - padR;
+        double plotH = totalH - padT - padB;
+        if (plotW < 20 || plotH < 20) return;
+
+        var valid = new List<(double Value, int? Step)>(testLosses.Count);
+        bool alignedSteps = stepIndices != null && stepIndices.Count == testLosses.Count;
+        for (int i = 0; i < testLosses.Count; i++)
+        {
+            double v = testLosses[i];
+            if (double.IsFinite(v) && v >= 0 && v < 1000)
+                valid.Add((v, alignedSteps ? stepIndices![i] : null));
+        }
+        if (valid.Count == 0) return;
+
+        bool useStepMap = alignedSteps && trainPointCount >= 2;
+        if (useStepMap && valid.Count >= 2)
+        {
+            int minStep = valid.Min(p => p.Step!.Value);
+            int maxStep = valid.Max(p => p.Step!.Value);
+            if (minStep == maxStep)
+                useStepMap = false;
+        }
+
+        var pts = new List<Point>(valid.Count);
+        for (int i = 0; i < valid.Count; i++)
+        {
+            double fracX = useStepMap
+                ? Math.Clamp(valid[i].Step!.Value / Math.Max(1.0, trainPointCount - 1.0), 0.0, 1.0)
+                : (valid.Count == 1
+                    ? (trainPointCount >= 2 ? 1.0 : 0.5)
+                    : (double)i / (valid.Count - 1));
+            double normY = yMax > 0 ? Math.Clamp(valid[i].Value / yMax, 0.0, 1.0) : 0.0;
+            pts.Add(new Point(padL + fracX * plotW, padT + (1.0 - normY) * plotH));
+        }
+
+        var lineBrush = new SolidColorBrush(Color.FromArgb(225, testColor.R, testColor.G, testColor.B));
+        var fillBrush = new SolidColorBrush(testColor);
+        var ringBrush = new SolidColorBrush(Color.FromArgb(220, 15, 23, 42));
+
+        if (pts.Count == 1)
+        {
+            double y = pts[0].Y;
+            canvas.Children.Add(new Line
+            {
+                X1 = padL,
+                X2 = padL + plotW,
+                Y1 = y,
+                Y2 = y,
+                Stroke = lineBrush,
+                StrokeThickness = 1.75,
+                StrokeDashArray = new DoubleCollection { 5, 3 },
+                Tag = "TestLossRefLine"
+            });
+        }
+        else
+        {
+            canvas.Children.Add(new Polyline
+            {
+                Points = new PointCollection(pts),
+                Stroke = lineBrush,
+                StrokeThickness = 2.0,
+                StrokeDashArray = new DoubleCollection { 5, 3 },
+                StrokeLineJoin = PenLineJoin.Round,
+                Tag = "TestLossLine"
+            });
+        }
+
+        double markerDiameter = pts.Count == 1 ? 8.0 : 7.0;
+        double radius = markerDiameter / 2.0;
+        foreach (var pt in pts)
+        {
+            var marker = new Ellipse
+            {
+                Width = markerDiameter,
+                Height = markerDiameter,
+                Fill = fillBrush,
+                Stroke = ringBrush,
+                StrokeThickness = 1.25,
+                Tag = "TestLossMarker"
+            };
+            Canvas.SetLeft(marker, Math.Round(pt.X - radius));
+            Canvas.SetTop(marker, Math.Round(pt.Y - radius));
+            canvas.Children.Add(marker);
+        }
+    }
+
     public void DrawCharts(StatsSnapshot s)
     {
         if (Visibility != Visibility.Visible) return;
 
         var ts = s.TrainingStatus ?? new TrainingStatus();
         var lossHist = ts.LossHistory ?? new List<double>();
-        var testHist = ts.TestingLossHistory ?? new List<double>();
+        var (testHist, testSteps) = ResolveEffectiveTestingLossSeriesWithCache(ts);
         List<double> plotLoss = lossHist.Count == 1 ? new List<double> { lossHist[0], lossHist[0] } : lossHist;
 
         double maxTrain = plotLoss.Count > 0 ? plotLoss.Max() : 0.0;
@@ -1621,7 +2076,7 @@ public partial class LocalTrainingView : UserControl
             fitToWidth: true, customXTicks: lossXTicks,
             emptyMessage: testHist.Count > 0 ? "" : "Waiting for training & testing loss steps...");
 
-        LocalChartRenderer.DrawTestingLossOverlay(TrainLossCanvas, testHist, ts.TestingLossStepIndices, lossHist.Count, lossMax, cyan);
+        DrawTestingLossSeries(TrainLossCanvas, testHist, testSteps, lossHist.Count, lossMax, cyan);
         TrainClusterGpuCharts.RedrawCharts();
     }
 
@@ -1867,10 +2322,19 @@ public partial class LocalTrainingView : UserControl
 
         string loraCfg = string.IsNullOrWhiteSpace(ts.LoraConfigSummary) ? "—" : ts.LoraConfigSummary;
         string datasetStr = (ts.DatasetRows > 0 || ts.HoldoutRows > 0) ? $"{ts.DatasetRows:N0} train / {ts.HoldoutRows:N0} holdout" : "—";
-        string candidateVer = !string.IsNullOrWhiteSpace(ts.CandidateVersion)
-            ? ts.CandidateVersion
-            : (ts.HighestVersionNum > 0 ? $"v{ts.HighestVersionNum}" : (string.IsNullOrWhiteSpace(ts.AdapterVersion) ? "—" : ts.AdapterVersion));
-        string activeVer = string.IsNullOrWhiteSpace(ts.ActiveVersion) ? "base" : ts.ActiveVersion;
+        string activeVer = string.IsNullOrWhiteSpace(ts.ActiveVersion) ? "base" : ts.ActiveVersion.Trim();
+        if (!string.IsNullOrWhiteSpace(rawBaseModel) &&
+            !string.IsNullOrWhiteSpace(_lastVersionBaseModel) &&
+            !string.Equals(rawBaseModel.Trim(), _lastVersionBaseModel, StringComparison.OrdinalIgnoreCase))
+        {
+            _highestObservedVersion = "";
+        }
+        if (!string.IsNullOrWhiteSpace(rawBaseModel))
+            _lastVersionBaseModel = rawBaseModel.Trim();
+
+        string candidateVer = ResolveMonotonicDisplayVersion(ts, _highestObservedVersion);
+        if (LossHistoryStore.ParseVersionNumber(candidateVer) >= 0)
+            _highestObservedVersion = candidateVer;
         int roundsDone = ts.CompletedRounds > 0 ? ts.CompletedRounds : Math.Max(0, ts.Round > 0 ? ts.Round - 1 : 0);
         string batchesDetail = ts.GlobalStep > 0
             ? $"{roundsDone} rounds • {ts.GlobalStep:N0} batches/steps"
@@ -1884,8 +2348,13 @@ public partial class LocalTrainingView : UserControl
             : "—";
         string lastResult = string.IsNullOrWhiteSpace(ts.LastResult) ? "—" : ts.LastResult.Replace("\r", " ").Replace("\n", " ");
         string contModeStr = ts.StopRequested ? "Stopping & Finalizing Best..." : (ts.ContinuousEnabled ? $"Armed Across Reboots (Round {ts.Round})" : "Off (Manual)");
-        string testLossDetail = ts.TestingLoss.HasValue
-            ? $"{ts.TestingLoss.Value:0.000} • Best {(ts.BestTestingLoss ?? ts.TestingLoss.Value):0.000} • Live {(ts.LiveTestingLoss ?? ts.BaseTestingLoss ?? ts.TestingLoss.Value):0.000}"
+        var (cachedDetailTestSeries, _) = ResolveEffectiveTestingLossSeriesWithCache(ts);
+        double? effDetailTestLoss = ResolveCurrentTestingLoss(ts)
+            ?? (cachedDetailTestSeries.Count > 0 ? cachedDetailTestSeries[^1] : null);
+        double? effDetailBestTest = ValidLossScalar(ts.BestTestingLoss)
+            ?? (cachedDetailTestSeries.Count > 0 ? cachedDetailTestSeries.Min() : effDetailTestLoss);
+        string testLossDetail = effDetailTestLoss.HasValue
+            ? $"{effDetailTestLoss.Value:0.000} • Best {(effDetailBestTest ?? effDetailTestLoss.Value):0.000} • Live {(ValidLossScalar(ts.LiveTestingLoss) ?? ValidLossScalar(ts.BaseTestingLoss) ?? effDetailTestLoss.Value):0.000}"
             : (ts.LiveTestingLoss.HasValue ? $"Live {ts.LiveTestingLoss.Value:0.000}" : "—");
         string tagsStr = ts.OllamaQwenTags > 0 ? ts.OllamaQwenTags.ToString(CultureInfo.InvariantCulture) : "—";
         string storageDetail = $"Freed {ts.DiskFreedGb:0.00} GB • Ollama model tags: {tagsStr}";
@@ -2017,7 +2486,7 @@ public partial class LocalTrainingView : UserControl
         AddDetailRow("Base Model", baseModel, baseModel == "—" ? textSecondary : textPrimary, true);
         AddDetailRow("LoRA Config", loraCfg, loraCfg == "—" ? textSecondary : textPrimary, true);
         AddDetailRow("Streaming & Test", ts.TestRows > 0 ? $"{datasetStr} • {ts.TestRows} frozen test" : datasetStr, datasetStr == "—" && ts.TestRows == 0 ? textSecondary : textPrimary, true);
-        AddDetailRow("Testing Loss", testLossDetail, ts.TestingLoss.HasValue ? accentCyan : textSecondary, true);
+        AddDetailRow("Testing Loss", testLossDetail, effDetailTestLoss.HasValue ? accentCyan : textSecondary, true);
         AddDetailRow("Fresh Unseen (32)", freshDetail, freshBrush, true);
         AddDetailRow("Test Categories", catDetail, catBrush, true);
         AddDetailRow("Blind Audit (128)", auditDetail, auditBrush, true);

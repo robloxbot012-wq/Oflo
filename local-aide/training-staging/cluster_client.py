@@ -6,14 +6,22 @@ Locked canonical wire contract (1-to-1 with rust/oflo-core :11438):
   - Coordinator URL: OFLO_CLUSTER_COORDINATOR_URL (default http://127.0.0.1:11438)
   - Auth: Authorization: Bearer <OFLO_CLUSTER_TOKEN>
   - Endpoints:
+      POST /oflo/cluster/train/prewarm
+      GET  /oflo/cluster/train/status
       POST /oflo/cluster/train/rounds/begin
       GET  /oflo/cluster/train/rounds/{round}/shard/{node_id}
       POST /oflo/cluster/train/rounds/{round}/delta
       GET  /oflo/cluster/train/rounds/{round}/barrier?waitSec=5
       POST /oflo/cluster/train/rounds/{round}/checkpoint
       GET  /oflo/cluster/train/rounds/{round}/checkpoint
+      POST /oflo/cluster/train/rounds/{round}/demote
+      POST /oflo/cluster/train/workunits/enqueue
+      GET  /oflo/cluster/train/rounds/{round}/workunits?waitSec=5
       POST /oflo/cluster/train/workunits/claim
       POST /oflo/cluster/train/workunits/{id}/complete
+      POST /oflo/cluster/train/stop
+      POST /oflo/cluster/train/session-end
+      POST /oflo/cluster/train/session/end
       POST http://127.0.0.1:11438/oflo/cluster/worker/phase
 """
 
@@ -23,13 +31,24 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
+import socket
+import random
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+try:
+    import requests as _requests  # type: ignore
+    from requests.adapters import HTTPAdapter as _HTTPAdapter  # type: ignore
+except Exception:
+    _requests = None  # type: ignore
+    _HTTPAdapter = None  # type: ignore
 
 DEFAULT_COORDINATOR_URL = "http://127.0.0.1:11438"
 DEFAULT_LOCAL_WORKER_URL = "http://127.0.0.1:11438"
@@ -63,6 +82,21 @@ WORKER_PHASES: Tuple[str, ...] = (
 )
 
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+_TRANSIENT_400_MARKERS = ("not initialized", "round not found", "not ready", "initializing")
+
+
+def _is_transient_http_error(status: int, message: str) -> bool:
+    if status in _TRANSIENT_HTTP_CODES:
+        return True
+    if status == 400:
+        low = str(message or "").lower()
+        return any(tok in low for tok in _TRANSIENT_400_MARKERS)
+    return False
+
+
+def _log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] [cluster_client] {msg}", flush=True)
 
 
 class ClusterClientError(RuntimeError):
@@ -184,6 +218,35 @@ class ClusterControlClient:
         self.timeout_sec = max(1.0, float(timeout_sec))
         self.max_retries = max(1, int(max_retries))
         self.retry_backoff_sec = max(0.01, float(retry_backoff_sec))
+        self._session_lock = threading.Lock()
+        self._session: Any = None
+        if _requests is not None and _HTTPAdapter is not None:
+            sess = _requests.Session()
+            adapter = _HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            self._session = sess
+
+    def close(self) -> None:
+        with self._session_lock:
+            if self._session is not None:
+                try:
+                    self._session.close()
+                except Exception:
+                    pass
+                self._session = None
+
+    def __enter__(self) -> "ClusterControlClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+    def _sleep_jitter(self, attempt: int) -> None:
+        base = self.retry_backoff_sec * (2 ** attempt)
+        jitter = random.uniform(0.0, min(0.25, base * 0.5))
+        time.sleep(min(5.0, base + jitter))
 
     def _base_headers(self, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         headers: Dict[str, str] = {"Accept": "application/json, application/octet-stream"}
@@ -219,6 +282,45 @@ class ClusterControlClient:
         last_exc: Optional[BaseException] = None
 
         for attempt in range(attempts):
+            if self._session is not None:
+                try:
+                    resp = self._session.request(
+                        method=method.upper(),
+                        url=url,
+                        data=body,
+                        headers=req_headers,
+                        timeout=req_timeout,
+                    )
+                    status = int(resp.status_code)
+                    resp_headers = {str(k): str(v) for k, v in resp.headers.items()}
+                    raw = bytes(resp.content or b"")
+                    if status >= 400:
+                        parsed: Any = None
+                        msg = resp.reason or f"HTTP {status}"
+                        if raw:
+                            try:
+                                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                                if isinstance(parsed, Mapping):
+                                    msg = str(parsed.get("error") or parsed.get("message") or msg)
+                            except Exception:
+                                msg = raw.decode("utf-8", errors="replace")[:300]
+                        if _is_transient_http_error(status, msg) and attempt + 1 < attempts:
+                            last_exc = ClusterHttpError(status, url, msg, body=parsed)
+                            self._sleep_jitter(attempt)
+                            continue
+                        raise ClusterHttpError(status, url, msg, body=parsed)
+                    return status, resp_headers, raw
+                except ClusterHttpError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt + 1 < attempts:
+                        self._sleep_jitter(attempt)
+                        continue
+                    raise ClusterClientError(
+                        f"{method.upper()} {url} failed after {attempts} attempts: {exc}"
+                    ) from exc
+
             req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
             try:
                 with urllib.request.urlopen(req, timeout=req_timeout) as resp:
@@ -233,24 +335,24 @@ class ClusterControlClient:
                     err_body = exc.read()
                 except Exception:
                     pass
-                parsed: Any = None
+                parsed_err: Any = None
                 msg = exc.reason or f"HTTP {status}"
                 if err_body:
                     try:
-                        parsed = json.loads(err_body.decode("utf-8", errors="replace"))
-                        if isinstance(parsed, Mapping):
-                            msg = str(parsed.get("error") or parsed.get("message") or msg)
+                        parsed_err = json.loads(err_body.decode("utf-8", errors="replace"))
+                        if isinstance(parsed_err, Mapping):
+                            msg = str(parsed_err.get("error") or parsed_err.get("message") or msg)
                     except Exception:
                         msg = err_body.decode("utf-8", errors="replace")[:300]
-                if status in _TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
-                    last_exc = ClusterHttpError(status, url, msg, body=parsed)
-                    time.sleep(self.retry_backoff_sec * (2 ** attempt))
+                if _is_transient_http_error(status, msg) and attempt + 1 < attempts:
+                    last_exc = ClusterHttpError(status, url, msg, body=parsed_err)
+                    self._sleep_jitter(attempt)
                     continue
-                raise ClusterHttpError(status, url, msg, body=parsed) from exc
+                raise ClusterHttpError(status, url, msg, body=parsed_err) from exc
             except (urllib.error.URLError, OSError) as exc:
                 last_exc = exc
                 if attempt + 1 < attempts:
-                    time.sleep(self.retry_backoff_sec * (2 ** attempt))
+                    self._sleep_jitter(attempt)
                     continue
                 raise ClusterClientError(f"{method.upper()} {url} failed after {attempts} attempts: {exc}") from exc
 
@@ -308,6 +410,26 @@ class ClusterControlClient:
         lora_r: Optional[int] = None,
         lora_alpha: Optional[int] = None,
         target_modules: Optional[Sequence[str]] = None,
+        train_method: Optional[str] = None,
+        parallelism_mode: Optional[str] = None,
+        pipeline_stage0_supported: Optional[bool] = None,
+        master_addr: Optional[str] = None,
+        master_port: Optional[int] = None,
+        learning_rate: Optional[float] = None,
+        learning_rate_end: Optional[float] = None,
+        weight_decay: Optional[float] = None,
+        max_grad_norm: Optional[float] = None,
+        train_on_responses_only: Optional[bool] = None,
+        packing: Optional[bool] = None,
+        grpo_beta: Optional[float] = None,
+        dpo_beta: Optional[float] = None,
+        base_checkpoint_round: Optional[int] = None,
+        base_checkpoint_sha256: Optional[str] = None,
+        session_seed: Optional[int] = None,
+        global_step_start: Optional[int] = None,
+        warmup_steps_remaining: Optional[int] = None,
+        require_cluster: Optional[bool] = None,
+        server_node_id: Optional[str] = None,
         extra: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {
@@ -329,27 +451,135 @@ class ClusterControlClient:
             body["loraAlpha"] = int(lora_alpha)
         if target_modules is not None:
             body["targetModules"] = [str(m) for m in target_modules]
+        optional_fields: Dict[str, Any] = {
+            "trainMethod": train_method,
+            "parallelismMode": parallelism_mode,
+            "pipelineStage0Supported": (
+                bool(pipeline_stage0_supported) if pipeline_stage0_supported is not None else None
+            ),
+            "masterAddr": str(master_addr).strip() if (master_addr is not None and str(master_addr).strip()) else None,
+            "masterPort": int(master_port) if master_port is not None else None,
+            "learningRate": learning_rate,
+            "learningRateEnd": learning_rate_end,
+            "weightDecay": weight_decay,
+            "maxGradNorm": max_grad_norm,
+            "trainOnResponsesOnly": train_on_responses_only,
+            "packing": packing,
+            "grpoBeta": grpo_beta,
+            "dpoBeta": dpo_beta,
+            "baseCheckpointRound": base_checkpoint_round,
+            "baseCheckpointSha256": base_checkpoint_sha256,
+            "sessionSeed": session_seed,
+            "globalStepStart": global_step_start,
+            "warmupStepsRemaining": warmup_steps_remaining,
+            "requireCluster": require_cluster,
+        }
+        for k, v in optional_fields.items():
+            if v is not None:
+                body[k] = v
         if extra:
             body.update(dict(extra))
 
         resp = self._request_json("POST", "/oflo/cluster/train/rounds/begin", payload=body)
         plan_obj = resp.get("plan") if isinstance(resp.get("plan"), Mapping) else {}
         participants = list(resp.get("participants") or plan_obj.get("participants") or [])
+        expected_trainer_ids = [
+            str(x).strip()
+            for x in (resp.get("expectedTrainerNodeIds") or plan_obj.get("expectedTrainerNodeIds") or [])
+            if str(x).strip()
+        ]
         tier3_nodes = list(resp.get("tier3Nodes") or plan_obj.get("tier3Nodes") or [])
+        if not tier3_nodes:
+            for p in participants:
+                if not isinstance(p, Mapping):
+                    continue
+                p_fit = p.get("fit") if isinstance(p.get("fit"), Mapping) else {}
+                p_tier = str(p_fit.get("tier") or p.get("tier") or "").strip().lower()
+                if p_tier == "eval_offload":
+                    pid = str(p.get("nodeId") or p.get("node_id") or "").strip()
+                    if pid and pid not in tier3_nodes:
+                        tier3_nodes.append(pid)
+        pipeline_stages = list(resp.get("pipelineStages") or plan_obj.get("pipelineStages") or [])
+        recipe = dict(resp.get("recipe") or plan_obj.get("recipe") or {})
+        eff_parallelism = str(
+            resp.get("parallelismMode")
+            or plan_obj.get("parallelismMode")
+            or parallelism_mode
+            or "data_parallel"
+        )
+        server_profile = dict(resp.get("serverProfile") or plan_obj.get("serverProfile") or {})
+        if not server_profile:
+            coord_candidates = set()
+            raw_coord_id = str(
+                resp.get("coordinatorNodeId")
+                or plan_obj.get("coordinatorNodeId")
+                or server_node_id
+                or ""
+            ).strip().lower()
+            if raw_coord_id:
+                coord_candidates.add(raw_coord_id)
+                coord_candidates.add(raw_coord_id if raw_coord_id.startswith("node-") else f"node-{raw_coord_id}")
+            host_low = socket.gethostname().strip().lower()
+            if host_low:
+                coord_candidates.add(host_low)
+                coord_candidates.add(host_low if host_low.startswith("node-") else f"node-{host_low}")
+            coord_entry: Optional[Mapping[str, Any]] = None
+            for p in participants:
+                if not isinstance(p, Mapping):
+                    continue
+                role = str(p.get("role") or p.get("nodeMode") or "").strip().lower()
+                if role in ("server", "coordinator") or p.get("isServer") is True or p.get("isCoordinator") is True:
+                    coord_entry = p
+                    break
+            if coord_entry is None and coord_candidates:
+                for p in participants:
+                    if not isinstance(p, Mapping):
+                        continue
+                    pid = str(p.get("nodeId") or p.get("node_id") or "").strip().lower()
+                    if pid in coord_candidates:
+                        coord_entry = p
+                        break
+            if coord_entry is not None:
+                c_fit = coord_entry.get("fit") if isinstance(coord_entry.get("fit"), Mapping) else {}
+                for k in ("assignedSteps", "shardRatio", "batchSize", "gradAccumSteps", "maxSeqLen", "tier"):
+                    val = coord_entry.get(k)
+                    if val is None:
+                        val = c_fit.get(k)
+                    if val is not None:
+                        server_profile[k] = val
         if "isSolo" in resp:
             is_solo = bool(resp["isSolo"])
         elif "soloMode" in resp:
             is_solo = bool(resp["soloMode"])
+        elif "soloMode" in plan_obj:
+            is_solo = bool(plan_obj["soloMode"])
+        elif expected_trainer_ids:
+            is_solo = len(expected_trainer_ids) <= 1
         else:
-            is_solo = len(participants) <= 1
+            trainer_count = sum(
+                1
+                for p in participants
+                if isinstance(p, Mapping)
+                and str(
+                    ((p.get("fit") if isinstance(p.get("fit"), Mapping) else {}).get("tier"))
+                    or p.get("tier")
+                    or ""
+                ).strip().lower()
+                in ("full_gpu", "cpu_offload")
+            )
+            is_solo = trainer_count <= 1 and len(pipeline_stages) <= 1
         resp_lora_r = resp.get("loraR", plan_obj.get("loraR"))
         resp_lora_alpha = resp.get("loraAlpha", plan_obj.get("loraAlpha"))
         resp_targets = resp.get("targetModules", plan_obj.get("targetModules"))
         return {
             "round": int(resp.get("round", round_num)),
             "isSolo": is_solo,
-            "serverProfile": dict(resp.get("serverProfile") or plan_obj.get("serverProfile") or {}),
+            "parallelismMode": eff_parallelism,
+            "pipelineStages": pipeline_stages,
+            "recipe": recipe,
+            "serverProfile": server_profile,
             "participants": participants,
+            "expectedTrainerNodeIds": expected_trainer_ids,
             "tier3Nodes": tier3_nodes,
             "loraR": int(resp_lora_r) if resp_lora_r is not None else lora_r,
             "loraAlpha": int(resp_lora_alpha) if resp_lora_alpha is not None else lora_alpha,
@@ -400,6 +630,67 @@ class ClusterControlClient:
             "sampleCount": sample_count,
         }
 
+    def get_shard_spec(
+        self,
+        round_num: int,
+        node_id: str,
+        *,
+        timeout_sec: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch JSON shard assignment + round hyperparameters from `?format=json` if supported."""
+        safe_node = urllib.parse.quote(str(node_id), safe="")
+        path = f"/oflo/cluster/train/rounds/{int(round_num)}/shard/{safe_node}?format=json"
+        try:
+            _, resp_headers, raw = self._request_raw("GET", path, timeout_sec=timeout_sec)
+        except ClusterHttpError as exc:
+            if exc.status in (404, 405, 409):
+                return None
+            raise
+        except Exception:
+            return None
+
+        ct_hdr = (_header_ci(resp_headers, "Content-Type") or "").lower()
+        stripped = raw.strip()
+        if not stripped or not stripped.startswith(b"{"):
+            return None
+        # Distinguish JSON assignment object from raw NDJSON shard lines
+        if b"\n" in stripped and "application/json" not in ct_hdr:
+            return None
+        try:
+            parsed = json.loads(stripped.decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(parsed, Mapping):
+            return None
+
+        # Merge nested `plan` / `profile` / `fit` / `workUnit` / `recipe` / `participant` with top-level keys
+        merged: Dict[str, Any] = {}
+        for nested_key in ("plan", "profile", "participant"):
+            sub = parsed.get(nested_key)
+            if isinstance(sub, Mapping):
+                for inner_key in ("fit", "workUnit", "work_unit"):
+                    inner = sub.get(inner_key)
+                    if isinstance(inner, Mapping):
+                        rec = inner.get("recipe")
+                        if isinstance(rec, Mapping):
+                            merged.update({k: v for k, v in rec.items() if v is not None})
+                        merged.update({k: v for k, v in inner.items() if k != "recipe" and v is not None})
+                merged.update({k: v for k, v in sub.items() if k not in ("fit", "workUnit", "work_unit") and v is not None})
+        for k, v in parsed.items():
+            if k not in ("plan", "profile", "participant") and v is not None:
+                merged[k] = v
+        # Ensure it looks like a shard spec (not a raw training sample {"messages": ...})
+        spec_markers = {
+            "loraR", "lora_r", "loraAlpha", "lora_alpha", "targetModules", "target_modules",
+            "tier", "batchSize", "batch_size", "gradAccumSteps", "grad_accum_steps",
+            "maxSeqLen", "max_seq_len", "offloadLayers", "offload_layers",
+            "offloadEmbedding", "offload_embedding", "syncEverySteps", "sync_every_steps",
+            "baseModelTag", "baseModelDigest", "useRslora", "use_rslora", "nodeId", "sessionId",
+        }
+        if not (set(merged.keys()) & spec_markers):
+            return None
+        return merged
+
     # ------------------------------------------------------------------
     # 3. Delta Upload: POST /oflo/cluster/train/rounds/{round}/delta
     # ------------------------------------------------------------------
@@ -411,31 +702,56 @@ class ClusterControlClient:
         payload_bytes: bytes,
         sample_count: int,
         steps_completed: int,
+        actual_trained_samples: Optional[int] = None,
+        samples_per_sec: Optional[float] = None,
         steps_per_sec: float = 0.0,
+        tokens_per_sec: Optional[float] = None,
+        base_checkpoint_sha256: Optional[str] = None,
         fmt: str = "safetensors",
         sha256_hex: Optional[str] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         digest = sha256_hex or sha256_bytes(payload_bytes)
+        norm_fmt = str(fmt or "safetensors")
+        eff_actual_samples = int(actual_trained_samples) if actual_trained_samples is not None else int(sample_count)
         headers: Dict[str, str] = {
             "Content-Type": "application/octet-stream",
             "X-Oflo-Sha256": digest,
             "X-Oflo-Node-Id": str(node_id),
             "X-Oflo-Sample-Count": str(int(sample_count)),
+            "X-Oflo-Actual-Trained-Samples": str(eff_actual_samples),
             "X-Oflo-Steps-Completed": str(int(steps_completed)),
             "X-Oflo-Steps-Per-Sec": f"{float(steps_per_sec):.6f}",
-            "X-Oflo-Format": str(fmt or "safetensors"),
+            "X-Oflo-Delta-Format": norm_fmt,
+            "X-Oflo-Format": norm_fmt,
         }
+        if samples_per_sec is not None and math.isfinite(float(samples_per_sec)):
+            headers["X-Oflo-Samples-Per-Sec"] = f"{float(samples_per_sec):.6f}"
+        if base_checkpoint_sha256:
+            headers["X-Oflo-Base-Checkpoint-Sha256"] = str(base_checkpoint_sha256).strip()
+        if tokens_per_sec is not None and math.isfinite(float(tokens_per_sec)):
+            headers["X-Oflo-Tokens-Per-Sec"] = f"{float(tokens_per_sec):.3f}"
         if extra_headers:
             headers.update({str(k): str(v) for k, v in extra_headers.items()})
         path = f"/oflo/cluster/train/rounds/{int(round_num)}/delta"
+        size_mib = len(payload_bytes) / (1024.0 * 1024.0)
+        _log(
+            f"Uploading round {int(round_num)} delta ({size_mib:.2f} MiB) "
+            f"for node={node_id} (fmt={fmt or 'safetensors'}, sha256={digest[:12]})"
+        )
+        t_up0 = time.monotonic()
         status, _, raw = self._request_raw(
             "POST",
             path,
             body=payload_bytes,
             headers=headers,
             timeout_sec=timeout_sec if timeout_sec is not None else max(self.timeout_sec, 120.0),
+        )
+        up_sec = time.monotonic() - t_up0
+        _log(
+            f"Uploaded round {int(round_num)} delta ({size_mib:.2f} MiB) "
+            f"for node={node_id} in {up_sec:.2f}s (HTTP {status})"
         )
         if status == 204 or not raw.strip():
             return {"ok": True, "sha256": digest, "bytes": len(payload_bytes)}
@@ -583,14 +899,32 @@ class ClusterControlClient:
         *,
         dest_path: Optional[Union[str, Path]] = None,
         expected_sha256: Optional[str] = None,
+        if_none_match: Optional[str] = None,
         timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         path = f"/oflo/cluster/train/rounds/{int(round_num)}/checkpoint"
-        _, resp_headers, raw = self._request_raw(
+        req_headers: Dict[str, str] = {}
+        if if_none_match:
+            clean_etag = str(if_none_match).strip()
+            req_headers["If-None-Match"] = clean_etag
+        status, resp_headers, raw = self._request_raw(
             "GET",
             path,
+            headers=req_headers or None,
             timeout_sec=timeout_sec if timeout_sec is not None else max(self.timeout_sec, 120.0),
         )
+        if status == 304:
+            hdr_sha = (_header_ci(resp_headers, "X-Oflo-Sha256") or str(if_none_match or "")).strip().strip('"')
+            return {
+                "round": int(round_num),
+                "notModified": True,
+                "bytes": b"",
+                "sizeBytes": 0,
+                "sha256": hdr_sha,
+                "format": "safetensors",
+                "adapterVersion": "",
+                "path": None,
+            }
         hdr_sha = _header_ci(resp_headers, "X-Oflo-Sha256")
         if hdr_sha:
             actual_sha = verify_sha256(raw, hdr_sha, context=f"round {round_num} checkpoint (header)")
@@ -599,13 +933,14 @@ class ClusterControlClient:
         if expected_sha256:
             verify_sha256(raw, expected_sha256, context=f"round {round_num} checkpoint (expected)")
 
-        fmt = (_header_ci(resp_headers, "X-Oflo-Format") or "safetensors").strip().lower()
+        fmt = (_header_ci(resp_headers, "X-Oflo-Format") or _header_ci(resp_headers, "X-Oflo-Delta-Format") or "safetensors").strip().lower()
         adapter_version = (_header_ci(resp_headers, "X-Oflo-Adapter-Version") or "").strip()
         saved_path: Optional[str] = None
         if dest_path is not None:
             saved_path = str(_atomic_write_bytes(dest_path, raw))
         return {
             "round": int(round_num),
+            "notModified": False,
             "bytes": raw,
             "sizeBytes": len(raw),
             "sha256": actual_sha,
@@ -615,10 +950,114 @@ class ClusterControlClient:
         }
 
     # ------------------------------------------------------------------
+    # 5b. Worker Demotion Signal:
+    #     POST /oflo/cluster/train/rounds/{round}/demote
+    # ------------------------------------------------------------------
+    def report_worker_demotion(
+        self,
+        round_num: int,
+        *,
+        node_id: str,
+        model_digest: str = "",
+        from_tier: str,
+        to_tier: str,
+        max_seq_len_cap: Optional[int] = None,
+        reason: str = "",
+        raise_on_error: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        payload: Dict[str, Any] = {
+            "nodeId": str(node_id),
+            "modelDigest": str(model_digest or ""),
+            "fromTier": str(from_tier),
+            "toTier": str(to_tier),
+            "reason": str(reason or "oom_stepdown"),
+        }
+        if max_seq_len_cap is not None:
+            payload["maxSeqLenCap"] = int(max_seq_len_cap)
+        try:
+            resp = self._request_json(
+                "POST",
+                f"/oflo/cluster/train/rounds/{int(round_num)}/demote",
+                payload=payload,
+                timeout_sec=10.0,
+                retries=2,
+            )
+            return dict(resp)
+        except Exception:
+            if raise_on_error:
+                raise
+            return None
+
+    # ------------------------------------------------------------------
     # 6. Tier-3 EvalOffload Work Units:
+    #    POST /oflo/cluster/train/workunits/enqueue
+    #    GET  /oflo/cluster/train/rounds/{round}/workunits?waitSec=5
     #    POST /oflo/cluster/train/workunits/claim
     #    POST /oflo/cluster/train/workunits/{id}/complete
     # ------------------------------------------------------------------
+    def enqueue_workunits(
+        self,
+        round_num: int,
+        workunits: Sequence[Mapping[str, Any]],
+        *,
+        raise_on_error: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        payload: Dict[str, Any] = {
+            "round": int(round_num),
+            "workunits": [dict(w) for w in workunits],
+        }
+        try:
+            resp = self._request_json(
+                "POST",
+                "/oflo/cluster/train/workunits/enqueue",
+                payload=payload,
+                timeout_sec=15.0,
+                retries=2,
+            )
+            return dict(resp)
+        except ClusterHttpError as exc:
+            if exc.status == 404 and not raise_on_error:
+                return None
+            if raise_on_error:
+                raise
+            return None
+        except Exception:
+            if raise_on_error:
+                raise
+            return None
+
+    def poll_round_workunits(
+        self,
+        round_num: int,
+        *,
+        wait_sec: int = 5,
+        raise_on_error: bool = False,
+    ) -> Dict[str, Any]:
+        wait_clamped = max(0, int(wait_sec))
+        path = f"/oflo/cluster/train/rounds/{int(round_num)}/workunits?waitSec={wait_clamped}"
+        try:
+            resp = self._request_json(
+                "GET",
+                path,
+                timeout_sec=max(self.timeout_sec, float(wait_clamped) + 15.0),
+                retries=2,
+            )
+            return {
+                "ok": bool(resp.get("ok", True)),
+                "round": int(resp.get("round", round_num)),
+                "workunits": list(resp.get("workunits") or resp.get("workUnits") or []),
+                "raw": resp,
+            }
+        except ClusterHttpError as exc:
+            if exc.status == 404 and not raise_on_error:
+                return {"ok": False, "round": int(round_num), "workunits": [], "notFound": True}
+            if raise_on_error:
+                raise
+            return {"ok": False, "round": int(round_num), "workunits": [], "error": str(exc)}
+        except Exception as exc:
+            if raise_on_error:
+                raise
+            return {"ok": False, "round": int(round_num), "workunits": [], "error": str(exc)}
     def claim_workunit(
         self,
         node_id: str,
@@ -655,6 +1094,7 @@ class ClusterControlClient:
         result: Optional[Any] = None,
         error: Optional[str] = None,
         metrics: Optional[Mapping[str, Any]] = None,
+        checkpoint_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         safe_id = urllib.parse.quote(str(workunit_id), safe="")
         payload: Dict[str, Any] = {
@@ -664,14 +1104,187 @@ class ClusterControlClient:
             "error": str(error) if error else None,
             "metrics": dict(metrics or {}),
         }
-        return self._request_json(
-            "POST",
-            f"/oflo/cluster/train/workunits/{safe_id}/complete",
-            payload=payload,
-        )
+        if checkpoint_sha256:
+            payload["checkpointSha256"] = str(checkpoint_sha256).strip()
+        try:
+            return self._request_json(
+                "POST",
+                f"/oflo/cluster/train/workunits/{safe_id}/complete",
+                payload=payload,
+            )
+        except ClusterHttpError as exc:
+            if exc.status == 409:
+                return {"ok": False, "stale": True, "status": 409, "error": str(exc)}
+            raise
 
     # ------------------------------------------------------------------
-    # 7. Local Worker Phase Reporting:
+    # 7. Session Lifecycle & Status:
+    #    POST /oflo/cluster/train/prewarm
+    #    GET  /oflo/cluster/train/status
+    #    POST /oflo/cluster/train/session/end
+    # ------------------------------------------------------------------
+    def prewarm_session(
+        self,
+        session_id: Optional[str] = None,
+        *,
+        base_model_tag: str = "",
+        base_model_digest: str = "",
+        lora_r: Optional[int] = None,
+        lora_alpha: Optional[int] = None,
+        target_modules: Optional[Sequence[str]] = None,
+        max_seq_len: Optional[int] = None,
+        sync_every_steps: Optional[int] = None,
+        start_round: int = 0,
+        parallelism_mode: Optional[str] = None,
+        pipeline_stage0_supported: Optional[bool] = None,
+        master_addr: Optional[str] = None,
+        master_port: Optional[int] = None,
+        raise_on_error: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Notify coordinator :11438 to pre-warm worker GPUs in parallel at t=0s (best-effort, non-fatal on 404/network error)."""
+        payload: Dict[str, Any] = {
+            "sessionId": str(session_id or f"prewarm-r{max(0, int(start_round))}"),
+            "startRound": max(0, int(start_round)),
+        }
+        if base_model_tag:
+            payload["baseModelTag"] = str(base_model_tag)
+        if base_model_digest:
+            payload["baseModelDigest"] = str(base_model_digest)
+        if lora_r is not None:
+            payload["loraR"] = int(lora_r)
+        if lora_alpha is not None:
+            payload["loraAlpha"] = int(lora_alpha)
+        if target_modules is not None:
+            payload["targetModules"] = [str(m) for m in target_modules]
+        if max_seq_len is not None:
+            payload["maxSeqLen"] = int(max_seq_len)
+        if sync_every_steps is not None:
+            payload["syncEverySteps"] = int(sync_every_steps)
+        if parallelism_mode is not None and str(parallelism_mode).strip():
+            payload["parallelismMode"] = str(parallelism_mode).strip()
+        if pipeline_stage0_supported is not None:
+            payload["pipelineStage0Supported"] = bool(pipeline_stage0_supported)
+        if master_addr is not None and str(master_addr).strip():
+            payload["masterAddr"] = str(master_addr).strip()
+        if master_port is not None:
+            payload["masterPort"] = int(master_port)
+        try:
+            resp = self._request_json(
+                "POST",
+                "/oflo/cluster/train/prewarm",
+                payload=payload,
+                timeout_sec=10.0,
+                retries=1,
+            )
+            out = dict(resp) if isinstance(resp, Mapping) else {}
+            out.setdefault("ok", True)
+            plan_obj = out.get("plan") if isinstance(out.get("plan"), Mapping) else {}
+            if "parallelismMode" not in out and plan_obj.get("parallelismMode") is not None:
+                out["parallelismMode"] = plan_obj.get("parallelismMode")
+            if "pipelineStages" not in out and isinstance(plan_obj.get("pipelineStages"), list):
+                out["pipelineStages"] = list(plan_obj.get("pipelineStages") or [])
+            return out
+        except ClusterHttpError as exc:
+            if exc.status == 404 and not raise_on_error:
+                return None
+            if raise_on_error:
+                raise
+            return None
+        except Exception:
+            if raise_on_error:
+                raise
+            return None
+
+    def get_train_status(
+        self,
+        *,
+        timeout_sec: float = 5.0,
+        raise_on_error: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch live cluster training status from GET /oflo/cluster/train/status (returns dict or None cleanly)."""
+        try:
+            resp = self._request_json(
+                "GET",
+                "/oflo/cluster/train/status",
+                timeout_sec=float(timeout_sec),
+                retries=1,
+            )
+            return dict(resp) if isinstance(resp, Mapping) else None
+        except Exception:
+            if raise_on_error:
+                raise
+            return None
+
+    def stop_training(
+        self,
+        session_id: Optional[str] = None,
+        *,
+        reason: Optional[str] = None,
+        raise_on_error: bool = False,
+    ) -> bool:
+        """Notify coordinator :11438 POST /oflo/cluster/train/stop scoped to sessionId."""
+        payload: Dict[str, Any] = {}
+        if session_id:
+            payload["sessionId"] = str(session_id)
+        if reason:
+            payload["reason"] = str(reason)
+        try:
+            self._request_json(
+                "POST",
+                "/oflo/cluster/train/stop",
+                payload=payload,
+                timeout_sec=5.0,
+                retries=1,
+            )
+            return True
+        except ClusterHttpError as exc:
+            if exc.status == 404 and not raise_on_error:
+                return False
+            if raise_on_error:
+                raise
+            return False
+        except Exception:
+            if raise_on_error:
+                raise
+            return False
+
+    def end_session(
+        self,
+        session_id: Optional[str] = None,
+        *,
+        reason: Optional[str] = None,
+        raise_on_error: bool = False,
+    ) -> bool:
+        """Notify coordinator :11438 that the training session ended (tries session-end, falls back to session/end)."""
+        payload: Dict[str, Any] = {}
+        if session_id:
+            payload["sessionId"] = str(session_id)
+        if reason:
+            payload["reason"] = str(reason)
+        for endpoint in ("/oflo/cluster/train/session-end", "/oflo/cluster/train/session/end"):
+            try:
+                self._request_json(
+                    "POST",
+                    endpoint,
+                    payload=payload,
+                    timeout_sec=5.0,
+                    retries=1,
+                )
+                return True
+            except ClusterHttpError as exc:
+                if exc.status == 404:
+                    continue
+                if raise_on_error:
+                    raise
+                return False
+            except Exception:
+                if raise_on_error:
+                    raise
+                return False
+        return False
+
+    # ------------------------------------------------------------------
+    # 8. Local Worker Phase Reporting:
     #    POST http://127.0.0.1:11438/oflo/cluster/worker/phase
     # ------------------------------------------------------------------
     def report_worker_phase(

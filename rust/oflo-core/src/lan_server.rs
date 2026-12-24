@@ -438,11 +438,20 @@ impl LanServerState {
             models.first().map(|m| m.name.clone()).unwrap_or_default()
         };
 
+        let lan_ips = if cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled {
+            lan_policy::get_local_cluster_ips(
+                crate::cluster::models::ClusterTransportMode::Auto,
+                cfg.cluster.preferred_nic_name.as_deref(),
+            )
+        } else {
+            lan_policy::get_local_lan_ips()
+        };
+
         OfloHostInfo {
             app: "Oflo".to_string(),
             host_name: cfg.machine_name,
             role: cfg.role,
-            lan_ips: lan_policy::get_local_lan_ips(),
+            lan_ips,
             router_port: 11434,
             monitor_port: port,
             gpu_name: gpu.name,
@@ -1158,7 +1167,7 @@ async fn handle_server_mode_status(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(st): State<Arc<LanServerState>>,
 ) -> Response {
-    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
         return resp;
     }
     let mut snap = st.server_mode.read_status();
@@ -1182,7 +1191,7 @@ async fn handle_server_mode_apply(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
 
@@ -1235,7 +1244,7 @@ async fn handle_server_mode_action(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let Some(action) = ServerModeController::parse_action(&req.action) else {
@@ -1269,7 +1278,7 @@ async fn handle_train_start(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let lock = st.evaluate_training_lock_state();
@@ -1361,7 +1370,7 @@ async fn handle_train_stop(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let state_dir = st.effective_training_state_dir();
@@ -1390,7 +1399,7 @@ async fn handle_train_pause_for_query(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let parsed = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
@@ -1443,7 +1452,7 @@ async fn handle_train_touch_query(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let now_iso = Utc::now().to_rfc3339();
@@ -1466,7 +1475,7 @@ async fn handle_train_resume(
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
-    if let Err(resp) = check_strict_oflo_auth(ip, &headers, expected.as_deref()) {
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
         return resp;
     }
     let state_dir = st.effective_training_state_dir();
@@ -1480,7 +1489,7 @@ async fn handle_ingest_start(
     State(st): State<Arc<LanServerState>>,
     Json(ev): Json<TelemetryEvent>,
 ) -> Response {
-    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
         return resp;
     }
     st.store.record_start(ev);
@@ -1492,7 +1501,7 @@ async fn handle_ingest_tick(
     State(st): State<Arc<LanServerState>>,
     Json(ev): Json<TelemetryEvent>,
 ) -> Response {
-    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
         return resp;
     }
     st.store.record_tick(ev);
@@ -1504,7 +1513,7 @@ async fn handle_ingest_finish(
     State(st): State<Arc<LanServerState>>,
     Json(ev): Json<TelemetryEvent>,
 ) -> Response {
-    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
         return resp;
     }
     st.store.record_finish(ev, true);
@@ -1516,7 +1525,7 @@ async fn handle_ingest_sample(
     State(st): State<Arc<LanServerState>>,
     body: String,
 ) -> Response {
-    if let Err(resp) = check_lan_boundary(remote_ip_from_conn(ConnectInfo(addr))) {
+    if let Err(resp) = check_lan_or_cluster_pairing_boundary(&st, remote_ip_from_conn(ConnectInfo(addr))) {
         return resp;
     }
     if body.len() > MAX_SAMPLE_BODY_BYTES {

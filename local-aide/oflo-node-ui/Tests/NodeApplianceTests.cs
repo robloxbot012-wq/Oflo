@@ -329,13 +329,63 @@ public sealed class NodeApplianceTests
         string telemetryLine = NodeApplianceFormatting.FormatWorkerTelemetryLine(active);
         Assert.Contains("TRAINING", telemetryLine);
         Assert.Contains("TRAIN:CPU OFFLOAD", telemetryLine);
-        Assert.Contains("INF:SLOT WORKER", telemetryLine);
+        Assert.DoesNotContain("INF:SLOT WORKER", telemetryLine);
         Assert.Contains("GPU 96%", telemetryLine);
         Assert.Contains("2.8/s", telemetryLine);
+
+        active.WorkerPhase = "slot_serving";
+        string servingLine = NodeApplianceFormatting.FormatWorkerTelemetryLine(active);
+        Assert.Contains("SLOT SERVING", servingLine);
+        Assert.Contains("INF:SLOT WORKER", servingLine);
 
         active.WorkerPhase = "error";
         active.WorkerError = "SHA-256 mismatch while syncing base model";
         Assert.Equal("WORKER ERROR", NodeApplianceFormatting.FormatHeaderBanner(active));
         Assert.Equal("ERROR: SHA-256 mismatch while syncing base model", NodeApplianceFormatting.FormatWorkerErrorText(active));
+    }
+
+    [Fact]
+    public void PipelineStageAndRouteTelemetry_DeserializesAndFormatsCleanly()
+    {
+        const string json = @"{
+            ""schemaVersion"": 1,
+            ""nodeId"": ""node-rig-gpu1"",
+            ""machineName"": ""OFLO-NODE-02"",
+            ""daemonOnline"": true,
+            ""operatingState"": ""ActiveBackbone"",
+            ""workerPhase"": ""training"",
+            ""deviceSlotId"": ""gpu1"",
+            ""observedPeerIp"": ""169.254.42.11"",
+            ""coordinatorRouteIp"": ""169.254.42.10"",
+            ""lastRttMs"": 0.6,
+            ""throughputMetric"": 2.4,
+            ""activeLease"": {
+                ""leaseId"": ""lease-pp-2"",
+                ""clusterEpoch"": 9,
+                ""role"": ""Backbone"",
+                ""modelTag"": ""qwen-14b"",
+                ""pipelineStageIndex"": 2,
+                ""pipelineTotalStages"": 2,
+                ""layerStart"": 20,
+                ""layerEnd"": 39,
+                ""lastRttMs"": 0.6,
+                ""deviceSlotId"": ""gpu1""
+            },
+            ""gpu"": { ""available"": true, ""name"": ""RTX 4060"", ""vramTotalMb"": 8192, ""vramUsedMb"": 6144, ""vramFreeMb"": 2048, ""utilPct"": 91 }
+        }";
+
+        var parsed = JsonSerializer.Deserialize<NodeApplianceStatus>(json, NodeJson.Options);
+        Assert.NotNull(parsed);
+        Assert.Equal("gpu1", parsed!.DeviceSlotId);
+        Assert.Equal("169.254.42.11", parsed.ObservedPeerIp);
+        Assert.Equal("169.254.42.10", parsed.CoordinatorRouteIp);
+        Assert.Equal(0.6, parsed.LastRttMs);
+
+        string telemetry = NodeApplianceFormatting.FormatWorkerTelemetryLine(parsed);
+        Assert.Contains("0.6 ms", telemetry);
+        Assert.Contains("gpu1", telemetry);
+
+        string leaseLine = NodeApplianceFormatting.FormatLeaseSummary(parsed.ActiveLease);
+        Assert.Contains("PIPELINE STAGE 2/2 (LAYERS 20-39)", leaseLine);
     }
 }

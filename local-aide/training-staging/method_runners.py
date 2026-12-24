@@ -22,6 +22,7 @@ from __future__ import annotations
 import dataclasses
 import gc
 import inspect
+import math
 import re
 import sys
 from pathlib import Path
@@ -88,6 +89,217 @@ class TrainerDispatchPlan:
     reward_func_names: List[str]
     num_generations: Optional[int] = None
     ref_model_is_none: bool = False
+
+
+@dataclasses.dataclass
+class WarmOptimizerSlot:
+    """Holds optimizer & LR-scheduler state across DiLoCo rounds on a warm model.
+
+    Reset cleanly whenever a model digest changes or after a ``fit_control`` rollback
+    so stale momentum never pushes weights back toward a regressed basin.
+    """
+
+    optimizer: Any = None
+    scheduler: Any = None
+    state_dict: Optional[Dict[str, Any]] = None
+    optimizer_name: str = ""
+    global_step: int = 0
+    model_digest: str = ""
+    method: str = ""
+    last_lr: Optional[float] = None
+    reset_count: int = 0
+
+    def reset(self, reason: str = "") -> None:
+        del reason
+        self.optimizer = None
+        self.scheduler = None
+        self.state_dict = None
+        self.global_step = 0
+        self.last_lr = None
+        self.reset_count += 1
+
+    def bind(
+        self,
+        *,
+        optimizer: Any = None,
+        scheduler: Any = None,
+        model_digest: str = "",
+        method: str = "",
+        global_step: Optional[int] = None,
+    ) -> None:
+        if model_digest and self.model_digest and model_digest != self.model_digest:
+            self.reset(reason="model_digest_changed")
+        if method and self.method and method != self.method:
+            self.reset(reason="method_changed")
+        if model_digest:
+            self.model_digest = str(model_digest)
+        if method:
+            self.method = str(method)
+        if optimizer is not None:
+            self.optimizer = optimizer
+        if scheduler is not None:
+            self.scheduler = scheduler
+        if global_step is not None:
+            self.global_step = max(0, int(global_step))
+
+    def snapshot_state(self) -> Optional[Dict[str, Any]]:
+        opt = self.optimizer
+        if opt is None or not hasattr(opt, "state_dict"):
+            return self.state_dict
+        try:
+            sd = opt.state_dict()
+            self.state_dict = sd
+            return sd
+        except Exception:
+            return self.state_dict
+
+    def restore_into(self, optimizer: Any) -> bool:
+        if optimizer is None:
+            return False
+        sd = self.state_dict
+        if not sd or not hasattr(optimizer, "load_state_dict"):
+            return False
+        try:
+            optimizer.load_state_dict(sd)
+            self.optimizer = optimizer
+            return True
+        except Exception:
+            return False
+
+
+@dataclasses.dataclass(frozen=True)
+class RoundScheduleSlice:
+    """Global LR schedule slice for a single round (prevents per-round cosine collapse)."""
+
+    round_num: int
+    global_step_start: int
+    steps_this_round: int
+    total_horizon_steps: int
+    warmup_steps_total: int
+    lr_peak: float
+    lr_end: float
+    weight_decay: float = 0.01
+    max_grad_norm: float = 1.0
+    train_on_responses_only: bool = True
+    packing: bool = True
+    grpo_beta: float = 0.04
+    dpo_beta: float = 0.1
+
+    @property
+    def warmup_steps_remaining(self) -> int:
+        return max(0, int(self.warmup_steps_total) - max(0, int(self.global_step_start)))
+
+    def lr_at_global_step(self, global_step: int) -> float:
+        g = max(0, int(global_step))
+        peak = max(0.0, float(self.lr_peak))
+        end = max(0.0, min(peak, float(self.lr_end)))
+        warm = max(0, int(self.warmup_steps_total))
+        horizon = max(warm + 1, int(self.total_horizon_steps))
+        if warm > 0 and g < warm:
+            return peak * float(g + 1) / float(warm)
+        if g >= horizon:
+            return end
+        progress = float(g - warm) / float(max(1, horizon - warm))
+        progress = max(0.0, min(1.0, progress))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return end + (peak - end) * cosine
+
+    def to_recipe_dict(self) -> Dict[str, Any]:
+        return {
+            "learningRate": float(self.lr_peak),
+            "learningRateEnd": float(self.lr_end),
+            "weightDecay": float(self.weight_decay),
+            "maxGradNorm": float(self.max_grad_norm),
+            "trainOnResponsesOnly": bool(self.train_on_responses_only),
+            "packing": bool(self.packing),
+            "grpoBeta": float(self.grpo_beta),
+            "dpoBeta": float(self.dpo_beta),
+            "globalStepStart": int(self.global_step_start),
+            "warmupStepsRemaining": int(self.warmup_steps_remaining),
+            "totalHorizonSteps": int(self.total_horizon_steps),
+        }
+
+
+def build_round_lr_scheduler(
+    optimizer: Any,
+    schedule_slice: RoundScheduleSlice,
+) -> Any:
+    """Build a global-continuity cosine LambdaLR scheduler covering ``schedule_slice``.
+
+    Unlike per-round TRL cosine reset (which collapses LR to 0 within small-step shards),
+    every round computes its exact multiplier relative to ``global_step_start`` and
+    ``total_horizon_steps``. Returns ``None`` if ``torch`` is unavailable.
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        try:
+            import torch as _torch
+
+            torch_mod = _torch
+        except Exception:
+            return None
+    if optimizer is None:
+        return None
+    peak = max(1e-12, float(schedule_slice.lr_peak))
+    g0 = max(0, int(schedule_slice.global_step_start))
+
+    def _lr_lambda(local_step: int) -> float:
+        target = schedule_slice.lr_at_global_step(g0 + max(0, int(local_step)))
+        return max(0.0, min(1.0, float(target) / peak))
+
+    return torch_mod.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
+
+def apply_response_only_masking(
+    trainer: Any,
+    *,
+    method: str = "sft",
+    enabled: bool = True,
+    instruction_part: str = "<|im_start|>user\n",
+    response_part: str = "<|im_start|>assistant\n",
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Tuple[Any, bool]:
+    """Apply unified assistant-response-only label masking across SFT Server & Workers.
+
+    Returns ``(trainer, applied_bool)``. Reverts safely if masking eliminates 100% of
+    supervision tokens or if ``method != 'sft'``.
+    """
+    clean_method = str(method or "sft").strip().lower()
+    if not enabled or clean_method != "sft" or trainer is None:
+        return trainer, False
+
+    def _emit(msg: str) -> None:
+        if log_fn is not None:
+            log_fn(msg)
+
+    orig_train_ds = getattr(trainer, "train_dataset", None)
+    orig_eval_ds = getattr(trainer, "eval_dataset", None)
+    if orig_train_ds is None:
+        return trainer, False
+
+    try:
+        from unsloth.chat_templates import train_on_responses_only
+
+        masked_trainer = train_on_responses_only(
+            trainer,
+            instruction_part=instruction_part,
+            response_part=response_part,
+        )
+        ds_after = getattr(masked_trainer, "train_dataset", None)
+        if ds_after is not None and len(ds_after) > 0:
+            sample0 = ds_after[0]
+            labels0 = sample0.get("labels") if isinstance(sample0, dict) else None
+            if labels0 is not None and not any(int(x) != -100 for x in labels0):
+                _emit("train_on_responses_only masked 100% of labels; reverting to full-sequence SFT.")
+                masked_trainer.train_dataset = orig_train_ds
+                if orig_eval_ds is not None:
+                    masked_trainer.eval_dataset = orig_eval_ds
+                return masked_trainer, False
+        _emit(f"Enabled unified train_on_responses_only ({instruction_part!r} -> {response_part!r}).")
+        return masked_trainer, True
+    except Exception as exc:
+        _emit(f"train_on_responses_only unavailable/skipped ({type(exc).__name__}: {exc}); keeping full-sequence SFT.")
+        return trainer, False
 
 
 # ---------------------------------------------------------------------------
@@ -608,6 +820,13 @@ def build_dispatch_plan(
     vram_gb: Optional[float] = None,
     model_size_gb: Optional[float] = None,
     is_moe: bool = False,
+    schedule_slice: Optional[RoundScheduleSlice] = None,
+    lr_scheduler_type: Optional[str] = None,
+    warmup_ratio: Optional[float] = None,
+    max_grad_norm: Optional[float] = None,
+    grpo_beta: Optional[float] = None,
+    dpo_beta: Optional[float] = None,
+    optimizers: Optional[Tuple[Any, Any]] = None,
 ) -> Tuple[TrainerDispatchPlan, Any, Any]:
     """Build signature-filtered config & trainer kwargs for ``sft``, ``grpo``, or ``dpo``."""
     clean_method = str(method or "sft").strip().lower()
@@ -618,11 +837,25 @@ def build_dispatch_plan(
 
     eff_bs = max(1, int(batch_size if batch_size is not None else cfg.get("batch_size", 2)))
     eff_ga = max(1, int(grad_accum if grad_accum is not None else cfg.get("gradient_accumulation_steps", 4)))
-    eff_lr = float(learning_rate if learning_rate is not None else cfg.get("learning_rate", 2e-5))
-    eff_steps = max(1, int(max_steps if max_steps is not None else cfg.get("round_steps", 20)))
+    if schedule_slice is not None:
+        eff_lr = float(
+            learning_rate
+            if learning_rate is not None
+            else schedule_slice.lr_at_global_step(schedule_slice.global_step_start)
+        )
+        eff_wd = float(weight_decay if weight_decay is not None else schedule_slice.weight_decay)
+        eff_max_grad = float(max_grad_norm if max_grad_norm is not None else schedule_slice.max_grad_norm)
+        eff_sched_type = str(lr_scheduler_type or "constant")
+        eff_warmup_ratio = 0.0 if warmup_ratio is None else float(warmup_ratio)
+        eff_steps = max(1, int(max_steps if max_steps is not None else schedule_slice.steps_this_round))
+    else:
+        eff_lr = float(learning_rate if learning_rate is not None else cfg.get("learning_rate", 2e-5))
+        eff_steps = max(1, int(max_steps if max_steps is not None else cfg.get("round_steps", 20)))
+        eff_wd = float(weight_decay if weight_decay is not None else cfg.get("weight_decay", 0.01))
+        eff_max_grad = float(max_grad_norm if max_grad_norm is not None else cfg.get("max_grad_norm", 1.0))
+        eff_sched_type = str(lr_scheduler_type or cfg.get("lr_scheduler_type", "cosine"))
+        eff_warmup_ratio = float(cfg.get("warmup_ratio", 0.08) if warmup_ratio is None else warmup_ratio)
     eff_seq = max(128, int(max_seq_len if max_seq_len is not None else cfg.get("max_seq_len", 1536)))
-    eff_wd = float(weight_decay if weight_decay is not None else cfg.get("weight_decay", 0.01))
-    eff_max_grad = float(cfg.get("max_grad_norm", 1.0))
 
     common_cfg: Dict[str, Any] = {
         "output_dir": str(output_dir),
@@ -632,8 +865,8 @@ def build_dispatch_plan(
         "max_steps": eff_steps,
         "logging_steps": int(cfg.get("logging_steps", 1)),
         "optim": str(cfg.get("optim", "adamw_8bit")),
-        "lr_scheduler_type": "cosine",
-        "warmup_ratio": float(cfg.get("warmup_ratio", 0.08)),
+        "lr_scheduler_type": eff_sched_type,
+        "warmup_ratio": eff_warmup_ratio,
         "weight_decay": eff_wd,
         "max_grad_norm": eff_max_grad,
         "bf16": True,
@@ -644,6 +877,8 @@ def build_dispatch_plan(
         "dataloader_num_workers": 0,
         "seed": int(seed),
     }
+    if schedule_slice is not None:
+        common_cfg["warmup_steps"] = int(schedule_slice.warmup_steps_remaining)
 
     reward_names: List[str] = []
     num_gens: Optional[int] = None
@@ -671,7 +906,11 @@ def build_dispatch_plan(
         )
         resolved_rewards = resolve_grpo_reward_funcs(cfg, explicit_rewards=reward_funcs)
         reward_names = [getattr(fn, "__name__", str(fn)) for fn in resolved_rewards]
-        grpo_beta = float(cfg.get("grpo_beta", 0.04))
+        eff_grpo_beta = float(
+            grpo_beta
+            if grpo_beta is not None
+            else (schedule_slice.grpo_beta if schedule_slice is not None else cfg.get("grpo_beta", 0.04))
+        )
         max_prompt = int(cfg.get("grpo_max_prompt_length", min(512, eff_seq // 2)))
         max_comp = int(cfg.get("grpo_max_completion_length", min(512, eff_seq // 2)))
 
@@ -681,7 +920,7 @@ def build_dispatch_plan(
                 "num_generations": num_gens,
                 "max_prompt_length": max_prompt,
                 "max_completion_length": max_comp,
-                "beta": grpo_beta,
+                "beta": eff_grpo_beta,
             }
         )
         desired_trainer = {
@@ -694,14 +933,18 @@ def build_dispatch_plan(
 
     else:  # "dpo"
         ref_is_none = True
-        dpo_beta = float(cfg.get("dpo_beta", 0.1))
+        eff_dpo_beta = float(
+            dpo_beta
+            if dpo_beta is not None
+            else (schedule_slice.dpo_beta if schedule_slice is not None else cfg.get("dpo_beta", 0.1))
+        )
         dpo_loss = str(cfg.get("dpo_loss_type", "sigmoid"))
         max_prompt = int(cfg.get("dpo_max_prompt_length", min(768, eff_seq // 2)))
 
         desired_cfg = dict(common_cfg)
         desired_cfg.update(
             {
-                "beta": dpo_beta,
+                "beta": eff_dpo_beta,
                 "loss_type": dpo_loss,
                 "max_length": eff_seq,
                 "max_prompt_length": max_prompt,
@@ -712,9 +955,12 @@ def build_dispatch_plan(
             "ref_model": None,  # CRITICAL: PEFT implicit reference (zero duplicate base model VRAM!)
             "train_dataset": train_dataset,
             "processing_class": tokenizer,
-            "beta": dpo_beta,
+            "beta": eff_dpo_beta,
             "callbacks": list(callbacks or []),
         }
+
+    if optimizers is not None:
+        desired_trainer["optimizers"] = optimizers
 
     cfg_kwargs = filter_kwargs_for_callable(config_cls, desired_cfg)
     tr_kwargs = filter_kwargs_for_callable(trainer_cls, desired_trainer)

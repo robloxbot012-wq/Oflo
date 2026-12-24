@@ -15,6 +15,7 @@ public class EngineOrchestratorRollbackTests : IDisposable
     private readonly string _stateDir;
     private readonly string _engineDir;
     private readonly string _ollamaDir;
+    private readonly string _trainingDir;
 
     public EngineOrchestratorRollbackTests()
     {
@@ -22,9 +23,11 @@ public class EngineOrchestratorRollbackTests : IDisposable
         _stateDir = Path.Combine(_root, "state");
         _engineDir = Path.Combine(_root, "engine");
         _ollamaDir = Path.Combine(_root, "ollama");
+        _trainingDir = Path.Combine(_root, "training");
         Directory.CreateDirectory(_stateDir);
         Directory.CreateDirectory(_engineDir);
         Directory.CreateDirectory(_ollamaDir);
+        Directory.CreateDirectory(_trainingDir);
 
         // Create a dummy GGUF blob and Ollama manifest for testmodel:7b
         string blobsDir = Path.Combine(_ollamaDir, "blobs");
@@ -92,6 +95,7 @@ public class EngineOrchestratorRollbackTests : IDisposable
         var initial = store.Load() with
         {
             OllamaModelsDir = _ollamaDir,
+            TrainingDir = _trainingDir,
             ActiveModel = new ActiveModelSelection("old:7b", "sha256:old", "qwen2", "7B", "Q4_K_M", 4_000_000_000L, 32768, Array.Empty<string>(), ModelCapabilityFlags.SafeDefault, "llama-server"),
             Slots = new SlotConfig(SlotAllocationMode.Manual, 4, 4, 16384, 65536, "q8_0", VramFitStatus.FitsVram, "init")
         };
@@ -120,7 +124,7 @@ public class EngineOrchestratorRollbackTests : IDisposable
         File.WriteAllText(engCfgPath, "{\"activeEngine\":\"llama-server\",\"modelTag\":\"old:7b\"}\n", Encoding.UTF8);
 
         var store = new OfloConfigStore(_stateDir, _root);
-        store.Save(store.Load() with { OllamaModelsDir = _ollamaDir }, projectCompatFiles: false);
+        store.Save(store.Load() with { OllamaModelsDir = _ollamaDir, TrainingDir = _trainingDir }, projectCompatFiles: false);
 
         var catalog = new OllamaCatalogService(store);
         var orch = new EngineOrchestratorService(store, catalog)

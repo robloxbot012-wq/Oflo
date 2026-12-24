@@ -236,6 +236,24 @@
                     </StackPanel>
                 </Grid>
 
+                <!-- Always-Visible Loud Cluster Fault / Solo Degradation Banner (never hidden) -->
+                <Border x:Name="ClusterFaultAlertBanner"
+                        Visibility="Collapsed"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource SignalDanger}"
+                        BorderThickness="2"
+                        CornerRadius="0"
+                        Padding="9,5"
+                        Margin="0,6,0,0">
+                    <TextBox x:Name="ClusterFaultAlertText"
+                             Style="{DynamicResource SelectableReadOnlyText}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="10.5"
+                             FontWeight="Bold"
+                             Foreground="{DynamicResource SignalDanger}"
+                             TextWrapping="Wrap"/>
+                </Border>
+
                 <!-- Collapsible Power-User Drawer (Collapsed by default to keep Training tab clean) -->
                 <Border x:Name="TrainingConfigDrawer"
                         Visibility="Collapsed"
@@ -317,6 +335,44 @@
                         </Border>
                     </Grid>
 
+                    <!-- Sub-row A1: Cluster Parallelism Strategy, Strict Mode & Session Origin -->
+                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,6">
+                        <TextBlock Text="PARALLELISM" Style="{DynamicResource TypeCaption}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <ComboBox x:Name="ParallelismModeCombo"
+                                  Width="215"
+                                  MinHeight="24"
+                                  FontFamily="{StaticResource MonoFontFamily}"
+                                  FontSize="10.5"
+                                  Margin="0,0,10,0"
+                                  SelectionChanged="ParallelismModeCombo_SelectionChanged"
+                                  ToolTip="Choose distributed training parallelism strategy across multi-PC and multi-PCIe devices">
+                            <ComboBoxItem Content="Auto" Tag="auto"/>
+                            <ComboBoxItem Content="Data Parallel (DiLoCo)" Tag="dataParallel"/>
+                            <ComboBoxItem Content="Model Parallel (Pipeline 1F1B)" Tag="pipelineModelParallel"/>
+                            <ComboBoxItem Content="Hybrid" Tag="hybrid"/>
+                        </ComboBox>
+                        <ToggleButton x:Name="StrictClusterToggle"
+                                      Content="STRICT CLUSTER: OFF"
+                                      Style="{StaticResource PackChipStyle}"
+                                      Margin="0,0,10,0"
+                                      Click="StrictClusterToggle_Click"
+                                      ToolTip="When ON (requireCluster), pause/fail loudly instead of running solo if cluster workers drop or fault"/>
+                        <TextBlock Text="RUN" Style="{DynamicResource TypeCaption}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <ToggleButton x:Name="RunOriginNewChip"
+                                      Content="NEW RUN"
+                                      Style="{StaticResource PackChipStyle}"
+                                      Margin="0,0,4,0"
+                                      Click="RunOriginNewChip_Click"
+                                      ToolTip="Start a fresh training session with a new UUIDv4 session ID (-FreshSession)"/>
+                        <ToggleButton x:Name="RunOriginResumeChip"
+                                      Content="RESUME"
+                                      Style="{StaticResource PackChipStyle}"
+                                      IsChecked="True"
+                                      Margin="0"
+                                      Click="RunOriginResumeChip_Click"
+                                      ToolTip="Resume from the latest saved session checkpoint and cursor"/>
+                    </WrapPanel>
+
                     <!-- Sub-row A2: Compact Cluster Training Pool Status Pill (shown when Cluster Training is enabled or active) -->
                     <Border x:Name="ClusterTrainingPoolPill"
                             Visibility="Collapsed"
@@ -335,13 +391,30 @@
                                     CornerRadius="0"
                                     Padding="7,1"
                                     VerticalAlignment="Center"
-                                    Margin="10,0,0,0">
+                                    Margin="6,0,0,0">
                                 <TextBlock x:Name="ClusterPoolStrategyText"
                                            Text="DiLoCo · READY"
                                            FontFamily="{StaticResource MonoFontFamily}"
                                            FontSize="10"
                                            FontWeight="Bold"
                                            Foreground="{DynamicResource SignalLocal}"/>
+                            </Border>
+                            <Border x:Name="ClusterPoolSpeedupBadge"
+                                    DockPanel.Dock="Right"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource SurfaceWindow}"
+                                    BorderBrush="{DynamicResource AccentPrimary}"
+                                    BorderThickness="1"
+                                    CornerRadius="0"
+                                    Padding="7,1"
+                                    VerticalAlignment="Center"
+                                    Margin="10,0,0,0">
+                                <TextBlock x:Name="ClusterPoolSpeedupText"
+                                           Text=""
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="10"
+                                           FontWeight="Bold"
+                                           Foreground="{DynamicResource AccentPrimary}"/>
                             </Border>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Rectangle x:Name="ClusterPoolDot"

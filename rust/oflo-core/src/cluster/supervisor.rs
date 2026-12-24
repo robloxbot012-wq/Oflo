@@ -1,35 +1,45 @@
-use crate::cluster::compute_planner::plan_inference_pool;
+use crate::cluster::compute_planner::{
+    plan_inference_pool, ModelArchitectureSpec, TrainingRoundPlan,
+};
 use crate::cluster::halda::{
     plan_cluster_training_shards, rebalance_after_node_drop, solve_placement,
 };
-use crate::cluster::lease::{clamp_lease_ttl_sec, ClusterLeaseRegistry};
-use crate::cluster::model_relay::{stream_file_response, ModelRelayStore};
+use crate::cluster::lease::{clamp_lease_ttl_sec, send_worker_wake, ClusterLeaseRegistry};
+use crate::cluster::model_relay::{
+    discover_local_training_gguf_shards, stream_file_response, ModelRelayStore,
+};
 use crate::cluster::models::{
     ClusterConfigPatchRequest, ClusterErrorEntry, ClusterLeaseRecord, ClusterMachineRole,
     ClusterNetworkLinkMode, ClusterNodeCapability, ClusterNodeRole, ClusterPeerOverride,
     ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
-    ClusterTrainDeltaUploadResponse, ClusterTrainingActionResponse, ClusterTrainingPlan,
-    ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, ClusterTransportMode,
-    ContributingGpuNode, DriveSelectionResult, GpuDeviceSpec, HeartbeatRequest,
-    HostContributionReport, HostContributionResponse, InferencePoolMode, LeaseReleaseRequest,
-    LinkClass, MoEModelProfile, NetcodeTelemetry, NodeHardwareProfile, PlacementPlan,
-    RouterBackendsPushPayload, SessionPhase, StorageDriveProfile, TrainingTier,
-    WorkerLease, WorkerPhase, WorkerPhaseUpdateRequest, WorkerWakeRequest,
-    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT,
-    DEFAULT_SLOT_GUARD_PORT,
+    ClusterTrainDeltaUploadResponse, ClusterTrainParticipant, ClusterTrainingActionResponse,
+    ClusterTrainingPlan, ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot,
+    ClusterTransportMode, ContributingGpuNode, DriveSelectionResult, GpuDeviceSpec,
+    HeartbeatRequest, HostContributionReport, HostContributionResponse, InferencePoolMode,
+    InferenceRole, LeaseReleaseRequest, LinkClass, MoEModelProfile, NetcodeTelemetry,
+    NodeHardwareProfile, PlacementPlan, RouterBackendsPushPayload, SessionPhase,
+    StorageDriveProfile, TrainingTier, WorkUnitSpec, WorkerLease, WorkerPhase,
+    WorkerPhaseUpdateRequest, WorkerWakeRequest, DEFAULT_CLUSTER_DAEMON_PORT,
+    DEFAULT_HELPER_DRAFT_PORT, DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT,
 };
 use crate::cluster::profiler::{
-    build_local_node_capability, probe_local_node_hardware, GOODPUT_PROBE_BYTES,
+    build_local_node_capability, probe_local_node_hardware, probe_ram_profile, GOODPUT_PROBE_BYTES,
 };
 use crate::cluster::roofline::{find_preset, preset_qwen3_30b_a3b_iq4_xs, RooflineParams};
 use crate::cluster::rpc_guard::RpcGuardHandle;
-use crate::cluster::staging::{is_valid_sha256_hex, ArtifactRelayStore, PINNED_LLAMA_BUILD_REV};
-use crate::cluster::train_coordinator::{
-    BeginRoundRequest, RoundDeltaSubmission, TrainRoundCoordinator, WorkUnitClaimRequest,
-    WorkUnitCompleteRequest,
+use crate::cluster::staging::{
+    discover_local_llama_engine_dirs, is_valid_sha256_hex, ArtifactRelayStore,
+    PINNED_LLAMA_BUILD_REV,
 };
+use crate::cluster::train_coordinator::{
+    BeginRoundRequest, DemoteNodeRequest, RoundDeltaError, RoundDeltaMetadata,
+    RoundDeltaSubmission, TrainRoundCoordinator, WorkUnitClaimRequest, WorkUnitCompleteError,
+    WorkUnitCompleteRequest, WorkUnitEnqueueRequest,
+};
+use crate::cluster::worker_agent::WorkerControlHandle;
 use crate::config::OfloConfigStore;
 use crate::control_client::OfloControlClient;
+use crate::engine::{resolve_llama_server_exe, resolve_rpc_server_exe};
 use crate::gguf;
 use crate::lan_pairing::{constant_time_eq, LanPairingManager};
 use crate::lan_policy;
@@ -56,8 +66,10 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
 use uuid::Uuid;
 
-const MAX_CLUSTER_DELTA_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_CLUSTER_BODY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_CLUSTER_DELTA_BYTES: usize = 1024 * 1024 * 1024;
 pub const HOST_CONTRIBUTION_TTL_SECS: i64 = 30;
+pub const CLUSTER_TRAINING_STALE_TIMEOUT_SECS: i64 = 20 * 60;
 
 // ============================================================================
 // Pure-Rust RFC 4648 Base64 Codec (Zero Extra Crate Dependencies)
@@ -437,6 +449,10 @@ pub struct ClusterStatusSnapshot {
     pub peers: Vec<ClusterPeerSummary>,
     #[serde(default)]
     pub contributing_nodes: Vec<ContributingGpuNode>,
+    #[serde(default)]
+    pub configured_pending_nodes: Vec<ContributingGpuNode>,
+    #[serde(default)]
+    pub combined_vram_mb: u64,
     pub local_drives: Vec<StorageDriveProfile>,
     pub drive_selection: Option<DriveSelectionResult>,
     pub active_plan: Option<PlacementPlan>,
@@ -449,6 +465,14 @@ pub struct ClusterStatusSnapshot {
     pub inference_pool_mode: InferencePoolMode,
     #[serde(default)]
     pub cluster_errors: Vec<ClusterErrorEntry>,
+    #[serde(default)]
+    pub local_worker_phase: WorkerPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_worker_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_worker_work_unit: Option<WorkUnitSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_worker_throughput: Option<f64>,
     pub warnings: Vec<String>,
     pub message: String,
 }
@@ -776,12 +800,49 @@ fn is_non_loopback_ip_str(ip: &str) -> bool {
             .is_some_and(|a| !lan_policy::is_loopback(a))
 }
 
+fn canonical_machine_slug(node_id: &str, host_name: &str) -> String {
+    let raw = if !host_name.trim().is_empty() {
+        host_name.trim().to_ascii_lowercase()
+    } else {
+        let lower = node_id.trim().to_ascii_lowercase();
+        lower
+            .strip_prefix("node-")
+            .or_else(|| lower.strip_prefix("host-"))
+            .unwrap_or(&lower)
+            .to_string()
+    };
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
+fn dir_has_any_engine_exe(dir: &Path, exe_names: &[&str]) -> bool {
+    for candidate_dir in [dir.to_path_buf(), dir.join("bin"), dir.join("llama.cpp")] {
+        if exe_names.iter().any(|name| candidate_dir.join(name).is_file()) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 struct ReportedHostContribution {
     node: ContributingGpuNode,
     lan_ip: String,
     expires_at_utc: DateTime<Utc>,
 }
+
+/// Callback invoked by `handle_node_join` when `OfloNode` pairs via GUI with no running `WorkerAgent`.
+pub type WorkerSpawnFactory =
+    Arc<dyn Fn(String, String) -> Option<WorkerControlHandle> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthScope {
+    CoordinatorIngress,
+    WorkerWake,
+}
+
+use axum::serve::ListenerExt;
 
 pub struct ClusterSupervisorState {
     pub node_id: String,
@@ -793,7 +854,11 @@ pub struct ClusterSupervisorState {
     pub model_relay: Arc<ModelRelayStore>,
     pub train_coordinator: Arc<TrainRoundCoordinator>,
     pub worker_wake_notify: Arc<Notify>,
+    worker_control: Mutex<Option<WorkerControlHandle>>,
+    worker_spawn_factory: Mutex<Option<WorkerSpawnFactory>>,
     pub local_worker_phase: Mutex<(WorkerPhase, Option<String>, Option<f64>)>,
+    pub local_worker_work_unit: Mutex<Option<WorkUnitSpec>>,
+    pub local_worker_throughput: Mutex<Option<f64>>,
     pub inference_pool_mode: Mutex<InferencePoolMode>,
     pub router_push_url: Mutex<String>,
     pub desired_model_digest: Mutex<Option<String>>,
@@ -814,6 +879,8 @@ pub struct ClusterSupervisorState {
     pub wired_link_local_nic_override: Option<bool>,
     /// Injectable override for testing training-lock 409 mutual exclusion cleanly.
     pub training_lock_override: Option<Arc<dyn Fn() -> TrainingLockState + Send + Sync>>,
+    /// Injectable override for deterministic unit tests (isolating planner tests from host GPU load).
+    pub local_capability_override: Mutex<Option<ClusterNodeCapability>>,
 }
 
 impl ClusterSupervisorState {
@@ -876,7 +943,11 @@ impl ClusterSupervisorState {
             model_relay,
             train_coordinator,
             worker_wake_notify: Arc::new(Notify::new()),
+            worker_control: Mutex::new(None),
+            worker_spawn_factory: Mutex::new(None),
             local_worker_phase: Mutex::new((WorkerPhase::Idle, None, None)),
+            local_worker_work_unit: Mutex::new(None),
+            local_worker_throughput: Mutex::new(None),
             inference_pool_mode: Mutex::new(InferencePoolMode::Solo),
             router_push_url: Mutex::new(
                 "http://127.0.0.1:11434/internal/cluster/backends".to_string(),
@@ -901,15 +972,145 @@ impl ClusterSupervisorState {
             }),
             wired_link_local_nic_override: None,
             training_lock_override: None,
+            local_capability_override: Mutex::new(None),
+        }
+    }
+
+    pub fn attach_worker_control(&self, handle: WorkerControlHandle) {
+        *self.worker_control.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    pub fn set_worker_spawn_factory(&self, factory: WorkerSpawnFactory) {
+        *self
+            .worker_spawn_factory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(factory);
+    }
+
+    pub fn has_worker_control(&self) -> bool {
+        self.worker_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub fn set_local_worker_snapshot(
+        &self,
+        phase: WorkerPhase,
+        error: Option<String>,
+        progress_pct: Option<f64>,
+        throughput_metric: Option<f64>,
+        work_unit: Option<WorkUnitSpec>,
+    ) {
+        *self
+            .local_worker_phase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (phase, error.clone(), progress_pct);
+        *self
+            .local_worker_throughput
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = throughput_metric;
+        *self
+            .local_worker_work_unit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = work_unit;
+        if let Some(ref err_msg) = error {
+            self.lease_registry.record_error(
+                &self.node_id,
+                "worker_phase_error",
+                err_msg,
+                Utc::now(),
+            );
+        } else {
+            self.lease_registry.clear_node_errors(&self.node_id);
+        }
+    }
+
+    /// Asynchronously sends `POST /oflo/cluster/worker/wake` (2s timeout, Bearer auth) to active
+    /// remote peers so they pick up newly assigned training/standby directives within `<200ms`.
+    pub fn wake_remote_workers(
+        self: &Arc<Self>,
+        target_node_ids: Option<&[String]>,
+        reason: String,
+    ) {
+        self.worker_wake_notify.notify_waiters();
+        let now = Utc::now();
+        let epoch = self.lease_registry.current_epoch();
+        let token = self.pairing.get_expected_host_token().unwrap_or_default();
+        let targets: Vec<String> = self
+            .lease_registry
+            .active_leases(now)
+            .into_iter()
+            .filter(|l| l.node_id != self.node_id)
+            .filter(|l| {
+                target_node_ids
+                    .map(|ids| ids.iter().any(|id| id == &l.node_id))
+                    .unwrap_or(true)
+            })
+            .map(|l| {
+                l.observed_peer_ip
+                    .filter(|ip| !ip.trim().is_empty() && is_non_loopback_ip_str(ip))
+                    .unwrap_or(l.capability.preferred_ip)
+            })
+            .filter(|ip| !ip.trim().is_empty() && is_non_loopback_ip_str(ip))
+            .collect();
+
+        for peer_ip in targets {
+            let tok = token.clone();
+            let why = reason.clone();
+            tokio::spawn(async move {
+                let _ = send_worker_wake(
+                    &peer_ip,
+                    DEFAULT_CLUSTER_DAEMON_PORT,
+                    &tok,
+                    epoch,
+                    &why,
+                )
+                .await;
+            });
         }
     }
 
     pub fn is_cluster_training_active(&self) -> bool {
-        self.cluster_training
+        if self.train_coordinator.has_active_round() {
+            return true;
+        }
+        let mut guard = self
+            .cluster_training
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.status.active {
+            return false;
+        }
+        let now = Utc::now();
+        let is_stale = guard
             .status
-            .active
+            .updated_utc
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| {
+                now.signed_duration_since(dt.with_timezone(&Utc))
+                    > ChronoDuration::seconds(CLUSTER_TRAINING_STALE_TIMEOUT_SECS)
+            })
+            .unwrap_or(false);
+        if is_stale {
+            if let Some(mut child) = guard.worker_child.take() {
+                child.terminate_now();
+            }
+            guard.status.active = false;
+            guard.status.updated_utc = Some(now.to_rfc3339());
+            for p in &mut guard.status.participants {
+                if p.status == "running"
+                    || p.status == "training"
+                    || p.status == "ready"
+                    || p.status == "eval"
+                {
+                    p.status = "stopped".to_string();
+                }
+            }
+            return false;
+        }
+        true
     }
 
     pub fn cluster_training_dir(&self) -> PathBuf {
@@ -917,6 +1118,7 @@ impl ClusterSupervisorState {
     }
 
     pub fn cluster_training_status_snapshot(&self) -> ClusterTrainingStatusSnapshot {
+        let _ = self.is_cluster_training_active();
         self.cluster_training
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -942,26 +1144,88 @@ impl ClusterSupervisorState {
     }
 
     pub fn stop_cluster_training(&self) -> (bool, ClusterTrainingStatusSnapshot) {
-        let mut guard = self
-            .cluster_training
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let was_active = guard.status.active;
-        if let Some(mut child) = guard.worker_child.take() {
-            child.terminate_now();
+        self.stop_cluster_training_scoped(None)
+    }
+
+    pub fn stop_cluster_training_scoped(
+        &self,
+        expected_session_id: Option<&str>,
+    ) -> (bool, ClusterTrainingStatusSnapshot) {
+        let cleared = self
+            .train_coordinator
+            .clear_active_session_scoped(expected_session_id);
+        if expected_session_id.is_some_and(|s| !s.trim().is_empty()) && !cleared {
+            let snap = self
+                .cluster_training
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status
+                .clone();
+            return (false, snap);
         }
-        guard.status.active = false;
-        guard.status.updated_utc = Some(Utc::now().to_rfc3339());
-        for p in &mut guard.status.participants {
-            if p.status == "running" || p.status == "training" || p.status == "ready" {
-                p.status = "stopped".to_string();
+        let had_active_round = self.train_coordinator.has_active_round();
+        let (was_active_flag, snap) = {
+            let mut guard = self
+                .cluster_training
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let was_active = guard.status.active;
+            if let Some(mut child) = guard.worker_child.take() {
+                child.terminate_now();
+            }
+            guard.status.active = false;
+            guard.status.updated_utc = Some(Utc::now().to_rfc3339());
+            for p in &mut guard.status.participants {
+                if p.status == "running"
+                    || p.status == "training"
+                    || p.status == "ready"
+                    || p.status == "eval"
+                {
+                    p.status = "stopped".to_string();
+                }
+            }
+            let plan_path = self.cluster_training_dir().join("active-plan.json");
+            if plan_path.exists() {
+                let _ = fs::remove_file(&plan_path);
+            }
+            (was_active, guard.status.clone())
+        };
+        let now = Utc::now();
+        self.lease_registry.clear_grace_assignments();
+        for lease in self.lease_registry.active_leases(now) {
+            if lease.node_id != self.node_id {
+                let _ = self.lease_registry.assign_work_unit(
+                    &lease.node_id,
+                    TrainingTier::SoloExcluded,
+                    InferenceRole::Offline,
+                    None,
+                    WorkUnitSpec::Standby,
+                );
             }
         }
-        let plan_path = self.cluster_training_dir().join("active-plan.json");
-        if plan_path.exists() {
-            let _ = fs::remove_file(&plan_path);
-        }
-        (was_active, guard.status.clone())
+        (was_active_flag || had_active_round, snap)
+    }
+
+    pub fn end_training_session(
+        self: &Arc<Self>,
+        reason: &str,
+    ) -> (bool, ClusterTrainingStatusSnapshot) {
+        self.end_training_session_scoped(reason, None)
+    }
+
+    pub fn end_training_session_scoped(
+        self: &Arc<Self>,
+        reason: &str,
+        expected_session_id: Option<&str>,
+    ) -> (bool, ClusterTrainingStatusSnapshot) {
+        let (was_active, snap) = self.stop_cluster_training_scoped(expected_session_id);
+        let _ = self.recompute_inference_pool_payload(Utc::now());
+        let push_st = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = push_st.push_inference_pool_to_router().await;
+        });
+        self.wake_remote_workers(None, reason.to_string());
+        (was_active, snap)
     }
 
     pub fn compute_training_plan(&self, req: &ClusterTrainingPlanRequest) -> ClusterTrainingPlan {
@@ -1050,10 +1314,32 @@ impl ClusterSupervisorState {
     }
 
     pub fn register_peer(&self, peer: NodeHardwareProfile) {
-        self.peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.node_id.clone(), peer);
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let in_slug = canonical_machine_slug(&peer.node_id, &peer.host_name);
+        let in_ip = peer.lan_ip.trim();
+        let in_ip_non_lo = is_non_loopback_ip_str(in_ip);
+        let stale_keys: Vec<String> = peers
+            .iter()
+            .filter(|(k, existing)| {
+                if k.as_str() == peer.node_id.as_str() {
+                    return false;
+                }
+                if existing.node_id.eq_ignore_ascii_case(&peer.node_id) {
+                    return true;
+                }
+                let ex_slug = canonical_machine_slug(&existing.node_id, &existing.host_name);
+                if !in_slug.is_empty() && !ex_slug.is_empty() && ex_slug == in_slug {
+                    return true;
+                }
+                let ex_ip = existing.lan_ip.trim();
+                in_ip_non_lo && is_non_loopback_ip_str(ex_ip) && ex_ip == in_ip
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for stale in stale_keys {
+            peers.remove(&stale);
+        }
+        peers.insert(peer.node_id.clone(), peer);
     }
 
     /// Removes any reported Host GPU contributions whose 30s TTL has expired.
@@ -1287,6 +1573,7 @@ impl ClusterSupervisorState {
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
         let mut seen_ips: BTreeSet<String> = BTreeSet::new();
         let mut seen_machines: BTreeSet<String> = BTreeSet::new();
+        let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
         let mut matched_report_keys: BTreeSet<String> = BTreeSet::new();
 
         let is_overridden_excluded = |node_id: &str, lan_ip: &str| -> bool {
@@ -1360,6 +1647,10 @@ impl ClusterSupervisorState {
                 if !machine_name.trim().is_empty() {
                     seen_machines.insert(machine_name.trim().to_ascii_lowercase());
                 }
+                let local_slug = canonical_machine_slug(&local.node_id, &machine_name);
+                if !local_slug.is_empty() {
+                    seen_slugs.insert(local_slug);
+                }
                 out.push(ContributingGpuNode {
                     node_id: local.node_id.clone(),
                     machine_name,
@@ -1404,8 +1695,9 @@ impl ClusterSupervisorState {
             let peer_ip_non_lo = is_non_loopback_ip_str(peer_ip_trimmed);
             let peer_host_trimmed = peer.host_name.trim();
             let peer_host_lower = peer_host_trimmed.to_ascii_lowercase();
+            let peer_slug = canonical_machine_slug(&peer.node_id, &peer.host_name);
 
-            // Match any live Host contribution report by nodeId, non-loopback lanIp, or machineName
+            // Match any live Host contribution report by nodeId, non-loopback lanIp, machineName, or canonical machine slug
             let matched_live = reported_snapshot
                 .get(&key)
                 .map(|v| (key.clone(), v))
@@ -1424,14 +1716,22 @@ impl ClusterSupervisorState {
                                     .machine_name
                                     .trim()
                                     .eq_ignore_ascii_case(peer_host_trimmed);
-                            ip_hit || machine_hit
+                            let contrib_slug = canonical_machine_slug(
+                                &contrib.node.node_id,
+                                &contrib.node.machine_name,
+                            );
+                            let slug_hit = !peer_slug.is_empty()
+                                && !contrib_slug.is_empty()
+                                && peer_slug == contrib_slug;
+                            ip_hit || machine_hit || slug_hit
                         })
                         .map(|(rk, v)| (rk.clone(), v))
                 });
 
             let already_seen = seen_ids.contains(&key)
                 || (peer_ip_non_lo && seen_ips.contains(peer_ip_trimmed))
-                || (!peer_host_lower.is_empty() && seen_machines.contains(&peer_host_lower));
+                || (!peer_host_lower.is_empty() && seen_machines.contains(&peer_host_lower))
+                || (!peer_slug.is_empty() && seen_slugs.contains(&peer_slug));
             if already_seen {
                 if let Some((ref rk, _)) = matched_live {
                     matched_report_keys.insert(rk.clone());
@@ -1454,6 +1754,9 @@ impl ClusterSupervisorState {
             if !peer_host_lower.is_empty() {
                 seen_machines.insert(peer_host_lower);
             }
+            if !peer_slug.is_empty() {
+                seen_slugs.insert(peer_slug);
+            }
 
             if let Some((rk, live)) = matched_live {
                 matched_report_keys.insert(rk);
@@ -1463,6 +1766,11 @@ impl ClusterSupervisorState {
                 }
                 if !live.node.machine_name.trim().is_empty() {
                     seen_machines.insert(live.node.machine_name.trim().to_ascii_lowercase());
+                }
+                let live_slug =
+                    canonical_machine_slug(&live.node.node_id, &live.node.machine_name);
+                if !live_slug.is_empty() {
+                    seen_slugs.insert(live_slug);
                 }
                 let mut entry = live.node.clone();
                 entry.role = role;
@@ -1524,11 +1832,14 @@ impl ClusterSupervisorState {
             let contrib_ip_trimmed = contrib.lan_ip.trim();
             let contrib_ip_non_lo = is_non_loopback_ip_str(contrib_ip_trimmed);
             let contrib_machine_lower = contrib.node.machine_name.trim().to_ascii_lowercase();
+            let contrib_slug =
+                canonical_machine_slug(&contrib.node.node_id, &contrib.node.machine_name);
             if seen_ids.contains(key)
                 || seen_ids.contains(&contrib_id_lower)
                 || (contrib_ip_non_lo && seen_ips.contains(contrib_ip_trimmed))
                 || (!contrib_machine_lower.is_empty()
                     && seen_machines.contains(&contrib_machine_lower))
+                || (!contrib_slug.is_empty() && seen_slugs.contains(&contrib_slug))
             {
                 continue;
             }
@@ -1539,6 +1850,9 @@ impl ClusterSupervisorState {
             }
             if !contrib_machine_lower.is_empty() {
                 seen_machines.insert(contrib_machine_lower);
+            }
+            if !contrib_slug.is_empty() {
+                seen_slugs.insert(contrib_slug);
             }
             out.push(contrib.node.clone());
         }
@@ -1741,11 +2055,136 @@ impl ClusterSupervisorState {
 
         let peers_map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let mut nodes = Vec::with_capacity(1 + peers_map.len());
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
+        let mut seen_ips: BTreeSet<String> = BTreeSet::new();
+
+        seen_ids.insert(local.node_id.to_ascii_lowercase());
+        let local_slug = canonical_machine_slug(&local.node_id, &local.host_name);
+        if !local_slug.is_empty() {
+            seen_slugs.insert(local_slug);
+        }
+        if is_non_loopback_ip_str(&local.lan_ip) {
+            seen_ips.insert(local.lan_ip.trim().to_string());
+        }
         nodes.push(local);
-        for p in peers_map.values() {
-            if p.node_id != nodes[0].node_id {
-                nodes.push(p.clone());
+
+        let mut peer_candidates: Vec<&NodeHardwareProfile> = peers_map.values().collect();
+        peer_candidates.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| b.contribute_host_hardware.cmp(&a.contribute_host_hardware))
+                .then_with(|| b.total_vram_mb().cmp(&a.total_vram_mb()))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        for p in peer_candidates {
+            let id_lower = p.node_id.to_ascii_lowercase();
+            let slug = canonical_machine_slug(&p.node_id, &p.host_name);
+            let ip_trimmed = p.lan_ip.trim();
+            let ip_non_lo = is_non_loopback_ip_str(ip_trimmed);
+            if seen_ids.contains(&id_lower)
+                || (!slug.is_empty() && seen_slugs.contains(&slug))
+                || (ip_non_lo && seen_ips.contains(ip_trimmed))
+            {
+                continue;
             }
+            seen_ids.insert(id_lower);
+            if !slug.is_empty() {
+                seen_slugs.insert(slug);
+            }
+            if ip_non_lo {
+                seen_ips.insert(ip_trimmed.to_string());
+            }
+            nodes.push(p.clone());
+        }
+
+        // Merge active contributing leases (authoritative workers heartbeating via
+        // /oflo/cluster/lease/heartbeat even when not listed in `self.peers`).
+        let mut active_leases = self.lease_registry.active_leases(Utc::now());
+        active_leases.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        for lease in active_leases {
+            let cap = &lease.capability;
+            if !cap.contribute_hardware {
+                continue;
+            }
+            let id_lower = lease.node_id.to_ascii_lowercase();
+            let host_name = if cap.host_name.trim().is_empty() {
+                lease.node_id.clone()
+            } else {
+                cap.host_name.clone()
+            };
+            let slug = canonical_machine_slug(&lease.node_id, &host_name);
+            let lan_ip = lease
+                .observed_peer_ip
+                .as_deref()
+                .filter(|ip| is_non_loopback_ip_str(ip))
+                .unwrap_or(cap.preferred_ip.as_str())
+                .trim()
+                .to_string();
+            let ip_non_lo = is_non_loopback_ip_str(&lan_ip);
+            let gpus = if !cap.gpus.is_empty() {
+                cap.gpus.clone()
+            } else if cap.vram_total_mb > 0 {
+                vec![GpuDeviceSpec {
+                    index: 0,
+                    name: cap.gpu_name.clone(),
+                    vram_total_mb: cap.vram_total_mb,
+                    vram_free_mb: cap.vram_free_mb,
+                    mem_bw_gbps: cap.gpu_bw_gbps.unwrap_or(0.0),
+                    ..GpuDeviceSpec::default()
+                }]
+            } else {
+                Vec::new()
+            };
+            let link_class = match cap.link_class {
+                crate::cluster::models::WireLinkClass::EthernetDirect
+                | crate::cluster::models::WireLinkClass::EthernetSwitch => LinkClass::WiredEthernet,
+                crate::cluster::models::WireLinkClass::LanWifi => LinkClass::Wifi,
+            };
+            let already_seen = seen_ids.contains(&id_lower)
+                || (!slug.is_empty() && seen_slugs.contains(&slug))
+                || (ip_non_lo && seen_ips.contains(&lan_ip));
+            if already_seen {
+                if let Some(existing) = nodes.iter_mut().find(|n| {
+                    n.node_id.eq_ignore_ascii_case(&lease.node_id)
+                        || (!slug.is_empty()
+                            && canonical_machine_slug(&n.node_id, &n.host_name) == slug)
+                        || (ip_non_lo && n.lan_ip.trim() == lan_ip)
+                }) {
+                    if !existing.is_coordinator {
+                        if !existing.online {
+                            existing.online = true;
+                        }
+                        if existing.gpus.is_empty() && !gpus.is_empty() {
+                            existing.gpus = gpus;
+                        }
+                    }
+                }
+                continue;
+            }
+            seen_ids.insert(id_lower);
+            if !slug.is_empty() {
+                seen_slugs.insert(slug);
+            }
+            if ip_non_lo {
+                seen_ips.insert(lan_ip.clone());
+            }
+            nodes.push(NodeHardwareProfile {
+                node_id: lease.node_id.clone(),
+                host_name,
+                lan_ip,
+                is_coordinator: false,
+                node_mode: ClusterMachineRole::Host,
+                contribute_host_hardware: cap.contribute_hardware,
+                link_class,
+                link_speed_mbps: cap.estimated_bandwidth_mbps.round().max(0.0) as u64,
+                gpus,
+                ram_total_mb: cap.ram_total_mb,
+                ram_free_mb: cap.ram_free_mb,
+                online: true,
+                ..NodeHardwareProfile::default()
+            });
         }
         nodes
     }
@@ -1805,83 +2244,104 @@ impl ClusterSupervisorState {
             )
         };
 
-        let peers: Vec<ClusterPeerSummary> = nodes
-            .iter()
-            .map(|n| {
-                let (role_str, stage_label, wifi_ov) = plan
-                    .as_ref()
-                    .and_then(|p| p.assignments.iter().find(|a| a.node_id == n.node_id))
-                    .map(|a| match &a.role {
-                        ClusterNodeRole::Coordinator {
-                            layer_start,
-                            layer_end,
-                            ..
-                        } => (
-                            "coordinator".to_string(),
-                            format!("Stage 0 (L{layer_start}..{layer_end})"),
-                            false,
-                        ),
-                        ClusterNodeRole::Backbone {
-                            stage_index,
-                            layer_start,
-                            layer_end,
-                            manual_wifi_override,
-                            ..
-                        } => (
-                            "backbone".to_string(),
-                            format!("Stage {stage_index} (L{layer_start}..{layer_end})"),
-                            *manual_wifi_override,
-                        ),
-                        ClusterNodeRole::ElasticHelper { .. } => {
-                            ("helper".to_string(), "Elastic Draft Helper".to_string(), false)
-                        }
-                        ClusterNodeRole::Offline { reason } => {
-                            ("offline".to_string(), reason.clone(), false)
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        (
-                            if n.is_coordinator {
-                                "coordinator".to_string()
-                            } else {
-                                "auto".to_string()
-                            },
-                            String::new(),
-                            false,
-                        )
-                    });
+        let mut peers: Vec<ClusterPeerSummary> = Vec::with_capacity(nodes.len());
+        let mut peer_seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut peer_seen_slugs: BTreeSet<String> = BTreeSet::new();
+        let mut peer_seen_ips: BTreeSet<String> = BTreeSet::new();
+        for n in &nodes {
+            let id_lower = n.node_id.to_ascii_lowercase();
+            let slug = canonical_machine_slug(&n.node_id, &n.host_name);
+            let ip_trimmed = n.lan_ip.trim();
+            let ip_non_lo = is_non_loopback_ip_str(ip_trimmed);
+            if peer_seen_ids.contains(&id_lower)
+                || (!slug.is_empty() && peer_seen_slugs.contains(&slug))
+                || (ip_non_lo && peer_seen_ips.contains(ip_trimmed))
+            {
+                continue;
+            }
+            peer_seen_ids.insert(id_lower);
+            if !slug.is_empty() {
+                peer_seen_slugs.insert(slug);
+            }
+            if ip_non_lo {
+                peer_seen_ips.insert(ip_trimmed.to_string());
+            }
 
-                ClusterPeerSummary {
-                    node_id: n.node_id.clone(),
-                    host_name: n.host_name.clone(),
-                    lan_ip: n.lan_ip.clone(),
-                    is_coordinator: n.is_coordinator,
-                    node_mode: n.effective_node_mode(),
-                    contribute_host_hardware: n.contribute_host_hardware,
-                    link_class: n.link_class,
-                    link_speed_mbps: n.link_speed_mbps,
-                    rtt_ms_p50: n.estimated_rtt_ms(),
-                    goodput_mbps: n.estimated_goodput_mbps(),
-                    gpus: n.gpus.clone(),
-                    vram_total_mb: n.total_vram_mb(),
-                    ram_total_mb: n.ram_total_mb,
-                    ram_free_mb: n.ram_free_mb,
-                    storage_drives: n.storage_drives.clone(),
-                    selected_model_drive: n.selected_model_drive.clone(),
-                    llama_build_rev: n.llama_build_rev.clone(),
-                    role: role_str,
-                    stage_label,
-                    manual_wifi_override: wifi_ov,
-                    lease_remaining_sec: if active {
-                        (cfg.cluster.lease_ttl_ms / 1000) as i64
-                    } else {
-                        0
-                    },
-                    online: n.online,
-                    healthy: n.online,
-                }
-            })
-            .collect();
+            let (role_str, stage_label, wifi_ov) = plan
+                .as_ref()
+                .and_then(|p| p.assignments.iter().find(|a| a.node_id == n.node_id))
+                .map(|a| match &a.role {
+                    ClusterNodeRole::Coordinator {
+                        layer_start,
+                        layer_end,
+                        ..
+                    } => (
+                        "coordinator".to_string(),
+                        format!("Stage 0 (L{layer_start}..{layer_end})"),
+                        false,
+                    ),
+                    ClusterNodeRole::Backbone {
+                        stage_index,
+                        layer_start,
+                        layer_end,
+                        manual_wifi_override,
+                        ..
+                    } => (
+                        "backbone".to_string(),
+                        format!("Stage {stage_index} (L{layer_start}..{layer_end})"),
+                        *manual_wifi_override,
+                    ),
+                    ClusterNodeRole::ElasticHelper { .. } => (
+                        "helper".to_string(),
+                        "Elastic Draft Helper".to_string(),
+                        false,
+                    ),
+                    ClusterNodeRole::Offline { reason } => {
+                        ("offline".to_string(), reason.clone(), false)
+                    }
+                })
+                .unwrap_or_else(|| {
+                    (
+                        if n.is_coordinator {
+                            "coordinator".to_string()
+                        } else {
+                            "auto".to_string()
+                        },
+                        String::new(),
+                        false,
+                    )
+                });
+
+            peers.push(ClusterPeerSummary {
+                node_id: n.node_id.clone(),
+                host_name: n.host_name.clone(),
+                lan_ip: n.lan_ip.clone(),
+                is_coordinator: n.is_coordinator,
+                node_mode: n.effective_node_mode(),
+                contribute_host_hardware: n.contribute_host_hardware,
+                link_class: n.link_class,
+                link_speed_mbps: n.link_speed_mbps,
+                rtt_ms_p50: n.estimated_rtt_ms(),
+                goodput_mbps: n.estimated_goodput_mbps(),
+                gpus: n.gpus.clone(),
+                vram_total_mb: n.total_vram_mb(),
+                ram_total_mb: n.ram_total_mb,
+                ram_free_mb: n.ram_free_mb,
+                storage_drives: n.storage_drives.clone(),
+                selected_model_drive: n.selected_model_drive.clone(),
+                llama_build_rev: n.llama_build_rev.clone(),
+                role: role_str,
+                stage_label,
+                manual_wifi_override: wifi_ov,
+                lease_remaining_sec: if active {
+                    (cfg.cluster.lease_ttl_ms / 1000) as i64
+                } else {
+                    0
+                },
+                online: n.online,
+                healthy: n.online,
+            });
+        }
 
         let warnings = plan
             .as_ref()
@@ -1896,13 +2356,118 @@ impl ClusterSupervisorState {
             None
         };
 
-        let contributing_nodes = self.build_contributing_nodes();
+        // Authoritative Shared Contract B: `contributingNodes` and `combinedVramMb` strictly
+        // reflect `lease_registry.active_leases(now)` (+ local server node when contributing).
+        // Passive unleased `host_contributions` appear ONLY in `configuredPendingNodes`.
+        let now_snap = Utc::now();
+        let active_leases = self.lease_registry.active_leases(now_snap);
+        let mut contributing_nodes: Vec<ContributingGpuNode> = Vec::new();
+        let mut leased_ids: BTreeSet<String> = BTreeSet::new();
+        let mut leased_ips: BTreeSet<String> = BTreeSet::new();
+        if cfg.cluster.effective_node_mode().is_server() && cfg.cluster.local_contributes_hardware() {
+            let gpu_name = local
+                .gpus
+                .first()
+                .map(|g| g.name.clone())
+                .unwrap_or_default();
+            let vram_total_mb = local.total_vram_mb();
+            let vram_used_mb: u64 = local
+                .gpus
+                .iter()
+                .map(|g| g.vram_total_mb.saturating_sub(g.vram_free_mb))
+                .sum();
+            leased_ids.insert(local.node_id.to_ascii_lowercase());
+            if is_non_loopback_ip_str(&local.lan_ip) {
+                leased_ips.insert(local.lan_ip.trim().to_string());
+            }
+            contributing_nodes.push(ContributingGpuNode {
+                node_id: local.node_id.clone(),
+                machine_name: cfg.machine_name.clone(),
+                role: "server".to_string(),
+                gpu_name,
+                vram_total_mb,
+                vram_used_mb,
+                ram_total_mb: local.ram_total_mb,
+                util_pct: 0.0,
+                online: true,
+                is_local_machine: true,
+            });
+        }
+        for lease in &active_leases {
+            let lid = lease.node_id.to_ascii_lowercase();
+            if leased_ids.contains(&lid) {
+                continue;
+            }
+            leased_ids.insert(lid);
+            if let Some(ref ip) = lease.observed_peer_ip {
+                if is_non_loopback_ip_str(ip) {
+                    leased_ips.insert(ip.trim().to_string());
+                }
+            }
+            if is_non_loopback_ip_str(&lease.capability.preferred_ip) {
+                leased_ips.insert(lease.capability.preferred_ip.trim().to_string());
+            }
+            contributing_nodes.push(ContributingGpuNode {
+                node_id: lease.node_id.clone(),
+                machine_name: if lease.capability.host_name.trim().is_empty() {
+                    lease.node_id.clone()
+                } else {
+                    lease.capability.host_name.clone()
+                },
+                role: if lease.capability.role.trim().is_empty() {
+                    "host".to_string()
+                } else {
+                    lease.capability.role.clone()
+                },
+                gpu_name: lease.capability.gpu_name.clone(),
+                vram_total_mb: lease.capability.vram_total_mb,
+                vram_used_mb: lease
+                    .capability
+                    .vram_total_mb
+                    .saturating_sub(lease.capability.vram_free_mb),
+                ram_total_mb: lease.capability.ram_total_mb,
+                util_pct: lease.capability.gpu_util_pct,
+                online: true,
+                is_local_machine: lease.node_id == self.node_id,
+            });
+        }
+        let combined_vram_mb: u64 = contributing_nodes.iter().map(|n| n.vram_total_mb).sum();
+        let configured_pending_nodes: Vec<ContributingGpuNode> = {
+            let mut map = self
+                .host_contributions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, entry| entry.expires_at_utc > now_snap);
+            map.values()
+                .filter(|c| {
+                    let id_l = c.node.node_id.to_ascii_lowercase();
+                    !leased_ids.contains(&id_l)
+                        && !(is_non_loopback_ip_str(&c.lan_ip)
+                            && leased_ips.contains(c.lan_ip.trim()))
+                })
+                .map(|c| c.node.clone())
+                .collect()
+        };
         let leases = self.lease_registry.all_leases();
         let inference_pool_mode = *self
             .inference_pool_mode
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let cluster_errors = self.lease_registry.cluster_errors();
+        let (local_worker_phase, local_worker_error, _) = self
+            .local_worker_phase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let local_worker_work_unit = self
+            .local_worker_work_unit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let local_worker_throughput = *self
+            .local_worker_throughput
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         ClusterStatusSnapshot {
             active,
@@ -1918,6 +2483,8 @@ impl ClusterSupervisorState {
             active_link_speed_mbps: nic_speed,
             peers,
             contributing_nodes,
+            configured_pending_nodes,
+            combined_vram_mb,
             local_drives: local.storage_drives,
             drive_selection,
             active_plan: plan,
@@ -1926,6 +2493,10 @@ impl ClusterSupervisorState {
             leases,
             inference_pool_mode,
             cluster_errors,
+            local_worker_phase,
+            local_worker_error,
+            local_worker_work_unit,
+            local_worker_throughput,
             warnings,
             message: if active {
                 format!("LAN Cluster active (epoch #{epoch}).")
@@ -1936,6 +2507,14 @@ impl ClusterSupervisorState {
     }
 
     pub fn local_coordinator_capability(&self) -> ClusterNodeCapability {
+        if let Some(overridden) = self
+            .local_capability_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return overridden;
+        }
         let cfg = self.config_store.load();
         let local = self
             .local_profile
@@ -1951,6 +2530,7 @@ impl ClusterSupervisorState {
                 "host"
             },
             cfg.cluster.local_contributes_hardware(),
+            cfg.cluster.transport_mode,
             cfg.cluster.preferred_nic_name.as_deref(),
             DEFAULT_RPC_GUARD_PORT,
             DEFAULT_SLOT_GUARD_PORT,
@@ -1966,9 +2546,33 @@ impl ClusterSupervisorState {
         if !local.lan_ip.trim().is_empty() && cap.preferred_ip == "127.0.0.1" {
             cap.preferred_ip = local.lan_ip.clone();
         }
+        let engine_dir = self.config_store.resolve_engine_dir();
+        let engine_manifest = self.model_relay.get_engine_bundle_manifest();
+        let discovered_dirs = discover_local_llama_engine_dirs(Some(&engine_dir));
+        let rpc_names: &[&str] = if cfg!(windows) {
+            &["ggml-rpc-server.exe", "rpc-server.exe"]
+        } else {
+            &["ggml-rpc-server", "rpc-server"]
+        };
+        let llama_names: &[&str] = if cfg!(windows) {
+            &["llama-server.exe"]
+        } else {
+            &["llama-server"]
+        };
+        let rpc_ready = resolve_rpc_server_exe(&engine_dir).is_file()
+            || engine_manifest.as_ref().is_some_and(|m| m.has_rpc_server)
+            || discovered_dirs
+                .iter()
+                .any(|d| dir_has_any_engine_exe(d, rpc_names));
+        let llama_ready = resolve_llama_server_exe(&engine_dir).is_file()
+            || engine_manifest.as_ref().is_some_and(|m| m.has_llama_server)
+            || discovered_dirs
+                .iter()
+                .any(|d| dir_has_any_engine_exe(d, llama_names));
         cap.training_venv_ready = self.training_capable;
         cap.unsloth_available = self.training_capable;
-        cap.llama_cpp_ready = true;
+        cap.llama_cpp_ready = llama_ready || rpc_ready;
+        cap.rpc_server_ready = rpc_ready;
         let (phase, err, sync_pct) = self
             .local_worker_phase
             .lock()
@@ -1977,6 +2581,10 @@ impl ClusterSupervisorState {
         cap.worker_phase = phase;
         cap.worker_error = err;
         cap.sync_progress_pct = sync_pct;
+        cap.observed_steps_per_sec = *self
+            .local_worker_throughput
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         cap
     }
 
@@ -2003,7 +2611,13 @@ impl ClusterSupervisorState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| cfg.active_model.digest.clone());
-        let model_gguf_mb = ((cfg.active_model.size_bytes.max(0) as u64) / (1024 * 1024)).max(2048);
+        let model_gguf_mb = ModelArchitectureSpec::infer_from_tag_and_bytes(
+            &model_tag,
+            &model_digest,
+            cfg.active_model.size_bytes.max(0) as u64,
+        )
+        .effective_gguf_size_mb()
+        .max(2048);
         let max_slots = cfg.slots.resolved_count.max(1) as u32;
         let ctx_size = cfg.slots.kv_per_slot_tokens.max(4096) as u32;
         let token = self
@@ -2071,18 +2685,33 @@ impl ClusterSupervisorState {
             .is_ok_and(|r| r.status().is_success())
     }
 
+    pub fn register_engine_bundle_for_relay(self: &Arc<Self>) {
+        let st = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let engine_dir = st.config_store.resolve_engine_dir();
+            let search_dirs = discover_local_llama_engine_dirs(Some(&engine_dir));
+            let _ = st.model_relay.build_or_refresh_engine_bundle(&search_dirs);
+        });
+    }
+
     pub fn register_active_model_for_relay(self: &Arc<Self>) {
+        // Always refresh LAN engine binary bundle on the blocking threadpool (non-fatal if absent).
+        self.register_engine_bundle_for_relay();
+
         let cfg = self.config_store.load();
         let tag = cfg.active_model.tag.trim().to_string();
         let digest = cfg.active_model.digest.trim().to_string();
-        let gguf_paths: Vec<PathBuf> = cfg
+        let ollama_gguf_paths: Vec<PathBuf> = cfg
             .active_model
             .gguf_paths
             .iter()
             .map(PathBuf::from)
             .filter(|p| p.is_file())
             .collect();
-        if tag.is_empty() && gguf_paths.is_empty() {
+        let training_dir = self.config_store.resolve_training_dir(Some(&cfg));
+        let training_gguf_shards = discover_local_training_gguf_shards(&training_dir);
+
+        if tag.is_empty() && ollama_gguf_paths.is_empty() && training_gguf_shards.is_empty() {
             return;
         }
         if !tag.is_empty() {
@@ -2091,25 +2720,37 @@ impl ClusterSupervisorState {
         if !digest.is_empty() {
             *self.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest.clone());
         }
-        if gguf_paths.is_empty() {
+        if ollama_gguf_paths.is_empty() && training_gguf_shards.is_empty() {
             return;
         }
         let st = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let pairs: Vec<(String, PathBuf)> = gguf_paths
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let name = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| format!("shard-{i}.gguf"));
-                    (name, p)
-                })
-                .collect();
             let explicit_dig = if digest.is_empty() { None } else { Some(digest.as_str()) };
-            if let Ok(manifest) = st.model_relay.register_model_paths(&tag, explicit_dig, "gguf", &pairs) {
-                *st.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(manifest.digest);
+            let mut registered_primary = false;
+            if !ollama_gguf_paths.is_empty() {
+                if let Ok(manifest) = st.model_relay.register_gguf_shards(
+                    &tag,
+                    explicit_dig,
+                    &ollama_gguf_paths,
+                ) {
+                    *st.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(manifest.digest);
+                    registered_primary = true;
+                }
+            }
+            if !training_gguf_shards.is_empty() {
+                let train_dig = if registered_primary { None } else { explicit_dig };
+                let train_tag = if tag.is_empty() { "local-training-gguf" } else { tag.as_str() };
+                if let Ok(manifest) = st.model_relay.register_gguf_shards(
+                    train_tag,
+                    train_dig,
+                    &training_gguf_shards,
+                ) {
+                    if !registered_primary {
+                        *st.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(manifest.digest);
+                    }
+                }
             }
         });
     }
@@ -2128,11 +2769,37 @@ impl ClusterSupervisorState {
         let port = *self.bound_port.lock().unwrap_or_else(|e| e.into_inner());
         let sm = self.server_mode.read_status();
         let rec = sm.effective_reclaimed();
-        let coord = self
+        let mut coord = self
             .paired_coordinator
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // Overlay live WorkerAgent state when attached (so /oflo/node/status reflects live pairing).
+        let live_wc = self
+            .worker_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ref wc) = live_wc {
+            let (_phase, _err, _pct, _wu, coord_url) = wc.live_appliance_snapshot();
+            if !coord.paired && !coord_url.trim().is_empty() {
+                if let Some(host_part) = coord_url
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .split('/')
+                    .next()
+                {
+                    let ip_only = host_part.split(':').next().unwrap_or("");
+                    if !ip_only.is_empty() {
+                        coord.paired = true;
+                        coord.ip = ip_only.to_string();
+                        if coord.host_name.is_empty() {
+                            coord.host_name = ip_only.to_string();
+                        }
+                    }
+                }
+            }
+        }
 
         let active_lease = {
             let guard = self
@@ -2373,9 +3040,56 @@ fn guard_cluster_req(
     remote_ip: IpAddr,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
+    guard_cluster_req_scoped(state, remote_ip, headers, AuthScope::CoordinatorIngress)
+}
+
+fn guard_cluster_req_scoped(
+    state: &ClusterSupervisorState,
+    remote_ip: IpAddr,
+    headers: &HeaderMap,
+    scope: AuthScope,
+) -> Result<(), Response> {
     let cfg = state.config_store.load();
     let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
     let has_ll = state.has_physical_wired_link_local_nic();
+    if scope == AuthScope::WorkerWake {
+        let norm_ip = lan_policy::normalize_ip(remote_ip);
+        let allowed_ip = lan_policy::is_trusted_lan_or_loopback(norm_ip)
+            || (allow_ll
+                && has_ll
+                && lan_policy::is_trusted_cluster_lan_ip(norm_ip, LinkClass::WiredEthernet));
+        if !allowed_ip {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "forbidden_ip" })),
+            )
+                .into_response());
+        }
+        if lan_policy::is_loopback(norm_ip) {
+            return Ok(());
+        }
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+            .map(str::trim)
+            .unwrap_or("");
+        if provided.is_empty() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "bearer_token_required" })),
+            )
+                .into_response());
+        }
+        if !state.pairing.validate_cluster_bearer_token(provided, true) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "invalid_bearer_token" })),
+            )
+                .into_response());
+        }
+        return Ok(());
+    }
     let expected = state.pairing.get_expected_host_token();
     check_cluster_auth(remote_ip, headers, expected.as_deref(), allow_ll, has_ll)
 }
@@ -2423,6 +3137,10 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
             "/oflo/cluster/worker/wake",
             post(handle_cluster_worker_wake),
         )
+        .route(
+            "/oflo/cluster/worker/status",
+            get(handle_cluster_worker_status),
+        )
         .route("/oflo/cluster/config", post(handle_cluster_config_patch))
         .route(
             "/oflo/cluster/worker/phase",
@@ -2435,6 +3153,14 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
         .route(
             "/oflo/cluster/training-bundle/archive",
             get(handle_training_bundle_archive),
+        )
+        .route(
+            "/oflo/cluster/engine-bundle/manifest",
+            get(handle_engine_bundle_manifest),
+        )
+        .route(
+            "/oflo/cluster/engine-bundle/archive",
+            get(handle_engine_bundle_archive),
         )
         .route(
             "/oflo/cluster/models/{digest}/manifest",
@@ -2456,32 +3182,56 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
         )
         .route("/oflo/cluster/train/stop", post(handle_cluster_train_stop))
         .route(
-            "/oflo/cluster/train/upload-delta",
-            post(handle_cluster_train_upload_delta),
+            "/oflo/cluster/train/session/end",
+            post(handle_train_session_end),
         )
         .route(
-            "/oflo/cluster/train/checkpoint/{round}",
-            get(handle_cluster_train_checkpoint),
+            "/oflo/cluster/train/session-end",
+            post(handle_train_session_end),
+        )
+        .route(
+            "/oflo/cluster/train/prewarm",
+            post(handle_train_prewarm),
         )
         .route(
             "/oflo/cluster/train/rounds/begin",
-            post(handle_train_round_begin),
+            post(handle_train_round_begin)
+                .layer(axum::extract::DefaultBodyLimit::max(DEFAULT_CLUSTER_BODY_LIMIT_BYTES)),
         )
         .route(
             "/oflo/cluster/train/rounds/{round}/shard/{node_id}",
             get(handle_train_round_shard),
         )
         .route(
+            "/oflo/cluster/train/rounds/{round}/shard/{node_id}/file",
+            get(handle_train_round_shard_file),
+        )
+        .route(
             "/oflo/cluster/train/rounds/{round}/delta",
-            post(handle_train_round_delta),
+            post(handle_train_round_delta)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_CLUSTER_DELTA_BYTES)),
         )
         .route(
             "/oflo/cluster/train/rounds/{round}/barrier",
             get(handle_train_round_barrier),
         )
         .route(
+            "/oflo/cluster/train/rounds/{round}/demote",
+            post(handle_train_round_demote),
+        )
+        .route(
             "/oflo/cluster/train/rounds/{round}/checkpoint",
-            post(handle_train_round_checkpoint_upload).get(handle_train_round_checkpoint_download),
+            post(handle_train_round_checkpoint_upload)
+                .get(handle_train_round_checkpoint_download)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_CLUSTER_DELTA_BYTES)),
+        )
+        .route(
+            "/oflo/cluster/train/rounds/{round}/workunits",
+            get(handle_train_round_workunits),
+        )
+        .route(
+            "/oflo/cluster/train/workunits/enqueue",
+            post(handle_train_workunit_enqueue),
         )
         .route(
             "/oflo/cluster/train/workunits/claim",
@@ -2508,6 +3258,21 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
             post(handle_node_sm_restore),
         )
         .route("/oflo/node/restore", post(handle_node_sm_restore))
+        // Native Rust backend control/supervision routes on :11438
+        .route("/oflo/backend/telemetry", get(handle_backend_telemetry))
+        .route(
+            "/oflo/backend/training/logs",
+            get(handle_backend_training_logs),
+        )
+        .route(
+            "/oflo/backend/training/supervisor/start",
+            post(handle_backend_training_supervisor_start),
+        )
+        .route(
+            "/oflo/backend/training/supervisor/stop",
+            post(handle_backend_training_supervisor_stop),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(DEFAULT_CLUSTER_BODY_LIMIT_BYTES))
         .with_state(state)
 }
 
@@ -2525,6 +3290,13 @@ pub async fn start_cluster_daemon(
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, port)).await?;
     let local_addr = listener.local_addr()?;
     *state.bound_port.lock().unwrap_or_else(|e| e.into_inner()) = local_addr.port();
+
+    if port != 0
+        && state.config_store.load().cluster.effective_node_mode().is_server()
+        && state.model_relay.get_engine_bundle_manifest().is_none()
+    {
+        state.register_engine_bundle_for_relay();
+    }
 
     let (tx, mut rx) = oneshot::channel::<()>();
     let reaper_state = Arc::clone(&state);
@@ -2603,6 +3375,12 @@ pub async fn start_cluster_daemon_multi_bind(
         *state.bound_port.lock().unwrap_or_else(|e| e.into_inner()) = first.port();
     }
 
+    if state.config_store.load().cluster.effective_node_mode().is_server()
+        && state.model_relay.get_engine_bundle_manifest().is_none()
+    {
+        state.register_engine_bundle_for_relay();
+    }
+
     let (tx, rx) = oneshot::channel::<()>();
     let shutdown_notify = Arc::new(Notify::new());
     let sn_wait = Arc::clone(&shutdown_notify);
@@ -2639,7 +3417,10 @@ pub async fn start_cluster_daemon_multi_bind(
             .into_make_service_with_connect_info::<SocketAddr>();
         let sn = Arc::clone(&shutdown_notify);
         server_handles.push(tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            let nodelay_listener = listener.tap_io(|stream| {
+                let _ = stream.set_nodelay(true);
+            });
+            let _ = axum::serve(nodelay_listener, app)
                 .with_graceful_shutdown(async move {
                     sn.notified().await;
                 })
@@ -3117,7 +3898,92 @@ async fn handle_cluster_train_status(
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    Json(st.cluster_training_status_snapshot()).into_response()
+    let mut snap = st.cluster_training_status_snapshot();
+    if !snap.active && st.train_coordinator.has_active_round() {
+        snap.active = true;
+    }
+    let ema = st.train_coordinator.ema_snapshot();
+    let local_cap = st.local_coordinator_capability();
+    let local_throughput = *st
+        .local_worker_throughput
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut val = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+    if let Some(arr) = val.get_mut("participants").and_then(Value::as_array_mut) {
+        for item in arr.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let node_id = obj
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if node_id.is_empty() {
+                continue;
+            }
+            if node_id == st.node_id {
+                let metric = ema
+                    .get(&node_id)
+                    .copied()
+                    .or(local_throughput)
+                    .or(local_cap.observed_steps_per_sec);
+                let local_tier = st
+                    .train_coordinator
+                    .get_shard(snap.current_round, &node_id)
+                    .map(|s| s.participant.fit.tier)
+                    .unwrap_or(TrainingTier::FullGpu);
+                obj.insert(
+                    "workerPhase".to_string(),
+                    serde_json::to_value(local_cap.worker_phase).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "workerError".to_string(),
+                    serde_json::to_value(&local_cap.worker_error).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "throughputMetric".to_string(),
+                    serde_json::to_value(metric).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "assignedTrainingTier".to_string(),
+                    serde_json::to_value(local_tier).unwrap_or(Value::Null),
+                );
+                obj.insert("role".to_string(), json!(local_cap.role));
+                obj.insert(
+                    "tier".to_string(),
+                    serde_json::to_value(local_tier).unwrap_or(Value::Null),
+                );
+            } else if let Some(lease) = st.lease_registry.get_lease(&node_id) {
+                let metric = ema
+                    .get(&node_id)
+                    .copied()
+                    .or(lease.capability.observed_steps_per_sec);
+                obj.insert(
+                    "workerPhase".to_string(),
+                    serde_json::to_value(lease.capability.worker_phase).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "workerError".to_string(),
+                    serde_json::to_value(&lease.capability.worker_error).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "throughputMetric".to_string(),
+                    serde_json::to_value(metric).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "assignedTrainingTier".to_string(),
+                    serde_json::to_value(lease.assigned_training_tier).unwrap_or(Value::Null),
+                );
+                obj.insert("role".to_string(), json!(lease.capability.role));
+                obj.insert(
+                    "tier".to_string(),
+                    serde_json::to_value(lease.assigned_training_tier).unwrap_or(Value::Null),
+                );
+            }
+        }
+    }
+    Json(val).into_response()
 }
 
 async fn handle_cluster_train_plan(
@@ -3232,25 +4098,61 @@ async fn handle_cluster_train_start(
     .into_response()
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SessionScopedStopBody {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
 async fn handle_cluster_train_stop(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     State(st): State<Arc<ClusterSupervisorState>>,
+    body: Option<Json<SessionScopedStopBody>>,
 ) -> Response {
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    let (was_active, snap) = st.stop_cluster_training();
+    let exp_sid = body.and_then(|b| b.0.session_id);
+    let (was_active, snap) = st.end_training_session_scoped("train_stop", exp_sid.as_deref());
     Json(ClusterTrainingActionResponse {
         ok: true,
         message: if was_active {
-            "Cluster training stopped cleanly and worker children reaped.".to_string()
+            "Cluster training stopped cleanly, rounds cleared, and workers woken to standby."
+                .to_string()
         } else {
-            "Cluster training was already idle.".to_string()
+            "Cluster training was already idle or belonged to another active session.".to_string()
         },
         status: Some(snap),
         plan: None,
     })
+    .into_response()
+}
+
+async fn handle_train_session_end(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    body: Option<Json<SessionScopedStopBody>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let exp_sid = body.and_then(|b| b.0.session_id);
+    let (was_active, snap) =
+        st.end_training_session_scoped("train_session_end", exp_sid.as_deref());
+    Json(json!({
+        "ok": true,
+        "wasActive": was_active,
+        "active": snap.active,
+        "status": snap,
+        "message": if was_active {
+            "Training session ended cleanly; remote workers returned to standby/inference."
+        } else {
+            "Training session was already inactive or belonged to another active session."
+        }
+    }))
     .into_response()
 }
 
@@ -3595,6 +4497,7 @@ async fn handle_cluster_heartbeat(
     }
     let requested_epoch = req.cluster_epoch;
     let requested_ttl = req.lease_ttl_sec;
+    let last_rtt_ms = req.last_rtt_ms.filter(|v| v.is_finite() && *v >= 0.0);
     let Some(mut cap) = req.into_capability() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -3609,15 +4512,28 @@ async fn handle_cluster_heartbeat(
         )
             .into_response();
     }
+    let observed_peer_ip = lan_policy::normalize_ip(addr.ip());
     if cap.preferred_ip.trim().is_empty() {
-        cap.preferred_ip = lan_policy::normalize_ip(addr.ip()).to_string();
+        cap.preferred_ip = observed_peer_ip.to_string();
     }
+    let cfg_now = st.config_store.load();
+    let coord_route_ip = lan_policy::select_matching_local_cluster_ip(
+        Some(observed_peer_ip),
+        cfg_now.cluster.transport_mode,
+        cfg_now.cluster.preferred_nic_name.as_deref(),
+    );
+    let coord_route_opt = (!coord_route_ip.trim().is_empty()).then_some(coord_route_ip);
 
     let now = Utc::now();
-    let rec = match st
-        .lease_registry
-        .upsert_heartbeat(now, cap, requested_epoch, requested_ttl)
-    {
+    let rec = match st.lease_registry.upsert_heartbeat_with_route(
+        now,
+        cap,
+        requested_epoch,
+        requested_ttl,
+        Some(observed_peer_ip.to_string()),
+        coord_route_opt,
+        last_rtt_ms,
+    ) {
         Ok(r) => r,
         Err(fence) => {
             return (
@@ -3657,6 +4573,10 @@ async fn handle_cluster_heartbeat(
         .model_relay
         .get_training_bundle_manifest()
         .map(|m| m.version_sha256);
+    let engine_bundle_ver = st
+        .model_relay
+        .get_engine_bundle_manifest()
+        .map(|m| m.version_sha256);
     let desired_digest = st
         .desired_model_digest
         .lock()
@@ -3671,6 +4591,7 @@ async fn handle_cluster_heartbeat(
     Json(st.lease_registry.build_directive(
         &updated,
         bundle_ver,
+        engine_bundle_ver,
         desired_digest,
         desired_tag,
     ))
@@ -3725,17 +4646,54 @@ async fn handle_cluster_worker_wake(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     State(st): State<Arc<ClusterSupervisorState>>,
-    Json(req): Json<WorkerWakeRequest>,
+    body: Option<Json<WorkerWakeRequest>>,
 ) -> Response {
-    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+    if let Err(resp) = guard_cluster_req_scoped(&st, addr.ip(), &headers, AuthScope::WorkerWake) {
         return resp;
     }
+    let reason = body
+        .map(|b| b.0.reason)
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| "wake".to_string());
     st.worker_wake_notify.notify_waiters();
     Json(json!({
         "ok": true,
         "woken": true,
-        "reason": req.reason,
+        "reason": reason,
         "clusterEpoch": st.lease_registry.current_epoch(),
+    }))
+    .into_response()
+}
+
+async fn handle_cluster_worker_status(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let (phase, worker_error, sync_progress_pct) = st
+        .local_worker_phase
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let throughput_metric = *st
+        .local_worker_throughput
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let active_work_unit = st
+        .local_worker_work_unit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    Json(json!({
+        "ok": true,
+        "phase": phase,
+        "workerError": worker_error,
+        "syncProgressPct": sync_progress_pct,
+        "throughputMetric": throughput_metric,
+        "activeWorkUnit": active_work_unit,
     }))
     .into_response()
 }
@@ -3758,6 +4716,15 @@ async fn handle_cluster_config_patch(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contribute_host_hardware = contrib;
+        // ROLE-1 fix: immediately flip live WorkerAgent `contribute_hardware` AtomicBool!
+        if let Some(wc) = st
+            .worker_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            wc.set_contribute_hardware(contrib);
+        }
     }
     if let Some(ttl) = req.lease_ttl_sec {
         let clamped = clamp_lease_ttl_sec(ttl);
@@ -3864,6 +4831,76 @@ async fn handle_training_bundle_archive(
     stream_file_response(path, Some(sha), range_hdr, "application/x-tar").await
 }
 
+async fn handle_engine_bundle_manifest(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    match st.model_relay.get_engine_bundle_manifest() {
+        Some(m) => Json(m).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "engine_bundle_not_ready" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_engine_bundle_archive(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let Some((path, manifest)) = st.model_relay.get_engine_bundle_archive() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "engine_bundle_not_ready" })),
+        )
+            .into_response();
+    };
+    let etag_val = format!("\"{}\"", manifest.version_sha256);
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    if range_hdr.is_none() {
+        if let Some(inm) = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+        {
+            let matched = inm.split(',').any(|token| {
+                let t = token.trim();
+                let stripped = t.strip_prefix("W/").unwrap_or(t).trim_matches('"');
+                t == "*" || stripped.eq_ignore_ascii_case(&manifest.version_sha256)
+            });
+            if matched {
+                let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+                    resp.headers_mut().insert(header::ETAG, hv);
+                }
+                if let Ok(hv) = HeaderValue::from_str(&manifest.version_sha256) {
+                    resp.headers_mut().insert("X-Oflo-Sha256", hv);
+                }
+                return resp;
+            }
+        }
+    }
+    let mut resp = stream_file_response(
+        path,
+        Some(manifest.version_sha256),
+        range_hdr,
+        "application/x-tar",
+    )
+    .await;
+    if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+        resp.headers_mut().insert(header::ETAG, hv);
+    }
+    resp
+}
+
 async fn handle_model_manifest(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -3909,6 +4946,387 @@ async fn handle_model_file_range(
     .await
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrainPrewarmRequest {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    model: Option<ModelArchitectureSpec>,
+    #[serde(default)]
+    base_model_tag: Option<String>,
+    #[serde(default)]
+    base_model_digest: Option<String>,
+    #[serde(default)]
+    lora_r: Option<u32>,
+    #[serde(default)]
+    lora_alpha: Option<u32>,
+    #[serde(default)]
+    target_modules: Option<Vec<String>>,
+    #[serde(default)]
+    max_seq_len: Option<u32>,
+    #[serde(default)]
+    target_effective_batch: Option<u32>,
+    #[serde(default)]
+    sync_every_steps: Option<u32>,
+    #[serde(default)]
+    start_round: Option<u32>,
+    #[serde(default)]
+    coordinator_base_url: Option<String>,
+    #[serde(default)]
+    parallelism_mode: Option<String>,
+    #[serde(default)]
+    pipeline_stage0_supported: Option<bool>,
+    #[serde(default)]
+    pub master_addr: Option<String>,
+    #[serde(default)]
+    pub master_port: Option<u16>,
+}
+
+fn resolve_training_model_spec(
+    st: &ClusterSupervisorState,
+    cfg: &OfloConfig,
+    explicit_model: Option<ModelArchitectureSpec>,
+    base_model_tag: Option<&str>,
+    base_model_digest: Option<&str>,
+) -> (String, ModelArchitectureSpec) {
+    let desired_tag = st
+        .desired_model_tag
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default();
+    let desired_digest = st
+        .desired_model_digest
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default();
+
+    let resolved_tag = explicit_model
+        .as_ref()
+        .map(|m| m.model_tag.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            base_model_tag
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let t = cfg.active_model.tag.trim();
+            if !t.is_empty() {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| desired_tag.trim().to_string());
+
+    let model_spec = explicit_model.unwrap_or_else(|| {
+        let digest = base_model_digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let d = cfg.active_model.digest.trim();
+                if !d.is_empty() {
+                    Some(d)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| desired_digest.trim());
+        let size_bytes = cfg.active_model.size_bytes.max(0) as u64;
+        ModelArchitectureSpec::infer_from_tag_and_bytes(&resolved_tag, digest, size_bytes)
+    });
+
+    (resolved_tag, model_spec)
+}
+
+fn build_cluster_train_participants(
+    st: &ClusterSupervisorState,
+    plan: &TrainingRoundPlan,
+    local_cap: &ClusterNodeCapability,
+    cfg: &OfloConfig,
+    last_completed_round: u32,
+) -> (Vec<ClusterTrainParticipant>, u64, Vec<String>) {
+    let mut participants = Vec::with_capacity(plan.participants.len());
+    let mut combined_vram_mb: u64 = 0;
+    let mut remote_participant_ids: Vec<String> = Vec::new();
+
+    for (idx, p) in plan.participants.iter().enumerate() {
+        let cap_opt = if p.node_id == st.node_id {
+            Some(local_cap.clone())
+        } else {
+            st.lease_registry
+                .get_lease(&p.node_id)
+                .map(|l| l.capability)
+        };
+        let included = matches!(
+            p.fit.tier,
+            TrainingTier::FullGpu | TrainingTier::CpuOffload | TrainingTier::EvalOffload
+        );
+        let vram_mb = cap_opt.as_ref().map(|c| c.vram_total_mb).unwrap_or(0);
+        if included {
+            combined_vram_mb = combined_vram_mb.saturating_add(vram_mb);
+            if p.node_id != st.node_id {
+                remote_participant_ids.push(p.node_id.clone());
+            }
+        }
+        let status = match p.fit.tier {
+            TrainingTier::FullGpu | TrainingTier::CpuOffload => "training".to_string(),
+            TrainingTier::EvalOffload => "eval".to_string(),
+            TrainingTier::SoloExcluded => "excluded".to_string(),
+        };
+        let node_mode = cap_opt
+            .as_ref()
+            .and_then(|c| ClusterMachineRole::parse_loose(&c.role))
+            .unwrap_or(if p.node_id == st.node_id {
+                cfg.cluster.effective_node_mode()
+            } else {
+                ClusterMachineRole::Host
+            });
+        let link_class = cap_opt
+            .as_ref()
+            .map(|c| match c.link_class {
+                crate::cluster::models::WireLinkClass::EthernetDirect
+                | crate::cluster::models::WireLinkClass::EthernetSwitch => {
+                    LinkClass::WiredEthernet
+                }
+                crate::cluster::models::WireLinkClass::LanWifi => LinkClass::Wifi,
+            })
+            .unwrap_or(LinkClass::Unknown);
+        participants.push(ClusterTrainParticipant {
+            node_id: p.node_id.clone(),
+            host_name: cap_opt
+                .as_ref()
+                .map(|c| c.host_name.clone())
+                .unwrap_or_else(|| p.node_id.clone()),
+            lan_ip: cap_opt
+                .as_ref()
+                .map(|c| c.preferred_ip.clone())
+                .unwrap_or_default(),
+            node_mode,
+            contribute_host_hardware: cap_opt
+                .as_ref()
+                .map(|c| c.contribute_hardware)
+                .unwrap_or(true),
+            is_dedicated_node: node_mode.is_server(),
+            link_class,
+            gpu_name: cap_opt
+                .as_ref()
+                .map(|c| c.gpu_name.clone())
+                .unwrap_or_default(),
+            gpu_count: cap_opt
+                .as_ref()
+                .map(|c| {
+                    if !c.gpus.is_empty() {
+                        c.gpus.len() as u32
+                    } else if vram_mb > 0 {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(if vram_mb > 0 { 1 } else { 0 }),
+            vram_total_mb: vram_mb,
+            est_fp16_tflops: 0.0,
+            shard_percent: (p.shard_ratio * 10_000.0).round() / 100.0,
+            shard_index: idx,
+            included,
+            excluded_reason: if included {
+                None
+            } else {
+                Some(p.fit.reason.clone())
+            },
+            last_completed_round,
+            status,
+        });
+    }
+
+    (participants, combined_vram_mb, remote_participant_ids)
+}
+
+async fn handle_train_prewarm(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    body: Option<Json<TrainPrewarmRequest>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let cfg = st.config_store.load();
+    let now = Utc::now();
+    let start_round = req.start_round.unwrap_or(0);
+    let session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("session-r{start_round}"));
+    let (resolved_model_tag, model_spec) = resolve_training_model_spec(
+        &st,
+        &cfg,
+        req.model,
+        req.base_model_tag.as_deref(),
+        req.base_model_digest.as_deref(),
+    );
+
+    let lora_r = req.lora_r.filter(|&v| v > 0).unwrap_or(16);
+    let lora_alpha = req
+        .lora_alpha
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| lora_r.saturating_mul(2).max(32));
+    let target_modules = req.target_modules.unwrap_or_default();
+    let max_seq_len = req.max_seq_len.filter(|&v| v > 0).unwrap_or(2048);
+    let target_effective_batch = req.target_effective_batch.filter(|&v| v > 0).unwrap_or(8);
+    let sync_every_steps = req.sync_every_steps.filter(|&v| v > 0).unwrap_or(20);
+
+    let local_cap = st.local_coordinator_capability();
+    let bound_port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+    let effective_port = if bound_port > 0 {
+        bound_port
+    } else {
+        DEFAULT_CLUSTER_DAEMON_PORT
+    };
+    let coord_url = req
+        .coordinator_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !local_cap.preferred_ip.trim().is_empty() {
+                format!("http://{}:{effective_port}", local_cap.preferred_ip.trim())
+            } else {
+                format!("http://127.0.0.1:{effective_port}")
+            }
+        });
+
+    let mut participants_caps = vec![local_cap.clone()];
+    let mut warm_training_nodes: BTreeSet<String> = BTreeSet::new();
+    if st.is_cluster_training_active() {
+        warm_training_nodes.insert(local_cap.node_id.clone());
+        warm_training_nodes.insert(st.node_id.clone());
+    }
+    for lease in st.lease_registry.active_leases(now) {
+        if lease.node_id != st.node_id {
+            let holds_matching_train_unit = matches!(
+                &lease.assigned_work_unit,
+                WorkUnitSpec::TrainShard { base_model_digest: d, .. }
+                    | WorkUnitSpec::TrainPipelineStage { base_model_digest: d, .. }
+                if d.is_empty()
+                    || model_spec.model_digest.is_empty()
+                    || d == &model_spec.model_digest
+            );
+            if holds_matching_train_unit {
+                warm_training_nodes.insert(lease.node_id.clone());
+            }
+            participants_caps.push(lease.capability);
+        }
+    }
+    let ema = st.train_coordinator.ema_snapshot();
+    let opts = crate::cluster::compute_planner::RoundPlanOptions {
+        parallelism_mode: req
+            .parallelism_mode
+            .as_deref()
+            .map(crate::cluster::models::ParallelismMode::parse_loose)
+            .unwrap_or(crate::cluster::models::ParallelismMode::Auto),
+        master_addr: req.master_addr.clone(),
+        master_port: req.master_port,
+        scoped_ema: st.train_coordinator.scoped_ema_snapshot(),
+        demotions: st.train_coordinator.demotions_snapshot(),
+        warm_training_nodes,
+        pipeline_stage0_supported: req.pipeline_stage0_supported.unwrap_or(false),
+        ..Default::default()
+    };
+    let plan = crate::cluster::compute_planner::plan_training_round_with_options(
+        &session_id,
+        start_round,
+        &coord_url,
+        &participants_caps,
+        &model_spec,
+        lora_r,
+        lora_alpha,
+        target_modules,
+        max_seq_len,
+        target_effective_batch,
+        sync_every_steps,
+        100,
+        &ema,
+        &opts,
+    );
+
+    // Assign TrainShard / TrainEvalOffload to participating remote leases BEFORE marking active & waking.
+    for p in &plan.participants {
+        if p.node_id == st.node_id {
+            continue;
+        }
+        let included = matches!(
+            p.fit.tier,
+            TrainingTier::FullGpu | TrainingTier::CpuOffload | TrainingTier::EvalOffload
+        );
+        if included {
+            let work_id = format!("{session_id}-prewarm-r{start_round}-{}", p.node_id);
+            let _ = st.lease_registry.assign_work_unit(
+                &p.node_id,
+                p.fit.tier,
+                InferenceRole::Offline,
+                Some(work_id),
+                p.work_unit.clone(),
+            );
+        }
+    }
+
+    let (participants, combined_vram_mb, prewarmed_remote_nodes) = build_cluster_train_participants(
+        &st,
+        &plan,
+        &local_cap,
+        &cfg,
+        start_round.saturating_sub(1),
+    );
+
+    {
+        let mut guard = st
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.status.active = true;
+        guard.status.current_round = start_round;
+        if !resolved_model_tag.is_empty() {
+            guard.status.base_model = resolved_model_tag;
+        }
+        guard.status.sync_every_steps = plan.sync_every_steps;
+        guard.status.updated_utc = Some(now.to_rfc3339());
+        guard.status.participants = participants.clone();
+        guard.status.combined_vram_mb = combined_vram_mb;
+    }
+
+    // Wake participating remote workers immediately so they drop RPC and pre-load VRAM at t=0s.
+    if !prewarmed_remote_nodes.is_empty() {
+        st.wake_remote_workers(
+            Some(&prewarmed_remote_nodes),
+            format!("train_prewarm_r{start_round}"),
+        );
+    }
+
+    Json(json!({
+        "ok": true,
+        "sessionId": session_id,
+        "round": start_round,
+        "parallelismMode": plan.parallelism_mode,
+        "pipelineStages": plan.pipeline_stages,
+        "participants": participants,
+        "combinedVramMb": combined_vram_mb,
+        "prewarmedRemoteNodes": prewarmed_remote_nodes,
+        "plan": plan,
+    }))
+    .into_response()
+}
+
 async fn handle_train_round_begin(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -3918,27 +5336,55 @@ async fn handle_train_round_begin(
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    if req.model.is_none() {
-        let cfg = st.config_store.load();
-        let tag = req
-            .base_model_tag
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&cfg.active_model.tag);
-        let digest = req
-            .base_model_digest
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&cfg.active_model.digest);
-        let size_bytes = cfg.active_model.size_bytes.max(0) as u64;
-        req.model = Some(crate::cluster::compute_planner::ModelArchitectureSpec::infer_from_tag_and_bytes(
-            tag, digest, size_bytes,
-        ));
-    }
+    let cfg = st.config_store.load();
+    let (resolved_model_tag, model_spec) = resolve_training_model_spec(
+        &st,
+        &cfg,
+        req.model.take(),
+        req.base_model_tag.as_deref(),
+        req.base_model_digest.as_deref(),
+    );
+    req.model = Some(model_spec);
+    let now = Utc::now();
     let local_cap = st.local_coordinator_capability();
     let res = st
         .train_coordinator
-        .begin_round(req, local_cap, &st.lease_registry, Utc::now());
+        .begin_round(req, local_cap.clone(), &st.lease_registry, now);
+
+    // Mark cluster training active immediately so concurrent heartbeat inference-pool
+    // recomputation NEVER overwrites TrainShard leases back to RpcBackbone!
+    let (participants, combined_vram_mb, remote_participant_ids) = build_cluster_train_participants(
+        &st,
+        &res.plan,
+        &local_cap,
+        &cfg,
+        res.round.saturating_sub(1),
+    );
+
+    {
+        let mut guard = st
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.status.active = true;
+        guard.status.current_round = res.round;
+        if !resolved_model_tag.is_empty() {
+            guard.status.base_model = resolved_model_tag;
+        }
+        guard.status.sync_every_steps = res.plan.sync_every_steps;
+        guard.status.updated_utc = Some(now.to_rfc3339());
+        guard.status.participants = participants;
+        guard.status.combined_vram_mb = combined_vram_mb;
+    }
+
+    // Wake all remote participants asynchronously so workers start within <200ms
+    if !remote_participant_ids.is_empty() {
+        st.wake_remote_workers(
+            Some(&remote_participant_ids),
+            format!("train_round_{}_begin", res.round),
+        );
+    }
+
     Json(res).into_response()
 }
 
@@ -3979,6 +5425,35 @@ async fn handle_train_round_shard(
     }
 }
 
+async fn handle_train_round_shard_file(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((round, node_id)): AxumPath<(u32, String)>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    match st.train_coordinator.get_shard_file(round, &node_id) {
+        Some((path, sha, sample_count)) => {
+            let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+            let mut resp = stream_file_response(path, Some(sha), range_hdr, "application/x-ndjson").await;
+            if let Ok(hv) = HeaderValue::from_str(&sample_count.to_string()) {
+                resp.headers_mut().insert(
+                    axum::http::header::HeaderName::from_static("x-oflo-sample-count"),
+                    hv,
+                );
+            }
+            resp
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "shard_file_not_found", "round": round, "nodeId": node_id })),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_train_round_delta(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -3995,7 +5470,7 @@ async fn handle_train_round_delta(
         .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
         .unwrap_or(false);
 
-    let (node_id, sample_count, observed_steps_per_sec, exp_sha, fmt, raw_bytes) = if is_json {
+    let (node_id, sample_count, exp_sha, fmt, raw_bytes, meta) = if is_json {
         let req: RoundDeltaSubmission = match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => {
@@ -4028,7 +5503,15 @@ async fn handle_train_round_delta(
             }
         };
         let sha = if req.sha256.trim().is_empty() { None } else { Some(req.sha256) };
-        (req.node_id, req.sample_count, req.observed_steps_per_sec, sha, "safetensors".to_string(), bytes)
+        let meta = RoundDeltaMetadata {
+            actual_trained_samples: req.actual_trained_samples,
+            steps_completed: req.steps_completed,
+            observed_samples_per_sec: req.observed_samples_per_sec,
+            observed_steps_per_sec: req.observed_steps_per_sec,
+            observed_tokens_per_sec: req.observed_tokens_per_sec,
+            base_checkpoint_sha256: req.base_checkpoint_sha256,
+        };
+        (req.node_id, req.sample_count, sha, "safetensors".to_string(), bytes, meta)
     } else {
         if body.len() > MAX_CLUSTER_DELTA_BYTES {
             return (
@@ -4056,41 +5539,92 @@ async fn handle_train_round_delta(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(1);
+        let actual_trained_samples = headers
+            .get("x-oflo-actual-trained-samples")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let steps_completed = headers
+            .get("x-oflo-steps-completed")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let samples_per_sec = headers
+            .get("x-oflo-samples-per-sec")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
         let steps_per_sec = headers
             .get("x-oflo-steps-per-sec")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0);
+        let tokens_per_sec = headers
+            .get("x-oflo-tokens-per-sec")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let base_checkpoint_sha256 = headers
+            .get("x-oflo-base-checkpoint-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let sha = headers
             .get("x-oflo-sha256")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let fmt = headers
-            .get("x-oflo-format")
+            .get("x-oflo-delta-format")
+            .or_else(|| headers.get("x-oflo-format"))
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "safetensors".to_string());
-        (node_id, sample_count, steps_per_sec, sha, fmt, body.to_vec())
+        let meta = RoundDeltaMetadata {
+            actual_trained_samples,
+            steps_completed,
+            observed_samples_per_sec: samples_per_sec,
+            observed_steps_per_sec: steps_per_sec,
+            observed_tokens_per_sec: tokens_per_sec,
+            base_checkpoint_sha256,
+        };
+        (node_id, sample_count, sha, fmt, body.to_vec(), meta)
     };
 
-    match st.train_coordinator.submit_delta_with_format(
+    match st.train_coordinator.submit_delta_checked(
         round,
         &node_id,
         sample_count,
-        observed_steps_per_sec,
         exp_sha.as_deref(),
         &fmt,
         &raw_bytes,
+        &meta,
     ) {
         Ok(res) => Json(res).into_response(),
-        Err(e) => (
+        Err(RoundDeltaError::Conflict(e)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(RoundDeltaError::BadRequest(e)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
         )
             .into_response(),
     }
+}
+
+async fn handle_train_round_demote(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(round): AxumPath<u32>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<DemoteNodeRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let rec = st.train_coordinator.record_demotion(round, req);
+    Json(json!({ "ok": true, "round": round, "demotion": rec })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -4146,6 +5680,13 @@ async fn handle_train_round_checkpoint_upload(
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
+    if body.len() > MAX_CLUSTER_DELTA_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "ok": false, "error": "checkpoint_payload_too_large", "maxBytes": MAX_CLUSTER_DELTA_BYTES })),
+        )
+            .into_response();
+    }
     let is_json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -4181,7 +5722,16 @@ async fn handle_train_round_checkpoint_upload(
         .train_coordinator
         .store_checkpoint(round, contributors, total_samples, &bytes)
     {
-        Ok(meta) => Json(json!({ "ok": true, "checkpoint": meta })).into_response(),
+        Ok(meta) => {
+            let mut resp = Json(json!({ "ok": true, "checkpoint": meta })).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&meta.sha256) {
+                resp.headers_mut().insert(
+                    axum::http::header::HeaderName::from_static("x-oflo-sha256"),
+                    hv,
+                );
+            }
+            resp
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e })),
@@ -4206,14 +5756,74 @@ async fn handle_train_round_checkpoint_download(
         )
             .into_response();
     };
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        let cleaned = inm.trim().trim_matches('"');
+        if !cleaned.is_empty() && cleaned.eq_ignore_ascii_case(&meta.sha256) {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            if let Ok(hv) = HeaderValue::from_str(&meta.sha256) {
+                resp.headers_mut().insert(
+                    axum::http::header::HeaderName::from_static("x-oflo-sha256"),
+                    hv,
+                );
+            }
+            return resp;
+        }
+    }
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    stream_file_response(
+    let mut resp = stream_file_response(
         meta.file_path,
-        Some(meta.sha256),
+        Some(meta.sha256.clone()),
         range_hdr,
         "application/octet-stream",
     )
-    .await
+    .await;
+    if let Ok(hv) = HeaderValue::from_str(&meta.sha256) {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-oflo-sha256"),
+            hv,
+        );
+    }
+    if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", meta.sha256)) {
+        resp.headers_mut().insert(header::ETAG, etag);
+    }
+    resp
+}
+
+async fn handle_train_workunit_enqueue(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    Json(req): Json<WorkUnitEnqueueRequest>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let count = req.workunits.len();
+    st.train_coordinator.enqueue_workunits(req.round, req.workunits);
+    Json(json!({ "ok": true, "round": req.round, "enqueued": count })).into_response()
+}
+
+async fn handle_train_round_workunits(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(round): AxumPath<u32>,
+    Query(q): Query<BarrierQuery>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let wait_sec = q.wait_sec.unwrap_or(0).clamp(0, 15);
+    let now = Utc::now();
+    let _ = st
+        .train_coordinator
+        .requeue_expired_workunits(&st.lease_registry, now);
+    let workunits = if wait_sec > 0 {
+        st.train_coordinator.wait_round_workunits(round, wait_sec).await
+    } else {
+        st.train_coordinator.list_round_workunits(round)
+    };
+    Json(json!({ "ok": true, "round": round, "workunits": workunits })).into_response()
 }
 
 async fn handle_train_workunit_claim(
@@ -4248,12 +5858,20 @@ async fn handle_train_workunit_complete(
     if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
         return resp;
     }
-    match st
-        .train_coordinator
-        .complete_workunit(&id, &req.node_id, req.result, Utc::now())
-    {
+    match st.train_coordinator.complete_workunit_checked(
+        &id,
+        &req.node_id,
+        req.checkpoint_sha256.as_deref(),
+        req.result,
+        Utc::now(),
+    ) {
         Ok(wu) => Json(json!({ "ok": true, "workUnit": wu })).into_response(),
-        Err(e) => (
+        Err(WorkUnitCompleteError::Conflict(e)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(WorkUnitCompleteError::BadRequest(e)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
         )
@@ -4384,6 +6002,48 @@ async fn handle_node_join(
     }
 
     let claimed = claim.data.unwrap();
+    // ROLE-3 fix: persist `clean_ip` at manual_peer_ips[0] AND lan_host, then immediately
+    // retarget or spawn the local WorkerAgent with `paired_host_token`!
+    {
+        let mut post_cfg = st.config_store.load();
+        post_cfg.cluster.manual_peer_ips.retain(|ip| ip != &clean_ip);
+        post_cfg.cluster.manual_peer_ips.insert(0, clean_ip.clone());
+        post_cfg.cluster.enabled = true;
+        post_cfg.lan_host = Some(crate::models::LanHostBinding {
+            host_name: if claimed.host_name.trim().is_empty() {
+                clean_ip.clone()
+            } else {
+                claimed.host_name.clone()
+            },
+            ip: clean_ip.clone(),
+            router_port: 11434,
+            monitor_port,
+            paired_at_utc: Utc::now(),
+        });
+        let _ = st.config_store.save(post_cfg, false);
+    }
+    let coord_url = format!("http://{clean_ip}:{DEFAULT_CLUSTER_DAEMON_PORT}");
+    let paired_token = st
+        .pairing
+        .get_paired_host_token()
+        .unwrap_or_else(|| claimed.token.clone());
+    let existing_wc = st
+        .worker_control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(wc) = existing_wc {
+        wc.retarget_coordinator(coord_url, paired_token);
+    } else if let Some(factory) = st
+        .worker_spawn_factory
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if let Some(wc) = factory(coord_url, paired_token) {
+            st.attach_worker_control(wc);
+        }
+    }
     {
         let mut coord = st
             .paired_coordinator
@@ -4545,6 +6205,525 @@ async fn handle_node_sm_restore(
         swept_processes: Vec::new(),
         updated_status: Some(st.build_node_appliance_status()),
     })
+    .into_response()
+}
+
+// ============================================================================
+// Native Rust Backend Control & Supervision Endpoints (/oflo/backend/*)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendGpuTelemetryEntry {
+    index: u32,
+    name: String,
+    utilization_pct: f64,
+    vram_used_mb: u64,
+    vram_total_mb: u64,
+    temp_c: f64,
+    power_draw_w: Option<f64>,
+    power_limit_w: Option<f64>,
+}
+
+fn query_nvidia_smi_telemetry() -> Vec<BackendGpuTelemetryEntry> {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut gpus = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let index = parts[0].trim().parse::<u32>().unwrap_or(gpus.len() as u32);
+        let name = parts[1].trim().to_string();
+        let mut utilization_pct = parts[2].trim().parse::<f64>().unwrap_or(0.0);
+        let vram_used_mb = parts[3].trim().parse::<f64>().unwrap_or(0.0).round() as u64;
+        let vram_total_mb = parts[4].trim().parse::<f64>().unwrap_or(0.0).round() as u64;
+        let temp_c = parts[5].trim().parse::<f64>().unwrap_or(0.0);
+        let power_draw_w = parts.get(6).and_then(|s| s.trim().parse::<f64>().ok());
+        let power_limit_w = parts.get(7).and_then(|s| s.trim().parse::<f64>().ok());
+        // On Windows WDDM Blackwell/RTX GPUs, nvidia-smi utilization.gpu can stall on the 3D ring (e.g. 6%)
+        // while CUDA compute engines run at 99-100%; merge active pmon SM% when available.
+        let mut pmon_cmd = Command::new("nvidia-smi");
+        pmon_cmd.args(["pmon", "-c", "1", "-s", "u"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            pmon_cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(po) = pmon_cmd.output() {
+            if po.status.success() {
+                let mut sm_sum = 0.0f64;
+                for pl in String::from_utf8_lossy(&po.stdout).lines() {
+                    let t = pl.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
+                    let cols: Vec<&str> = t.split_whitespace().collect();
+                    if cols.len() >= 4 {
+                        if let (Ok(gidx), Ok(sm)) = (cols[0].parse::<u32>(), cols[3].parse::<f64>()) {
+                            if gidx == index && sm.is_finite() && sm > 0.0 {
+                                sm_sum += sm;
+                            }
+                        }
+                    }
+                }
+                if sm_sum > utilization_pct {
+                    utilization_pct = sm_sum.min(100.0);
+                }
+            }
+        }
+        gpus.push(BackendGpuTelemetryEntry {
+            index,
+            name,
+            utilization_pct,
+            vram_used_mb,
+            vram_total_mb,
+            temp_c,
+            power_draw_w,
+            power_limit_w,
+        });
+    }
+    gpus
+}
+
+async fn handle_backend_telemetry(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let cfg = st.config_store.load();
+    let training_dir = st.config_store.resolve_training_dir(Some(&cfg));
+    let (gpus, ram_total_mb, ram_free_mb) = tokio::task::spawn_blocking(|| {
+        let gpus = query_nvidia_smi_telemetry();
+        let (ram_total, ram_free, _, _) = probe_ram_profile(false);
+        (gpus, ram_total, ram_free)
+    })
+    .await
+    .unwrap_or_default();
+
+    let ram_used_mb = ram_total_mb.saturating_sub(ram_free_mb);
+    let training_lock = st.evaluate_training_lock();
+    let cluster_training_active = st.is_cluster_training_active();
+    let cluster_training = st.cluster_training_status_snapshot();
+    let training_status_json: Option<Value> = fs::read_to_string(
+        training_dir.join("state").join("training-status.json"),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok());
+
+    Json(json!({
+        "ok": true,
+        "timestampUtc": Utc::now().to_rfc3339(),
+        "gpus": gpus,
+        "ramTotalMb": ram_total_mb,
+        "ramUsedMb": ram_used_mb,
+        "ramFreeMb": ram_free_mb,
+        "clusterTrainingActive": cluster_training_active,
+        "trainingLock": {
+            "activeLocked": training_lock.active_locked,
+            "pidAlive": training_lock.pid_alive,
+            "livePid": training_lock.live_pid,
+            "pausedForQuery": training_lock.paused_for_query,
+            "reason": training_lock.reason,
+        },
+        "clusterTraining": cluster_training,
+        "trainingStatus": training_status_json,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct BackendLogsQuery {
+    #[serde(default)]
+    tail: Option<usize>,
+}
+
+fn find_latest_training_log(training_dir: &Path) -> Option<PathBuf> {
+    let candidate_dirs = [
+        training_dir.join("logs"),
+        training_dir.join("state"),
+        training_dir.to_path_buf(),
+    ];
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for dir in &candidate_dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_log = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("log"));
+            if !is_log {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
+                best = Some((mtime, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+async fn handle_backend_training_logs(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<BackendLogsQuery>,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let tail = q.tail.unwrap_or(80).clamp(1, 2000);
+    let cfg = st.config_store.load();
+    let training_dir = st.config_store.resolve_training_dir(Some(&cfg));
+    let Some(log_path) = find_latest_training_log(&training_dir) else {
+        return Json(json!({
+            "ok": true,
+            "logPath": Value::Null,
+            "totalLines": 0,
+            "tail": tail,
+            "lines": [],
+            "text": "",
+        }))
+        .into_response();
+    };
+    let raw = match fs::read(&log_path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Failed reading log file: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let all_lines: Vec<String> = raw.lines().map(String::from).collect();
+    let total_lines = all_lines.len();
+    let start_idx = total_lines.saturating_sub(tail);
+    let slice: Vec<String> = all_lines[start_idx..].to_vec();
+    let text = slice.join("\n");
+    Json(json!({
+        "ok": true,
+        "logPath": log_path.to_string_lossy(),
+        "totalLines": total_lines,
+        "tail": tail,
+        "lines": slice,
+        "text": text,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BackendTrainingSupervisorStartRequest {
+    #[serde(default)]
+    training_dir: Option<String>,
+    #[serde(default)]
+    config_path: Option<String>,
+    #[serde(default)]
+    max_rounds: Option<u32>,
+    #[serde(default)]
+    profile_index: Option<u32>,
+    #[serde(default)]
+    window_end_epoch: Option<f64>,
+    #[serde(default)]
+    stage_on_exit: Option<bool>,
+}
+
+fn read_lockfile_pid(path: &Path) -> u32 {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return 0;
+    };
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(pid) = val.get("pid").and_then(Value::as_u64) {
+            return pid as u32;
+        }
+    }
+    trimmed.parse::<u32>().unwrap_or(0)
+}
+
+/// Inspects training lockfiles under `{training_dir}/state/`.
+/// Returns `Ok(cleaned_lock_names)` if no live PID owns a lock, or `Err(live_pid)` if alive.
+fn clean_stale_training_lockfiles(state_dir: &Path) -> Result<Vec<String>, u32> {
+    let lock_names = ["run-lock.json", "trainer.lock", "training.lock"];
+    let mut cleaned = Vec::new();
+    for name in lock_names {
+        let p = state_dir.join(name);
+        if !p.is_file() {
+            continue;
+        }
+        let pid = read_lockfile_pid(&p);
+        if pid > 0 && is_process_alive(pid) {
+            return Err(pid);
+        }
+        if fs::remove_file(&p).is_ok() {
+            cleaned.push(name.to_string());
+        }
+    }
+    Ok(cleaned)
+}
+
+fn resolve_training_python_exe(training_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let venv_py = training_dir.join(".venv").join("Scripts").join("python.exe");
+    #[cfg(not(windows))]
+    let venv_py = training_dir.join(".venv").join("bin").join("python");
+
+    if venv_py.is_file() {
+        venv_py
+    } else {
+        PathBuf::from("python")
+    }
+}
+
+async fn handle_backend_training_supervisor_start(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    body: Option<Json<BackendTrainingSupervisorStartRequest>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let cfg = st.config_store.load();
+    let training_dir = req
+        .training_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| st.config_store.resolve_training_dir(Some(&cfg)));
+
+    let script_path = training_dir.join("continuous_trainer.py");
+    if !script_path.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "error": "continuous_trainer_not_found",
+                "path": script_path.to_string_lossy(),
+            })),
+        )
+            .into_response();
+    }
+
+    // Check existing owned child first
+    {
+        let mut guard = st
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut child) = guard.worker_child {
+            if child.is_alive() {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "error": "training_supervisor_already_running",
+                        "pid": child.pid(),
+                    })),
+                )
+                    .into_response();
+            } else {
+                guard.worker_child = None;
+            }
+        }
+    }
+
+    let state_dir = training_dir.join("state");
+    let logs_dir = training_dir.join("logs");
+    let _ = fs::create_dir_all(&state_dir);
+    let _ = fs::create_dir_all(&logs_dir);
+
+    let cleaned_locks = match clean_stale_training_lockfiles(&state_dir) {
+        Ok(c) => c,
+        Err(live_pid) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "training_already_running",
+                    "pid": live_pid,
+                })),
+            )
+                .into_response();
+        }
+    };
+    let _ = fs::remove_file(state_dir.join("stop-requested.flag"));
+    let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
+
+    let bound_port = *st.bound_port.lock().unwrap_or_else(|e| e.into_inner());
+    let port = if bound_port > 0 {
+        bound_port
+    } else {
+        DEFAULT_CLUSTER_DAEMON_PORT
+    };
+    let coordinator_url = format!("http://127.0.0.1:{port}");
+    let token = st.pairing.get_expected_host_token().unwrap_or_default();
+    let config_path = req
+        .config_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| training_dir.join("config.json"));
+
+    let python_exe = resolve_training_python_exe(&training_dir);
+    let log_name = format!(
+        "continuous-trainer-{}.log",
+        Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let log_path = logs_dir.join(log_name);
+
+    let mut cmd = Command::new(&python_exe);
+    cmd.arg(&script_path)
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--coordinator-url")
+        .arg(&coordinator_url)
+        .arg("--node-id")
+        .arg(&st.node_id)
+        .current_dir(&training_dir)
+        .env("OFLO_TRAINING_DIR", &training_dir)
+        .env("OFLO_CLUSTER_COORDINATOR_URL", &coordinator_url)
+        .env("PYTHONUNBUFFERED", "1");
+    if !token.trim().is_empty() {
+        cmd.env("OFLO_CLUSTER_TOKEN", token.trim());
+    }
+    if let Some(max_rounds) = req.max_rounds {
+        cmd.arg("--max-rounds").arg(max_rounds.to_string());
+    }
+    if let Some(profile_index) = req.profile_index {
+        cmd.arg("--profile-index").arg(profile_index.to_string());
+    }
+    if let Some(window_end) = req.window_end_epoch {
+        if window_end > 0.0 {
+            cmd.arg("--window-end-epoch").arg(format!("{window_end}"));
+        }
+    }
+    if req.stage_on_exit.unwrap_or(false) {
+        cmd.arg("--stage-on-exit");
+    }
+    if let Ok(log_file) = fs::File::create(&log_path) {
+        if let Ok(err_file) = log_file.try_clone() {
+            cmd.stdout(std::process::Stdio::from(log_file));
+            cmd.stderr(std::process::Stdio::from(err_file));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let child = match ZeroZombieChildGuard::spawn(cmd) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("Failed spawning continuous_trainer.py: {e}"),
+                })),
+            )
+                .into_response();
+        }
+    };
+    let pid = child.pid();
+    let now_iso = Utc::now().to_rfc3339();
+    let lock_payload = json!({
+        "pid": pid,
+        "startedUtc": now_iso,
+        "launcher": "oflo-rust-supervisor",
+        "coordinatorUrl": coordinator_url,
+        "logPath": log_path.to_string_lossy(),
+    });
+    let _ = fs::write(
+        state_dir.join("run-lock.json"),
+        serde_json::to_string_pretty(&lock_payload).unwrap_or_default(),
+    );
+
+    {
+        let mut guard = st
+            .cluster_training
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.status.active = true;
+        guard.status.updated_utc = Some(now_iso);
+        if guard.status.base_model.is_empty() && !cfg.active_model.tag.trim().is_empty() {
+            guard.status.base_model = cfg.active_model.tag.clone();
+        }
+        guard.worker_child = Some(child);
+    }
+
+    Json(json!({
+        "ok": true,
+        "pid": pid,
+        "coordinatorUrl": coordinator_url,
+        "logPath": log_path.to_string_lossy(),
+        "cleanedStaleLocks": cleaned_locks,
+    }))
+    .into_response()
+}
+
+async fn handle_backend_training_supervisor_stop(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+        return resp;
+    }
+    let cfg = st.config_store.load();
+    let state_dir = st.config_store.resolve_training_dir(Some(&cfg)).join("state");
+    let _ = fs::create_dir_all(&state_dir);
+    let _ = fs::write(
+        state_dir.join("stop-requested.flag"),
+        Utc::now().to_rfc3339(),
+    );
+    let (was_active, snap) = st.end_training_session("backend_supervisor_stop");
+    let cleaned_locks = clean_stale_training_lockfiles(&state_dir).unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "wasActive": was_active,
+        "cleanedStaleLocks": cleaned_locks,
+        "status": snap,
+    }))
     .into_response()
 }
 
@@ -5196,90 +7375,113 @@ mod tests {
             Some("qwen3-coder:30b")
         );
 
-        // 3. Upload valid delta #1 (JSON tensor delta) + tamper-rejected delta -> 400 + valid delta #2
+        // 3. Migrate legacy v2.4 upload-delta/checkpoint test to canonical v2.5 round endpoints
+        let req_client = reqwest::Client::new();
+        let begin_resp = req_client
+            .post(format!("http://127.0.0.1:{}/oflo/cluster/train/rounds/begin", lan_addr.port()))
+            .json(&json!({
+                "sessionId": "sess-v25-test",
+                "round": 1,
+                "baseModelTag": "qwen3-coder:30b",
+                "baseModelDigest": "d30b",
+                "totalSamples": 400
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(begin_resp.status(), StatusCode::OK);
+
+        // Legacy v2.4 routes MUST be deleted (404 Not Found)!
+        let legacy_up = req_client
+            .post(format!("http://127.0.0.1:{}/oflo/cluster/train/upload-delta", lan_addr.port()))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_up.status(), StatusCode::NOT_FOUND);
+        let legacy_cp = req_client
+            .get(format!("http://127.0.0.1:{}/oflo/cluster/train/checkpoint/1", lan_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_cp.status(), StatusCode::NOT_FOUND);
+
+        // Tampered SHA-256 on v2.5 delta route MUST be rejected with HTTP 400!
         let d1_bytes = br#"{"tensors":{"lora_A":[1.0,2.0],"lora_B":[3.0,4.0]}}"#;
         let d1_sha = hex::encode(Sha256::digest(d1_bytes));
-        let d1_b64 = encode_base64(d1_bytes);
+        let tamper_resp = req_client
+            .post(format!("http://127.0.0.1:{}/oflo/cluster/train/rounds/1/delta", lan_addr.port()))
+            .header("X-Oflo-Node-Id", "server-main")
+            .header("X-Oflo-Sample-Count", "100")
+            .header("X-Oflo-Sha256", "0".repeat(64))
+            .body(d1_bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tamper_resp.status(), StatusCode::BAD_REQUEST);
 
-        // Tampered SHA-256 must be strictly rejected with HTTP 400!
-        let bad_sha = "0".repeat(64);
-        let tamper_res = client
-            .post_cluster_train_upload_delta(
-                &ClusterTrainDeltaUploadRequest {
-                    round: 1,
-                    node_id: "server-main".into(),
-                    sample_count: 100,
-                    sha256: bad_sha,
-                    payload_base64: d1_b64.clone(),
-                },
-                "127.0.0.1",
-                Some(lan_addr.port()),
-                None,
-                true,
-            )
-            .await;
-        assert!(!tamper_res.ok);
-        assert_eq!(tamper_res.status_code, 400);
-
-        let up1 = client
-            .post_cluster_train_upload_delta(
-                &ClusterTrainDeltaUploadRequest {
-                    round: 1,
-                    node_id: "server-main".into(),
-                    sample_count: 300,
-                    sha256: d1_sha,
-                    payload_base64: d1_b64,
-                },
-                "127.0.0.1",
-                Some(lan_addr.port()),
-                None,
-                true,
-            )
-            .await;
-        assert!(up1.ok, "delta 1 failed: {}", up1.error);
+        // Valid binary delta upload #1 and #2
+        let up1 = req_client
+            .post(format!("http://127.0.0.1:{}/oflo/cluster/train/rounds/1/delta", lan_addr.port()))
+            .header("X-Oflo-Node-Id", "server-main")
+            .header("X-Oflo-Sample-Count", "300")
+            .header("X-Oflo-Actual-Trained-Samples", "300")
+            .header("X-Oflo-Steps-Completed", "10")
+            .header("X-Oflo-Samples-Per-Sec", "3.0")
+            .header("X-Oflo-Sha256", &d1_sha)
+            .body(d1_bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up1.status(), StatusCode::OK);
 
         let d2_bytes = br#"{"tensors":{"lora_A":[5.0,6.0],"lora_B":[7.0,8.0]}}"#;
         let d2_sha = hex::encode(Sha256::digest(d2_bytes));
-        let up2 = client
-            .post_cluster_train_upload_delta(
-                &ClusterTrainDeltaUploadRequest {
-                    round: 1,
-                    node_id: "oflo-node-rig".into(),
-                    sample_count: 100,
-                    sha256: d2_sha,
-                    payload_base64: encode_base64(d2_bytes),
-                },
-                "127.0.0.1",
-                Some(lan_addr.port()),
-                None,
-                true,
-            )
-            .await;
-        assert!(up2.ok, "delta 2 failed: {}", up2.error);
-        assert_eq!(up2.data.unwrap().deltas_received_for_round, 2);
+        let up2 = req_client
+            .post(format!("http://127.0.0.1:{}/oflo/cluster/train/rounds/1/delta", lan_addr.port()))
+            .header("X-Oflo-Node-Id", "oflo-node-rig")
+            .header("X-Oflo-Sample-Count", "100")
+            .header("X-Oflo-Sha256", &d2_sha)
+            .body(d2_bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up2.status(), StatusCode::OK);
 
-        // 4. Fetch merged checkpoint for round 1 and verify SHA-256 + weighted tensor average (0.75 * d1 + 0.25 * d2)
-        let cp_res = client
-            .get_cluster_train_checkpoint(1, "127.0.0.1", Some(lan_addr.port()), None, true)
-            .await;
-        assert!(cp_res.ok, "checkpoint fetch failed: {}", cp_res.error);
-        let cp = cp_res.data.unwrap();
-        assert_eq!(cp.round, 1);
-        assert_eq!(cp.total_sample_count, 400);
-        assert_eq!(cp.contributor_node_ids.len(), 2);
-        let cp_bytes = decode_base64(&cp.payload_base64).unwrap();
-        assert_eq!(hex::encode(Sha256::digest(&cp_bytes)), cp.sha256);
-        let cp_json: Value = serde_json::from_slice(&cp_bytes).unwrap();
-        let lora_a = cp_json["tensors"]["lora_A"].as_array().unwrap();
-        assert!((lora_a[0].as_f64().unwrap() - 2.0).abs() < 1e-6); // 0.75*1 + 0.25*5 = 2.0
-        assert!((lora_a[1].as_f64().unwrap() - 3.0).abs() < 1e-6); // 0.75*2 + 0.25*6 = 3.0
+        // 4. Upload & fetch merged checkpoint with X-Oflo-Sha256 + If-None-Match 304 Not Modified!
+        let cp_payload = br#"{"tensors":{"lora_A":[2.0,3.0]}}"#;
+        let cp_up = req_client
+            .post(format!("http://127.0.0.1:{}/oflo/cluster/train/rounds/1/checkpoint", lan_addr.port()))
+            .body(cp_payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cp_up.status(), StatusCode::OK);
+        let cp_sha = cp_up.headers().get("x-oflo-sha256").unwrap().to_str().unwrap().to_string();
 
-        // Missing checkpoint round returns 404
-        let cp_missing = client
-            .get_cluster_train_checkpoint(99, "127.0.0.1", Some(lan_addr.port()), None, true)
-            .await;
-        assert!(!cp_missing.ok);
-        assert_eq!(cp_missing.status_code, 404);
+        let cp_get = req_client
+            .get(format!("http://127.0.0.1:{}/oflo/cluster/train/rounds/1/checkpoint", lan_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cp_get.status(), StatusCode::OK);
+        assert_eq!(cp_get.headers().get("x-oflo-sha256").unwrap().to_str().unwrap(), cp_sha);
+        assert_eq!(cp_get.bytes().await.unwrap().as_ref(), cp_payload);
+
+        let cp_304 = req_client
+            .get(format!("http://127.0.0.1:{}/oflo/cluster/train/rounds/1/checkpoint", lan_addr.port()))
+            .header("If-None-Match", format!("\"{cp_sha}\""))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cp_304.status(), StatusCode::NOT_MODIFIED);
+
+        let cp_missing = req_client
+            .get(format!("http://127.0.0.1:{}/oflo/cluster/train/rounds/99/checkpoint", lan_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cp_missing.status(), StatusCode::NOT_FOUND);
 
         // 5. Attach a live child process and verify /oflo/cluster/train/stop reaps it via ZeroZombieChildGuard!
         #[cfg(windows)]
@@ -5381,6 +7583,7 @@ mod tests {
                 ConnectInfo(rfc_addr),
                 bad_hdrs,
                 State(Arc::clone(&sup_wired)),
+                None,
             )
             .await
             .status(),
@@ -5534,6 +7737,25 @@ mod tests {
             online: true,
             ..NodeHardwareProfile::default()
         });
+        // Register active lease for oflo-node-1 (Shared Contract B: contributingNodes strictly reflects active leases).
+        sup_inner.lease_registry.upsert_heartbeat(
+            Utc::now(),
+            ClusterNodeCapability {
+                node_id: "oflo-node-1".into(),
+                host_name: "NODE-PC".into(),
+                role: "node".into(),
+                contribute_hardware: true,
+                online: true,
+                gpu_name: "RTX 4070".into(),
+                vram_total_mb: 12_288,
+                vram_free_mb: 10_240,
+                ram_total_mb: 32_768,
+                preferred_ip: "192.168.1.30".into(),
+                ..ClusterNodeCapability::default()
+            },
+            None,
+            Some(12),
+        ).unwrap();
         lan_state_inner.cluster_supervisor = Arc::new(sup_inner);
         let lan_state = Arc::new(lan_state_inner);
         let sup = Arc::clone(&lan_state.cluster_supervisor);
@@ -6190,6 +8412,1283 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wake_resp.status(), StatusCode::OK);
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn train_round_begin_prevents_heartbeat_overwrite_and_session_end_resets_state() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let mut cfg = store.load();
+        cfg.machine_name = "ServerPC".to_string();
+        cfg.active_model.tag = "qwen4-35b-a3b:iq4xs".to_string();
+        cfg.active_model.digest = "sha256:abc123".to_string();
+        cfg.active_model.size_bytes = 32_034_705_728;
+        let train_dir = tmp.path().join("training");
+        fs::create_dir_all(train_dir.join("logs")).unwrap();
+        fs::create_dir_all(train_dir.join("state")).unwrap();
+        fs::write(
+            train_dir.join("logs").join("continuous-trainer-test.log"),
+            "line-1\nline-2\nline-3\n",
+        )
+        .unwrap();
+        fs::write(
+            train_dir.join("state").join("run-lock.json"),
+            r#"{"pid": 99999999}"#,
+        )
+        .unwrap();
+        cfg.training_dir = train_dir.to_string_lossy().to_string();
+        store.save(cfg, false).unwrap();
+
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let server_mode = Arc::new(ServerModeController::new(None, Some(state_dir)));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, server_mode));
+        sup.router_push_url.lock().unwrap().clear();
+
+        // Give local coordinator 24 GB VRAM / 64 GB RAM profile for deterministic test
+        {
+            let mut lp = sup.local_profile.lock().unwrap();
+            lp.ram_total_mb = 65_536;
+            lp.ram_free_mb = 50_000;
+            lp.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "Test-24GB".into(),
+                vram_total_mb: 24_576,
+                vram_free_mb: 23_800,
+                ..GpuDeviceSpec::default()
+            }];
+        }
+        *sup.local_capability_override.lock().unwrap() = Some(ClusterNodeCapability {
+            node_id: sup.node_id.clone(),
+            host_name: "TestServerPC".into(),
+            role: "server".into(),
+            contribute_hardware: true,
+            online: true,
+            gpu_name: "Test-24GB".into(),
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_800,
+            ram_total_mb: 65_536,
+            ram_free_mb: 50_000,
+            gpu_bw_gbps: Some(1008.0),
+            link_class: crate::cluster::models::WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.1".into(),
+            training_venv_ready: true,
+            unsloth_available: true,
+            llama_cpp_ready: true,
+            ..ClusterNodeCapability::default()
+        });
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Register remote DESKTOP-UG77E1I worker via heartbeat
+        let host_cap = json!({
+            "nodeId": "node-desktop-ug77e1i",
+            "hostName": "DESKTOP-UG77E1I",
+            "role": "host",
+            "contributeHardware": true,
+            "online": true,
+            "gpuName": "NVIDIA GeForce RTX 5080",
+            "vramTotalMb": 16303,
+            "vramFreeMb": 15600,
+            "ramTotalMb": 31860,
+            "ramFreeMb": 17200,
+            "gpuBwGbps": 960.0,
+            "linkClass": "ethernetSwitch",
+            "preferredIp": "192.168.1.99",
+            "trainingVenvReady": true,
+            "unslothAvailable": true,
+            "llamaCppReady": true,
+            "workerPhase": "ready"
+        });
+        let hb1 = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({ "leaseTtlSec": 15, "capability": host_cap }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb1.status(), StatusCode::OK);
+        assert!(!sup.is_cluster_training_active());
+
+        // Begin training round 4 WITHOUT passing explicit model (tests tag+inflated bytes inference!)
+        let begin_resp: Value = client
+            .post(format!("{base}/oflo/cluster/train/rounds/begin"))
+            .json(&json!({
+                "sessionId": "sess-r4",
+                "round": 4,
+                "baseModelTag": "qwen4-35b-a3b:iq4xs",
+                "baseModelDigest": "sha256:abc123",
+                "parallelismMode": "data_parallel",
+                "totalSamples": 100
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(begin_resp["ok"], true);
+        assert!(
+            sup.is_cluster_training_active(),
+            "handle_train_round_begin MUST set is_cluster_training_active() == true"
+        );
+        assert!(sup.train_coordinator.has_active_round());
+
+        // Verify remote worker lease has TrainShard assigned
+        let lease_after_begin = sup
+            .lease_registry
+            .get_lease("node-desktop-ug77e1i")
+            .expect("remote lease exists");
+        assert!(
+            matches!(lease_after_begin.assigned_work_unit, WorkUnitSpec::TrainShard { .. }),
+            "Expected TrainShard after begin_round, got {:?}",
+            lease_after_begin.assigned_work_unit
+        );
+        assert_eq!(lease_after_begin.assigned_training_tier, TrainingTier::CpuOffload);
+
+        // Now trigger recompute_inference_pool_payload AND another heartbeat (3s later in live bug!)
+        let _ = sup.recompute_inference_pool_payload(Utc::now());
+        let hb2_json: Value = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({ "leaseTtlSec": 15, "capability": host_cap }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hb2_json["workUnit"]["kind"], "trainShard");
+        assert_eq!(hb2_json["assignedTrainingTier"], "cpu_offload");
+        let lease_after_hb = sup
+            .lease_registry
+            .get_lease("node-desktop-ug77e1i")
+            .unwrap();
+        assert!(
+            matches!(lease_after_hb.assigned_work_unit, WorkUnitSpec::TrainShard { .. }),
+            "recompute_inference_pool_payload MUST NEVER overwrite TrainShard with RpcBackbone!"
+        );
+
+        // Verify GET /oflo/cluster/train/status enriches participants with live lease telemetry
+        let train_status: Value = client
+            .get(format!("{base}/oflo/cluster/train/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(train_status["active"], true);
+        assert_eq!(train_status["currentRound"], 4);
+        let p_host = train_status["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["nodeId"] == "node-desktop-ug77e1i")
+            .expect("host participant present");
+        assert_eq!(p_host["workerPhase"], "ready");
+        assert_eq!(p_host["assignedTrainingTier"], "cpu_offload");
+
+        // Verify shared worker snapshot contract + /oflo/cluster/worker/status + /oflo/cluster/status
+        sup.set_local_worker_snapshot(
+            WorkerPhase::Training,
+            None,
+            Some(42.5),
+            Some(1.85),
+            Some(WorkUnitSpec::Standby),
+        );
+        let worker_st: Value = client
+            .get(format!("{base}/oflo/cluster/worker/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(worker_st["ok"], true);
+        assert_eq!(worker_st["phase"], "training");
+        assert_eq!(worker_st["throughputMetric"], 1.85);
+
+        let cluster_st: Value = client
+            .get(format!("{base}/oflo/cluster/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cluster_st["localWorkerPhase"], "training");
+        assert_eq!(cluster_st["localWorkerThroughput"], 1.85);
+        assert!(cluster_st.get("localWorkerWorkUnit").is_some());
+
+        // Verify empty-body POST /oflo/cluster/worker/wake succeeds with 200 OK
+        let wake_empty = client
+            .post(format!("{base}/oflo/cluster/worker/wake"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wake_empty.status(), StatusCode::OK);
+
+        // Verify native Rust backend endpoints (/oflo/backend/telemetry & /oflo/backend/training/logs)
+        let logs_json: Value = client
+            .get(format!("{base}/oflo/backend/training/logs?tail=2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(logs_json["ok"], true);
+        assert_eq!(logs_json["totalLines"], 3);
+        assert_eq!(logs_json["lines"], json!(["line-2", "line-3"]));
+
+        let telem_json: Value = client
+            .get(format!("{base}/oflo/backend/telemetry"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(telem_json["ok"], true);
+        assert_eq!(telem_json["clusterTrainingActive"], true);
+        assert!(telem_json.get("gpus").and_then(Value::as_array).is_some());
+
+        // Verify stale dead-PID lockfile cleanup helper
+        let cleaned = clean_stale_training_lockfiles(&train_dir.join("state")).unwrap();
+        assert_eq!(cleaned, vec!["run-lock.json".to_string()]);
+
+        // Verify POST /oflo/cluster/train/session/end restores is_cluster_training_active() == false
+        let end_resp: Value = client
+            .post(format!("{base}/oflo/cluster/train/session/end"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(end_resp["ok"], true);
+        assert_eq!(end_resp["wasActive"], true);
+        assert_eq!(end_resp["active"], false);
+        assert!(!sup.is_cluster_training_active());
+        assert!(!sup.train_coordinator.has_active_round());
+
+        let lease_after_end = sup
+            .lease_registry
+            .get_lease("node-desktop-ug77e1i")
+            .unwrap();
+        assert!(
+            !matches!(lease_after_end.assigned_work_unit, WorkUnitSpec::TrainShard { .. }),
+            "Session end must clear TrainShard from remote worker lease"
+        );
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn engine_bundle_endpoints_heartbeat_version_and_local_capability() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let engine_dir = tmp.path().join("engine");
+        let engine_bin = engine_dir.join("bin");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&engine_bin).unwrap();
+
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let mut cfg = store.load();
+        cfg.machine_name = "ServerPC".to_string();
+        store.save(cfg, false).unwrap();
+
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let server_mode = Arc::new(ServerModeController::new(None, Some(state_dir)));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, server_mode));
+        sup.router_push_url.lock().unwrap().clear();
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1) Before engine bundle is built -> 404 on manifest and archive, heartbeat omits engineBundleVersion
+        let pre_manifest = client
+            .get(format!("{base}/oflo/cluster/engine-bundle/manifest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pre_manifest.status(), StatusCode::NOT_FOUND);
+
+        let pre_archive = client
+            .get(format!("{base}/oflo/cluster/engine-bundle/archive"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pre_archive.status(), StatusCode::NOT_FOUND);
+
+        let pre_hb: Value = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({
+                "leaseTtlSec": 12,
+                "capability": {
+                    "nodeId": "node-worker-a",
+                    "hostName": "WORKER-A",
+                    "role": "host",
+                    "contributeHardware": true,
+                    "online": true,
+                    "preferredIp": "192.168.1.55"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(pre_hb.get("engineBundleVersion").is_none());
+
+        // 2) Populate engine binaries and build bundle
+        fs::write(engine_bin.join("ggml-rpc-server.exe"), b"MZ-FAKE-RPC-SERVER-BINARY").unwrap();
+        fs::write(engine_bin.join("llama-server.exe"), b"MZ-FAKE-LLAMA-SERVER-BINARY").unwrap();
+        fs::write(engine_bin.join("ggml-cuda.dll"), b"MZ-FAKE-CUDA-DLL-PAYLOAD-0123456789").unwrap();
+
+        let built = sup
+            .model_relay
+            .build_or_refresh_engine_bundle(std::slice::from_ref(&engine_dir))
+            .expect("engine bundle should build");
+        assert!(built.has_rpc_server);
+        assert!(built.has_llama_server);
+
+        let local_cap = sup.local_coordinator_capability();
+        assert!(local_cap.rpc_server_ready);
+        assert!(local_cap.llama_cpp_ready);
+
+        // 3) Manifest endpoint returns built EngineBundleManifest
+        let manifest_resp = client
+            .get(format!("{base}/oflo/cluster/engine-bundle/manifest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        let manifest_json: Value = manifest_resp.json().await.unwrap();
+        assert_eq!(manifest_json["versionSha256"], built.version_sha256);
+        assert_eq!(manifest_json["hasRpcServer"], true);
+        assert_eq!(manifest_json["hasLlamaServer"], true);
+
+        // 4) Archive endpoint streams full tar + SHA-256 ETag, 206 Range, and 304 If-None-Match
+        let expected_etag = format!("\"{}\"", built.version_sha256);
+        let full_resp = client
+            .get(format!("{base}/oflo/cluster/engine-bundle/archive"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        assert_eq!(
+            full_resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(expected_etag.as_str())
+        );
+        assert_eq!(
+            full_resp.headers().get("X-Oflo-Sha256").and_then(|v| v.to_str().ok()),
+            Some(built.version_sha256.as_str())
+        );
+        let full_bytes = full_resp.bytes().await.unwrap();
+        assert_eq!(full_bytes.len() as u64, built.byte_length);
+
+        let range_resp = client
+            .get(format!("{base}/oflo/cluster/engine-bundle/archive"))
+            .header(header::RANGE, "bytes=0-63")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(expected_etag.as_str())
+        );
+        let slice = range_resp.bytes().await.unwrap();
+        assert_eq!(slice.as_ref(), &full_bytes[0..64]);
+
+        let not_mod = client
+            .get(format!("{base}/oflo/cluster/engine-bundle/archive"))
+            .header(header::IF_NONE_MATCH, &expected_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        // 5) Heartbeat directive carries engineBundleVersion matching built manifest SHA-256
+        let post_hb: Value = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({
+                "leaseTtlSec": 12,
+                "capability": {
+                    "nodeId": "node-worker-a",
+                    "hostName": "WORKER-A",
+                    "role": "host",
+                    "contributeHardware": true,
+                    "online": true,
+                    "preferredIp": "192.168.1.55"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(post_hb["engineBundleVersion"], built.version_sha256);
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn cluster_status_deduplicates_host_entries_and_watchdog_clears_stale_training() {
+        let tmp = TempDir::new().unwrap();
+        let sup = make_test_supervisor(&tmp, Some(true), false);
+        sup.router_push_url.lock().unwrap().clear();
+
+        {
+            let mut cfg = sup.config_store.load();
+            cfg.machine_name = "MAIN-SERVER".to_string();
+            cfg.cluster.set_node_mode(ClusterMachineRole::Server);
+            sup.config_store.save(cfg, false).unwrap();
+
+            let mut local = sup.local_profile.lock().unwrap();
+            local.node_id = "node-main-server".to_string();
+            local.host_name = "MAIN-SERVER".to_string();
+            local.lan_ip = "192.168.1.10".to_string();
+            local.is_coordinator = true;
+            local.node_mode = ClusterMachineRole::Server;
+            local.contribute_host_hardware = true;
+            local.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 5090".into(),
+                vram_total_mb: 24_576,
+                vram_free_mb: 23_000,
+                ..GpuDeviceSpec::default()
+            }];
+        }
+
+        // Inject duplicate Host PC entries directly into `peers` (simulating stale + reconnected IDs)
+        {
+            let mut peers = sup.peers.lock().unwrap();
+            peers.insert(
+                "DESKTOP-UG77E1I".to_string(),
+                NodeHardwareProfile {
+                    node_id: "DESKTOP-UG77E1I".into(),
+                    host_name: "DESKTOP-UG77E1I".into(),
+                    lan_ip: "192.168.1.99".into(),
+                    is_coordinator: false,
+                    node_mode: ClusterMachineRole::Host,
+                    contribute_host_hardware: true,
+                    online: false,
+                    ..NodeHardwareProfile::default()
+                },
+            );
+            peers.insert(
+                "node-desktop-ug77e1i".to_string(),
+                NodeHardwareProfile {
+                    node_id: "node-desktop-ug77e1i".into(),
+                    host_name: "DESKTOP-UG77E1I".into(),
+                    lan_ip: "192.168.1.99".into(),
+                    is_coordinator: false,
+                    node_mode: ClusterMachineRole::Host,
+                    contribute_host_hardware: true,
+                    online: true,
+                    gpus: vec![GpuDeviceSpec {
+                        index: 0,
+                        name: "RTX 5080".into(),
+                        vram_total_mb: 16_384,
+                        vram_free_mb: 15_000,
+                        ..GpuDeviceSpec::default()
+                    }],
+                    ..NodeHardwareProfile::default()
+                },
+            );
+        }
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Send heartbeats from both IDs for the same Host PC + a host contribution report under a 3rd ID
+        for nid in ["DESKTOP-UG77E1I", "node-desktop-ug77e1i"] {
+            let resp = client
+                .post(format!("{base}/oflo/cluster/heartbeat"))
+                .json(&json!({
+                    "leaseTtlSec": 15,
+                    "capability": {
+                        "nodeId": nid,
+                        "hostName": "DESKTOP-UG77E1I",
+                        "role": "host",
+                        "contributeHardware": true,
+                        "online": true,
+                        "preferredIp": "192.168.1.99",
+                        "vramTotalMb": 16384,
+                        "vramFreeMb": 15000
+                    }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let _ = sup.record_host_contribution_at(
+            &HostContributionReport {
+                node_id: "host-desktop-ug77e1i".into(),
+                machine_name: "DESKTOP-UG77E1I".into(),
+                lan_ip: "192.168.1.99".into(),
+                contribute_host_hardware: true,
+                gpu_name: "RTX 5080".into(),
+                vram_total_mb: 16_384,
+                vram_used_mb: 1_384,
+                ram_total_mb: 32_768,
+                util_pct: 12.0,
+            },
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99)),
+            Utc::now(),
+        );
+
+        let status: Value = client
+            .get(format!("{base}/oflo/cluster/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let leases = status["leases"].as_array().unwrap();
+        assert_eq!(leases.len(), 1, "expected 1 deduped lease, got {leases:?}");
+        assert_eq!(leases[0]["nodeId"], "node-desktop-ug77e1i");
+
+        let peers = status["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 2, "expected server + 1 deduped host peer, got {peers:?}");
+
+        let contrib = status["contributingNodes"].as_array().unwrap();
+        assert_eq!(
+            contrib.len(),
+            2,
+            "expected server + 1 deduped contributing host, got {contrib:?}"
+        );
+
+        // Staleness watchdog: active=true with updated_utc older than 20 min and no active round auto-clears!
+        {
+            let mut guard = sup.cluster_training.lock().unwrap();
+            guard.status.active = true;
+            guard.status.updated_utc = Some((Utc::now() - ChronoDuration::minutes(25)).to_rfc3339());
+        }
+        assert!(
+            !sup.is_cluster_training_active(),
+            "stale training flag (>20m without active round) must auto-clear"
+        );
+        assert!(!sup.cluster_training_status_snapshot().active);
+
+        // Fresh active=true (<20 min) remains active
+        {
+            let mut guard = sup.cluster_training.lock().unwrap();
+            guard.status.active = true;
+            guard.status.updated_utc = Some((Utc::now() - ChronoDuration::minutes(5)).to_rfc3339());
+        }
+        assert!(sup.is_cluster_training_active());
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn cluster_router_accepts_3mib_round_delta_without_http_413() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let mut cfg = store.load();
+        cfg.machine_name = "TestServerPC".into();
+        cfg.cluster.set_node_mode(ClusterMachineRole::Server);
+        cfg.active_model.tag = "qwen4-35b-a3b:iq4xs".into();
+        cfg.active_model.digest = "sha256:delta413test".into();
+        store.save(cfg, false).unwrap();
+
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let server_mode = Arc::new(ServerModeController::new(None, Some(state_dir)));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, server_mode));
+        sup.router_push_url.lock().unwrap().clear();
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Initialize round 4 first
+        let begin_resp = client
+            .post(format!("{base}/oflo/cluster/train/rounds/begin"))
+            .json(&json!({
+                "sessionId": "sess-delta-3mib",
+                "round": 4,
+                "baseModelTag": "qwen4-35b-a3b:iq4xs",
+                "baseModelDigest": "sha256:delta413test",
+                "totalSamples": 100
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(begin_resp.status(), StatusCode::OK);
+
+        // Upload a 3 MiB raw safetensors delta (> Axum's 2 MiB default limit!)
+        let payload = vec![0x5Au8; 3 * 1024 * 1024];
+        let payload_sha = hex::encode(Sha256::digest(&payload));
+        let delta_resp = client
+            .post(format!("{base}/oflo/cluster/train/rounds/4/delta"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header("X-Oflo-Node-Id", sup.node_id.clone())
+            .header("X-Oflo-Sample-Count", "64")
+            .header("X-Oflo-Sha256", &payload_sha)
+            .header("X-Oflo-Format", "safetensors")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            delta_resp.status(),
+            StatusCode::OK,
+            "3 MiB POST /oflo/cluster/train/rounds/4/delta MUST return HTTP 200 (NEVER 413!)"
+        );
+        let delta_json: Value = delta_resp.json().await.unwrap();
+        assert_eq!(delta_json["ok"], true);
+        assert_eq!(delta_json["bytesStored"], 3 * 1024 * 1024);
+        assert_eq!(delta_json["sha256"], payload_sha);
+
+        // Also verify 3 MiB merged checkpoint upload succeeds without 413
+        let cp_resp = client
+            .post(format!("{base}/oflo/cluster/train/rounds/4/checkpoint"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cp_resp.status(), StatusCode::OK);
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn train_prewarm_activates_training_assigns_train_shard_and_survives_heartbeats() {
+        use crate::cluster::worker_agent::is_same_warm_training_session;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let mut cfg = store.load();
+        cfg.machine_name = "TestServerPC".into();
+        cfg.cluster.set_node_mode(ClusterMachineRole::Server);
+        cfg.active_model.tag = "qwen4-35b-a3b:iq4xs".into();
+        cfg.active_model.digest = "sha256:prewarm35b".into();
+        cfg.active_model.size_bytes = 19_400 * 1024 * 1024;
+        store.save(cfg, false).unwrap();
+
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let server_mode = Arc::new(ServerModeController::new(None, Some(state_dir)));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, server_mode));
+        sup.router_push_url.lock().unwrap().clear();
+
+        {
+            let mut lp = sup.local_profile.lock().unwrap();
+            lp.ram_total_mb = 65_536;
+            lp.ram_free_mb = 50_000;
+            lp.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "Test-24GB".into(),
+                vram_total_mb: 24_576,
+                vram_free_mb: 23_800,
+                ..GpuDeviceSpec::default()
+            }];
+        }
+        *sup.local_capability_override.lock().unwrap() = Some(ClusterNodeCapability {
+            node_id: sup.node_id.clone(),
+            host_name: "TestServerPC".into(),
+            role: "server".into(),
+            contribute_hardware: true,
+            online: true,
+            gpu_name: "Test-24GB".into(),
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_800,
+            ram_total_mb: 65_536,
+            ram_free_mb: 50_000,
+            gpu_bw_gbps: Some(1008.0),
+            link_class: crate::cluster::models::WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.1".into(),
+            training_venv_ready: true,
+            unsloth_available: true,
+            llama_cpp_ready: true,
+            ..ClusterNodeCapability::default()
+        });
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Register remote RTX 5080 Host PC via heartbeat
+        let host_cap = json!({
+            "nodeId": "node-desktop-ug77e1i",
+            "hostName": "DESKTOP-UG77E1I",
+            "role": "host",
+            "contributeHardware": true,
+            "online": true,
+            "gpuName": "NVIDIA GeForce RTX 5080",
+            "vramTotalMb": 16303,
+            "vramFreeMb": 15600,
+            "ramTotalMb": 31860,
+            "ramFreeMb": 17200,
+            "gpuBwGbps": 960.0,
+            "linkClass": "ethernetSwitch",
+            "preferredIp": "192.168.1.99",
+            "trainingVenvReady": true,
+            "unslothAvailable": true,
+            "llamaCppReady": true,
+            "workerPhase": "ready"
+        });
+        let hb1 = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({ "leaseTtlSec": 15, "capability": host_cap }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb1.status(), StatusCode::OK);
+        assert!(!sup.is_cluster_training_active());
+
+        // Fire POST /oflo/cluster/train/prewarm at t=0s
+        let prewarm_resp = client
+            .post(format!("{base}/oflo/cluster/train/prewarm"))
+            .json(&json!({
+                "sessionId": "sess-parallel-prewarm",
+                "baseModelTag": "qwen4-35b-a3b:iq4xs",
+                "baseModelDigest": "sha256:prewarm35b",
+                "loraR": 32,
+                "loraAlpha": 64,
+                "maxSeqLen": 2048,
+                "syncEverySteps": 20,
+                "parallelismMode": "data_parallel",
+                "startRound": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prewarm_resp.status(), StatusCode::OK);
+        let prewarm_json: Value = prewarm_resp.json().await.unwrap();
+        assert_eq!(prewarm_json["ok"], true);
+        assert_eq!(prewarm_json["sessionId"], "sess-parallel-prewarm");
+        let expected_combined: u64 = prewarm_json["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["included"] == true)
+            .map(|p| p["vramTotalMb"].as_u64().unwrap_or(0))
+            .sum();
+        assert!(expected_combined >= 16_303, "included participants must include RTX 5080: {prewarm_json}");
+        assert_eq!(
+            prewarm_json["combinedVramMb"].as_u64().unwrap_or(0),
+            expected_combined
+        );
+        let prewarmed_nodes = prewarm_json["prewarmedRemoteNodes"].as_array().unwrap();
+        assert!(
+            prewarmed_nodes.iter().any(|v| v == "node-desktop-ug77e1i"),
+            "RTX 5080 host must be in prewarmedRemoteNodes: {prewarmed_nodes:?}"
+        );
+        assert!(
+            sup.is_cluster_training_active(),
+            "POST /oflo/cluster/train/prewarm MUST set is_cluster_training_active() == true"
+        );
+
+        let lease_after_prewarm = sup
+            .lease_registry
+            .get_lease("node-desktop-ug77e1i")
+            .expect("remote lease exists");
+        assert!(
+            matches!(
+                lease_after_prewarm.assigned_work_unit,
+                WorkUnitSpec::TrainShard { round: 0, .. }
+                    | WorkUnitSpec::TrainPipelineStage { round: 0, .. }
+            ),
+            "Expected TrainShard or TrainPipelineStage(round=0) after prewarm, got {:?}",
+            lease_after_prewarm.assigned_work_unit
+        );
+        let prewarm_unit = lease_after_prewarm.assigned_work_unit.clone();
+
+        // Subsequent inference recompute + heartbeats MUST NOT revert active training work unit to RpcBackbone!
+        let _ = sup.recompute_inference_pool_payload(Utc::now());
+        let hb2_json: Value = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({ "leaseTtlSec": 15, "capability": host_cap }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            hb2_json["workUnit"]["kind"] == "trainShard"
+                || hb2_json["workUnit"]["kind"] == "trainPipelineStage",
+            "got {:?}",
+            hb2_json["workUnit"]
+        );
+        assert_eq!(hb2_json["workUnit"]["round"], 0);
+        let lease_after_hb = sup.lease_registry.get_lease("node-desktop-ug77e1i").unwrap();
+        assert!(
+            matches!(
+                lease_after_hb.assigned_work_unit,
+                WorkUnitSpec::TrainShard { .. } | WorkUnitSpec::TrainPipelineStage { .. }
+            ),
+            "Heartbeats after prewarm MUST NEVER revert training work unit to RpcBackbone!"
+        );
+
+        // Transition seamlessly from prewarm round 0 into real round 4
+        let begin_resp = client
+            .post(format!("{base}/oflo/cluster/train/rounds/begin"))
+            .json(&json!({
+                "sessionId": "sess-parallel-prewarm",
+                "round": 4,
+                "baseModelTag": "qwen4-35b-a3b:iq4xs",
+                "baseModelDigest": "sha256:prewarm35b",
+                "parallelismMode": "data_parallel",
+                "loraR": 32,
+                "loraAlpha": 64,
+                "maxSeqLen": 2048,
+                "syncEverySteps": 20,
+                "totalSamples": 100
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(begin_resp.status(), StatusCode::OK);
+        let round4_unit = sup
+            .lease_registry
+            .get_lease("node-desktop-ug77e1i")
+            .unwrap()
+            .assigned_work_unit;
+        assert!(
+            matches!(round4_unit, WorkUnitSpec::TrainShard { round: 4, .. }),
+            "Expected TrainShard(round=4) after begin_round, got {:?}",
+            round4_unit
+        );
+        assert!(
+            is_same_warm_training_session(&prewarm_unit, &round4_unit),
+            "is_same_warm_training_session MUST preserve warm worker from prewarm round 0 -> round 4!"
+        );
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn train_prewarm_pipeline_stage0_supported_returns_two_stages_and_preserves_master_addr() {
+        use crate::cluster::worker_agent::is_same_warm_training_session;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let mut cfg = store.load();
+        cfg.machine_name = "TestServerPC".into();
+        cfg.cluster.set_node_mode(ClusterMachineRole::Server);
+        cfg.active_model.tag = "qwen4-35b-a3b:iq4xs".into();
+        cfg.active_model.digest = "sha256:prewarmpp35b".into();
+        cfg.active_model.size_bytes = 19_400 * 1024 * 1024;
+        store.save(cfg, false).unwrap();
+
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let server_mode = Arc::new(ServerModeController::new(None, Some(state_dir)));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, server_mode));
+        sup.router_push_url.lock().unwrap().clear();
+
+        {
+            let mut lp = sup.local_profile.lock().unwrap();
+            lp.ram_total_mb = 65_536;
+            lp.ram_free_mb = 50_000;
+            lp.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "Test-24GB".into(),
+                vram_total_mb: 24_576,
+                vram_free_mb: 23_800,
+                ..GpuDeviceSpec::default()
+            }];
+        }
+        *sup.local_capability_override.lock().unwrap() = Some(ClusterNodeCapability {
+            node_id: sup.node_id.clone(),
+            host_name: "TestServerPC".into(),
+            role: "server".into(),
+            contribute_hardware: true,
+            online: true,
+            gpu_name: "Test-24GB".into(),
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_800,
+            ram_total_mb: 65_536,
+            ram_free_mb: 50_000,
+            gpu_bw_gbps: Some(1008.0),
+            link_class: crate::cluster::models::WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.1".into(),
+            training_venv_ready: true,
+            unsloth_available: true,
+            llama_cpp_ready: true,
+            ..ClusterNodeCapability::default()
+        });
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Register remote 16GB RTX 5080 Host PC over Direct Ethernet
+        let host_cap = json!({
+            "nodeId": "node-desktop-ug77e1i",
+            "hostName": "DESKTOP-UG77E1I",
+            "role": "host",
+            "contributeHardware": true,
+            "online": true,
+            "gpuName": "NVIDIA GeForce RTX 5080",
+            "vramTotalMb": 16303,
+            "vramFreeMb": 15600,
+            "ramTotalMb": 31860,
+            "ramFreeMb": 17200,
+            "gpuBwGbps": 960.0,
+            "linkClass": "ethernetDirect",
+            "preferredIp": "192.168.137.2",
+            "trainingVenvReady": true,
+            "unslothAvailable": true,
+            "llamaCppReady": true,
+            "workerPhase": "ready"
+        });
+        let hb1 = client
+            .post(format!("{base}/oflo/cluster/heartbeat"))
+            .json(&json!({ "leaseTtlSec": 15, "capability": host_cap }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb1.status(), StatusCode::OK);
+
+        // Prewarm with pipelineStage0Supported=true + masterAddr + masterPort
+        let prewarm_resp = client
+            .post(format!("{base}/oflo/cluster/train/prewarm"))
+            .json(&json!({
+                "sessionId": "sess-pp-prewarm",
+                "baseModelTag": "qwen4-35b-a3b:iq4xs",
+                "baseModelDigest": "sha256:prewarmpp35b",
+                "loraR": 32,
+                "loraAlpha": 64,
+                "maxSeqLen": 2048,
+                "syncEverySteps": 20,
+                "parallelismMode": "auto",
+                "pipelineStage0Supported": true,
+                "masterAddr": "192.168.137.1",
+                "masterPort": 29512,
+                "startRound": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prewarm_resp.status(), StatusCode::OK);
+        let prewarm_json: Value = prewarm_resp.json().await.unwrap();
+        assert_eq!(prewarm_json["ok"], true);
+        assert_eq!(
+            prewarm_json["plan"]["parallelismMode"],
+            "pipeline_model_parallel",
+            "Expected auto pipeline selection in plan: {prewarm_json}"
+        );
+        let stages = prewarm_json["plan"]["pipelineStages"]
+            .as_array()
+            .expect("plan.pipelineStages must be present");
+        assert_eq!(stages.len(), 2, "Expected 2 pipeline stages: {stages:?}");
+        let s0_start = stages[0]["layerStart"].as_u64().unwrap();
+        let s0_end = stages[0]["layerEnd"].as_u64().unwrap();
+        let s1_start = stages[1]["layerStart"].as_u64().unwrap();
+        let s1_end = stages[1]["layerEnd"].as_u64().unwrap();
+        assert_eq!(s0_start, 0);
+        assert_eq!(s0_end, s1_start);
+        assert_eq!(s1_end, 40, "Stages must sum to num_layers (40): {stages:?}");
+        assert_eq!((s0_end - s0_start) + (s1_end - s1_start), 40);
+        assert_eq!(stages[0]["masterAddr"], "192.168.137.1");
+        assert_eq!(stages[1]["masterAddr"], "192.168.137.1");
+        assert_eq!(stages[0]["masterPort"], 29512);
+        assert_eq!(stages[1]["masterPort"], 29512);
+
+        let prewarm_unit = sup
+            .lease_registry
+            .get_lease("node-desktop-ug77e1i")
+            .expect("remote lease exists")
+            .assigned_work_unit;
+        match &prewarm_unit {
+            WorkUnitSpec::TrainPipelineStage {
+                round: 0,
+                stage_plan,
+                ..
+            } => {
+                assert_eq!(stage_plan.stage_index, 1);
+                assert_eq!(stage_plan.master_addr, "192.168.137.1");
+                assert_eq!(stage_plan.master_port, 29512);
+            }
+            other => panic!("Expected TrainPipelineStage(round=0) on remote lease, got {other:?}"),
+        }
+
+        // Transition into Round 1 with pipelineStage0Supported=true preserves warm pipeline session
+        let begin_resp = client
+            .post(format!("{base}/oflo/cluster/train/rounds/begin"))
+            .json(&json!({
+                "sessionId": "sess-pp-prewarm",
+                "round": 1,
+                "baseModelTag": "qwen4-35b-a3b:iq4xs",
+                "baseModelDigest": "sha256:prewarmpp35b",
+                "parallelismMode": "auto",
+                "pipelineStage0Supported": true,
+                "masterAddr": "192.168.137.1",
+                "masterPort": 29512,
+                "loraR": 32,
+                "loraAlpha": 64,
+                "maxSeqLen": 2048,
+                "syncEverySteps": 20,
+                "totalSamples": 100
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(begin_resp.status(), StatusCode::OK);
+        let begin_json: Value = begin_resp.json().await.unwrap();
+        assert_eq!(begin_json["plan"]["parallelismMode"], "pipeline_model_parallel");
+        let round1_unit = sup
+            .lease_registry
+            .get_lease("node-desktop-ug77e1i")
+            .unwrap()
+            .assigned_work_unit;
+        assert!(matches!(
+            round1_unit,
+            WorkUnitSpec::TrainPipelineStage { round: 1, .. }
+        ));
+        assert!(is_same_warm_training_session(&prewarm_unit, &round1_unit));
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn worker_wake_accepts_paired_token_and_new_contract_a_routes_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(OfloConfigStore::new(tmp.path(), None));
+        let mut sec = store.load_secrets();
+        sec.host_auth_token = "local-node-token-11111111111111111111111111111111".into();
+        sec.paired_host_token = "coord-paired-tok-22222222222222222222222222222222".into();
+        store.save_secrets(&sec).unwrap();
+
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let sm = Arc::new(ServerModeController::new(None, None));
+        let sup = Arc::new(ClusterSupervisorState::new(Arc::clone(&store), pairing, sm));
+
+        let rfc_addr: SocketAddr = "192.168.1.55:50000".parse().unwrap();
+        let mut paired_hdrs = HeaderMap::new();
+        paired_hdrs.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer coord-paired-tok-22222222222222222222222222222222"),
+        );
+        // CoordinatorIngress MUST reject paired_host_token (only local host_auth_token allowed)
+        assert!(guard_cluster_req_scoped(&sup, rfc_addr.ip(), &paired_hdrs, AuthScope::CoordinatorIngress).is_err());
+        // WorkerWake MUST accept paired_host_token (NET-6 fix!)
+        assert!(guard_cluster_req_scoped(&sup, rfc_addr.ip(), &paired_hdrs, AuthScope::WorkerWake).is_ok());
+
+        let (addr, tx, handle) = start_cluster_daemon(Arc::clone(&sup), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Workunit enqueue -> list -> claim -> complete roundtrip + 409 stale SHA
+        let enq = client
+            .post(format!("{base}/oflo/cluster/train/workunits/enqueue"))
+            .json(&json!({
+                "round": 7,
+                "workunits": [{
+                    "id": "wu-r7-1",
+                    "taskKind": "fresh_eval",
+                    "checkpointRound": 6,
+                    "checkpointSha256": "abc123",
+                    "baseModelDigest": "d35b",
+                    "payload": { "items": 10 }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enq.status(), StatusCode::OK);
+
+        let list: Value = client
+            .get(format!("{base}/oflo/cluster/train/rounds/7/workunits?waitSec=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["workunits"].as_array().unwrap().len(), 1);
+
+        let stale = client
+            .post(format!("{base}/oflo/cluster/train/workunits/wu-r7-1/complete"))
+            .json(&json!({
+                "nodeId": "eval-1",
+                "checkpointSha256": "wrong-sha",
+                "result": { "loss": 0.5 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+        let ok_done = client
+            .post(format!("{base}/oflo/cluster/train/workunits/wu-r7-1/complete"))
+            .json(&json!({
+                "nodeId": "eval-1",
+                "checkpointSha256": "abc123",
+                "result": { "loss": 0.5 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_done.status(), StatusCode::OK);
+
+        // Demote endpoint records model-scoped demotion
+        let dem = client
+            .post(format!("{base}/oflo/cluster/train/rounds/7/demote"))
+            .json(&json!({
+                "nodeId": "host-1",
+                "modelDigest": "d35b",
+                "fromTier": "cpu_offload",
+                "toTier": "eval_offload",
+                "maxSeqLenCap": 768,
+                "reason": "cuda_oom"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dem.status(), StatusCode::OK);
+        assert!(sup.train_coordinator.demotions_snapshot().contains_key("host-1"));
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn train_plan_includes_active_contributing_host_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sup = make_test_supervisor(&tmp, Some(true), false);
+        {
+            let mut local = sup.local_profile.lock().unwrap();
+            local.node_id = "node-serverpc".into();
+            local.host_name = "SERVERPC".into();
+            local.lan_ip = "192.168.137.1".into();
+            local.is_coordinator = true;
+            local.node_mode = ClusterMachineRole::Server;
+            local.contribute_host_hardware = true;
+            local.link_class = LinkClass::WiredEthernet;
+            local.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX PRO 4000".into(),
+                vram_total_mb: 24_467,
+                vram_free_mb: 23_800,
+                mem_bw_gbps: 1008.0,
+                compute_tflops_fp16: 120.0,
+                ..GpuDeviceSpec::default()
+            }];
+            local.ram_total_mb = 65_536;
+            local.ram_free_mb = 50_000;
+        }
+        // Only registered via active lease heartbeat (NOT in `sup.peers`).
+        sup.lease_registry
+            .upsert_heartbeat_with_route(
+                Utc::now(),
+                ClusterNodeCapability {
+                    node_id: "node-desktop-ug77e1i".into(),
+                    host_name: "DESKTOP-UG77E1I".into(),
+                    role: "host".into(),
+                    contribute_hardware: true,
+                    online: true,
+                    gpu_name: "RTX 5080".into(),
+                    vram_total_mb: 16_303,
+                    vram_free_mb: 15_600,
+                    ram_total_mb: 31_860,
+                    ram_free_mb: 17_200,
+                    gpu_bw_gbps: Some(960.0),
+                    preferred_ip: "192.168.137.2".into(),
+                    link_class: crate::cluster::models::WireLinkClass::EthernetDirect,
+                    ..ClusterNodeCapability::default()
+                },
+                None,
+                Some(60),
+                Some("192.168.137.2".into()),
+                Some("192.168.137.1".into()),
+                Some(12.0),
+            )
+            .unwrap();
+
+        let (addr, tx, handle) =
+            start_cluster_daemon(Arc::clone(&sup), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                .await
+                .unwrap();
+        let client = reqwest::Client::new();
+        let plan: ClusterTrainingPlan = client
+            .post(format!("http://{addr}/oflo/cluster/train/plan"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert!(
+            plan.active_gpu_count >= 2,
+            "expected >=2 active GPUs, got {}",
+            plan.active_gpu_count
+        );
+        assert_eq!(plan.combined_vram_mb, 40_770);
+        assert!(plan
+            .participants
+            .iter()
+            .any(|p| p.node_id == "node-desktop-ug77e1i" && p.included));
 
         let _ = tx.send(());
         let _ = handle.await;

@@ -22,10 +22,13 @@ $scriptFiles = @(
     "export_adapter.py", "aa_intelligence_eval.py", "eval_and_promote.py",
     "train_lora.py", "continuous_trainer.py", "fit_control.py", "dataset_stream.py",
     "training-packs.json", "training_advisor.py", "dataset_packs.py",
+    "dataset_cursor.py", "prepare_dataset.py", "distill.py",
+    "cluster_trainer.py", "cluster_worker_runner.py", "cluster_client.py",
+    "pipeline_parallel_runner.py",
     "grpo_rewards.py", "method_runners.py"
 )
-$rootFiles = @("config.json", "run-training.ps1", "cleanup-storage.ps1")
-$benchFiles = @("aa_intelligence_probes.jsonl", "aa_probe_fixtures.jsonl")
+$rootFiles = @("config.json", "run-training.ps1", "cleanup-storage.ps1", "requirements-training.txt", "setup-venv.ps1")
+$benchFiles = @("aa_intelligence_probes.jsonl", "aa_probe_fixtures.jsonl", "local_aide_probes.jsonl")
 $engineFiles = @("switch-engine.mjs", "llama-router.mjs") # Explicitly excludes engine-config.json!
 
 $isLocalDeploy = [string]::IsNullOrWhiteSpace($RemoteHost) -or ($RemoteHost -in @("localhost", "127.0.0.1"))

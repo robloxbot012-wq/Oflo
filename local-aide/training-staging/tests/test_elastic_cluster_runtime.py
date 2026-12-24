@@ -591,12 +591,13 @@ class WarmModelWorkerReuseTests(unittest.TestCase):
 
 class Tier2NativeUnslothOffloadAndShapeTests(unittest.TestCase):
     def test_tier2_native_unsloth_offload_and_hf_fallback(self) -> None:
-        # 1) Unsloth installed -> native Unsloth offload + UNSLOTH_OFFLOAD_DISK=0
+        # 1a) High-RAM host (>=48 GiB) with Unsloth installed -> native Unsloth offload + UNSLOTH_OFFLOAD_DISK=0
         plan_unsloth = train_lora.build_tier2_offload_plan(
             {"offload_layers": 0},
             tier="cpu_offload",
             has_unsloth=True,
             offload_layers=12,
+            max_cpu_ram_gb=64.0,
         )
         self.assertEqual(plan_unsloth["tier"], "cpu_offload")
         self.assertEqual(plan_unsloth["backend"], "unsloth_native_offload")
@@ -606,8 +607,21 @@ class Tier2NativeUnslothOffloadAndShapeTests(unittest.TestCase):
         self.assertEqual(plan_unsloth["env"].get("UNSLOTH_OFFLOAD_DISK"), "0")
         self.assertIsNone(plan_unsloth["hf_max_memory"])
 
-        # Default offload_layers when cfg had 0 -> "auto"
-        plan_auto = train_lora.build_tier2_offload_plan({}, tier="cpu_offload", has_unsloth=True)
+        # 1b) 32 GiB desktop host -> in-place GGUF disk offload + offload_layers="auto" (prevents block_swap failure)
+        plan_32gb = train_lora.build_tier2_offload_plan(
+            {"offload_layers": 0},
+            tier="cpu_offload",
+            has_unsloth=True,
+            offload_layers=16,
+            max_cpu_ram_gb=31.1,
+        )
+        self.assertEqual(plan_32gb["offload_layers"], "auto")
+        self.assertEqual(plan_32gb["env"].get("UNSLOTH_OFFLOAD_DISK"), "1")
+
+        # Default offload_layers when cfg had 0 on 64 GiB host -> "auto"
+        plan_auto = train_lora.build_tier2_offload_plan(
+            {}, tier="cpu_offload", has_unsloth=True, max_cpu_ram_gb=64.0
+        )
         self.assertEqual(plan_auto["offload_layers"], "auto")
         self.assertTrue(plan_auto["offload_embedding"])
         self.assertTrue(plan_auto["unsloth_tiled_mlp"])

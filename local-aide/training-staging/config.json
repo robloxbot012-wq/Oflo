@@ -26,15 +26,17 @@
   "clusterNetworkLinkMode": "lan",
   "clusterNodeMode": "server",
   "clusterTraining": {
-    "contributeHostHardware": true,
     "enabled": false,
-    "includeContributingHost": true,
+    "contributeHostHardware": true,
     "networkLinkMode": "lan",
-    "nodeMode": "server",
+    "syncStrategy": "diLoCo",
+    "parallelismMode": "auto",
+    "requireCluster": false,
+    "freshSession": false,
+    "syncEverySteps": 8,
     "outerLr": 0.7,
     "outerMomentum": 0.9,
-    "syncEverySteps": 8,
-    "syncStrategy": "diLoCo"
+    "includeContributingHost": true
   },
   "continuous_metrics_file": "A:\\qwen4-lora\\state\\continuous-metrics.json",
   "continuous_state_file": "A:\\qwen4-lora\\state\\continuous-mode.json",
@@ -123,7 +125,6 @@
     "z_enter": 2.0,
     "z_stay": 1.0
   },
-  "forbid_disk_offload": true,
   "fresh_eval_size": 32,
   "gc_pinned_max_gb": 4,
   "gguf_arch": "qwen4exp",
@@ -215,6 +216,9 @@
   "round_steps": 20,
   "round_tmp_dir": "A:\\qwen4-lora\\state\\round_tmp",
   "schedule": {
+    "enabled": false,
+    "startTimeLocal": "08:00",
+    "endTimeLocal": "12:00",
     "daysOfWeek": [
       "Mon",
       "Tue",
@@ -224,10 +228,7 @@
       "Sat",
       "Sun"
     ],
-    "enabled": false,
-    "endTimeLocal": "12:00",
-    "pauseOnActiveQuery": true,
-    "startTimeLocal": "08:00"
+    "pauseOnActiveQuery": true
   },
   "schedule_enabled": false,
   "status_file": "A:\\qwen4-lora\\state\\training-status.json",

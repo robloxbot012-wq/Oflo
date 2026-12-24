@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 /**
+ * [DEPRECATED LEGACY SHIM]
+ * Primary runtime: compiled Rust binaries `oflo-mcp.exe switch-engine` and `jstack-router.exe`
+ * (zero Node.js dependency). Oflo Monitor / LanStatsServer invoke Rust directly.
+ * Retained strictly for legacy CLI script compatibility.
+ *
  * switch-engine.mjs — Atomic 1-command switch & instant rollback on ServerPC.
  * Modes:
  *   --engine canary        : Stop Ollama, launch bundled llama-server.exe on :11438 (mode="canary")
- *   --engine llama-server  : Stop Ollama, launch llama-server.exe (:11436) + llama-router.mjs (:11434)
+ *   --engine llama-server  : Stop Ollama, launch llama-server.exe (:11436) + jstack-router.exe (:11434)
  *   --engine ollama        : Instant rollback — stop router + llama-server.exe, restore ollama.exe serve (:11434)
  *   --ensure               : Idempotently reconcile running processes to match engine-config.json mode
  *   --drain-for-lora       : Stop llama-server.exe cleanly so A:\qwen4-lora gets 100% free VRAM

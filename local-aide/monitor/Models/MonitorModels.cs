@@ -187,6 +187,12 @@ public sealed class TrainingStatus
     [JsonPropertyName("combinedVramMb")] public long CombinedVramMb { get; set; }
     [JsonPropertyName("clusterSyncRound")] public int ClusterSyncRound { get; set; }
     [JsonPropertyName("clusterCoordinatorUrl")] public string ClusterCoordinatorUrl { get; set; } = "";
+    [JsonPropertyName("trainingSessionId")] public string TrainingSessionId { get; set; } = "";
+    [JsonPropertyName("runOrigin")] public string RunOrigin { get; set; } = "";
+    [JsonPropertyName("freshSession")] public bool FreshSession { get; set; }
+    [JsonPropertyName("parallelismMode")] public string ParallelismMode { get; set; } = "";
+    [JsonPropertyName("clusterError")] public string ClusterError { get; set; } = "";
+    [JsonPropertyName("degradedSoloReason")] public string DegradedSoloReason { get; set; } = "";
 }
 
 public sealed class AaProbeDeltaModel
@@ -333,6 +339,7 @@ public sealed class StatsSnapshot
     [JsonPropertyName("routerStatus")] public RouterStatusSnapshot? RouterStatus { get; set; }
     [JsonPropertyName("cluster")] public NetcodeTelemetryDto? Cluster { get; set; }
     [JsonPropertyName("contributingNodes")] public List<ContributingGpuNodeDto> ContributingNodes { get; set; } = new();
+    [JsonPropertyName("configuredPendingNodes")] public List<ContributingGpuNodeDto> ConfiguredPendingNodes { get; set; } = new();
     [JsonPropertyName("configVersion")] public long ConfigVersion { get; set; }
 }
 

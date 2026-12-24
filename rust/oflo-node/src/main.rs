@@ -1,6 +1,6 @@
 use chrono::Utc;
 use oflo_core::cluster::models::{
-    ClusterMachineRole, ClusterTransportMode, LinkClass, DEFAULT_CLUSTER_DAEMON_PORT,
+    ClusterMachineRole, ClusterTransportMode, LinkClass, WorkerPhase, DEFAULT_CLUSTER_DAEMON_PORT,
 };
 use oflo_core::cluster::rpc_guard;
 use oflo_core::cluster::supervisor::{
@@ -620,9 +620,8 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
             let allow_ll = cli.transport_mode.allows_wired_link_local();
             match lan_policy::validate_cluster_peer_ip(join_ip, allow_ll) {
                 Ok(norm) => {
-                    if !cfg.cluster.manual_peer_ips.contains(&norm) {
-                        cfg.cluster.manual_peer_ips.push(norm);
-                    }
+                    cfg.cluster.manual_peer_ips.retain(|ip| ip != &norm);
+                    cfg.cluster.manual_peer_ips.insert(0, norm);
                 }
                 Err(err) => {
                     eprintln!("Invalid --join Coordinator IP '{join_ip}': {err}");
@@ -718,7 +717,36 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         },
     );
 
-    let (addr, shutdown_tx, server_handle) =
+    // Bind strictly via resolve_cluster_bind_ips() (never 0.0.0.0, Tailscale, or public IPs).
+    let bind_ips = lan_policy::resolve_cluster_bind_ips(
+        cli.transport_mode,
+        cfg_now.cluster.preferred_nic_name.as_deref(),
+    );
+    let (addr, shutdown_tx, server_handle) = if cli.bind_ip.is_unspecified() {
+        match oflo_core::cluster::supervisor::start_cluster_daemon_multi_bind(
+            Arc::clone(&sup),
+            &bind_ips,
+            cli.port,
+        )
+        .await
+        {
+            Ok((addrs, tx, handle)) => {
+                let first = addrs
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], cli.port)));
+                (first, tx, handle)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[oflo-node] Failed to multi-bind cluster appliance daemon on :{}: {e}",
+                    cli.port
+                );
+                discovery.stop_host_beacon();
+                return 1;
+            }
+        }
+    } else {
         match start_cluster_daemon(Arc::clone(&sup), cli.bind_ip, cli.port).await {
             Ok(x) => x,
             Err(e) => {
@@ -729,7 +757,8 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                 discovery.stop_host_beacon();
                 return 1;
             }
-        };
+        }
+    };
 
     // Periodic background VRAM/RAM sweeper (strictly skipped under --dry-run or --no-server-mode)
     let sweeper_handle = if cli.should_run_periodic_sweeper() {
@@ -752,30 +781,94 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         None
     };
 
-    // Spawn shared persistent WorkerAgent (identical to `oflo-mcp worker`) whenever a coordinator IP is known
-    let worker_handle = {
+    // Register live WorkerAgent spawn factory so GUI pairing (POST /oflo/node/join) spawns immediately!
+    let worker_handles_slot: Arc<
+        std::sync::Mutex<Option<(Arc<oflo_core::cluster::worker_agent::WorkerAgent>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+    {
+        let sup_factory = Arc::clone(&sup);
+        let store_factory = Arc::clone(&store);
+        let state_dir_factory = state_dir.clone();
+        let bound_port = addr.port();
+        let slot_factory = Arc::clone(&worker_handles_slot);
+        let spawn_fn = move |coord_url: String, token: String| {
+            let cfg = store_factory.load();
+            let mut wcfg = WorkerAgentConfig::default_for_node(
+                coord_url,
+                token,
+                sup_factory.node_id.clone(),
+                cfg.machine_name.clone(),
+                "node".to_string(),
+                state_dir_factory.clone(),
+                store_factory.resolve_engine_dir(),
+            );
+            wcfg.transport_mode = cfg.cluster.transport_mode;
+            wcfg.preferred_nic_name = cfg.cluster.preferred_nic_name.clone();
+            wcfg.contribute_hardware = cfg.cluster.contribute_host_hardware;
+            wcfg.lease_ttl_sec = cfg.cluster.lease_ttl_sec;
+            wcfg.model_cache_cap_gb = cfg.cluster.model_cache_cap_gb;
+            wcfg.local_daemon_port = bound_port;
+            let (agent, wtx, wh) = spawn_worker_agent(wcfg, Arc::clone(&sup_factory.worker_wake_notify));
+            let wc = agent.control_handle();
+            let sup_cb = Arc::clone(&sup_factory);
+            agent.set_snapshot_callback(Arc::new(move |snap| {
+                let throughput = if matches!(
+                    snap.phase,
+                    WorkerPhase::Training
+                        | WorkerPhase::PullingShard
+                        | WorkerPhase::UploadingDelta
+                        | WorkerPhase::EvalOffload
+                ) {
+                    *sup_cb
+                        .local_worker_throughput
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                } else {
+                    None
+                };
+                sup_cb.set_local_worker_snapshot(
+                    snap.phase,
+                    snap.worker_error,
+                    snap.sync_progress_pct,
+                    throughput,
+                    Some(snap.active_work_unit),
+                );
+            }));
+            if let Some((_, old_tx, _)) = slot_factory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace((agent, wtx, wh))
+            {
+                let _ = old_tx.send(());
+            }
+            Some(wc)
+        };
+        let spawn_arc: oflo_core::cluster::supervisor::WorkerSpawnFactory = Arc::new(spawn_fn);
+        sup.set_worker_spawn_factory(Arc::clone(&spawn_arc));
+
+        // Resolve coordinator IP: cli.join_ip -> manual_peer_ips[0] -> cfg.lan_host.ip
         let cfg = store.load();
         let coord_ip = cli
             .join_ip
             .clone()
-            .or_else(|| cfg.cluster.manual_peer_ips.first().cloned());
-        coord_ip.map(|ip| {
-            let token = pairing.get_expected_host_token().unwrap_or_default();
-            let mut wcfg = WorkerAgentConfig::default_for_node(
-                format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"),
-                token,
-                sup.node_id.clone(),
-                cfg.machine_name.clone(),
-                "node".to_string(),
-                state_dir.clone(),
-                store.resolve_engine_dir(),
-            );
-            wcfg.contribute_hardware = cfg.cluster.contribute_host_hardware;
-            wcfg.lease_ttl_sec = cfg.cluster.lease_ttl_sec;
-            wcfg.model_cache_cap_gb = cfg.cluster.model_cache_cap_gb;
-            spawn_worker_agent(wcfg, Arc::clone(&sup.worker_wake_notify))
-        })
-    };
+            .or_else(|| cfg.cluster.manual_peer_ips.first().cloned())
+            .or_else(|| {
+                cfg.lan_host
+                    .as_ref()
+                    .map(|h| h.ip.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(ip) = coord_ip {
+            // Read paired_host_token (never clobbering local host_auth_token!).
+            let token = pairing
+                .get_paired_host_token()
+                .or_else(|| pairing.get_expected_host_token())
+                .unwrap_or_default();
+            if let Some(wc) = spawn_arc(format!("http://{ip}:{DEFAULT_CLUSTER_DAEMON_PORT}"), token) {
+                sup.attach_worker_control(wc);
+            }
+        }
+    }
 
     eprintln!(
         "[oflo-node] v{OFLO_NODE_VERSION} listening on http://{addr} (transport={:?}, headless={}, serverModeAggressive={}, periodicSweep={})",
@@ -787,6 +880,10 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
 
     let _ = tokio::signal::ctrl_c().await;
     eprintln!("[oflo-node] Shutting down cluster appliance daemon cleanly...");
+    let worker_handle = worker_handles_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     if let Some((_agent, wtx, wh)) = worker_handle {
         let _ = wtx.send(());
         let _ = wh.await;

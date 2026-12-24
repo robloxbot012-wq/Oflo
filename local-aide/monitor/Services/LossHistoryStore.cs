@@ -12,6 +12,7 @@ namespace LocalAideMonitor.Services;
 public sealed class SavedLossSession
 {
     [JsonPropertyName("sessionId")] public string SessionId { get; set; } = "";
+    [JsonPropertyName("baseModelDigest")] public string BaseModelDigest { get; set; } = "";
     [JsonPropertyName("startedUtc")] public string StartedUtc { get; set; } = "";
     [JsonPropertyName("updatedUtc")] public string UpdatedUtc { get; set; } = "";
     [JsonPropertyName("version")] public string Version { get; set; } = "";
@@ -227,6 +228,96 @@ public sealed class LossHistoryStore
         }
     }
 
+    public static int ParseVersionNumber(string? ver)
+    {
+        if (string.IsNullOrWhiteSpace(ver)) return -1;
+        string s = ver.Trim();
+        if (s.Length < 2 || (s[0] != 'v' && s[0] != 'V')) return -1;
+        int end = 1;
+        while (end < s.Length && char.IsDigit(s[end])) end++;
+        if (end == 1) return -1;
+        if (end < s.Length && s[end] != '-' && s[end] != '_' && s[end] != ' ')
+            return -1;
+        return int.TryParse(
+            s.AsSpan(1, end - 1),
+            System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out int num) && num >= 0
+            ? num
+            : -1;
+    }
+
+    public static string ChooseMonotonicVersion(string? existingVer, string? incomingVer)
+    {
+        string ex = (existingVer ?? "").Trim();
+        string inc = (incomingVer ?? "").Trim();
+        int exNum = ParseVersionNumber(ex);
+        int incNum = ParseVersionNumber(inc);
+
+        if (exNum >= 0)
+        {
+            if (incNum > exNum) return inc;
+            return ex;
+        }
+
+        if (incNum >= 0) return inc;
+
+        bool incIsPlaceholder = string.IsNullOrWhiteSpace(inc)
+            || string.Equals(inc, "run", StringComparison.OrdinalIgnoreCase);
+        bool exIsPlaceholder = string.IsNullOrWhiteSpace(ex)
+            || string.Equals(ex, "run", StringComparison.OrdinalIgnoreCase);
+
+        if (!incIsPlaceholder) return inc;
+        if (!exIsPlaceholder) return ex;
+        return !string.IsNullOrWhiteSpace(ex) ? ex : (!string.IsNullOrWhiteSpace(inc) ? inc : "run");
+    }
+
+    private static string ResolveIncomingVersion(TrainingStatus ts)
+    {
+        string best = "";
+        void Consider(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return;
+            string trimmed = candidate.Trim();
+            best = string.IsNullOrEmpty(best) ? trimmed : ChooseMonotonicVersion(best, trimmed);
+        }
+
+        Consider(ts.CandidateVersion);
+        Consider(ts.AdapterVersion);
+        if (ts.HighestVersionNum > 0)
+            Consider($"v{ts.HighestVersionNum}");
+        Consider(ts.ActiveVersion);
+
+        return string.IsNullOrWhiteSpace(best) ? "run" : best;
+    }
+
+    internal static int CompareSessionsChronologically(SavedLossSession? a, SavedLossSession? b)
+    {
+        if (ReferenceEquals(a, b)) return 0;
+        if (a == null) return -1;
+        if (b == null) return 1;
+
+        bool hasA = TryParseUtc(a.StartedUtc, out var dtoA);
+        bool hasB = TryParseUtc(b.StartedUtc, out var dtoB);
+        int cmp;
+        if (hasA && hasB)
+            cmp = dtoA.CompareTo(dtoB);
+        else
+            cmp = string.CompareOrdinal(a.StartedUtc ?? "", b.StartedUtc ?? "");
+
+        if (cmp != 0) return cmp;
+
+        int verA = ParseVersionNumber(a.Version);
+        int verB = ParseVersionNumber(b.Version);
+        cmp = verA.CompareTo(verB);
+        if (cmp != 0) return cmp;
+
+        cmp = a.Round.CompareTo(b.Round);
+        if (cmp != 0) return cmp;
+
+        return string.CompareOrdinal(a.SessionId ?? "", b.SessionId ?? "");
+    }
+
     public bool IngestTrainingStatus(TrainingStatus? ts)
     {
         if (ts == null) return false;
@@ -234,33 +325,46 @@ public sealed class LossHistoryStore
         var test = SanitizeDoubles(ts.TestingLossHistory);
         if (test.Count == 0 && ts.EvalLossHistory != null && ts.EvalLossHistory.Count > 0)
             test = SanitizeDoubles(ts.EvalLossHistory);
+        if (test.Count == 0)
+        {
+            double? scalarEval = (ts.EvalLoss.HasValue && double.IsFinite(ts.EvalLoss.Value) && ts.EvalLoss.Value > 0 && ts.EvalLoss.Value < 1000)
+                ? ts.EvalLoss.Value
+                : ((ts.TestingLoss.HasValue && double.IsFinite(ts.TestingLoss.Value) && ts.TestingLoss.Value > 0 && ts.TestingLoss.Value < 1000)
+                    ? ts.TestingLoss.Value
+                    : null);
+            if (scalarEval.HasValue)
+                test = new List<double> { Math.Round(scalarEval.Value, 5) };
+        }
 
+        // Drop ghost snapshots (round 0 with zero recorded train losses)
+        if (ts.Round == 0 && train.Count == 0) return false;
         if (train.Count == 0 && test.Count == 0) return false;
 
         var testSteps = NormalizeStepIndices(ts.TestingLossStepIndices, test.Count, train.Count);
         string started = (ts.StartedUtc ?? "").Trim();
         string updated = (ts.UpdatedUtc ?? "").Trim();
-        string version = !string.IsNullOrWhiteSpace(ts.AdapterVersion)
-            ? ts.AdapterVersion.Trim()
-            : (!string.IsNullOrWhiteSpace(ts.ActiveVersion) ? ts.ActiveVersion.Trim() : "run");
-        string sessionId = !string.IsNullOrWhiteSpace(started)
-            ? started
-            : $"session-{version}-{train.Count}-{test.Count}";
+        string explicitSessionId = (ts.TrainingSessionId ?? "").Trim();
+        string baseModelDigest = (ts.BaseModelDigest ?? "").Trim();
+        string version = ResolveIncomingVersion(ts);
+        string sessionId = !string.IsNullOrEmpty(explicitSessionId)
+            ? explicitSessionId
+            : (!string.IsNullOrWhiteSpace(started)
+                ? started
+                : $"session-{version}-{train.Count}-{test.Count}");
 
         lock (_lock)
         {
             if (IsAtOrBeforeReset(updated, started, _history.ResetUtc))
                 return false;
+
+            // Strict SessionId match; only fall back to exact StartedUtc for legacy records without explicit TrainingSessionId.
             var existing = _history.Sessions.FirstOrDefault(s =>
                 string.Equals(s.SessionId, sessionId, StringComparison.OrdinalIgnoreCase));
 
-            // If startedUtc matches nothing, check if the latest session has the exact same prefix
-            // (handles status restarts that kept the same curves without changing StartedUtc)
-            if (existing == null && _history.Sessions.Count > 0)
+            if (existing == null && string.IsNullOrEmpty(explicitSessionId) && !string.IsNullOrWhiteSpace(started))
             {
-                var last = _history.Sessions[^1];
-                if (IsSameOrContinuation(last, train, test))
-                    existing = last;
+                existing = _history.Sessions.FirstOrDefault(s =>
+                    string.Equals((s.StartedUtc ?? "").Trim(), started, StringComparison.OrdinalIgnoreCase));
             }
 
             bool changed = false;
@@ -269,6 +373,7 @@ public sealed class LossHistoryStore
                 existing = new SavedLossSession
                 {
                     SessionId = sessionId,
+                    BaseModelDigest = baseModelDigest,
                     StartedUtc = string.IsNullOrWhiteSpace(started) ? DateTimeOffset.UtcNow.ToString("o") : started,
                     UpdatedUtc = TryParseUtc(updated, out _) ? updated : DateTimeOffset.UtcNow.ToString("o"),
                     Version = version,
@@ -295,9 +400,10 @@ public sealed class LossHistoryStore
                     existing.TrainLosses = train;
                     changed = true;
                 }
-                if (test.Count != existing.TestLosses.Count ||
-                    (test.Count > 0 && Math.Abs(test[^1] - existing.TestLosses[^1]) > 1e-6) ||
-                    !testSteps.SequenceEqual(existing.TestStepIndices))
+                if (test.Count > 0 && test.Count >= existing.TestLosses.Count &&
+                    (test.Count > existing.TestLosses.Count ||
+                     Math.Abs(test[^1] - existing.TestLosses[^1]) > 1e-6 ||
+                     !testSteps.SequenceEqual(existing.TestStepIndices)))
                 {
                     existing.TestLosses = test;
                     existing.TestStepIndices = testSteps;
@@ -331,9 +437,10 @@ public sealed class LossHistoryStore
                     existing.Promoted = true;
                     changed = true;
                 }
-                if (!string.IsNullOrWhiteSpace(version) && !string.Equals(existing.Version, version, StringComparison.Ordinal))
+                string mergedVersion = ChooseMonotonicVersion(existing.Version, version);
+                if (!string.Equals(existing.Version, mergedVersion, StringComparison.Ordinal))
                 {
-                    existing.Version = version;
+                    existing.Version = mergedVersion;
                     changed = true;
                 }
                 if (ts.CurrentIntelligenceScore.HasValue && existing.AaScore != ts.CurrentIntelligenceScore)
@@ -352,6 +459,11 @@ public sealed class LossHistoryStore
                     existing.AaBaseScore = ts.BaseIntelligenceScore;
                     changed = true;
                 }
+                if (!string.IsNullOrEmpty(baseModelDigest) && string.IsNullOrWhiteSpace(existing.BaseModelDigest))
+                {
+                    existing.BaseModelDigest = baseModelDigest;
+                    changed = true;
+                }
                 if (changed)
                 {
                     existing.UpdatedUtc = TryParseUtc(updated, out _) ? updated : DateTimeOffset.UtcNow.ToString("o");
@@ -360,6 +472,7 @@ public sealed class LossHistoryStore
 
             if (changed)
             {
+                _history.Sessions.Sort(CompareSessionsChronologically);
                 _history.UpdatedUtc = DateTimeOffset.UtcNow.ToString("o");
                 SaveToDisk();
             }
@@ -393,25 +506,57 @@ public sealed class LossHistoryStore
                 {
                     if (rs == null || string.IsNullOrWhiteSpace(rs.SessionId)) continue;
                     if (IsAtOrBeforeReset(rs.UpdatedUtc, rs.StartedUtc, _history.ResetUtc)) continue;
+                    var rsTrain = SanitizeDoubles(rs.TrainLosses);
+                    var rsTest = SanitizeDoubles(rs.TestLosses);
+                    if (rs.Round == 0 && rsTrain.Count == 0) continue;
+                    var rsSteps = NormalizeStepIndices(rs.TestStepIndices, rsTest.Count, rsTrain.Count);
+
                     var local = _history.Sessions.FirstOrDefault(s =>
                         string.Equals(s.SessionId, rs.SessionId, StringComparison.OrdinalIgnoreCase));
                     if (local == null)
                     {
-                        _history.Sessions.Add(rs);
+                        _history.Sessions.Add(new SavedLossSession
+                        {
+                            SessionId = rs.SessionId,
+                            BaseModelDigest = (rs.BaseModelDigest ?? "").Trim(),
+                            StartedUtc = rs.StartedUtc ?? "",
+                            UpdatedUtc = rs.UpdatedUtc ?? "",
+                            Version = string.IsNullOrWhiteSpace(rs.Version) ? "run" : rs.Version.Trim(),
+                            LoraConfig = rs.LoraConfig ?? "",
+                            Round = rs.Round,
+                            ElapsedSec = Math.Max(0, rs.ElapsedSec),
+                            Promoted = rs.Promoted,
+                            AaScore = rs.AaScore,
+                            EvalSchemaVersion = rs.EvalSchemaVersion,
+                            AaBaseScore = rs.AaBaseScore,
+                            TrainLosses = rsTrain,
+                            TestLosses = rsTest,
+                            TestStepIndices = rsSteps,
+                            FitTimeline = MergeFitTimelines(null, rs.FitTimeline)
+                        });
                         changed = true;
                     }
                     else
                     {
-                        if ((rs.TrainLosses?.Count ?? 0) > local.TrainLosses.Count)
+                        if (rsTrain.Count > local.TrainLosses.Count)
                         {
-                            local.TrainLosses = rs.TrainLosses ?? new List<double>();
+                            local.TrainLosses = rsTrain;
                             changed = true;
                         }
-                        if ((rs.TestLosses?.Count ?? 0) > local.TestLosses.Count)
+                        if (rsTest.Count > 0 && rsTest.Count >= local.TestLosses.Count)
                         {
-                            local.TestLosses = rs.TestLosses ?? new List<double>();
-                            local.TestStepIndices = rs.TestStepIndices ?? new List<int>();
-                            changed = true;
+                            var normalizedSteps = NormalizeStepIndices(rs.TestStepIndices, rsTest.Count, Math.Max(local.TrainLosses.Count, rsTrain.Count));
+                            bool shouldUpdateTest = rsTest.Count > local.TestLosses.Count
+                                || (TryParseUtc(rs.UpdatedUtc, out var rsUpd)
+                                    && (!TryParseUtc(local.UpdatedUtc, out var locUpd) || rsUpd > locUpd)
+                                    && (Math.Abs(rsTest[^1] - local.TestLosses[^1]) > 1e-6
+                                        || !normalizedSteps.SequenceEqual(local.TestStepIndices)));
+                            if (shouldUpdateTest)
+                            {
+                                local.TestLosses = rsTest;
+                                local.TestStepIndices = normalizedSteps;
+                                changed = true;
+                            }
                         }
                         if (rs.Round > local.Round) { local.Round = rs.Round; changed = true; }
                         if (rs.ElapsedSec > local.ElapsedSec) { local.ElapsedSec = rs.ElapsedSec; changed = true; }
@@ -425,16 +570,26 @@ public sealed class LossHistoryStore
                                 changed = true;
                             }
                         }
-                        if (!string.IsNullOrWhiteSpace(rs.Version) && string.IsNullOrWhiteSpace(local.Version)) { local.Version = rs.Version; changed = true; }
+                        string mergedVer = ChooseMonotonicVersion(local.Version, rs.Version);
+                        if (!string.Equals(local.Version, mergedVer, StringComparison.Ordinal))
+                        {
+                            local.Version = mergedVer;
+                            changed = true;
+                        }
                         if (rs.AaScore.HasValue && !local.AaScore.HasValue) { local.AaScore = rs.AaScore; changed = true; }
                         if (rs.EvalSchemaVersion > local.EvalSchemaVersion) { local.EvalSchemaVersion = rs.EvalSchemaVersion; changed = true; }
                         if (rs.AaBaseScore.HasValue && !local.AaBaseScore.HasValue) { local.AaBaseScore = rs.AaBaseScore; changed = true; }
+                        if (!string.IsNullOrWhiteSpace(rs.BaseModelDigest) && string.IsNullOrWhiteSpace(local.BaseModelDigest))
+                        {
+                            local.BaseModelDigest = rs.BaseModelDigest.Trim();
+                            changed = true;
+                        }
                     }
                 }
             }
             if (changed)
             {
-                _history.Sessions.Sort((a, b) => string.CompareOrdinal(a.StartedUtc, b.StartedUtc));
+                _history.Sessions.Sort(CompareSessionsChronologically);
                 _history.UpdatedUtc = DateTimeOffset.UtcNow.ToString("o");
                 SaveToDisk();
             }
@@ -486,14 +641,25 @@ public sealed class LossHistoryStore
         bool aaV2Only = false)
     {
         var sessions = (history.Sessions ?? new List<SavedLossSession>())
-            .Where(s => (s.TrainLosses?.Count ?? 0) > 0 || (s.TestLosses?.Count ?? 0) > 0)
+            .Where(s => s != null
+                        && !(s.Round == 0 && (s.TrainLosses?.Count ?? 0) == 0)
+                        && ((s.TrainLosses?.Count ?? 0) > 0 || (s.TestLosses?.Count ?? 0) > 0))
             .Where(s => !promotedOnly || s.Promoted)
             .Where(s => !aaV2Only || ResolveEffectiveSchemaVersion(s.EvalSchemaVersion, s.StartedUtc) >= CurrentAaSchemaVersion)
-            .OrderBy(s => s.StartedUtc, StringComparer.Ordinal)
             .ToList();
+        sessions.Sort(CompareSessionsChronologically);
 
         if (latestOnly && sessions.Count > 1)
             sessions = new List<SavedLossSession> { sessions[^1] };
+
+        var versionTotals = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in sessions)
+        {
+            string key = (s.Version ?? "").Trim();
+            if (!string.IsNullOrEmpty(key))
+                versionTotals[key] = versionTotals.TryGetValue(key, out int c) ? c + 1 : 1;
+        }
+        var versionSeen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         var rawTrain = new List<double>();
         var stepLabels = new List<string>();
@@ -506,7 +672,22 @@ public sealed class LossHistoryStore
         for (int si = 0; si < sessions.Count; si++)
         {
             var sess = sessions[si];
-            string shortVer = string.IsNullOrWhiteSpace(sess.Version) ? $"Run {si + 1}" : sess.Version;
+            string rawVer = (sess.Version ?? "").Trim();
+            string shortVer;
+            if (string.IsNullOrEmpty(rawVer))
+            {
+                shortVer = $"Run {si + 1}";
+            }
+            else if (versionTotals.TryGetValue(rawVer, out int totalCount) && totalCount > 1)
+            {
+                int occ = versionSeen.TryGetValue(rawVer, out int prevOcc) ? prevOcc + 1 : 1;
+                versionSeen[rawVer] = occ;
+                shortVer = $"{rawVer} #{occ}";
+            }
+            else
+            {
+                shortVer = rawVer;
+            }
             string dateTag = FormatShortDate(sess.StartedUtc);
             string label = string.IsNullOrWhiteSpace(dateTag) ? shortVer : $"{shortVer} ({dateTag})";
             int elapsedSec = GetEffectiveElapsedSec(sess);
@@ -793,25 +974,6 @@ public sealed class LossHistoryStore
         return result;
     }
 
-    private static bool IsSameOrContinuation(SavedLossSession last, List<double> train, List<double> test)
-    {
-        if (train.Count > 0 && last.TrainLosses.Count > 0)
-        {
-            int check = Math.Min(3, Math.Min(train.Count, last.TrainLosses.Count));
-            bool match = true;
-            for (int i = 0; i < check; i++)
-            {
-                if (Math.Abs(train[i] - last.TrainLosses[i]) > 1e-4) { match = false; break; }
-            }
-            if (match) return true;
-        }
-        if (test.Count > 0 && last.TestLosses.Count > 0 && train.Count == 0 && last.TrainLosses.Count == 0)
-        {
-            return Math.Abs(test[0] - last.TestLosses[0]) < 1e-4;
-        }
-        return false;
-    }
-
     private static List<double> SanitizeDoubles(List<double>? src)
     {
         var list = new List<double>();
@@ -857,7 +1019,10 @@ public sealed class LossHistoryStore
             if (string.IsNullOrWhiteSpace(raw)) return;
             var loaded = JsonSerializer.Deserialize<SavedLossHistory>(raw);
             if (loaded != null && loaded.Sessions != null)
+            {
+                loaded.Sessions.Sort(CompareSessionsChronologically);
                 _history = loaded;
+            }
         }
         catch { }
     }

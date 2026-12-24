@@ -3,6 +3,7 @@ param(
     [switch]$Recreate,
     [switch]$CpuOnly,
     [switch]$WithUnsloth,
+    [switch]$SkipUnsloth,
     [switch]$SkipGraphify,
     [string]$BasePython = "",
     [string]$VenvDir = ""
@@ -147,18 +148,20 @@ if (Test-Path -LiteralPath $ReqFile) {
     }
 }
 
-if ($WithUnsloth -and $HasNvidiaGpu -and (-not $CpuOnly)) {
-    Write-Output "[setup-venv] Installing optional Unsloth acceleration stack ..."
+$installUnsloth = ($WithUnsloth -or (-not $SkipUnsloth)) -and $HasNvidiaGpu -and (-not $CpuOnly)
+if ($installUnsloth) {
+    Write-Output "[setup-venv] Ensuring Unsloth + unsloth_zoo + gguf Direct-GGUF QLoRA stack is installed ..."
     try {
         Invoke-Pip @(
             "install",
             "-c", $ConstraintsPath,
             "--extra-index-url", "https://download.pytorch.org/whl/cu128",
+            "gguf>=0.17.0",
             "unsloth>=2026.12.8",
             "unsloth_zoo>=2026.12.6"
         )
     } catch {
-        Write-Warning "[setup-venv] Optional Unsloth install did not complete ($($_.Exception.Message)); native PyTorch CUDA + PEFT backend remains ready."
+        Write-Warning "[setup-venv] Unsloth Direct-GGUF install did not complete ($($_.Exception.Message)); native PyTorch CUDA + PEFT backend remains ready."
     }
 }
 

@@ -1,6 +1,5 @@
 use crate::cluster::models::{
-    ClusterMachineRole, ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
-    ClusterTrainDeltaUploadResponse, ClusterTrainingActionResponse, ClusterTrainingPlan,
+    ClusterMachineRole, ClusterTrainingActionResponse, ClusterTrainingPlan,
     ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, HostContributionReport,
     HostContributionResponse, NodeHardwareProfile, PlacementPlan, DEFAULT_CLUSTER_DAEMON_PORT,
 };
@@ -877,51 +876,6 @@ impl OfloControlClient {
             bearer,
             allow_wired_link_local,
             Duration::from_secs(12),
-        )
-        .await
-    }
-
-    pub async fn post_cluster_train_upload_delta(
-        &self,
-        req: &ClusterTrainDeltaUploadRequest,
-        host_ip: &str,
-        cluster_port: Option<u16>,
-        bearer: Option<&str>,
-        allow_wired_link_local: bool,
-    ) -> OfloApiResult<ClusterTrainDeltaUploadResponse> {
-        self.send_cluster_json(
-            reqwest::Method::POST,
-            "/oflo/cluster/train/upload-delta",
-            Some(req),
-            true,
-            host_ip,
-            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
-            bearer,
-            allow_wired_link_local,
-            Duration::from_secs(30),
-        )
-        .await
-    }
-
-    pub async fn get_cluster_train_checkpoint(
-        &self,
-        round: u32,
-        host_ip: &str,
-        cluster_port: Option<u16>,
-        bearer: Option<&str>,
-        allow_wired_link_local: bool,
-    ) -> OfloApiResult<ClusterTrainCheckpointResponse> {
-        let route = format!("/oflo/cluster/train/checkpoint/{round}");
-        self.send_cluster_json(
-            reqwest::Method::GET,
-            &route,
-            Option::<&()>::None,
-            true,
-            host_ip,
-            cluster_port.unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT),
-            bearer,
-            allow_wired_link_local,
-            Duration::from_secs(30),
         )
         .await
     }

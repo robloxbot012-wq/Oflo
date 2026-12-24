@@ -1640,7 +1640,7 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
 fn is_loopback_peer(req: &Request) -> bool {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().is_loopback())
+        .map(|ci| oflo_core::lan_policy::is_loopback(ci.0.ip()))
         .unwrap_or(false)
 }
 
@@ -1708,12 +1708,7 @@ async fn handle_router_cluster_config(
     State(state): State<Arc<AppState>>,
     req: Request,
 ) -> Response {
-    let peer_loopback = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().is_loopback())
-        .unwrap_or(false);
-    if !peer_loopback {
+    if !is_loopback_peer(&req) {
         return json_response(
             StatusCode::FORBIDDEN,
             json!({ "ok": false, "error": "loopback_only" }),
@@ -2307,7 +2302,11 @@ fn forward_openai_pool_response(
             }
             for (k, v) in &headers {
                 let kl = k.as_str().to_ascii_lowercase();
-                if kl == "transfer-encoding" || kl == "connection" || kl == "access-control-allow-origin" {
+                if kl == "transfer-encoding"
+                    || kl == "connection"
+                    || kl == "access-control-allow-origin"
+                    || kl == "content-length"
+                {
                     continue;
                 }
                 builder = builder.header(k.as_str(), v.as_bytes());
@@ -5402,6 +5401,8 @@ mod tests {
         assert_eq!(backends[0]["maxSlots"], 4);
         assert_eq!(backends[0]["activeSlots"], 0);
         assert_eq!(backends[0]["queuedRequests"], 0);
+        assert_eq!(backends[0]["weight"], 1.0);
+        assert_eq!(backends[0]["poolMode"], "parallel_slots");
         assert!(backends[0]["rollingTokPerSec"].is_number());
         assert_eq!(backends[0]["errorCount"], 0);
         assert_eq!(backends[0]["healthy"], true);
@@ -5412,7 +5413,34 @@ mod tests {
         assert_eq!(backends[1]["baseUrl"], "http://192.168.137.2:11442");
         assert_eq!(backends[1]["isPrimary"], false);
         assert_eq!(backends[1]["maxSlots"], 3);
+        assert_eq!(backends[1]["weight"], 0.75);
+        assert_eq!(backends[1]["poolMode"], "parallel_slots");
+        assert_eq!(backends[1]["healthy"], true);
         assert_eq!(backends[1]["linkClass"], "ethernetDirect");
+
+        // Dual-stack Windows IPv4-mapped IPv6 loopback (::ffff:127.0.0.1) is allowed,
+        // while IPv4-mapped non-loopback (::ffff:192.168.137.2) is rejected with 403.
+        let mut mapped_lb_get = Request::builder()
+            .method(Method::GET)
+            .uri("/internal/cluster/pool-stats")
+            .body(Body::empty())
+            .unwrap();
+        mapped_lb_get
+            .extensions_mut()
+            .insert(ConnectInfo("[::ffff:127.0.0.1]:50003".parse::<SocketAddr>().unwrap()));
+        let mapped_ok = handle_internal_cluster_pool_stats(State(Arc::clone(&state)), mapped_lb_get).await;
+        assert_eq!(mapped_ok.status(), StatusCode::OK);
+
+        let mut mapped_lan_get = Request::builder()
+            .method(Method::GET)
+            .uri("/internal/cluster/pool-stats")
+            .body(Body::empty())
+            .unwrap();
+        mapped_lan_get
+            .extensions_mut()
+            .insert(ConnectInfo("[::ffff:192.168.137.2]:50004".parse::<SocketAddr>().unwrap()));
+        let mapped_403 = handle_internal_cluster_pool_stats(State(Arc::clone(&state)), mapped_lan_get).await;
+        assert_eq!(mapped_403.status(), StatusCode::FORBIDDEN);
 
         let _ = fs::remove_dir_all(&tmp);
     }

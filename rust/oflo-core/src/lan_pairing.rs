@@ -92,7 +92,15 @@ impl LanPairingManager {
     pub fn get_active_pin_info_at(&self, now: DateTime<Utc>) -> ActivePinInfo {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         expire_pin_if_needed(&mut st, now);
-        let lan_ips = lan_policy::get_local_lan_ips();
+        let cfg = self.config_store.load();
+        let lan_ips = if cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled {
+            lan_policy::get_local_cluster_ips(
+                crate::cluster::models::ClusterTransportMode::Auto,
+                cfg.cluster.preferred_nic_name.as_deref(),
+            )
+        } else {
+            lan_policy::get_local_lan_ips()
+        };
         match &st.active_pin {
             Some(pin) => ActivePinInfo {
                 active: true,
@@ -124,7 +132,7 @@ impl LanPairingManager {
         let pin_num: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
         let pin = format!("{pin_num:06}");
         let expires_at = now + Duration::seconds(PIN_TTL_SECS);
-        let cfg = self.config_store.load();
+        let _cfg = self.config_store.load();
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -133,10 +141,20 @@ impl LanPairingManager {
             st.failed_claim_count = 0;
         }
 
+        let cfg = self.config_store.load();
+        let lan_ips = if cfg.role == crate::models::OfloRole::Cluster || cfg.cluster.enabled {
+            lan_policy::get_local_cluster_ips(
+                crate::cluster::models::ClusterTransportMode::Auto,
+                cfg.cluster.preferred_nic_name.as_deref(),
+            )
+        } else {
+            lan_policy::get_local_lan_ips()
+        };
+
         PairStartResponse {
             pin,
             expires_at_utc: expires_at,
-            lan_ips: lan_policy::get_local_lan_ips(),
+            lan_ips,
             host_name: cfg.machine_name,
             monitor_port: if monitor_port > 0 { monitor_port } else { 11435 },
             router_port: if router_port > 0 { router_port } else { 11434 },
@@ -178,11 +196,17 @@ impl LanPairingManager {
         now: DateTime<Utc>,
     ) -> PairClaimResult {
         let norm_ip = lan_policy::normalize_ip(remote_ip);
-        if !lan_policy::is_trusted_lan_or_loopback(norm_ip) {
+        let cfg_for_policy = self.config_store.load();
+        let allow_wired_ll = (cfg_for_policy.role == crate::models::OfloRole::Cluster
+            || cfg_for_policy.cluster.enabled)
+            && cfg_for_policy.cluster.transport_mode.allows_wired_link_local();
+        let ip_allowed = lan_policy::is_trusted_lan_or_loopback(norm_ip)
+            || (allow_wired_ll && lan_policy::is_trusted_cluster_peer_ip(norm_ip, true));
+        if !ip_allowed {
             return PairClaimResult {
                 outcome: PairClaimOutcome::ForbiddenIp,
                 status_code: 403,
-                error: "LAN-only pairing policy: remote address is outside private RFC1918 subnets."
+                error: "LAN-only pairing policy: remote address is outside private LAN / wired direct-Ethernet subnets."
                     .to_string(),
                 response: None,
                 paired_client: None,
@@ -336,6 +360,40 @@ impl LanPairingManager {
         None
     }
 
+    /// Returns the Coordinator's bearer token saved during pairing (`secrets.paired_host_token`),
+    /// kept strictly distinct from this machine's own local `host_auth_token`.
+    pub fn get_paired_host_token(&self) -> Option<String> {
+        let sec = self.config_store.load_secrets();
+        let trimmed = sec.paired_host_token.trim();
+        if trimmed.len() >= 24 {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Validates a bearer token against the local Coordinator/Host token OR (when `allow_paired`
+    /// is true, e.g. `WorkerWake` from Coordinator -> worker) against `paired_host_token`.
+    pub fn validate_cluster_bearer_token(&self, provided: &str, allow_paired: bool) -> bool {
+        let trimmed = provided.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(expected) = self.get_expected_host_token() {
+            if constant_time_eq(trimmed.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+        if allow_paired {
+            if let Some(paired) = self.get_paired_host_token() {
+                if constant_time_eq(trimmed.as_bytes(), paired.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn validate_bearer_token(&self, provided: &str) -> bool {
         let trimmed = provided.trim();
         if trimmed.is_empty() {
@@ -444,13 +502,20 @@ fn save_paired_clients(path: &PathBuf, clients: &[PairedClientRecord]) {
 
 fn resolve_host_lan_ip_for_client(client_ip: IpAddr) -> String {
     if lan_policy::is_loopback(client_ip) {
-        let ips = lan_policy::get_local_lan_ips();
+        let ips = lan_policy::get_local_cluster_ips(
+            crate::cluster::models::ClusterTransportMode::Auto,
+            None,
+        );
         return ips
             .into_iter()
             .next()
             .unwrap_or_else(|| "127.0.0.1".to_string());
     }
-    let matched = lan_policy::select_matching_local_lan_ip(Some(client_ip));
+    let matched = lan_policy::select_matching_local_cluster_ip(
+        Some(client_ip),
+        crate::cluster::models::ClusterTransportMode::Auto,
+        None,
+    );
     if matched.is_empty() {
         "127.0.0.1".to_string()
     } else {

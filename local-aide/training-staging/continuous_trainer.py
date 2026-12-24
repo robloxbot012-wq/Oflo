@@ -20,19 +20,24 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace as dc_replace
 import faulthandler
 import gc
 import inspect
+import ipaddress
 import json
 import math
 import os
+import random
 import re
 import shutil
 import socket
 import sys
 import time
+import urllib.parse
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -61,6 +66,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import adapter_state
 import cluster_client
 import cluster_trainer
+import dataset_cursor
 import dataset_packs
 import dataset_stream
 import eval_metrics
@@ -68,6 +74,7 @@ import export_adapter
 import fit_control
 import grpo_rewards
 import method_runners
+import pipeline_parallel_runner
 from status_writer import normalize_dataset_ids, read_status, update_status
 from train_lora import (
     EXIT_OOM_STEPDOWN,
@@ -95,6 +102,167 @@ def _default_training_dir() -> Path:
     return Path(env) if env else (Path.home() / "oflo" / "training")
 
 
+def resolve_active_model_from_oflo_config(
+    cfg: Optional[Mapping[str, Any]] = None,
+    training_root: Optional[Path] = None,
+    *,
+    include_user_defaults: bool = True,
+) -> Tuple[str, str]:
+    """Read activeModel.(tag, digest) from oflo-config.json when missing in training config.json."""
+    conf = cfg if isinstance(cfg, Mapping) else {}
+    candidates: List[Path] = []
+    for explicit_key in ("oflo_config_path", "ofloConfigPath"):
+        raw = str(conf.get(explicit_key) or "").strip()
+        if raw:
+            candidates.append(Path(raw))
+    env_cfg = str(os.environ.get("OFLO_CONFIG_PATH") or "").strip()
+    if env_cfg:
+        candidates.append(Path(env_cfg))
+    for env_dir_key in ("OFLO_STATE_DIR", "LOCAL_AIDE_STATE_DIR"):
+        raw_dir = str(os.environ.get(env_dir_key) or "").strip()
+        if raw_dir:
+            candidates.append(Path(raw_dir) / "oflo-config.json")
+    if training_root is not None:
+        tr = Path(training_root)
+        candidates.append(tr / "state" / "oflo-config.json")
+        candidates.append(tr.parent / "state" / "oflo-config.json")
+    if include_user_defaults:
+        candidates.append(Path.home() / "local-aide" / "state" / "oflo-config.json")
+        candidates.append(Path.home() / "oflo" / "state" / "oflo-config.json")
+        local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "Oflo" / "state" / "oflo-config.json")
+
+    seen: set[str] = set()
+    for p in candidates:
+        key = str(p).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        active_obj = data.get("activeModel") or data.get("active_model")
+        tag = ""
+        digest = ""
+        if isinstance(active_obj, Mapping):
+            tag = str(active_obj.get("tag") or active_obj.get("baseModelTag") or "").strip()
+            digest = str(active_obj.get("digest") or active_obj.get("baseModelDigest") or "").strip()
+        if not tag:
+            tag = str(data.get("baseModelTag") or data.get("activeModelTag") or "").strip()
+        if not digest:
+            digest = str(data.get("baseModelDigest") or data.get("activeModelDigest") or "").strip()
+        if tag or digest:
+            return tag, digest
+    return "", ""
+
+
+def ensure_holdout_rows(
+    train_rows: Sequence[Dict[str, Any]],
+    holdout_rows: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    ratio: float = 0.10,
+    min_rows: int = 4,
+    max_rows: int = 32,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Guarantee a non-empty holdout slice (10%, min 4, max 32 rows) when holdout_rows is empty."""
+    t_list = list(train_rows)
+    h_list = list(holdout_rows) if holdout_rows else []
+    if h_list or not t_list:
+        return t_list, h_list
+    n = len(t_list)
+    if n == 1:
+        return [t_list[0]], [t_list[0]]
+    desired = max(int(min_rows), min(int(max_rows), int(round(n * float(ratio)))))
+    n_holdout = min(desired, n - 1) if n > int(min_rows) else max(1, n - 1)
+    step = float(n) / float(n_holdout)
+    holdout_idx = {min(n - 1, int(i * step)) for i in range(n_holdout)}
+    while len(holdout_idx) < n_holdout:
+        for cand in range(n - 1, -1, -1):
+            if cand not in holdout_idx:
+                holdout_idx.add(cand)
+                break
+    out_holdout = [t_list[i] for i in range(n) if i in holdout_idx]
+    out_train = [t_list[i] for i in range(n) if i not in holdout_idx]
+    return out_train, out_holdout
+
+
+def build_session_status_fields(
+    fields: Mapping[str, Any],
+    *,
+    candidate_version: str,
+    active_version: str,
+    highest_version_num: int = 0,
+    latest_eval_loss: Optional[float] = None,
+    eval_loss_history: Optional[Sequence[float]] = None,
+    testing_loss_step_indices: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Enforce monotonic adapterVersion & non-null lockstep evalLoss/testingLossHistory on every status write."""
+    out: Dict[str, Any] = dict(fields)
+    cand = str(candidate_version or "").strip()
+    act = str(active_version or "").strip()
+    if cand:
+        out["adapterVersion"] = cand
+        out["candidateVersion"] = cand
+    elif not str(out.get("adapterVersion") or "").strip() and act:
+        out["adapterVersion"] = act
+    if act:
+        out["activeVersion"] = act
+    if int(highest_version_num or 0) > 0:
+        out["highestVersionNum"] = max(int(highest_version_num), int(out.get("highestVersionNum", 0) or 0))
+
+    raw_hist = out.get("testingLossHistory")
+    if not isinstance(raw_hist, (list, tuple)) or not raw_hist:
+        raw_hist = out.get("evalLossHistory")
+    if not isinstance(raw_hist, (list, tuple)) or not raw_hist:
+        raw_hist = list(eval_loss_history or [])
+    canon_hist = [float(x) for x in raw_hist if _is_finite(x)]
+
+    raw_steps = out.get("testingLossStepIndices")
+    if not isinstance(raw_steps, (list, tuple)) or not raw_steps:
+        raw_steps = list(testing_loss_step_indices or [])
+    canon_steps = [int(x) for x in raw_steps if x is not None and not isinstance(x, bool)]
+
+    if canon_hist:
+        out["testingLossHistory"] = list(canon_hist)
+        out["evalLossHistory"] = list(canon_hist)
+        if len(canon_steps) == len(canon_hist):
+            out["testingLossStepIndices"] = list(canon_steps)
+        elif not canon_steps:
+            out["testingLossStepIndices"] = list(range(len(canon_hist)))
+    else:
+        # Never overwrite an existing non-empty history on disk with [] when we don't have one yet.
+        for empty_key in ("testingLossHistory", "evalLossHistory", "testingLossStepIndices"):
+            if empty_key in out and not out[empty_key]:
+                out.pop(empty_key, None)
+
+    eff_eval: Optional[float] = None
+    if _is_finite(out.get("evalLoss")):
+        eff_eval = float(out["evalLoss"])
+    elif _is_finite(out.get("testingLoss")):
+        eff_eval = float(out["testingLoss"])
+    elif _is_finite(latest_eval_loss):
+        eff_eval = float(latest_eval_loss)  # type: ignore[arg-type]
+    elif canon_hist:
+        eff_eval = float(canon_hist[-1])
+
+    if eff_eval is not None:
+        out["evalLoss"] = eff_eval
+        out["testingLoss"] = eff_eval
+    else:
+        # Never overwrite an existing non-null evalLoss on disk with None.
+        if "evalLoss" in out and not _is_finite(out["evalLoss"]):
+            out.pop("evalLoss", None)
+        if "testingLoss" in out and not _is_finite(out["testingLoss"]):
+            out.pop("testingLoss", None)
+    return out
+
+
 def resolve_run_context(cfg: Dict[str, Any], training_root: Optional[Path] = None) -> Dict[str, Any]:
     """Read Wave 5/V2 config fields (method, datasets/auto, schedule, baseModelTag, baseModelDigest) & digest-scoped paths."""
     if not isinstance(cfg, dict):
@@ -118,7 +286,16 @@ def resolve_run_context(cfg: Dict[str, Any], training_root: Optional[Path] = Non
     base_model_cfg = method_runners.resolve_base_model_config(cfg)
     base_model_tag = base_model_cfg["base_model_tag"]
     base_model_digest = base_model_cfg["base_model_digest"]
-    scoped = method_runners.resolve_digest_scoped_paths(cfg, root)
+    if not base_model_digest or not base_model_tag:
+        oflo_tag, oflo_digest = resolve_active_model_from_oflo_config(cfg, training_root=root)
+        if not base_model_tag and oflo_tag:
+            base_model_tag = oflo_tag
+        if not base_model_digest and oflo_digest:
+            base_model_digest = oflo_digest
+    scoped_cfg = dict(cfg)
+    if base_model_digest and not scoped_cfg.get("baseModelDigest") and not scoped_cfg.get("base_model_digest"):
+        scoped_cfg["baseModelDigest"] = base_model_digest
+    scoped = method_runners.resolve_digest_scoped_paths(scoped_cfg, root)
     return {
         "training_root": root,
         "method": method,
@@ -365,6 +542,78 @@ def load_checkpoint_meta(state_dir: Path, expected_digest: str = "") -> Optional
     return obj
 
 
+def apply_fresh_session_reset_if_needed(
+    metrics: Dict[str, Any],
+    *,
+    state_dir: Path,
+    metrics_path: Path,
+    is_fresh_session: bool,
+    requested_session_id: str,
+) -> bool:
+    """Reset session-scoped state and unlink checkpoint_meta.json when starting a fresh session."""
+    prev_sid = str(metrics.get("trainingSessionId") or "").strip()
+    should_reset = bool(is_fresh_session) and (
+        not requested_session_id
+        or prev_sid != requested_session_id
+        or int(metrics.get("round") or 0) == 0
+    )
+    if not should_reset:
+        return False
+    checkpoint_meta_path(state_dir).unlink(missing_ok=True)
+    metrics["round"] = 0
+    metrics["globalStep"] = 0
+    metrics["lossHistory"] = []
+    metrics["lossStepIndices"] = []
+    metrics["lossHistoryStartStep"] = 0
+    metrics["testingLossHistory"] = []
+    metrics["testingLossStepIndices"] = []
+    metrics["improvedSincePromote"] = 0
+    metrics["worseStreak"] = 0
+    metrics["startLoss"] = None
+    metrics["bestTrainLoss"] = None
+    metrics["liveTestingLoss"] = None
+    metrics["bestTestingLoss"] = None
+    metrics["trainingSessionId"] = requested_session_id or str(uuid.uuid4())
+    metrics["runOrigin"] = "new"
+    _atomic_write_json(metrics_path, metrics)
+    return True
+
+
+def append_eval_point(
+    test_loss_history: List[float],
+    test_step_indices: List[int],
+    loss_val: float,
+    step_idx: int,
+    *,
+    replace_if_same_step: bool = True,
+    max_points: int = 120,
+) -> None:
+    """Append an eval loss point, replacing tail duplicates at the same step or baseline value."""
+    if not _is_finite(loss_val):
+        return
+    fval = float(loss_val)
+    sidx = max(0, int(step_idx))
+    if replace_if_same_step and test_loss_history:
+        same_step = bool(test_step_indices and test_step_indices[-1] == sidx)
+        same_baseline_dup = bool(
+            (sidx == 0 or not test_step_indices)
+            and abs(float(test_loss_history[-1]) - fval) < 1e-6
+        )
+        if same_step or same_baseline_dup:
+            test_loss_history[-1] = fval
+            if test_step_indices:
+                test_step_indices[-1] = sidx
+            else:
+                test_step_indices.append(sidx)
+            return
+    test_loss_history.append(fval)
+    test_step_indices.append(sidx)
+    if len(test_loss_history) > max_points:
+        del test_loss_history[:-max_points]
+    if len(test_step_indices) > max_points:
+        del test_step_indices[:-max_points]
+
+
 def is_stop_requested(cfg: Dict[str, Any], now: Optional[datetime] = None, window_end_epoch: float = 0.0) -> bool:
     if not isinstance(cfg, dict):
         cfg = {}
@@ -427,7 +676,14 @@ def is_oom_error(exc: BaseException) -> bool:
     return False
 
 
-def _handle_cuda_oom(stage: str, detail: str, status_path: Optional[Path] = None) -> int:
+def _handle_cuda_oom(
+    stage: str,
+    detail: str,
+    status_path: Optional[Path] = None,
+    *,
+    adapter_version: Optional[str] = None,
+    active_version: Optional[str] = None,
+) -> int:
     """Reclaim Python + CUDA memory, write a clean status update, and return EXIT_OOM_STEPDOWN (44)."""
     log(f"CUDA OOM during {stage}: {detail} -> releasing memory and exiting code {EXIT_OOM_STEPDOWN}.")
     gc.collect()
@@ -445,11 +701,16 @@ def _handle_cuda_oom(stage: str, detail: str, status_path: Optional[Path] = None
             pass
     if status_path is not None:
         try:
-            update_status(
-                status_path,
-                stage=stage,
-                stageDetail=detail,
-            )
+            oom_fields: Dict[str, Any] = {
+                "stage": stage,
+                "stageDetail": detail,
+            }
+            if adapter_version:
+                oom_fields["adapterVersion"] = str(adapter_version)
+                oom_fields["candidateVersion"] = str(adapter_version)
+            if active_version:
+                oom_fields["activeVersion"] = str(active_version)
+            update_status(status_path, **oom_fields)
         except Exception:
             pass
     return EXIT_OOM_STEPDOWN
@@ -460,7 +721,28 @@ def next_candidate_version(
     metrics: Optional[Dict[str, Any]] = None,
     active_version: str = "base",
 ) -> str:
-    return adapter_state.next_candidate_version(adapters_dir, metrics=metrics, active_version=active_version)
+    """Allocate a strictly monotonic candidate version compatible with adapter_state.next_candidate_version."""
+    fn = adapter_state.next_candidate_version
+    prev_hi = int(metrics.get("highestVersionNum", 0) or 0) if metrics is not None else 0
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kw: Dict[str, Any] = {}
+        if has_var_kw or "metrics" in params:
+            kw["metrics"] = metrics
+        if has_var_kw or "active_version" in params:
+            kw["active_version"] = active_version
+        cand = fn(adapters_dir, **kw)
+    except TypeError:
+        cand = fn(adapters_dir, active_version=active_version)
+    vnum = adapter_state.parse_version_num(str(cand))
+    if metrics is not None:
+        if vnum <= prev_hi:
+            vnum = prev_hi + 1
+            cand = f"v{vnum}"
+        metrics["highestVersionNum"] = max(vnum, int(metrics.get("highestVersionNum", 0) or 0))
+    return str(cand)
 
 
 def resolve_compatible_promoted_peft(
@@ -722,6 +1004,7 @@ def evaluate_testing_loss(
     eval_batch_size: int = 1,
     category_weights: Optional[Dict[str, float]] = None,
     ref_task_losses: Optional[Dict[str, float]] = None,
+    pp_coord: Optional[Any] = None,
 ) -> Tuple[eval_metrics.EvalSummary, float]:
     import torch
 
@@ -732,6 +1015,76 @@ def evaluate_testing_loss(
         )
 
     t0 = time.time()
+    sorted_tensors = sorted(test_tensors, key=lambda item: int(item[2].size(1)))
+
+    # Pipeline Stage-0 mode: route forward-only eval across all stages via PipelineStage0Coordinator.
+    if pp_coord is not None:
+        was_training = bool(getattr(model, "training", False))
+        try:
+            if hasattr(model, "eval"):
+                model.eval()
+        except Exception:
+            pass
+        task_results_pp: List[eval_metrics.TaskEvalResult] = []
+        chunk_mbs: List[Dict[str, Any]] = []
+        chunk_meta: List[Tuple[str, str, int]] = []
+        eval_chunk_size = max(1, min(16, int(eval_batch_size) * 4 if int(eval_batch_size) > 0 else 8))
+
+        def _flush_pp_chunk() -> None:
+            if not chunk_mbs:
+                return
+            losses_out = pp_coord.run_eval_batches(chunk_mbs)
+            for (tid_c, cat_c, v_toks), mean_l in zip(chunk_meta, losses_out or []):
+                if v_toks > 0 and _is_finite(mean_l):
+                    task_results_pp.append(
+                        eval_metrics.TaskEvalResult(
+                            task_id=tid_c,
+                            category=cat_c,
+                            nll_sum=float(mean_l) * float(v_toks),
+                            token_count=v_toks,
+                        )
+                    )
+            chunk_mbs.clear()
+            chunk_meta.clear()
+
+        try:
+            for tid, cat, inp, lbl in sorted_tensors:
+                if int(inp.size(1)) < 2 or int(lbl.size(1)) < 2:
+                    continue
+                valid_toks = int((lbl[:, 1:] != -100).sum().item())
+                if valid_toks <= 0:
+                    continue
+                chunk_mbs.append(
+                    {
+                        "input_ids": inp,
+                        "attention_mask": torch.ones_like(inp),
+                        "labels": lbl,
+                    }
+                )
+                chunk_meta.append((tid, cat, valid_toks))
+                if len(chunk_mbs) >= eval_chunk_size:
+                    _flush_pp_chunk()
+            _flush_pp_chunk()
+        finally:
+            if was_training:
+                try:
+                    model.train()
+                except Exception:
+                    pass
+            gc.collect()
+            try:
+                if getattr(torch, "cuda", None) is not None and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+        summary_pp = eval_metrics.summarize_eval(
+            task_results_pp,
+            category_weights=category_weights,
+            ref_task_losses=ref_task_losses,
+        )
+        return summary_pp, round(time.time() - t0, 1)
+
     was_training = bool(getattr(model, "training", False))
     cuda_avail = bool(getattr(torch, "cuda", None) is not None and torch.cuda.is_available())
     default_dev = torch.device("cuda:0") if cuda_avail else torch.device("cpu")
@@ -739,7 +1092,6 @@ def evaluate_testing_loss(
     amp_dtype = resolve_amp_dtype(torch) if getattr(device, "type", "") == "cuda" else None
     model.eval()
     loss_fct = torch.nn.CrossEntropyLoss(reduction="none", ignore_index=-100)
-    sorted_tensors = sorted(test_tensors, key=lambda item: int(item[2].size(1)))
     cur_bs = max(1, int(eval_batch_size))
 
     def _run_batched(bs: int) -> List[eval_metrics.TaskEvalResult]:
@@ -967,6 +1319,598 @@ def _build_method_dataset(method: str, rows: List[Dict[str, Any]], tokenizer: An
     return build_text_dataset(rows, tokenizer)
 
 
+def compute_proportional_node_steps(
+    total_round_steps: int,
+    node_shard_rows: int,
+    total_round_rows: int,
+    *,
+    batch_size: int = 1,
+    grad_accum: int = 8,
+    server_profile: Optional[Mapping[str, Any]] = None,
+    is_solo: bool = False,
+) -> int:
+    """Scale per-node training steps proportionally to shard share when 2+ GPUs train in parallel.
+
+    Ensures both GPUs finish their shard of the round in parallel (cutting wall-clock time
+    roughly in half on 2 GPUs) while keeping full solo steps unchanged when `is_solo=True`.
+    """
+    base_steps = max(1, int(total_round_steps))
+    if is_solo:
+        return base_steps
+
+    sp = dict(server_profile or {})
+    raw_assigned = sp.get("assignedSteps")
+    if raw_assigned is None:
+        raw_assigned = sp.get("assigned_steps")
+    if raw_assigned is not None:
+        try:
+            assigned_val = int(raw_assigned)
+            if assigned_val > 0:
+                return assigned_val
+        except (TypeError, ValueError):
+            pass
+
+    total_rows = max(1, int(total_round_rows))
+    shard_rows = max(1, int(node_shard_rows))
+    shard_ratio = max(0.05, min(1.0, float(shard_rows) / float(total_rows)))
+
+    explicit_sp_steps = sp.get("syncEverySteps") or sp.get("steps")
+
+    if shard_ratio < 0.99:
+        scaled = max(2, int(round(base_steps * shard_ratio)))
+        # Also respect explicit smaller server_profile step cap if coordinator assigned one
+        if explicit_sp_steps is not None and int(explicit_sp_steps) > 0:
+            sp_val = int(explicit_sp_steps)
+            if sp_val < base_steps:
+                return max(2, min(scaled, sp_val))
+        return scaled
+
+    if explicit_sp_steps is not None and int(explicit_sp_steps) > 0:
+        return max(1, int(explicit_sp_steps))
+    # Fallback when shard was not split locally: estimate from effective batch size
+    eff_step_rows = max(1, int(batch_size) * int(grad_accum))
+    est_steps = max(2, int(round(shard_rows / eff_step_rows)))
+    return min(base_steps, est_steps)
+
+
+def compute_cluster_round_metrics(
+    *,
+    total_samples: int,
+    round_wall_sec: float,
+    local_samples: int,
+    local_train_sec: float,
+    avg_seq_tokens: float,
+    node_metrics: Optional[Sequence[Mapping[str, Any]]] = None,
+    solo_baseline_samples_per_sec: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute real measured cluster throughput (samples/sec, tokens/sec, speedup vs solo baseline)."""
+    wall_s = max(1e-3, float(round_wall_sec))
+    tot_samples = max(1, int(total_samples))
+    cluster_sps = round(float(tot_samples) / wall_s, 4)
+
+    eff_avg_tok = max(256.0, float(avg_seq_tokens or 0.0))
+    total_tokens = 0.0
+    if node_metrics:
+        for nm in node_metrics:
+            n_samples = max(0, int(nm.get("sampleCount") or 0))
+            n_tps = nm.get("tokensPerSec")
+            n_steps = float(nm.get("stepsCompleted") or 0.0)
+            n_sps_steps = float(nm.get("stepsPerSec") or 0.0)
+            if n_tps is not None and float(n_tps) > 0.0 and n_steps > 0.0 and n_sps_steps > 0.0:
+                node_elapsed = n_steps / n_sps_steps
+                total_tokens += float(n_tps) * node_elapsed
+            else:
+                total_tokens += float(n_samples) * eff_avg_tok
+    if total_tokens <= 0.0:
+        total_tokens = float(tot_samples) * eff_avg_tok
+    cluster_tps = round(total_tokens / wall_s, 1)
+
+    if solo_baseline_samples_per_sec is not None and float(solo_baseline_samples_per_sec) > 0.0:
+        solo_base = float(solo_baseline_samples_per_sec)
+    else:
+        solo_base = float(max(1, int(local_samples))) / max(1e-3, float(local_train_sec))
+    speedup = round(cluster_sps / max(1e-6, solo_base), 3) if solo_base > 0.0 else 1.0
+
+    return {
+        "clusterSamplesPerSec": cluster_sps,
+        "clusterTokensPerSec": cluster_tps,
+        "soloBaselineSamplesPerSec": round(solo_base, 4),
+        "clusterSpeedupRatio": speedup,
+        "totalSamplesAcrossNodes": tot_samples,
+        "roundWallSec": round(wall_s, 3),
+    }
+
+
+HEALTHY_BARRIER_WORKER_PHASES = frozenset(
+    {
+        "probing",
+        "syncing_scripts",
+        "provisioning_venv",
+        "syncing_model",
+        "ready",
+        "pulling_shard",
+        "training",
+        "uploading_delta",
+    }
+)
+UNHEALTHY_BARRIER_WORKER_PHASES = frozenset(
+    {
+        "error",
+        "idle",
+        "draining",
+        "offline_solo",
+    }
+)
+ROUND1_COLD_BARRIER_MAX_WAIT_SEC = 660.0
+DEFAULT_BARRIER_MAX_WAIT_SEC = 180.0
+DEFAULT_UNHEALTHY_DROP_SEC = 10.0
+COLD_BOOT_PHASE_GRACE_SEC = 45.0
+MAX_ROUND_HISTORY = 50
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def _set_windows_keep_awake(enabled: bool) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        flags = (_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED) if enabled else _ES_CONTINUOUS
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        return True
+    except Exception:
+        return False
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+DEFAULT_PIPELINE_MASTER_PORT = 29500
+
+
+def clamp_batch_size_for_vram_headroom(
+    batch_size: int,
+    grad_accum: int,
+    free_mb: float,
+    total_mb: float,
+    *,
+    target_eff_batch: int = 8,
+    min_free_mb_for_bs2: float = 4096.0,
+    max_used_ratio_for_bs2: float = 0.80,
+) -> Tuple[int, int, Optional[str]]:
+    """Hardware-agnostic guard preventing Windows WDDM silent VRAM paging to Shared System Memory.
+
+    When `batch_size >= 2` and post-load free VRAM is below `min_free_mb_for_bs2` (4 GiB) or
+    utilization exceeds `max_used_ratio_for_bs2` (80%), clamps `batch_size` to 1 and scales
+    `grad_accum` in-place to preserve `target_eff_batch` with zero model reload.
+    """
+    bs = max(1, int(batch_size))
+    ga = max(1, int(grad_accum))
+    eff_target = max(1, int(target_eff_batch))
+    free = max(0.0, float(free_mb))
+    total = max(0.0, float(total_mb))
+    used = max(0.0, total - free) if total > 0.0 else 0.0
+    used_ratio = (used / total) if total > 0.0 else 0.0
+
+    if bs >= 2 and (free < float(min_free_mb_for_bs2) or (total > 0.0 and used_ratio > float(max_used_ratio_for_bs2))):
+        new_bs = 1
+        new_ga = max(ga, eff_target)
+        reason = (
+            f"Avoiding Windows WDDM silent VRAM paging: measured free={free:.0f} MiB / "
+            f"total={total:.0f} MiB (used={used:.0f} MiB, {used_ratio * 100.0:.1f}%); "
+            f"clamping batch_size {bs}x{ga} -> {new_bs}x{new_ga} in-place (zero model reload)."
+        )
+        return new_bs, new_ga, reason
+    return bs, ga, None
+
+
+def _is_non_loopback_ip(ip: Any) -> bool:
+    raw = str(ip or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if low in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "::"):
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+        return not (addr.is_loopback or addr.is_unspecified)
+    except ValueError:
+        return True
+
+
+def _is_direct_ethernet_ip(ip: Any) -> bool:
+    raw = str(ip or "").strip()
+    return raw.startswith("192.168.137.") or raw.startswith("169.254.")
+
+
+def _resolve_pipeline_master_port(cfg: Optional[Mapping[str, Any]] = None) -> int:
+    env_raw = str(os.environ.get("OFLO_PIPELINE_MASTER_PORT") or "").strip()
+    if env_raw:
+        try:
+            port = int(env_raw)
+            if 1024 <= port <= 65535:
+                return port
+        except ValueError:
+            pass
+    conf = cfg if isinstance(cfg, Mapping) else {}
+    ct_block = conf.get("clusterTraining") if isinstance(conf.get("clusterTraining"), Mapping) else {}
+    for candidate in (
+        ct_block.get("pipelineMasterPort"),
+        ct_block.get("masterPort"),
+        conf.get("pipeline_master_port"),
+        conf.get("pipelineMasterPort"),
+    ):
+        if candidate is not None:
+            try:
+                port = int(candidate)
+                if 1024 <= port <= 65535:
+                    return port
+            except (TypeError, ValueError):
+                pass
+    return DEFAULT_PIPELINE_MASTER_PORT
+
+
+def _resolve_pipeline_master_addr(coord_url: str, client: Any = None) -> str:
+    """Resolve the coordinator's non-loopback LAN / Direct-Ethernet IP for Stage-0 TCP bind/advertise."""
+    env_addr = str(os.environ.get("OFLO_PIPELINE_MASTER_ADDR") or "").strip()
+    if env_addr:
+        return env_addr
+
+    direct_candidates: List[str] = []
+    lan_candidates: List[str] = []
+
+    def _add_candidate(raw_ip: Any) -> None:
+        s = str(raw_ip or "").strip()
+        if not _is_non_loopback_ip(s):
+            return
+        if _is_direct_ethernet_ip(s):
+            if s not in direct_candidates:
+                direct_candidates.append(s)
+        elif s not in lan_candidates:
+            lan_candidates.append(s)
+
+    # 1. Inspect coordinator /oflo/cluster/status for preferredIp / coordinatorIp / server lease
+    if client is not None and hasattr(client, "_request_json"):
+        try:
+            st = client._request_json("GET", "/oflo/cluster/status", timeout_sec=3.0, retries=1)
+            if isinstance(st, Mapping):
+                for key in ("preferredIp", "coordinatorIp", "lanIp", "masterAddr"):
+                    _add_candidate(st.get(key))
+                for nested_key in ("localNode", "localProfile", "coordinator", "status"):
+                    sub = st.get(nested_key)
+                    if isinstance(sub, Mapping):
+                        for k in ("preferredIp", "coordinatorIp", "lanIp", "ip"):
+                            _add_candidate(sub.get(k))
+                        for list_k in ("allClusterIps", "ips", "lanIps"):
+                            vals = sub.get(list_k)
+                            if isinstance(vals, (list, tuple)):
+                                for item in vals:
+                                    _add_candidate(item)
+                leases = st.get("leases")
+                if not isinstance(leases, list) and isinstance(st.get("status"), Mapping):
+                    leases = st["status"].get("leases")
+                if isinstance(leases, list):
+                    for rec in leases:
+                        if not isinstance(rec, Mapping):
+                            continue
+                        cap = rec.get("capability") if isinstance(rec.get("capability"), Mapping) else {}
+                        role = str(rec.get("role") or cap.get("role") or rec.get("nodeMode") or "").strip().lower()
+                        if role in ("server", "coordinator"):
+                            _add_candidate(rec.get("preferredIp") or cap.get("preferredIp"))
+                            for item in (cap.get("allClusterIps") or []):
+                                _add_candidate(item)
+        except Exception:
+            pass
+
+    # 2. Check coord_url hostname if non-loopback
+    try:
+        parsed_host = urllib.parse.urlparse(str(coord_url or "")).hostname
+        if parsed_host:
+            _add_candidate(parsed_host)
+    except Exception:
+        pass
+
+    # 3. Inspect local IPv4 addresses (preferring Direct Ethernet 192.168.137.*)
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if info and len(info) >= 5 and info[4]:
+                _add_candidate(info[4][0])
+    except Exception:
+        pass
+    try:
+        _, _, ip_list = socket.gethostbyname_ex(socket.gethostname())
+        for ip in ip_list:
+            _add_candidate(ip)
+    except Exception:
+        pass
+
+    if direct_candidates:
+        return direct_candidates[0]
+    if lan_candidates:
+        return lan_candidates[0]
+
+    # 4. Routing-table UDP fallback (no packets sent on wire)
+    for probe_target in ("192.168.137.2", "192.168.1.1", "10.0.0.1"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((probe_target, 11438))
+            local_ip = s.getsockname()[0]
+            if _is_non_loopback_ip(local_ip):
+                return str(local_ip)
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    return "127.0.0.1"
+
+
+def is_pipeline_stage0_enabled(
+    training_method: str,
+    parallelism_mode: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True when Stage-0 Pipeline Model Parallelism is eligible and not disabled via env."""
+    if str(training_method or "").strip().lower() != "sft":
+        return False
+    pm = str(parallelism_mode or "auto").strip().lower()
+    if pm not in ("pipeline_model_parallel", "hybrid", "auto"):
+        return False
+    env_map = env if env is not None else os.environ
+    disable_auto = str(env_map.get("OFLO_DISABLE_AUTO_PIPELINE") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if disable_auto and pm == "auto":
+        return False
+    return True
+
+
+def _canonical_node_slug(node_id: Any) -> str:
+    raw = str(node_id or "").strip().lower()
+    if raw.startswith("node-"):
+        raw = raw[len("node-") :]
+    elif raw.startswith("host-"):
+        raw = raw[len("host-") :]
+    return re.sub(r"[^a-z0-9]+", "", raw)
+
+
+def extract_stage0_pipeline_plan(
+    prewarm_resp: Optional[Mapping[str, Any]],
+    *,
+    server_node_id: Optional[str] = None,
+    default_total_layers: int = 40,
+) -> Optional[Dict[str, Any]]:
+    """Inspect a prewarm response and return Stage-0 pipeline plan details if active, else None."""
+    if not isinstance(prewarm_resp, Mapping):
+        return None
+    plan = prewarm_resp.get("plan") if isinstance(prewarm_resp.get("plan"), Mapping) else prewarm_resp
+    pmode = str(
+        plan.get("parallelismMode")
+        or prewarm_resp.get("parallelismMode")
+        or ""
+    ).strip().lower()
+    if pmode not in ("pipeline_model_parallel", "hybrid"):
+        return None
+    stages = plan.get("pipelineStages") or prewarm_resp.get("pipelineStages") or []
+    if not isinstance(stages, list) or len(stages) < 2:
+        return None
+
+    stage0: Optional[Mapping[str, Any]] = None
+    for st in stages:
+        if isinstance(st, Mapping) and int(st.get("stageIndex", -1)) == 0:
+            stage0 = st
+            break
+    if stage0 is None and isinstance(stages[0], Mapping):
+        stage0 = stages[0]
+    if stage0 is None:
+        return None
+
+    stage0_nid = str(stage0.get("nodeId") or stage0.get("node_id") or "").strip()
+    if server_node_id and stage0_nid:
+        if _canonical_node_slug(stage0_nid) != _canonical_node_slug(server_node_id):
+            return None
+
+    total_layers = max(
+        [int(s.get("layerEnd", 0)) for s in stages if isinstance(s, Mapping)] or [int(default_total_layers)]
+    )
+    if total_layers <= 0:
+        total_layers = max(1, int(default_total_layers))
+    layer_start = int(stage0.get("layerStart", 0))
+    layer_end = int(stage0.get("layerEnd", 0))
+    if layer_start < 0 or layer_end <= layer_start or layer_end >= total_layers:
+        return None
+
+    return {
+        "parallelismMode": pmode,
+        "stageIndex": 0,
+        "totalStages": len(stages),
+        "layerStart": layer_start,
+        "layerEnd": layer_end,
+        "totalLayers": total_layers,
+        "stageSlice": (layer_start, layer_end, total_layers, True, False),
+        "masterAddr": str(stage0.get("masterAddr") or "").strip(),
+        "masterPort": int(stage0.get("masterPort") or DEFAULT_PIPELINE_MASTER_PORT),
+        "stage0NodeId": stage0_nid,
+        "stages": [dict(s) for s in stages if isinstance(s, Mapping)],
+        "stageNodeIds": [
+            str(s.get("nodeId") or s.get("node_id") or "").strip()
+            for s in stages
+            if isinstance(s, Mapping) and str(s.get("nodeId") or s.get("node_id") or "").strip()
+        ],
+    }
+
+
+def _accept_pipeline_stage1_link(
+    bind_host: str,
+    master_port: int,
+    *,
+    timeout_sec: float = 180.0,
+    link_cls: Any = None,
+) -> Any:
+    cls = link_cls if link_cls is not None else pipeline_parallel_runner.TcpPipelineLink
+    if hasattr(cls, "listen_once"):
+        res = cls.listen_once(bind_host, int(master_port), timeout_sec=float(timeout_sec))
+        return res[0] if isinstance(res, tuple) else res
+    res = cls.listen_and_accept(bind_host, int(master_port), timeout_sec=float(timeout_sec))
+    return res[0] if isinstance(res, tuple) else res
+
+
+def try_connect_pipeline_stage0(
+    stage0_plan: Mapping[str, Any],
+    *,
+    require_cluster: bool = False,
+    timeout_sec: float = 180.0,
+    accept_fn: Optional[Callable[[str, int, float], Any]] = None,
+    on_fallback_cleanup: Optional[Callable[[], None]] = None,
+) -> Tuple[Optional[Any], Optional[str]]:
+    """Wait for Stage-1 worker TCP connection; fall back cleanly to Data Parallel if unreached."""
+    port = int(stage0_plan.get("masterPort") or DEFAULT_PIPELINE_MASTER_PORT)
+    acceptor = accept_fn if accept_fn is not None else (
+        lambda h, p, t: _accept_pipeline_stage1_link(h, p, timeout_sec=t)
+    )
+    try:
+        link = acceptor("0.0.0.0", port, float(timeout_sec))
+        return link, None
+    except Exception as exc:
+        err_msg = f"pipeline_stage1_connect_failed(port={port}): {type(exc).__name__}: {exc}"
+        if require_cluster:
+            log(f"ERROR: requireCluster=True and {err_msg}; refusing Data Parallel fallback.")
+            raise
+        log(
+            f"WARN: Stage 1 failed to connect on TCP :{port} within {timeout_sec:.0f}s "
+            f"({type(exc).__name__}: {exc}); releasing partial Stage-0 model and falling back cleanly to Data Parallel."
+        )
+        if on_fallback_cleanup is not None:
+            try:
+                on_fallback_cleanup()
+            except Exception as cln_exc:
+                log(f"WARN: Stage-0 fallback cleanup note ({cln_exc})")
+        return None, err_msg
+
+
+def build_pipeline_sft_microbatches(
+    rows: Sequence[Mapping[str, Any]],
+    tokenizer: Any,
+    *,
+    max_seq_len: int,
+    train_on_responses_only: bool = True,
+    packing: bool = True,
+    seed: int = 3407,
+) -> List[Dict[str, Any]]:
+    """Tokenize SFT rows into size-1 micro-batches with unified assistant-only masking and optional packing."""
+    import torch
+
+    seq_cap = max(64, int(max_seq_len))
+    raw_pairs: List[Tuple[List[int], List[int]]] = []
+
+    if train_on_responses_only:
+        prepared = prepare_frozen_test_tensors([dict(r) for r in rows], tokenizer, seq_cap)
+        for _, _, inp_t, lbl_t in prepared:
+            ids_l = inp_t[0].tolist()
+            lbl_l = lbl_t[0].tolist()
+            if len(ids_l) >= 6 and any(int(x) != -100 for x in lbl_l[1:]):
+                raw_pairs.append((ids_l, lbl_l))
+
+    if not raw_pairs:
+        # Full-sequence fallback when train_on_responses_only is False or rows lack assistant boundaries
+        has_apply = callable(getattr(tokenizer, "apply_chat_template", None))
+        has_tpl = has_apply and (bool(getattr(tokenizer, "chat_template", None)) or not hasattr(tokenizer, "chat_template"))
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            text = str(row.get("text") or "").strip()
+            if not text:
+                msgs = [m for m in (row.get("messages") or []) if isinstance(m, dict)]
+                if not msgs:
+                    continue
+                if has_tpl:
+                    try:
+                        rendered = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+                        if isinstance(rendered, str) and rendered.strip():
+                            text = rendered
+                    except Exception:
+                        text = ""
+                if not text:
+                    text = _format_fallback_chat(msgs, add_generation_prompt=False)
+            ids = _tokenize_text_ids(tokenizer, text, seq_cap)
+            if len(ids) >= 6:
+                raw_pairs.append((ids, list(ids)))
+
+    if not raw_pairs:
+        return []
+
+    rng = random.Random(int(seed))
+    rng.shuffle(raw_pairs)
+
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    final_pairs: List[Tuple[List[int], List[int]]] = []
+    if packing and len(raw_pairs) > 1:
+        cur_ids: List[int] = []
+        cur_lbls: List[int] = []
+        for ids, lbls in raw_pairs:
+            sep_len = 1 if (cur_ids and eos_id is not None and cur_ids[-1] != int(eos_id)) else 0
+            if cur_ids and (len(cur_ids) + sep_len + len(ids)) > seq_cap:
+                if len(cur_ids) >= 6 and any(int(x) != -100 for x in cur_lbls[1:]):
+                    final_pairs.append((cur_ids, cur_lbls))
+                cur_ids = []
+                cur_lbls = []
+                sep_len = 0
+            if sep_len == 1 and eos_id is not None:
+                cur_ids.append(int(eos_id))
+                cur_lbls.append(-100)
+            take = min(len(ids), seq_cap - len(cur_ids))
+            if take > 0:
+                cur_ids.extend(ids[:take])
+                cur_lbls.extend(lbls[:take])
+        if len(cur_ids) >= 6 and any(int(x) != -100 for x in cur_lbls[1:]):
+            final_pairs.append((cur_ids, cur_lbls))
+    else:
+        final_pairs = raw_pairs
+
+    microbatches: List[Dict[str, Any]] = []
+    for ids, lbls in final_pairs:
+        inp_t = torch.tensor([ids], dtype=torch.long)
+        lbl_t = torch.tensor([lbls], dtype=torch.long)
+        microbatches.append(
+            {
+                "input_ids": inp_t,
+                "attention_mask": torch.ones_like(inp_t),
+                "labels": lbl_t,
+            }
+        )
+    return microbatches
+
+
+def _build_pipeline_stage0_optimizer(model: Any, *, lr: float, weight_decay: float) -> Any:
+    import torch
+
+    params = [p for p in model.parameters() if p.requires_grad]
+    try:
+        import bitsandbytes as bnb  # type: ignore
+
+        return bnb.optim.AdamW8bit(params, lr=float(lr), weight_decay=float(weight_decay))
+    except Exception:
+        return torch.optim.AdamW(params, lr=float(lr), weight_decay=float(weight_decay))
+
+
 class DynamicClusterRoundSession:
     """Dynamic per-round cluster coordinator bridge talking to Rust `:11438`.
 
@@ -974,9 +1918,12 @@ class DynamicClusterRoundSession:
       1. `begin_round()` queries live `:11438` leases -> immediate full-utilization solo
          when `isSolo` is True, or dynamic multi-node DiLoCo when `isSolo` is False.
       2. After the server node trains its local shard, `finish_round_and_merge()` uploads its
-         delta, long-polls `/barrier?waitSec=5` (unblocking in <=15s if any worker lease drops),
-         executes DiLoCo Nesterov outer-momentum merge via `cluster_trainer.aggregate_lora_deltas`,
-         and publishes the merged checkpoint to `/rounds/{r}/checkpoint` for active & hot-rejoining workers.
+         delta, long-polls `/barrier?waitSec=5` with Round-1 cold-load lease patience
+         (up to `max(barrier_max_wait_sec, 660s)` ONLY while pending worker leases on `:11438`
+         are alive and in a healthy active phase, while failing fast in `<= 15s` if a worker
+         lease expires, disconnects, or enters `error` or `idle`), executes DiLoCo Nesterov
+         outer-momentum merge via `cluster_trainer.aggregate_lora_deltas`, and publishes the
+         merged checkpoint to `/rounds/{r}/checkpoint` for active & hot-rejoining workers.
     """
 
     def __init__(
@@ -988,8 +1935,17 @@ class DynamicClusterRoundSession:
         outer_lr: float = cluster_trainer.DEFAULT_OUTER_LR,
         outer_momentum: float = cluster_trainer.DEFAULT_OUTER_MOMENTUM,
         barrier_wait_sec: int = 5,
-        barrier_max_wait_sec: float = 300.0,
+        barrier_max_wait_sec: float = DEFAULT_BARRIER_MAX_WAIT_SEC,
+        round1_cold_barrier_max_wait_sec: float = ROUND1_COLD_BARRIER_MAX_WAIT_SEC,
+        unhealthy_drop_sec: float = DEFAULT_UNHEALTHY_DROP_SEC,
+        cold_boot_grace_sec: Optional[float] = None,
+        barrier_poll_interval_sec: float = 0.2,
         session_id: Optional[str] = None,
+        require_cluster: bool = False,
+        parallelism_mode: str = "auto",
+        pipeline_stage0_supported: bool = False,
+        master_addr: Optional[str] = None,
+        master_port: Optional[int] = None,
     ) -> None:
         self.client = cluster_client.ClusterControlClient(
             coordinator_url=coordinator_url,
@@ -999,10 +1955,189 @@ class DynamicClusterRoundSession:
         self.outer_lr = float(outer_lr)
         self.outer_momentum = float(outer_momentum)
         self.barrier_wait_sec = max(1, int(barrier_wait_sec))
-        self.barrier_max_wait_sec = max(5.0, float(barrier_max_wait_sec))
-        self.session_id = str(session_id or f"cont-{int(time.time())}")
+        self.barrier_max_wait_sec = max(0.3, float(barrier_max_wait_sec))
+        self.round1_cold_barrier_max_wait_sec = max(self.barrier_max_wait_sec, float(round1_cold_barrier_max_wait_sec))
+        self.unhealthy_drop_sec = max(0.15, min(15.0, float(unhealthy_drop_sec)))
+        if cold_boot_grace_sec is None:
+            self.cold_boot_grace_sec = (
+                max(self.unhealthy_drop_sec, COLD_BOOT_PHASE_GRACE_SEC)
+                if self.unhealthy_drop_sec >= 1.0
+                else self.unhealthy_drop_sec
+            )
+        else:
+            self.cold_boot_grace_sec = max(self.unhealthy_drop_sec, float(cold_boot_grace_sec))
+        self.barrier_poll_interval_sec = max(0.05, float(barrier_poll_interval_sec))
+        self.session_id = str(session_id or uuid.uuid4())
+        self.require_cluster = bool(require_cluster)
+        self.parallelism_mode = str(parallelism_mode or "auto").strip().lower()
+        self.pipeline_stage0_supported = bool(pipeline_stage0_supported)
+        self.master_addr: Optional[str] = str(master_addr).strip() if master_addr else None
+        self.master_port: Optional[int] = int(master_port) if master_port is not None else None
         self.outer_momentum_state: Optional[Dict[str, Any]] = None
         self.round_history: List[Dict[str, Any]] = []
+        self._warm_remote_nodes: set[str] = set()
+        self.last_cluster_error: Optional[str] = None
+        self.last_degraded_solo_reason: Optional[str] = None
+        self.last_checkpoint_round: int = 0
+        self.last_checkpoint_sha256: str = ""
+
+    def _record_round_history(self, entry: Dict[str, Any]) -> None:
+        self.round_history.append(entry)
+        if len(self.round_history) > MAX_ROUND_HISTORY:
+            del self.round_history[:-MAX_ROUND_HISTORY]
+
+    def publish_base_checkpoint(
+        self,
+        round_num: int,
+        weights: Mapping[str, Any],
+        *,
+        adapter_config: Mapping[str, Any],
+        adapter_version: str = "",
+        delta_format: str = "safetensors",
+        reason: str = "base_sync",
+    ) -> Optional[str]:
+        """Publish Round-0 or post-rollback checkpoint `round_num` to `:11438`."""
+        try:
+            ckpt_bytes, ckpt_sha, ckpt_fmt = cluster_trainer.serialize_weights_payload(
+                weights,
+                adapter_config=adapter_config,
+                fmt=delta_format,
+                metadata={"round": str(int(round_num)), "reason": str(reason)},
+            )
+            self.client.upload_checkpoint(
+                int(round_num),
+                ckpt_bytes,
+                sha256_hex=ckpt_sha,
+                fmt=ckpt_fmt,
+                adapter_version=adapter_version or f"sync-r{int(round_num)}",
+            )
+            self.last_checkpoint_round = int(round_num)
+            self.last_checkpoint_sha256 = ckpt_sha
+            log(f"Published checkpoint round={round_num} ({reason}, sha256={ckpt_sha[:12]})")
+            return ckpt_sha
+        except Exception as exc:
+            err_txt = f"publish_checkpoint_r{round_num}_failed: {type(exc).__name__}: {exc}"
+            self.last_cluster_error = err_txt
+            log(f"WARN: {err_txt}")
+            return None
+
+    def reset_momentum_on_rollback(
+        self,
+        round_num: int,
+        restored_weights: Mapping[str, Any],
+        *,
+        adapter_config: Mapping[str, Any],
+        delta_format: str = "safetensors",
+    ) -> Optional[str]:
+        """Zero outer DiLoCo momentum and overwrite `:11438` checkpoint `round_num` after rollback."""
+        self.outer_momentum_state = None
+        return self.publish_base_checkpoint(
+            int(round_num),
+            restored_weights,
+            adapter_config=adapter_config,
+            adapter_version=f"rollback-r{int(round_num)}",
+            delta_format=delta_format,
+            reason="fit_control_rollback",
+        )
+
+    def enqueue_tier3_tasks(
+        self,
+        round_num: int,
+        *,
+        task_kind: str,
+        items: Sequence[Mapping[str, Any]],
+        base_model_digest: str = "",
+        checkpoint_round: Optional[int] = None,
+        checkpoint_sha256: Optional[str] = None,
+        timeout_sec: int = 120,
+    ) -> Optional[Dict[str, Any]]:
+        """Enqueue a Tier-3 (`eval_offload`) work unit batch on `:11438`."""
+        if not items:
+            return None
+        wu_id = f"r{int(round_num)}-{task_kind}-{uuid.uuid4().hex[:8]}"
+        wu = {
+            "id": wu_id,
+            "taskKind": str(task_kind),
+            "checkpointRound": int(checkpoint_round) if checkpoint_round is not None else self.last_checkpoint_round,
+            "checkpointSha256": str(checkpoint_sha256 or self.last_checkpoint_sha256 or ""),
+            "baseModelDigest": str(base_model_digest or ""),
+            "timeoutSec": int(timeout_sec),
+            "payload": {
+                "kind": str(task_kind),
+                "items": list(items),
+                "checkpointSha256": str(checkpoint_sha256 or self.last_checkpoint_sha256 or ""),
+            },
+        }
+        return self.client.enqueue_workunits(int(round_num), [wu], raise_on_error=False)
+
+    def prewarm(
+        self,
+        *,
+        base_model_tag: str = "",
+        base_model_digest: str = "",
+        lora_r: Optional[int] = None,
+        lora_alpha: Optional[int] = None,
+        target_modules: Optional[Sequence[str]] = None,
+        max_seq_len: Optional[int] = None,
+        sync_every_steps: Optional[int] = None,
+        start_round: int = 0,
+        parallelism_mode: Optional[str] = None,
+        pipeline_stage0_supported: Optional[bool] = None,
+        master_addr: Optional[str] = None,
+        master_port: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Trigger parallel worker GPU model pre-loading on :11438 at t=0s (best-effort, non-fatal)."""
+        eff_pmode = str(parallelism_mode or self.parallelism_mode or "auto").strip().lower()
+        eff_pp_ok = (
+            self.pipeline_stage0_supported
+            if pipeline_stage0_supported is None
+            else bool(pipeline_stage0_supported)
+        )
+        eff_master_addr = (
+            str(master_addr).strip()
+            if (master_addr is not None and str(master_addr).strip())
+            else self.master_addr
+        )
+        eff_master_port = int(master_port) if master_port is not None else self.master_port
+        try:
+            resp = self.client.prewarm_session(
+                self.session_id,
+                base_model_tag=base_model_tag,
+                base_model_digest=base_model_digest,
+                lora_r=lora_r,
+                lora_alpha=lora_alpha,
+                target_modules=target_modules,
+                max_seq_len=max_seq_len,
+                sync_every_steps=sync_every_steps,
+                start_round=start_round,
+                parallelism_mode=eff_pmode,
+                pipeline_stage0_supported=eff_pp_ok,
+                master_addr=eff_master_addr,
+                master_port=eff_master_port,
+                raise_on_error=False,
+            )
+            if resp is not None:
+                plan_mode = (
+                    (resp.get("plan") or {}).get("parallelismMode")
+                    if isinstance(resp.get("plan"), Mapping)
+                    else resp.get("parallelismMode")
+                )
+                log(
+                    f"Cluster :11438 parallel prewarm sent (session={self.session_id}, "
+                    f"start_round={int(start_round)}, mode={plan_mode or eff_pmode}, "
+                    f"ppStage0={eff_pp_ok}, master={eff_master_addr}:{eff_master_port}, "
+                    f"tag={base_model_tag!r}, "
+                    f"digest={(base_model_digest[:20] if base_model_digest else '')!r})"
+                )
+            else:
+                log(
+                    f"Cluster :11438 prewarm skipped/unsupported (session={self.session_id}, "
+                    f"start_round={int(start_round)}); workers will wake at round begin."
+                )
+            return resp
+        except Exception as exc:
+            log(f"WARN: Cluster :11438 prewarm failed non-fatally ({type(exc).__name__}: {exc})")
+            return None
 
     def begin_round(
         self,
@@ -1014,8 +2149,43 @@ class DynamicClusterRoundSession:
         sample_count: Optional[int] = None,
         lora_r: Optional[int] = None,
         lora_alpha: Optional[int] = None,
+        use_rslora: Optional[bool] = None,
         target_modules: Optional[Sequence[str]] = None,
+        train_method: Optional[str] = None,
+        parallelism_mode: Optional[str] = None,
+        pipeline_stage0_supported: Optional[bool] = None,
+        master_addr: Optional[str] = None,
+        master_port: Optional[int] = None,
+        learning_rate: Optional[float] = None,
+        learning_rate_end: Optional[float] = None,
+        weight_decay: Optional[float] = None,
+        max_grad_norm: Optional[float] = None,
+        train_on_responses_only: Optional[bool] = None,
+        packing: Optional[bool] = None,
+        grpo_beta: Optional[float] = None,
+        dpo_beta: Optional[float] = None,
+        base_checkpoint_round: Optional[int] = None,
+        base_checkpoint_sha256: Optional[str] = None,
+        session_seed: Optional[int] = None,
+        global_step_start: Optional[int] = None,
+        warmup_steps_remaining: Optional[int] = None,
+        extra: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
+        merged_extra: Dict[str, Any] = dict(extra or {})
+        if use_rslora is not None:
+            merged_extra["useRslora"] = bool(use_rslora)
+        eff_parallelism = str(parallelism_mode or self.parallelism_mode or "auto").strip().lower()
+        eff_pp_ok = (
+            self.pipeline_stage0_supported
+            if pipeline_stage0_supported is None
+            else bool(pipeline_stage0_supported)
+        )
+        eff_master_addr = (
+            str(master_addr).strip()
+            if (master_addr is not None and str(master_addr).strip())
+            else self.master_addr
+        )
+        eff_master_port = int(master_port) if master_port is not None else self.master_port
         try:
             info = self.client.begin_round(
                 round_num,
@@ -1027,28 +2197,346 @@ class DynamicClusterRoundSession:
                 lora_r=lora_r,
                 lora_alpha=lora_alpha,
                 target_modules=target_modules,
+                train_method=train_method,
+                parallelism_mode=eff_parallelism,
+                pipeline_stage0_supported=eff_pp_ok,
+                master_addr=eff_master_addr,
+                master_port=eff_master_port,
+                learning_rate=learning_rate,
+                learning_rate_end=learning_rate_end,
+                weight_decay=weight_decay,
+                max_grad_norm=max_grad_norm,
+                train_on_responses_only=train_on_responses_only,
+                packing=packing,
+                grpo_beta=grpo_beta,
+                dpo_beta=dpo_beta,
+                base_checkpoint_round=base_checkpoint_round if base_checkpoint_round is not None else self.last_checkpoint_round,
+                base_checkpoint_sha256=base_checkpoint_sha256 or self.last_checkpoint_sha256 or None,
+                session_seed=session_seed,
+                global_step_start=global_step_start,
+                warmup_steps_remaining=warmup_steps_remaining,
+                require_cluster=self.require_cluster,
+                server_node_id=self.server_node_id,
+                extra=merged_extra or None,
             )
+            self.last_cluster_error = None
+            self.last_degraded_solo_reason = None
+            if use_rslora is not None:
+                info["useRslora"] = bool(use_rslora)
+            # Adopt canonical coordinator server nodeId (e.g. "node-coordinator" vs hostname)
+            cur_low = self.server_node_id.lower()
+            cur_prefixed = cur_low if cur_low.startswith("node-") else f"node-{cur_low}"
+            for p in info.get("participants") or []:
+                if not isinstance(p, Mapping):
+                    continue
+                pid = str(p.get("nodeId") or "").strip()
+                if not pid:
+                    continue
+                pl = pid.lower()
+                prole = str(p.get("role") or p.get("nodeMode") or "").strip().lower()
+                if pl == cur_low or pl == cur_prefixed or prole == "server":
+                    if pid != self.server_node_id:
+                        log(f"Cluster :11438 canonicalized server_node_id: {self.server_node_id!r} -> {pid!r}")
+                        self.server_node_id = pid
+                    break
             log(
                 f"Cluster :11438 round {round_num} begin: isSolo={info['isSolo']}, "
-                f"participants={len(info['participants'])}, tier3={len(info['tier3Nodes'])}"
+                f"mode={info.get('parallelismMode', eff_parallelism)}, "
+                f"participants={len(info['participants'])}, tier3={len(info['tier3Nodes'])}, "
+                f"tag={base_model_tag!r}, digest={(base_model_digest[:20] if base_model_digest else '')!r}"
             )
             return info
         except Exception as exc:
+            err_msg = f"begin_round({round_num}) failed: {type(exc).__name__}: {exc}"
+            self.last_cluster_error = err_msg
+            self.last_degraded_solo_reason = err_msg
+            if self.require_cluster:
+                log(f"ERROR: requireCluster=True and {err_msg}; refusing silent solo fallback.")
+                raise
             log(
-                f"WARN: Cluster :11438 begin_round({round_num}) unreachable ({type(exc).__name__}: {exc}); "
-                f"falling back immediately to full solo server mode."
+                f"WARN: Cluster :11438 {err_msg}; "
+                f"degrading round {round_num} to solo mode (clusterError emitted loudly)."
             )
             return {
                 "round": int(round_num),
                 "isSolo": True,
+                "parallelismMode": "solo_degraded",
                 "serverProfile": {},
                 "participants": [{"nodeId": self.server_node_id, "nodeMode": "server"}],
                 "tier3Nodes": [],
                 "loraR": lora_r,
                 "loraAlpha": lora_alpha,
+                "useRslora": bool(use_rslora) if use_rslora is not None else True,
                 "targetModules": list(target_modules or []),
-                "fallbackSoloReason": str(exc),
+                "fallbackSoloReason": err_msg,
+                "clusterError": err_msg,
+                "degradedSoloReason": err_msg,
             }
+
+    def _fetch_cluster_lease_health(
+        self,
+        pending_node_ids: Sequence[str],
+    ) -> Tuple[str, Dict[str, Tuple[str, str]]]:
+        """Inspect live `:11438` leases for pending workers.
+
+        Returns `(status_kind, per_node)` where `status_kind` is `"ok"`, `"not_found_404"`,
+        or `"unreachable"`, and each node maps to `(state, reason)` with `state` in
+        `{"healthy", "fatal", "unhealthy"}`.
+        """
+        try:
+            resp = self.client._request_json("GET", "/oflo/cluster/status", timeout_sec=3.0, retries=1)
+        except cluster_client.ClusterHttpError as exc:
+            if exc.status == 404:
+                return "not_found_404", {}
+            return "unreachable", {nid: ("unhealthy", f"http_{exc.status}") for nid in pending_node_ids}
+        except Exception as exc:
+            return "unreachable", {nid: ("unhealthy", f"{type(exc).__name__}") for nid in pending_node_ids}
+
+        raw_leases = resp.get("leases") if isinstance(resp, Mapping) else None
+        if not isinstance(raw_leases, list):
+            nested_status = resp.get("status") if isinstance(resp, Mapping) else None
+            if isinstance(nested_status, Mapping) and isinstance(nested_status.get("leases"), list):
+                raw_leases = nested_status.get("leases")
+        if not isinstance(raw_leases, list):
+            return "not_found_404", {}
+
+        by_id: Dict[str, Mapping[str, Any]] = {}
+        for rec in raw_leases:
+            if not isinstance(rec, Mapping):
+                continue
+            rid = str(rec.get("nodeId") or rec.get("node_id") or "").strip()
+            if rid:
+                by_id[rid.lower()] = rec
+
+        now_utc = datetime.now(timezone.utc)
+        out: Dict[str, Tuple[str, str]] = {}
+        for nid in pending_node_ids:
+            rec = by_id.get(str(nid).strip().lower())
+            if rec is None:
+                out[nid] = ("fatal", "lease_missing_or_disconnected")
+                continue
+            lease_state = str(rec.get("leaseState") or rec.get("lease_state") or "").strip().lower()
+            if lease_state in ("expired", "opted_out"):
+                out[nid] = ("fatal", f"lease_{lease_state}")
+                continue
+            if lease_state and lease_state != "active":
+                out[nid] = ("unhealthy", f"lease_{lease_state}")
+                continue
+            exp_dt = _parse_iso_utc(rec.get("expiresUtc") or rec.get("expires_utc"))
+            if exp_dt is not None and exp_dt <= now_utc:
+                out[nid] = ("fatal", "lease_expired_utc")
+                continue
+            cap = rec.get("capability") if isinstance(rec.get("capability"), Mapping) else {}
+            if cap.get("online") is False:
+                out[nid] = ("fatal", "worker_offline")
+                continue
+            phase = str(
+                rec.get("workerPhase")
+                or cap.get("workerPhase")
+                or cap.get("worker_phase")
+                or ""
+            ).strip().lower()
+            if phase == "error":
+                err_txt = str(rec.get("workerError") or cap.get("workerError") or cap.get("worker_error") or "error").strip()
+                out[nid] = ("fatal", f"phase_error:{err_txt[:80]}")
+            elif phase in HEALTHY_BARRIER_WORKER_PHASES:
+                out[nid] = ("healthy", f"active/{phase}")
+            elif phase in UNHEALTHY_BARRIER_WORKER_PHASES or not phase:
+                out[nid] = ("unhealthy", f"phase_{phase or 'empty'}")
+            else:
+                out[nid] = ("unhealthy", f"phase_unknown:{phase}")
+        return "ok", out
+
+    def _expected_remote_trainer_ids(self, round_info: Mapping[str, Any]) -> Tuple[List[str], bool]:
+        """Return `(remote_trainer_node_ids, has_expected_scope)`, excluding eval_offload / solo_excluded."""
+        raw_expected_ids = [
+            str(x).strip() for x in (round_info.get("expectedTrainerNodeIds") or []) if str(x).strip()
+        ]
+        expected_remote: List[str] = []
+        if raw_expected_ids:
+            for pid in raw_expected_ids:
+                if pid.lower() != self.server_node_id.lower() and pid not in expected_remote:
+                    expected_remote.append(pid)
+            return expected_remote, True
+        raw_participants = list(round_info.get("participants") or [])
+        for p in raw_participants:
+            if isinstance(p, Mapping):
+                p_fit = p.get("fit") if isinstance(p.get("fit"), Mapping) else {}
+                p_tier = str(p_fit.get("tier") or p.get("tier") or "").strip().lower()
+                if p_tier not in ("full_gpu", "cpu_offload", ""):
+                    continue
+                pid = str(p.get("nodeId") or p.get("node_id") or "").strip()
+            else:
+                pid = str(p).strip()
+            if pid and pid.lower() != self.server_node_id.lower() and pid not in expected_remote:
+                expected_remote.append(pid)
+        return expected_remote, bool(raw_participants)
+
+    def _wait_for_round_barrier(
+        self,
+        round_num: int,
+        *,
+        round_info: Mapping[str, Any],
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Lease-aware DiLoCo barrier wait.
+
+        Round 1 ONLY extends timeout to `max(barrier_max_wait_sec, 660s)` while pending
+        workers hold an ALIVE lease in a healthy active phase (`probing`/`pulling_shard`/
+        `training`/`uploading_delta`/`syncing_model`/`ready`), while failing fast in `<= 15s`
+        on lease expiry, disconnect, `error`, or `idle`. Round 2+ uses tight `barrier_max_wait_sec`.
+        """
+        expected_remote, has_expected_scope = self._expected_remote_trainer_ids(round_info)
+
+        is_round_1 = int(round_num) == 1 or (
+            int(round_num) >= 2
+            and any(nid.lower() not in self._warm_remote_nodes for nid in expected_remote)
+        )
+        # Allow a 45s boot-phase grace on cold remote nodes while Python/Unsloth import before posting phase
+        effective_unhealthy_drop_sec = (
+            max(self.unhealthy_drop_sec, self.cold_boot_grace_sec)
+            if is_round_1
+            else self.unhealthy_drop_sec
+        )
+        normal_max_wait = float(self.barrier_max_wait_sec)
+        cold_round1_max_wait = max(normal_max_wait, float(self.round1_cold_barrier_max_wait_sec))
+        t0 = time.monotonic()
+        unhealthy_since: Optional[float] = None
+        last_progress_log = t0
+        last: Dict[str, Any] = {
+            "round": int(round_num),
+            "readyToMerge": False,
+            "pendingNodes": [],
+            "completedNodes": [],
+            "droppedNodes": [],
+            "deltas": [],
+        }
+
+        def _append_dropped(resp: Dict[str, Any], node_ids: Sequence[str]) -> Dict[str, Any]:
+            existing = [str(d) for d in (resp.get("droppedNodes") or []) if d]
+            seen_d = {d.lower() for d in existing}
+            for nid in node_ids:
+                if nid and nid.lower() not in seen_d:
+                    seen_d.add(nid.lower())
+                    existing.append(nid)
+            resp["droppedNodes"] = existing
+            return resp
+
+        while True:
+            elapsed = time.monotonic() - t0
+            provisional_budget = cold_round1_max_wait if is_round_1 else normal_max_wait
+            rem_provisional = max(0.0, provisional_budget - elapsed)
+            if self.unhealthy_drop_sec < 1.0 or rem_provisional < 1.0:
+                req_wait_sec = 0
+            else:
+                req_wait_sec = min(
+                    self.barrier_wait_sec,
+                    max(1, int(math.floor(min(rem_provisional, self.unhealthy_drop_sec)))),
+                )
+
+            last = self.client.poll_barrier(round_num, wait_sec=req_wait_sec)
+            if last.get("readyToMerge"):
+                for nid in last.get("completedNodes") or []:
+                    ns = str(nid).strip().lower()
+                    if ns and ns != self.server_node_id.lower():
+                        self._warm_remote_nodes.add(ns)
+                return last
+            if stop_check is not None and stop_check():
+                return last
+
+            now = time.monotonic()
+            elapsed = now - t0
+
+            completed_set = {str(n).strip().lower() for n in (last.get("completedNodes") or []) if str(n).strip()}
+            dropped_set = {
+                str(d.get("nodeId") if isinstance(d, Mapping) else d).strip().lower()
+                for d in (last.get("droppedNodes") or [])
+                if (d.get("nodeId") if isinstance(d, Mapping) else d)
+            }
+            expected_remote_set = {nid.lower() for nid in expected_remote}
+            pending_remote = [
+                str(n).strip()
+                for n in (last.get("pendingNodes") or [])
+                if str(n).strip()
+                and str(n).strip().lower() != self.server_node_id.lower()
+                and (not has_expected_scope or str(n).strip().lower() in expected_remote_set)
+            ]
+            if not pending_remote and expected_remote:
+                pending_remote = [
+                    nid for nid in expected_remote
+                    if nid.lower() not in completed_set and nid.lower() not in dropped_set
+                ]
+
+            active_budget = normal_max_wait
+            if pending_remote:
+                status_kind, node_health = self._fetch_cluster_lease_health(pending_remote)
+                if status_kind == "ok":
+                    healthy_nodes = [n for n in pending_remote if node_health.get(n, ("unhealthy", ""))[0] == "healthy"]
+                    fatal_nodes = [n for n in pending_remote if node_health.get(n, ("unhealthy", ""))[0] == "fatal"]
+                    unhealthy_nodes = [n for n in pending_remote if node_health.get(n, ("unhealthy", ""))[0] != "healthy"]
+
+                    if healthy_nodes:
+                        unhealthy_since = None
+                        active_budget = cold_round1_max_wait if is_round_1 else normal_max_wait
+                        if now - last_progress_log >= 30.0:
+                            last_progress_log = now
+                            detail = {n: node_health[n][1] for n in pending_remote if n in node_health}
+                            log(
+                                f"Cluster round {round_num} barrier waiting "
+                                f"(elapsed={elapsed:.0f}s/{active_budget:.0f}s): pending={detail}"
+                            )
+                    elif fatal_nodes and len(fatal_nodes) == len(pending_remote):
+                        reasons = {n: node_health[n][1] for n in fatal_nodes}
+                        log(
+                            f"Cluster round {round_num} fast-dropping dead/error worker(s) {fatal_nodes} "
+                            f"at barrier (elapsed={elapsed:.2f}s, reasons={reasons})."
+                        )
+                        return _append_dropped(last, fatal_nodes)
+                    else:
+                        if unhealthy_since is None:
+                            unhealthy_since = now
+                        unhealthy_elapsed = now - unhealthy_since
+                        if unhealthy_elapsed >= effective_unhealthy_drop_sec:
+                            reasons = {n: node_health.get(n, ("unhealthy", "unknown"))[1] for n in unhealthy_nodes}
+                            log(
+                                f"Cluster round {round_num} fast-dropping idle/unhealthy worker(s) {unhealthy_nodes} "
+                                f"after {unhealthy_elapsed:.2f}s grace (reasons={reasons})."
+                            )
+                            return _append_dropped(last, unhealthy_nodes)
+                        active_budget = min(normal_max_wait, elapsed + max(0.0, effective_unhealthy_drop_sec - unhealthy_elapsed))
+                elif status_kind == "unreachable":
+                    if unhealthy_since is None:
+                        unhealthy_since = now
+                    unhealthy_elapsed = now - unhealthy_since
+                    if unhealthy_elapsed >= min(self.unhealthy_drop_sec, normal_max_wait):
+                        log(
+                            f"Cluster round {round_num} coordinator status unreachable for {unhealthy_elapsed:.2f}s; "
+                            f"dropping pending worker(s) {pending_remote}."
+                        )
+                        return _append_dropped(last, pending_remote)
+                else:
+                    # Endpoint 404 on minimal mock coordinator: use normal timeout (never extend to 660s unverified).
+                    active_budget = normal_max_wait
+
+            if elapsed >= active_budget:
+                log(
+                    f"Cluster round {round_num} barrier timeout reached ({elapsed:.2f}s >= {active_budget:.2f}s); "
+                    f"proceeding without pending worker(s) {pending_remote}."
+                )
+                return _append_dropped(last, pending_remote)
+
+            sleep_s = min(self.barrier_poll_interval_sec, max(0.02, active_budget - elapsed))
+            time.sleep(sleep_s)
+
+    def end_session(self, reason: str = "stopped") -> bool:
+        """Notify coordinator :11438 to cleanly exit cluster training mode (best-effort)."""
+        try:
+            ok = self.client.end_session(self.session_id, reason=reason, raise_on_error=False)
+            log(f"Cluster :11438 end_session(session={self.session_id}, reason={reason}) -> ok={ok}")
+            return ok
+        except Exception as exc:
+            log(f"WARN: Cluster :11438 end_session note ({type(exc).__name__}: {exc})")
+            return False
 
     def maybe_pull_server_shard(self, round_num: int, dest_path: Path) -> Optional[Path]:
         try:
@@ -1074,6 +2562,8 @@ class DynamicClusterRoundSession:
         local_sample_count: int,
         steps_completed: int,
         steps_per_sec: float,
+        local_samples_per_sec: Optional[float] = None,
+        local_tokens_per_sec: Optional[float] = None,
         adapter_config: Mapping[str, Any],
         round_info: Mapping[str, Any],
         stop_check: Optional[Callable[[], bool]] = None,
@@ -1091,10 +2581,61 @@ class DynamicClusterRoundSession:
                 "completedNodes": [self.server_node_id],
                 "droppedNodes": [],
                 "participatingNodes": 1,
+                "totalSampleCount": max(1, int(local_sample_count)),
+                "totalStepsCompleted": max(1, int(steps_completed)),
+                "nodeMetrics": [
+                    {
+                        "nodeId": self.server_node_id,
+                        "sampleCount": max(1, int(local_sample_count)),
+                        "stepsCompleted": max(1, int(steps_completed)),
+                        "stepsPerSec": float(steps_per_sec),
+                        "tokensPerSec": float(local_tokens_per_sec) if local_tokens_per_sec is not None else None,
+                    }
+                ],
                 "checkpointSha256": None,
             }
-            self.round_history.append(
+            self._record_round_history(
                 {"round": int(round_num), "isSolo": True, "completedNodes": [self.server_node_id], "droppedNodes": []}
+            )
+            return rec
+
+        def _local_fallback_record(reason: str) -> Dict[str, Any]:
+            expected_remote_ids, _ = self._expected_remote_trainer_ids(round_info)
+            rec = {
+                "round": int(round_num),
+                "isSolo": False,
+                "merged": False,
+                "fallbackLocal": True,
+                "fallbackReason": reason,
+                "weights": dict(local_weights),
+                "momentum": self.outer_momentum_state,
+                "completedNodes": [self.server_node_id],
+                "droppedNodes": expected_remote_ids,
+                "participatingNodes": 1,
+                "totalSampleCount": max(1, int(local_sample_count)),
+                "totalStepsCompleted": max(1, int(steps_completed)),
+                "nodeMetrics": [
+                    {
+                        "nodeId": self.server_node_id,
+                        "sampleCount": max(1, int(local_sample_count)),
+                        "stepsCompleted": max(1, int(steps_completed)),
+                        "stepsPerSec": float(steps_per_sec),
+                        "tokensPerSec": float(local_tokens_per_sec) if local_tokens_per_sec is not None else None,
+                    }
+                ],
+                "checkpointSha256": None,
+            }
+            self.last_cluster_error = reason
+            self.last_degraded_solo_reason = reason
+            self._record_round_history(
+                {
+                    "round": int(round_num),
+                    "isSolo": False,
+                    "fallbackLocal": True,
+                    "fallbackReason": reason,
+                    "completedNodes": [self.server_node_id],
+                    "droppedNodes": expected_remote_ids,
+                }
             )
             return rec
 
@@ -1104,23 +2645,64 @@ class DynamicClusterRoundSession:
             fmt=delta_format,
             metadata={"node_id": self.server_node_id, "round": str(int(round_num))},
         )
-        self.client.upload_delta(
-            round_num,
-            node_id=self.server_node_id,
-            payload_bytes=local_bytes,
-            sample_count=max(1, int(local_sample_count)),
-            steps_completed=max(1, int(steps_completed)),
-            steps_per_sec=float(steps_per_sec),
-            fmt=norm_fmt,
-            sha256_hex=local_sha,
-        )
+        try:
+            self.client.upload_delta(
+                round_num,
+                node_id=self.server_node_id,
+                payload_bytes=local_bytes,
+                sample_count=max(1, int(local_sample_count)),
+                actual_trained_samples=max(1, int(local_sample_count)),
+                steps_completed=max(1, int(steps_completed)),
+                samples_per_sec=float(local_samples_per_sec) if local_samples_per_sec is not None else None,
+                steps_per_sec=float(steps_per_sec),
+                tokens_per_sec=float(local_tokens_per_sec) if local_tokens_per_sec is not None else None,
+                base_checkpoint_sha256=self.last_checkpoint_sha256 or None,
+                fmt=norm_fmt,
+                sha256_hex=local_sha,
+            )
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {exc}"
+            if "not initialized" in err_detail.lower() and not self.require_cluster:
+                log(f"Coordinator restart detected during upload_delta({round_num}); attempting idempotent re-begin once...")
+                try:
+                    self.begin_round(round_num, sample_count=max(1, int(local_sample_count)))
+                    self.client.upload_delta(
+                        round_num,
+                        node_id=self.server_node_id,
+                        payload_bytes=local_bytes,
+                        sample_count=max(1, int(local_sample_count)),
+                        actual_trained_samples=max(1, int(local_sample_count)),
+                        steps_completed=max(1, int(steps_completed)),
+                        samples_per_sec=float(local_samples_per_sec) if local_samples_per_sec is not None else None,
+                        steps_per_sec=float(steps_per_sec),
+                        tokens_per_sec=float(local_tokens_per_sec) if local_tokens_per_sec is not None else None,
+                        base_checkpoint_sha256=self.last_checkpoint_sha256 or None,
+                        fmt=norm_fmt,
+                        sha256_hex=local_sha,
+                    )
+                except Exception as retry_exc:
+                    err_detail = f"{type(retry_exc).__name__}: {retry_exc}"
+                    return _local_fallback_record(f"upload_delta_failed: {err_detail}")
+            else:
+                log(
+                    f"WARN: Cluster round {round_num} upload_delta failed ({err_detail}); "
+                    f"gracefully falling back to local coordinator trained weights for this round."
+                )
+                return _local_fallback_record(f"upload_delta_failed: {err_detail}")
 
-        barrier = self.client.wait_for_barrier(
-            round_num,
-            wait_sec=self.barrier_wait_sec,
-            max_wait_sec=self.barrier_max_wait_sec,
-            stop_check=stop_check,
-        )
+        try:
+            barrier = self._wait_for_round_barrier(
+                round_num,
+                round_info=round_info,
+                stop_check=stop_check,
+            )
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {exc}"
+            log(
+                f"WARN: Cluster round {round_num} barrier wait failed ({err_detail}); "
+                f"gracefully falling back to local coordinator trained weights for this round."
+            )
+            return _local_fallback_record(f"barrier_failed: {err_detail}")
         barrier_dropped = [
             str(d.get("nodeId") if isinstance(d, Mapping) else d)
             for d in (barrier.get("droppedNodes") or [])
@@ -1140,6 +2722,15 @@ class DynamicClusterRoundSession:
                 "weights": dict(local_weights),
             }
         ]
+        node_metrics: List[Dict[str, Any]] = [
+            {
+                "nodeId": self.server_node_id,
+                "sampleCount": max(1, int(local_sample_count)),
+                "stepsCompleted": max(1, int(steps_completed)),
+                "stepsPerSec": float(steps_per_sec),
+                "tokensPerSec": float(local_tokens_per_sec) if local_tokens_per_sec is not None else None,
+            }
+        ]
         seen_ids = {self.server_node_id.lower()}
 
         for d_entry in barrier.get("deltas") or []:
@@ -1156,13 +2747,27 @@ class DynamicClusterRoundSession:
                     expected_sha256=verified_sha,
                     fmt=d_fmt,
                 )
+                r_samples = max(1, int(d_entry.get("sampleCount") or 1))
+                r_steps = int(d_entry.get("stepsCompleted") or 0)
+                r_sps = float(d_entry.get("stepsPerSec") or d_entry.get("observedStepsPerSec") or 0.0)
+                r_tps_raw = d_entry.get("tokensPerSec") or d_entry.get("trainTokensPerSec")
+                r_tps = float(r_tps_raw) if r_tps_raw is not None else None
                 updates.append(
                     {
                         "nodeId": nid,
                         "nodeMode": str(d_entry.get("nodeMode") or "worker"),
-                        "sampleCount": max(1, int(d_entry.get("sampleCount") or 1)),
+                        "sampleCount": r_samples,
                         "vramTotalMb": float(d_entry.get("vramTotalMb") or 0.0),
                         "weights": remote_w,
+                    }
+                )
+                node_metrics.append(
+                    {
+                        "nodeId": nid,
+                        "sampleCount": r_samples,
+                        "stepsCompleted": r_steps,
+                        "stepsPerSec": r_sps,
+                        "tokensPerSec": r_tps,
                     }
                 )
             except Exception as exc:
@@ -1209,7 +2814,6 @@ class DynamicClusterRoundSession:
             base_model=base_model,
             output_format=norm_fmt,
         )
-        self.outer_momentum_state = agg["momentum"]
         merged_weights = agg["newWeights"]
 
         ckpt_bytes, ckpt_sha, ckpt_fmt = cluster_trainer.serialize_weights_payload(
@@ -1218,13 +2822,24 @@ class DynamicClusterRoundSession:
             fmt=norm_fmt,
             metadata={"round": str(int(round_num)), "merged": "true"},
         )
-        self.client.upload_checkpoint(
-            round_num,
-            ckpt_bytes,
-            sha256_hex=ckpt_sha,
-            fmt=ckpt_fmt,
-            adapter_version=f"cluster-r{int(round_num)}",
-        )
+        try:
+            self.client.upload_checkpoint(
+                round_num,
+                ckpt_bytes,
+                sha256_hex=ckpt_sha,
+                fmt=ckpt_fmt,
+                adapter_version=f"cluster-r{int(round_num)}",
+            )
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {exc}"
+            log(
+                f"WARN: Cluster round {round_num} upload_checkpoint failed ({err_detail}); "
+                f"gracefully falling back to local coordinator trained weights for this round."
+            )
+            return _local_fallback_record(f"upload_checkpoint_failed: {err_detail}")
+        self.outer_momentum_state = agg["momentum"]
+        self.last_checkpoint_round = int(round_num)
+        self.last_checkpoint_sha256 = ckpt_sha
         completed_ids = [c["nodeId"] for c in agg["completedNodes"]]
         dropped_ids = sorted(
             set(barrier_dropped)
@@ -1234,7 +2849,7 @@ class DynamicClusterRoundSession:
             f"Cluster round {round_num} DiLoCo merge complete: completed={completed_ids}, "
             f"dropped={dropped_ids}, deltaL2={agg['deltaL2Norm']}, ckpt_sha={ckpt_sha[:12]}"
         )
-        self.round_history.append(
+        self._record_round_history(
             {
                 "round": int(round_num),
                 "isSolo": False,
@@ -1243,6 +2858,8 @@ class DynamicClusterRoundSession:
                 "checkpointSha256": ckpt_sha,
             }
         )
+        total_sample_count = sum(int(nm.get("sampleCount") or 0) for nm in node_metrics)
+        total_steps_completed = sum(int(nm.get("stepsCompleted") or 0) for nm in node_metrics)
         return {
             "round": int(round_num),
             "isSolo": False,
@@ -1252,8 +2869,93 @@ class DynamicClusterRoundSession:
             "completedNodes": completed_ids,
             "droppedNodes": dropped_ids,
             "participatingNodes": int(agg["participatingNodes"]),
+            "totalSampleCount": total_sample_count,
+            "totalStepsCompleted": total_steps_completed,
+            "nodeMetrics": node_metrics,
             "checkpointSha256": ckpt_sha,
             "deltaL2Norm": agg["deltaL2Norm"],
+        }
+
+    def publish_pipeline_round(
+        self,
+        round_num: int,
+        *,
+        gathered_weights: Mapping[str, Any],
+        sample_count: int,
+        steps_completed: int,
+        steps_per_sec: float,
+        samples_per_sec: Optional[float] = None,
+        tokens_per_sec: Optional[float] = None,
+        adapter_config: Mapping[str, Any],
+        stage_node_ids: Sequence[str],
+        delta_format: str = "safetensors",
+    ) -> Dict[str, Any]:
+        """Upload Stage-0's single gathered 1-GPU PEFT delta & checkpoint to :11438 for a 1F1B pipeline round."""
+        payload_bytes, payload_sha, norm_fmt = cluster_trainer.serialize_weights_payload(
+            gathered_weights,
+            adapter_config=adapter_config,
+            fmt=delta_format,
+            metadata={"node_id": self.server_node_id, "round": str(int(round_num)), "parallelism": "pipeline_model_parallel"},
+        )
+        try:
+            self.client.upload_delta(
+                round_num,
+                node_id=self.server_node_id,
+                payload_bytes=payload_bytes,
+                sample_count=max(1, int(sample_count)),
+                actual_trained_samples=max(1, int(sample_count)),
+                steps_completed=max(1, int(steps_completed)),
+                samples_per_sec=float(samples_per_sec) if samples_per_sec is not None else None,
+                steps_per_sec=float(steps_per_sec),
+                tokens_per_sec=float(tokens_per_sec) if tokens_per_sec is not None else None,
+                base_checkpoint_sha256=self.last_checkpoint_sha256 or None,
+                fmt=norm_fmt,
+                sha256_hex=payload_sha,
+            )
+            try:
+                self.client.poll_barrier(round_num, wait_sec=1)
+            except Exception:
+                pass
+            self.client.upload_checkpoint(
+                round_num,
+                payload_bytes,
+                sha256_hex=payload_sha,
+                fmt=norm_fmt,
+                adapter_version=f"pipeline-r{int(round_num)}",
+            )
+            self.last_checkpoint_round = int(round_num)
+            self.last_checkpoint_sha256 = payload_sha
+            log(
+                f"Cluster pipeline round {round_num} published single gathered PEFT delta & checkpoint "
+                f"(stages={list(stage_node_ids)}, sha256={payload_sha[:12]})"
+            )
+        except Exception as exc:
+            err_txt = f"publish_pipeline_round({round_num}) note: {type(exc).__name__}: {exc}"
+            self.last_cluster_error = err_txt
+            log(f"WARN: {err_txt}")
+
+        completed = list(stage_node_ids) if stage_node_ids else [self.server_node_id]
+        self._record_round_history(
+            {
+                "round": int(round_num),
+                "isSolo": False,
+                "parallelismMode": "pipeline_model_parallel",
+                "completedNodes": completed,
+                "droppedNodes": [],
+                "checkpointSha256": self.last_checkpoint_sha256 or payload_sha,
+            }
+        )
+        return {
+            "round": int(round_num),
+            "isSolo": False,
+            "merged": False,
+            "parallelismMode": "pipeline_model_parallel",
+            "completedNodes": completed,
+            "droppedNodes": [],
+            "participatingNodes": len(completed),
+            "totalSampleCount": max(1, int(sample_count)),
+            "totalStepsCompleted": max(1, int(steps_completed)),
+            "checkpointSha256": self.last_checkpoint_sha256 or payload_sha,
         }
 
 
@@ -1305,7 +3007,8 @@ def run_continuous(args: argparse.Namespace) -> int:
     adapters_dir.mkdir(parents=True, exist_ok=True)
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
 
-    resumed_ckpt_meta = load_checkpoint_meta(state_dir, expected_digest=base_model_digest)
+    is_fresh_session = bool(getattr(args, "fresh_session", False))
+    requested_session_id = str(getattr(args, "session_id", None) or "").strip()
 
     run_start_ts = time.time()
     eval_schema_version = int(cfg.get("eval_schema_version", 2))
@@ -1318,6 +3021,22 @@ def run_continuous(args: argparse.Namespace) -> int:
         except Exception:
             prev_status = {}
     metrics = _load_metrics_state(metrics_path, active_model_path, expected_schema_version=eval_schema_version)
+    prev_sid = str(metrics.get("trainingSessionId") or "").strip()
+    should_reset_fresh = apply_fresh_session_reset_if_needed(
+        metrics,
+        state_dir=state_dir,
+        metrics_path=metrics_path,
+        is_fresh_session=is_fresh_session,
+        requested_session_id=requested_session_id,
+    )
+    if should_reset_fresh:
+        resumed_ckpt_meta: Optional[Dict[str, Any]] = None
+        log(
+            f"Fresh session reset applied (session={metrics['trainingSessionId']}, prev_sid={prev_sid!r}); "
+            f"cleared checkpoint_meta.json, round, globalStep, lossHistory, testingLossHistory."
+        )
+    else:
+        resumed_ckpt_meta = load_checkpoint_meta(state_dir, expected_digest=base_model_digest)
     if base_model_digest and metrics.get("baseModelDigest") and metrics.get("baseModelDigest") != base_model_digest:
         log(
             f"Base model digest changed ({metrics.get('baseModelDigest')} -> {base_model_digest}); "
@@ -1344,6 +3063,9 @@ def run_continuous(args: argparse.Namespace) -> int:
         metrics["diskFreedGb"] = prev_freed_gb
     if base_model_digest and not active_digest:
         active_digest = base_model_digest
+    elif active_digest and not base_model_digest:
+        base_model_digest = active_digest
+        metrics["baseModelDigest"] = base_model_digest
 
     eval_max_seq_len = int(cfg.get("eval_max_seq_len", 1024))
     fresh_eval_size = int(cfg.get("fresh_eval_size", 32))
@@ -1422,10 +3144,93 @@ def run_continuous(args: argparse.Namespace) -> int:
     # 2. Clear stale pending promotion file (v2 eval sets are built/verified with tokenizer right after load)
     pending_path.unlink(missing_ok=True)
 
+    active_ver: str = adapter_state.read_active_model(active_model_path)[0]
+    session_candidate_version: str = next_candidate_version(
+        adapters_dir, metrics=metrics, active_version=active_ver
+    )
+    _atomic_write_json(metrics_path, metrics)
+    log(
+        f"Allocated monotonic session candidate adapterVersion={session_candidate_version} "
+        f"(activeVersion={active_ver}, highestVersionNum={metrics.get('highestVersionNum')})"
+    )
+
+    round_num = int(metrics["round"])
+    global_step = int(metrics["globalStep"])
+    training_session_id = str(
+        metrics.get("trainingSessionId")
+        if should_reset_fresh
+        else (requested_session_id or metrics.get("trainingSessionId") or str(uuid.uuid4()))
+    )
+    run_origin = "new" if (should_reset_fresh or round_num == 0) else "resume"
+    metrics["trainingSessionId"] = training_session_id
+    metrics["runOrigin"] = run_origin
+    session_started_utc = datetime.now(timezone.utc).isoformat()
+    cluster_cfg_top = cluster_trainer.ClusterTrainingConfig.from_dict(cfg)
+    parallelism_mode = str(
+        getattr(args, "parallelism_mode", None)
+        or (cfg.get("clusterTraining") or {}).get("parallelismMode")
+        or cfg.get("parallelismMode")
+        or "auto"
+    ).strip().lower()
+    require_cluster = bool(
+        getattr(args, "require_cluster", False)
+        or (cfg.get("clusterTraining") or {}).get("requireCluster")
+        or cfg.get("requireCluster")
+    )
+    train_on_responses_only = bool(cfg.get("train_on_responses_only", True))
+    warm_optimizer_slot = method_runners.WarmOptimizerSlot(
+        model_digest=base_model_digest,
+        method=training_method,
+    )
+    _set_windows_keep_awake(True)
+    loss_history: List[float] = list(metrics.get("lossHistory", []))
+    loss_step_indices: List[int] = list(metrics.get("lossStepIndices", []))
+    test_loss_history: List[float] = list(metrics.get("testingLossHistory", []))
+    test_step_indices: List[int] = list(metrics.get("testingLossStepIndices", []))
+    if len(loss_step_indices) != len(loss_history):
+        start_g = max(0, global_step - len(loss_history))
+        loss_step_indices = [start_g + i for i in range(len(loss_history))]
+    if len(test_step_indices) != len(test_loss_history):
+        test_step_indices = list(range(len(test_loss_history)))
+
+    def _latest_measured_eval_loss() -> Optional[float]:
+        if test_loss_history and _is_finite(test_loss_history[-1]):
+            return float(test_loss_history[-1])
+        live_v = metrics.get("liveTestingLoss")
+        if _is_finite(live_v):
+            return float(live_v)
+        return None
+
+    def _emit_status(**fields: Any) -> Dict[str, Any]:
+        payload = build_session_status_fields(
+            fields,
+            candidate_version=session_candidate_version,
+            active_version=active_ver,
+            highest_version_num=int(metrics.get("highestVersionNum", 0) or 0),
+            latest_eval_loss=_latest_measured_eval_loss(),
+            eval_loss_history=test_loss_history,
+            testing_loss_step_indices=test_step_indices,
+        )
+        payload.setdefault("trainingSessionId", training_session_id)
+        payload.setdefault("runOrigin", run_origin)
+        payload.setdefault("freshSession", is_fresh_session)
+        payload.setdefault("parallelismMode", parallelism_mode)
+        return update_status(status_path, **payload)
+
+    def _record_eval_point(loss_val: float, step_idx: int, *, replace_if_same_step: bool = True) -> None:
+        append_eval_point(
+            test_loss_history,
+            test_step_indices,
+            loss_val,
+            step_idx,
+            replace_if_same_step=replace_if_same_step,
+        )
+        metrics["testingLossHistory"] = list(test_loss_history)
+        metrics["testingLossStepIndices"] = list(test_step_indices)
+
     lora_summary = f"{training_method.upper()} rsLoRA r={lora_r} a={lora_alpha} pack={max_seq_len}"
     model_disp = base_model_tag or str(cfg.get("base_model") or "local model")
-    update_status(
-        status_path,
+    _emit_status(
         state="running",
         stage="train_lora",
         stageIndex=2,
@@ -1448,7 +3253,6 @@ def run_continuous(args: argparse.Namespace) -> int:
         testRows=int(cfg.get("test_size", 64)),
         evalSchemaVersion=eval_schema_version,
         loraConfigSummary=lora_summary,
-        testingLoss=metrics.get("liveTestingLoss"),
         baseTestingLoss=metrics.get("baseTestingLoss"),
         bestTestingLoss=metrics.get("bestTestingLoss"),
         liveTestingLoss=metrics.get("liveTestingLoss"),
@@ -1464,13 +3268,9 @@ def run_continuous(args: argparse.Namespace) -> int:
         auditPairedZ=metrics.get("auditPairedZ"),
         anchorFreshDrift=metrics.get("anchorFreshDrift"),
         anchorFreshDriftEma=metrics.get("anchorFreshDriftEma"),
-        testingLossHistory=list(metrics.get("testingLossHistory", [])),
-        testingLossStepIndices=list(metrics.get("testingLossStepIndices", [])),
-        lossHistory=list(metrics.get("lossHistory", [])),
-        lossStepIndices=list(metrics.get("lossStepIndices", [])),
+        lossHistory=list(loss_history),
+        lossStepIndices=list(loss_step_indices),
         lossHistoryStartStep=int(metrics.get("lossHistoryStartStep", 0) or 0),
-        evalLossHistory=list(metrics.get("testingLossHistory", [])),
-        activeVersion=adapter_state.read_active_model(active_model_path)[0],
         consecutiveRejections=int(metrics.get("consecutiveRejections", 0) or 0),
         maxConsecutiveRejections=max_consec_rej,
         loopHealth=("paused_rejections" if int(metrics.get("consecutiveRejections", 0) or 0) >= max_consec_rej else ("rejection_streak" if int(metrics.get("consecutiveRejections", 0) or 0) > 0 else "healthy")),
@@ -1506,51 +3306,365 @@ def run_continuous(args: argparse.Namespace) -> int:
         }
     ]
     start_profile_idx = max(0, min(int(getattr(args, "profile_index", 0) or 0), len(profiles) - 1))
+
+    # Instantiate cluster session EARLY and trigger parallel worker prewarm at t=0s
+    # BEFORE coordinator loads its base model & runs step-0 eval so both GPUs load VRAM in parallel.
+    coord_url = (
+        str(getattr(args, "coordinator_url", None) or "").strip()
+        or os.environ.get("OFLO_CLUSTER_COORDINATOR_URL", "").strip()
+    )
+    cluster_session: Optional[DynamicClusterRoundSession] = None
+    pp_stage0_enabled = is_pipeline_stage0_enabled(training_method, parallelism_mode)
+    pp_master_port = _resolve_pipeline_master_port(cfg)
+    pp_master_addr: Optional[str] = None
+    prewarm_resp: Optional[Dict[str, Any]] = None
+    eff_prewarm_tag = base_model_tag
+    eff_prewarm_digest = base_model_digest or active_digest
+    prewarm_targets: List[str] = []
+    prewarm_seq_len = int(profiles[start_profile_idx].get("max_seq_len", max_seq_len))
+    start_round = max(1, int(round_num) + 1)
+    if coord_url:
+        cluster_cfg_obj = cluster_trainer.ClusterTrainingConfig.from_dict(cfg)
+        cluster_session = DynamicClusterRoundSession(
+            coordinator_url=coord_url,
+            auth_token=getattr(args, "cluster_token", None),
+            server_node_id=getattr(args, "node_id", None),
+            outer_lr=cluster_cfg_obj.outer_lr,
+            outer_momentum=cluster_cfg_obj.outer_momentum,
+            barrier_max_wait_sec=float(cfg.get("cluster_barrier_max_wait_sec", DEFAULT_BARRIER_MAX_WAIT_SEC)),
+            round1_cold_barrier_max_wait_sec=float(
+                cfg.get("cluster_round1_barrier_max_wait_sec", ROUND1_COLD_BARRIER_MAX_WAIT_SEC)
+            ),
+            session_id=training_session_id,
+            require_cluster=require_cluster,
+            parallelism_mode=parallelism_mode,
+            pipeline_stage0_supported=pp_stage0_enabled,
+            master_port=pp_master_port,
+        )
+        pp_master_addr = _resolve_pipeline_master_addr(coord_url, cluster_session.client)
+        cluster_session.master_addr = pp_master_addr
+        log(
+            f"Unified dynamic cluster training enabled via :11438 coordinator={coord_url} "
+            f"(server_node_id={cluster_session.server_node_id}, outer_lr={cluster_session.outer_lr}, "
+            f"outer_momentum={cluster_session.outer_momentum}, ppStage0={pp_stage0_enabled}, "
+            f"master={pp_master_addr}:{pp_master_port}, "
+            f"barrier_r1={cluster_session.round1_cold_barrier_max_wait_sec:.0f}s, "
+            f"barrier_r2+={cluster_session.barrier_max_wait_sec:.0f}s)"
+        )
+        if not eff_prewarm_tag or not eff_prewarm_digest:
+            oflo_t, oflo_d = resolve_active_model_from_oflo_config(cfg, training_root=ctx["training_root"])
+            eff_prewarm_tag = eff_prewarm_tag or oflo_t
+            eff_prewarm_digest = eff_prewarm_digest or oflo_d
+        prewarm_target_plan = method_runners.discover_target_modules(
+            model=None,
+            arch=cfg.get("gguf_arch"),
+            configured_modules=cfg.get("target_modules"),
+        )
+        prewarm_targets = (
+            [prewarm_target_plan.target_modules]
+            if isinstance(prewarm_target_plan.target_modules, str)
+            else list(prewarm_target_plan.target_modules)
+        )
+        skip_prewarm = bool(getattr(args, "skip_prewarm", False)) or start_profile_idx > 0
+        if skip_prewarm:
+            log(
+                f"Skipping duplicate cluster :11438 prewarm on profile retry/step-down "
+                f"(start_profile_idx={start_profile_idx}, session={training_session_id})."
+            )
+        else:
+            prewarm_resp = cluster_session.prewarm(
+                base_model_tag=eff_prewarm_tag,
+                base_model_digest=eff_prewarm_digest,
+                lora_r=lora_r,
+                lora_alpha=lora_alpha,
+                target_modules=prewarm_targets,
+                max_seq_len=prewarm_seq_len,
+                sync_every_steps=round_steps,
+                start_round=start_round,
+                parallelism_mode=parallelism_mode,
+                pipeline_stage0_supported=pp_stage0_enabled,
+                master_addr=pp_master_addr,
+                master_port=pp_master_port,
+            )
+
     model = None
     tokenizer = None
     base_label = ""
     active_profile_idx = start_profile_idx
     active_profile: Dict[str, Any] = profiles[start_profile_idx]
     last_load_exc: Optional[Exception] = None
-    for idx_p in range(start_profile_idx, len(profiles)):
-        prof = profiles[idx_p]
-        p_name = str(prof.get("name", f"profile-{idx_p}"))
-        p_offload = prof.get("offload_layers", 0)
-        p_offload_emb = prof.get("offload_embedding", None)
-        log(f"Trying GPU saturation profile [{idx_p+1}/{len(profiles)}]: {p_name} (offload_layers={p_offload}, offload_embedding={p_offload_emb})")
+    pp_active = False
+    pp_wrapper: Any = None
+    pp_link: Any = None
+    pp_coord: Any = None
+    pp_optimizer: Any = None
+    pp_stage0_plan: Optional[Dict[str, Any]] = None
+    peft_already_attached = False
+    target_plan: Any = None
+
+    # Inspect prewarm plan BEFORE loading base model: if Pipeline Model Parallelism Stage 0 is planned,
+    # load ONLY Stage 0's layer slice [layerStart, layerEnd) into GPU VRAM with ZERO offload!
+    planned_stage0 = (
+        extract_stage0_pipeline_plan(
+            prewarm_resp,
+            server_node_id=cluster_session.server_node_id if cluster_session is not None else None,
+        )
+        if (cluster_session is not None and pp_stage0_enabled and prewarm_resp is not None)
+        else None
+    )
+    if planned_stage0 is not None:
+        s0_start = int(planned_stage0["layerStart"])
+        s0_end = int(planned_stage0["layerEnd"])
+        s0_total = int(planned_stage0["totalLayers"])
+        s0_port = int(planned_stage0["masterPort"] or pp_master_port)
+        s0_slice = planned_stage0["stageSlice"]
+        if planned_stage0.get("stage0NodeId") and cluster_session is not None:
+            cluster_session.server_node_id = str(planned_stage0["stage0NodeId"])
+        log(
+            f"Pipeline Model Parallelism Stage 0 selected by prewarm plan: "
+            f"layers=[{s0_start}..{s0_end})/{s0_total}, stages={planned_stage0['stageNodeIds']}, "
+            f"master={planned_stage0.get('masterAddr') or pp_master_addr}:{s0_port}"
+        )
+        _emit_status(
+            stage="train_lora",
+            stageIndex=2,
+            parallelismMode="pipeline_model_parallel",
+            stageDetail=(
+                f"Loading Pipeline Stage 0 [{s0_start}..{s0_end})/{s0_total} into GPU VRAM "
+                f"(zero offload, awaiting Stage 1 on :{s0_port})..."
+            ),
+        )
         try:
             model, tokenizer, base_label = load_model_unsloth_gguf(
                 cfg=cfg,
                 hf_home=hf_home,
                 status_path=status_path,
                 run_start_ts=run_start_ts,
-                offload_layers_override=p_offload,
-                offload_embedding_override=p_offload_emb,
+                offload_layers_override=0,
+                offload_embedding_override=False,
                 disable_hf_fallback=True,
+                stage_slice=s0_slice,
             )
-            active_profile_idx = idx_p
-            active_profile = prof
-            batch_size = int(prof.get("batch_size", batch_size))
-            grad_accum = int(prof.get("grad_accum", grad_accum))
-            max_seq_len = int(prof.get("max_seq_len", max_seq_len))
-            loaded_num_layers = resolve_num_hidden_layers(model, default=40)
-            loaded_layers_tag = format_gpu_layers_tag(loaded_num_layers, p_offload)
-            log(f"Activated GPU saturation profile '{p_name}': gpu_layers={loaded_layers_tag}, bs={batch_size}x{grad_accum}, pack={max_seq_len}")
-            break
-        except Exception as exc:
-            last_load_exc = exc
-            log(f"Profile '{p_name}' failed ({type(exc).__name__}: {exc}); stepping down VRAM ladder...")
+            max_seq_len = int(profiles[start_profile_idx].get("max_seq_len", max_seq_len))
+            try:
+                from unsloth.models.pp_load import install_placeholder_aware_lora_init  # type: ignore
+
+                install_placeholder_aware_lora_init()
+            except Exception:
+                pass
+            target_plan = method_runners.discover_target_modules(
+                model,
+                arch=cfg.get("gguf_arch"),
+                configured_modules=cfg.get("target_modules"),
+            )
+            pp_peft_kwargs: Dict[str, Any] = {
+                "r": lora_r,
+                "lora_alpha": lora_alpha,
+                "lora_dropout": lora_dropout,
+                "use_rslora": use_rslora,
+                "bias": "none",
+                "use_gradient_checkpointing": "unsloth",
+                "target_modules": target_plan.target_modules,
+                "max_seq_length": max_seq_len,
+                "random_state": 3407,
+            }
+            if target_plan.architecture_mode == "qwen4_shared_expert":
+                pp_peft_kwargs["target_parameters"] = []
+            model = FastLanguageModel.get_peft_model(model, **pp_peft_kwargs)
+            pp_wrapper = pipeline_parallel_runner.PipelineStageWrapper.from_model(
+                model,
+                stage_index=0,
+                total_stages=int(planned_stage0["totalStages"]),
+                layer_start=s0_start,
+                layer_end=s0_end,
+                total_layers=s0_total,
+            )
+
+            def _cleanup_partial_stage0() -> None:
+                nonlocal model, tokenizer, pp_wrapper, target_plan
+                try:
+                    del pp_wrapper
+                except Exception:
+                    pass
+                pp_wrapper = None
+                try:
+                    del model
+                except Exception:
+                    pass
+                model = None
+                tokenizer = None
+                target_plan = None
+                cleanup_cuda_memory()
+
+            pp_connect_timeout = float(cfg.get("pipeline_connect_timeout_sec", 180.0))
+            log(f"Pipeline Stage 0 ready; listening on 0.0.0.0:{s0_port} for Stage 1 (timeout={pp_connect_timeout:.0f}s)...")
+            pp_link, pp_conn_err = try_connect_pipeline_stage0(
+                planned_stage0,
+                require_cluster=require_cluster,
+                timeout_sec=pp_connect_timeout,
+                on_fallback_cleanup=_cleanup_partial_stage0,
+            )
+            if pp_link is not None:
+                pp_optimizer = _build_pipeline_stage0_optimizer(model, lr=base_lr, weight_decay=weight_decay)
+                pp_coord = pipeline_parallel_runner.PipelineStage0Coordinator(
+                    pp_wrapper,
+                    pp_link,
+                    pp_optimizer,
+                    max_grad_norm=max_grad_norm,
+                    wire_bf16=True,
+                )
+                init_ack = pp_coord.init_remote_session(
+                    {
+                        "sessionId": training_session_id,
+                        "lr": float(base_lr),
+                        "weightDecay": float(weight_decay),
+                        "maxGradNorm": float(max_grad_norm),
+                        "loraR": int(lora_r),
+                        "loraAlpha": int(lora_alpha),
+                        "useRslora": bool(use_rslora),
+                        "maxSeqLen": int(max_seq_len),
+                        "layerStart": s0_start,
+                        "layerEnd": s0_end,
+                        "totalLayers": s0_total,
+                    }
+                )
+                pp_active = True
+                pp_stage0_plan = planned_stage0
+                peft_already_attached = True
+                batch_size = 1
+                grad_accum = max(2, int(grad_accum), 8)
+                parallelism_mode = "pipeline_model_parallel"
+                log(
+                    f"Pipeline Stage 0 connected to Stage 1 on :{s0_port} "
+                    f"(ack={init_ack}, layers=[{s0_start}..{s0_end})/{s0_total}, microbatches={grad_accum})"
+                )
+            else:
+                # Stage 1 did not connect within timeout and require_cluster is False: clean fallback to Data Parallel
+                pp_active = False
+                pp_stage0_plan = None
+                pp_stage0_enabled = False
+                if cluster_session is not None:
+                    cluster_session.pipeline_stage0_supported = False
+                    cluster_session.last_cluster_error = pp_conn_err
+                    cluster_session.prewarm(
+                        base_model_tag=eff_prewarm_tag,
+                        base_model_digest=eff_prewarm_digest,
+                        lora_r=lora_r,
+                        lora_alpha=lora_alpha,
+                        target_modules=prewarm_targets,
+                        max_seq_len=prewarm_seq_len,
+                        sync_every_steps=round_steps,
+                        start_round=start_round,
+                        parallelism_mode="data_parallel",
+                        pipeline_stage0_supported=False,
+                    )
+        except Exception as pp_exc:
+            if require_cluster:
+                raise
+            log(
+                f"WARN: Pipeline Stage-0 initialization failed ({type(pp_exc).__name__}: {pp_exc}); "
+                f"releasing partial Stage-0 model and falling back cleanly to Data Parallel."
+            )
+            if pp_link is not None:
+                try:
+                    pp_link.close()
+                except Exception:
+                    pass
+                pp_link = None
+            pp_coord = None
+            pp_wrapper = None
+            pp_optimizer = None
+            pp_active = False
+            pp_stage0_plan = None
+            peft_already_attached = False
+            target_plan = None
+            pp_stage0_enabled = False
             try:
                 if model is not None:
                     del model
             except Exception:
                 pass
             model = None
-            cuda_ok = cleanup_cuda_memory()
-            if not cuda_ok and idx_p + 1 < len(profiles):
-                return EXIT_OOM_STEPDOWN
+            tokenizer = None
+            cleanup_cuda_memory()
+            if cluster_session is not None:
+                cluster_session.pipeline_stage0_supported = False
+                cluster_session.prewarm(
+                    base_model_tag=eff_prewarm_tag,
+                    base_model_digest=eff_prewarm_digest,
+                    lora_r=lora_r,
+                    lora_alpha=lora_alpha,
+                    target_modules=prewarm_targets,
+                    max_seq_len=prewarm_seq_len,
+                    sync_every_steps=round_steps,
+                    start_round=start_round,
+                    parallelism_mode="data_parallel",
+                    pipeline_stage0_supported=False,
+                )
+
+    if model is None:
+        for idx_p in range(start_profile_idx, len(profiles)):
+            prof = profiles[idx_p]
+            p_name = str(prof.get("name", f"profile-{idx_p}"))
+            p_offload = prof.get("offload_layers", 0)
+            p_offload_emb = prof.get("offload_embedding", None)
+            log(f"Trying GPU saturation profile [{idx_p+1}/{len(profiles)}]: {p_name} (offload_layers={p_offload}, offload_embedding={p_offload_emb})")
+            try:
+                model, tokenizer, base_label = load_model_unsloth_gguf(
+                    cfg=cfg,
+                    hf_home=hf_home,
+                    status_path=status_path,
+                    run_start_ts=run_start_ts,
+                    offload_layers_override=p_offload,
+                    offload_embedding_override=p_offload_emb,
+                    disable_hf_fallback=True,
+                )
+                active_profile_idx = idx_p
+                active_profile = prof
+                batch_size = int(prof.get("batch_size", batch_size))
+                grad_accum = int(prof.get("grad_accum", grad_accum))
+                max_seq_len = int(prof.get("max_seq_len", max_seq_len))
+                # Fix A: Hardware-agnostic post-load WDDM silent VRAM paging guard (zero reload!)
+                if torch.cuda.is_available():
+                    try:
+                        free_b, total_b = torch.cuda.mem_get_info(0)
+                        free_mb = float(free_b) / (1024.0 * 1024.0)
+                        total_mb = float(total_b) / (1024.0 * 1024.0)
+                        target_eff_b = max(8, int(batch_size) * int(grad_accum))
+                        new_bs, new_ga, wddm_reason = clamp_batch_size_for_vram_headroom(
+                            batch_size,
+                            grad_accum,
+                            free_mb,
+                            total_mb,
+                            target_eff_batch=target_eff_b,
+                        )
+                        if wddm_reason:
+                            batch_size = new_bs
+                            grad_accum = new_ga
+                            metrics["effectiveBatchSize"] = batch_size
+                            log(wddm_reason)
+                    except Exception as vram_exc:
+                        log(f"WARN: post-load torch.cuda.mem_get_info(0) check skipped ({vram_exc})")
+                loaded_num_layers = resolve_num_hidden_layers(model, default=40)
+                loaded_layers_tag = format_gpu_layers_tag(loaded_num_layers, p_offload)
+                log(f"Activated GPU saturation profile '{p_name}': gpu_layers={loaded_layers_tag}, bs={batch_size}x{grad_accum}, pack={max_seq_len}")
+                break
+            except Exception as exc:
+                last_load_exc = exc
+                log(f"Profile '{p_name}' failed ({type(exc).__name__}: {exc}); stepping down VRAM ladder...")
+                try:
+                    if model is not None:
+                        del model
+                except Exception:
+                    pass
+                model = None
+                cuda_ok = cleanup_cuda_memory()
+                if not cuda_ok and idx_p + 1 < len(profiles):
+                    return EXIT_OOM_STEPDOWN
 
     if model is None or tokenizer is None:
+        if cluster_session is not None:
+            cluster_session.end_session(reason="model_load_failed")
         raise RuntimeError(f"All GPU saturation profiles failed to load base model '{model_disp}' (last error: {last_load_exc})")
 
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
@@ -1558,12 +3672,23 @@ def run_continuous(args: argparse.Namespace) -> int:
     eval_pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (tokenizer.eos_token_id or 0))
     eval_batch_size = int(cfg.get("eval_batch_size", 1))
     prefetch_enabled = bool(cfg.get("prefetch_next_round", True))
-    active_offload = active_profile.get("offload_layers", 0)
-    num_layers = resolve_num_hidden_layers(model, default=40)
-    gpu_layers_tag = format_gpu_layers_tag(num_layers, active_offload)
+    active_offload = 0 if pp_active else active_profile.get("offload_layers", 0)
+    num_layers = int(pp_stage0_plan["totalLayers"]) if (pp_active and pp_stage0_plan) else resolve_num_hidden_layers(model, default=40)
+    gpu_layers_tag = (
+        f"PP-S0[{pp_stage0_plan['layerStart']}..{pp_stage0_plan['layerEnd']})/{num_layers}"
+        if (pp_active and pp_stage0_plan)
+        else format_gpu_layers_tag(num_layers, active_offload)
+    )
 
     if is_stop_requested(cfg):
         log("Stop requested right after model load; releasing VRAM and exiting cleanly.")
+        if pp_coord is not None:
+            try:
+                pp_coord.shutdown()
+            except Exception:
+                pass
+        if cluster_session is not None:
+            cluster_session.end_session(reason="stop_requested")
         del model
         gc.collect()
         try:
@@ -1574,34 +3699,37 @@ def run_continuous(args: argparse.Namespace) -> int:
         return EXIT_CLEAN_STOP
 
     # 5. Attach rsLoRA adapters using dynamic target_modules discovery (Qwen4 shared_expert or general dense/hybrid)
-    target_plan = method_runners.discover_target_modules(
-        model,
-        arch=cfg.get("gguf_arch"),
-        configured_modules=cfg.get("target_modules"),
-    )
-    peft_kwargs: Dict[str, Any] = {
-        "r": lora_r,
-        "lora_alpha": lora_alpha,
-        "lora_dropout": lora_dropout,
-        "use_rslora": use_rslora,
-        "bias": "none",
-        "use_gradient_checkpointing": "unsloth",
-        "target_modules": target_plan.target_modules,
-        "max_seq_length": max_seq_len,
-        "random_state": 3407,
-    }
-    if target_plan.architecture_mode == "qwen4_shared_expert":
-        peft_kwargs["target_parameters"] = []
-    try:
-        model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
-    except (torch.cuda.OutOfMemoryError, RuntimeError) as peft_exc:
-        if is_oom_error(peft_exc):
-            return _handle_cuda_oom(
-                "train_lora",
-                f"CUDA OOM attaching LoRA adapters ({type(peft_exc).__name__}); requesting VRAM profile step-down...",
-                status_path=status_path,
-            )
-        raise
+    if not peft_already_attached:
+        target_plan = method_runners.discover_target_modules(
+            model,
+            arch=cfg.get("gguf_arch"),
+            configured_modules=cfg.get("target_modules"),
+        )
+        peft_kwargs: Dict[str, Any] = {
+            "r": lora_r,
+            "lora_alpha": lora_alpha,
+            "lora_dropout": lora_dropout,
+            "use_rslora": use_rslora,
+            "bias": "none",
+            "use_gradient_checkpointing": "unsloth",
+            "target_modules": target_plan.target_modules,
+            "max_seq_length": max_seq_len,
+            "random_state": 3407,
+        }
+        if target_plan.architecture_mode == "qwen4_shared_expert":
+            peft_kwargs["target_parameters"] = []
+        try:
+            model = FastLanguageModel.get_peft_model(model, **peft_kwargs)
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as peft_exc:
+            if is_oom_error(peft_exc):
+                return _handle_cuda_oom(
+                    "train_lora",
+                    f"CUDA OOM attaching LoRA adapters ({type(peft_exc).__name__}); requesting VRAM profile step-down...",
+                    status_path=status_path,
+                    adapter_version=session_candidate_version,
+                    active_version=active_ver,
+                )
+            raise
     require_shexp = target_plan.architecture_mode == "qwen4_shared_expert"
     total_lora, shexp_lora = validate_peft_keys_and_coverage(model, require_shexp=require_shexp)
     log(
@@ -1609,15 +3737,74 @@ def run_continuous(args: argparse.Namespace) -> int:
         f"({shexp_lora} shared_expert params), targets={target_plan.target_modules}."
     )
 
-    resume_peft, active_ver = resolve_compatible_promoted_peft(
+    def _build_adapter_config_dict() -> Dict[str, Any]:
+        return {
+            "peft_type": "LORA",
+            "r": lora_r,
+            "lora_alpha": lora_alpha,
+            "lora_dropout": lora_dropout,
+            "use_rslora": use_rslora,
+            "bias": "none",
+            "target_modules": (
+                [target_plan.target_modules]
+                if isinstance(target_plan.target_modules, str)
+                else (
+                    list(target_plan.target_modules)
+                    if isinstance(target_plan.target_modules, (list, tuple))
+                    else list(cfg.get("target_modules", []))
+                )
+            ),
+            "task_type": "CAUSAL_LM",
+        }
+
+    def _get_full_peft_state() -> Dict[str, Any]:
+        if pp_active and pp_coord is not None:
+            return {k: v.detach().cpu().clone() for k, v in pp_coord.gather_full_peft_state().items()}
+        return {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+
+    def _restore_full_peft_state(state_dict: Mapping[str, Any], *, reset_optimizer: bool = False) -> None:
+        if pp_active and pp_wrapper is not None and pp_coord is not None:
+            pp_wrapper.load_owned_peft_state(state_dict)
+            if reset_optimizer and pp_optimizer is not None:
+                try:
+                    pp_optimizer.state.clear()
+                except Exception:
+                    pass
+            pp_coord.broadcast_lora_state(state_dict, reset_optimizer=bool(reset_optimizer))
+        else:
+            set_peft_model_state_dict(model, state_dict)
+
+    def _save_peft_dir(peft_dir: Path, gathered_state: Optional[Mapping[str, Any]] = None) -> None:
+        peft_dir.mkdir(parents=True, exist_ok=True)
+        if pp_active and pp_coord is not None:
+            full_sd = gathered_state if gathered_state is not None else pp_coord.gather_full_peft_state()
+            pipeline_parallel_runner.save_gathered_peft_adapter(
+                model,
+                full_sd,
+                peft_dir,
+                _build_adapter_config_dict(),
+            )
+            tokenizer.save_pretrained(str(peft_dir))
+        else:
+            model.save_pretrained(str(peft_dir))
+            tokenizer.save_pretrained(str(peft_dir))
+
+    resume_peft, resolved_active_ver = resolve_compatible_promoted_peft(
         adapters_dir, lora_r, lora_alpha, use_rslora, active_model_path=active_model_path
     )
+    if resolved_active_ver and resolved_active_ver != active_ver:
+        active_ver = resolved_active_ver
+        if adapter_state.parse_version_num(session_candidate_version) <= adapter_state.parse_version_num(active_ver):
+            session_candidate_version = next_candidate_version(
+                adapters_dir, metrics=metrics, active_version=active_ver
+            )
+            _atomic_write_json(metrics_path, metrics)
     if resume_peft is not None:
         from safetensors.torch import load_file
 
         try:
             sd = load_file(str(resume_peft / "adapter_model.safetensors"))
-            set_peft_model_state_dict(model, sd)
+            _restore_full_peft_state(sd, reset_optimizer=True)
             log(f"Resumed compatible rsLoRA weights from {resume_peft} (activeVersion={active_ver})")
         except (torch.cuda.OutOfMemoryError, RuntimeError) as resume_exc:
             if is_oom_error(resume_exc):
@@ -1625,6 +3812,8 @@ def run_continuous(args: argparse.Namespace) -> int:
                     "train_lora",
                     f"CUDA OOM loading promoted adapter weights ({type(resume_exc).__name__}); requesting VRAM profile step-down...",
                     status_path=status_path,
+                    adapter_version=session_candidate_version,
+                    active_version=active_ver,
                 )
             raise
     if resumed_ckpt_meta is not None:
@@ -1635,11 +3824,11 @@ def run_continuous(args: argparse.Namespace) -> int:
 
             try:
                 sd = load_file(str(ckpt_weights))
-                set_peft_model_state_dict(model, sd)
+                _restore_full_peft_state(sd, reset_optimizer=True)
                 log(f"Auto-resumed adapter weights from checkpoint_meta.json ({ckpt_weights})")
             except Exception as ck_exc:
                 log(f"WARN: failed to auto-resume checkpoint weights ({ck_exc}); starting cleanly.")
-        if isinstance(resumed_ckpt_meta.get("batchSize"), int) and resumed_ckpt_meta["batchSize"] >= 1:
+        if not pp_active and isinstance(resumed_ckpt_meta.get("batchSize"), int) and resumed_ckpt_meta["batchSize"] >= 1:
             batch_size = min(batch_size, int(resumed_ckpt_meta["batchSize"]))
         if isinstance(resumed_ckpt_meta.get("maxSeqLen"), int) and resumed_ckpt_meta["maxSeqLen"] >= 512:
             max_seq_len = min(max_seq_len, int(resumed_ckpt_meta["maxSeqLen"]))
@@ -1653,27 +3842,27 @@ def run_continuous(args: argparse.Namespace) -> int:
     test_tensors = prepare_frozen_test_tensors(test_rows, tokenizer, eval_max_seq_len)
     audit_tensors = prepare_frozen_test_tensors(audit_rows, tokenizer, eval_max_seq_len)
 
-    need_v2_baseline = (
-        metrics.get("baseTestingLoss") is None
-        or metrics.get("liveTestingLoss") is None
-        or not metrics.get("liveTaskLosses")
-    )
-    if need_v2_baseline:
-        update_status(
-            status_path,
+    baseline_eval_done = False
+
+    def _run_step0_baseline_eval(eval_t: List[Tuple[str, str, Any, Any]], label: str) -> Optional[int]:
+        nonlocal baseline_eval_done
+        if not eval_t:
+            return None
+        _emit_status(
             stage="evaluating",
             stageIndex=4,
-            stageDetail=f"Measuring v2 balanced baseline Testing Loss ({len(test_tensors)} anchor tasks)...",
-            testRows=len(test_tensors),
-            holdoutRows=len(test_tensors),
+            stageDetail=f"Measuring baseline step-0 Testing Loss ({len(eval_t)} {label} tasks)...",
+            testRows=len(eval_t),
+            holdoutRows=len(eval_t),
         )
         try:
             base_summary, t_sec = evaluate_testing_loss(
                 model,
-                test_tensors,
+                eval_t,
                 pad_token_id=eval_pad_id,
                 eval_batch_size=eval_batch_size,
                 category_weights=eval_cat_weights,
+                pp_coord=pp_coord if pp_active else None,
             )
         except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
             if is_oom_error(exc):
@@ -1681,49 +3870,80 @@ def run_continuous(args: argparse.Namespace) -> int:
                     "evaluating",
                     f"CUDA OOM during baseline anchor evaluation ({type(exc).__name__}); requesting VRAM profile step-down...",
                     status_path=status_path,
+                    adapter_version=session_candidate_version,
+                    active_version=active_ver,
                 )
             raise
-        t_loss = base_summary.macro_loss
-        log(
-            f"Baseline v2 anchor Testing Loss = {t_loss:.4f} (±{base_summary.ci95:.4f}, micro={base_summary.micro_loss:.4f}, "
-            f"{t_sec}s across {base_summary.task_count} tasks) [{base_summary.category_compact_str()}]"
+        if base_summary.task_count > 0 and _is_finite(base_summary.macro_loss):
+            t_loss = base_summary.macro_loss
+            log(
+                f"Baseline step-0 Testing Loss = {t_loss:.4f} (±{base_summary.ci95:.4f}, micro={base_summary.micro_loss:.4f}, "
+                f"{t_sec}s across {base_summary.task_count} tasks) [{base_summary.category_compact_str()}]"
+            )
+            if metrics.get("baseTestingLoss") is None:
+                metrics["baseTestingLoss"] = t_loss
+            # Always anchor live & best to the measured v2 loss of the currently loaded live weights
+            metrics["liveTestingLoss"] = t_loss
+            metrics["bestTestingLoss"] = t_loss
+            metrics["microTestingLoss"] = base_summary.micro_loss
+            metrics["testingLossCi95"] = base_summary.ci95
+            metrics["testingLossCategories"] = base_summary.to_status_categories()
+            metrics["liveTaskLosses"] = dict(base_summary.task_losses)
+            metrics["bestTaskLosses"] = dict(base_summary.task_losses)
+            baseline_step = max(0, int(global_step))
+            _record_eval_point(t_loss, baseline_step, replace_if_same_step=True)
+            _atomic_write_json(metrics_path, metrics)
+            _emit_status(
+                evalLoss=t_loss,
+                testingLoss=t_loss,
+                baseTestingLoss=metrics.get("baseTestingLoss"),
+                bestTestingLoss=metrics.get("bestTestingLoss"),
+                liveTestingLoss=metrics.get("liveTestingLoss"),
+                microTestingLoss=metrics.get("microTestingLoss"),
+                testingLossCi95=metrics.get("testingLossCi95"),
+                testingLossCategories=metrics.get("testingLossCategories") or {},
+                testingLossHistory=list(test_loss_history),
+                evalLossHistory=list(test_loss_history),
+                testingLossStepIndices=list(test_step_indices),
+                evalSchemaVersion=eval_schema_version,
+                testRows=len(eval_t),
+                holdoutRows=len(eval_t),
+            )
+            baseline_eval_done = True
+        return None
+
+    # Skip duplicate step-0 baseline eval on resume when we already have a baseline eval point
+    should_run_step0 = bool(test_tensors) and (
+        should_reset_fresh
+        or not test_loss_history
+        or metrics.get("liveTestingLoss") is None
+    )
+    if should_run_step0:
+        oom_rc = _run_step0_baseline_eval(test_tensors, "anchor")
+        if oom_rc is not None:
+            return oom_rc
+    elif test_tensors:
+        baseline_eval_done = True
+        log(f"Skipping duplicate step-0 baseline eval on resume (session={training_session_id}, globalStep={global_step}).")
+
+    # Publish Round-0 base checkpoint BEFORE Round 1 so joining workers start from exact theta^(0)
+    if cluster_session is not None:
+        base_adapter_cfg = _build_adapter_config_dict()
+        r0_weights = _get_full_peft_state()
+        cluster_session.publish_base_checkpoint(
+            0,
+            r0_weights,
+            adapter_config=base_adapter_cfg,
+            adapter_version=active_ver or "base",
+            reason="round0_anchor",
         )
-        if metrics.get("baseTestingLoss") is None:
-            metrics["baseTestingLoss"] = t_loss
-        # Always anchor live & best to the measured v2 loss of the currently loaded live weights
-        metrics["liveTestingLoss"] = t_loss
-        metrics["bestTestingLoss"] = t_loss
-        metrics["microTestingLoss"] = base_summary.micro_loss
-        metrics["testingLossCi95"] = base_summary.ci95
-        metrics["testingLossCategories"] = base_summary.to_status_categories()
-        metrics["liveTaskLosses"] = dict(base_summary.task_losses)
-        metrics["bestTaskLosses"] = dict(base_summary.task_losses)
-        if not metrics["testingLossHistory"]:
-            metrics["testingLossHistory"] = [t_loss]
-            metrics["testingLossStepIndices"] = [max(0, len(metrics["lossHistory"]) - 1)]
-        _atomic_write_json(metrics_path, metrics)
-    elif (
-        metrics.get("liveTestingLoss") is not None
-        and (
-            metrics.get("bestTestingLoss") is None
-            or float(metrics["bestTestingLoss"]) < float(metrics["liveTestingLoss"]) - 1e-6
-        )
-    ):
-        # Process starts from live weights (best_cpu_sd == live); bestTestingLoss cannot start below liveTestingLoss
-        log(
-            f"Re-anchoring stale bestTestingLoss ({metrics.get('bestTestingLoss')}) to loaded liveTestingLoss "
-            f"({float(metrics['liveTestingLoss']):.4f}) at session start."
-        )
-        metrics["bestTestingLoss"] = float(metrics["liveTestingLoss"])
-        metrics["bestTaskLosses"] = dict(metrics.get("liveTaskLosses") or {})
-        _atomic_write_json(metrics_path, metrics)
+        del r0_weights
 
     if (
         audit_tensors
         and (metrics.get("liveAuditTestingLoss") is None or not metrics.get("liveAuditTaskLosses"))
     ):
-        update_status(
-            status_path,
+        _emit_status(
             stage="evaluating",
             stageIndex=4,
             stageDetail=f"Sealing 128-task Blind Audit baseline ({len(audit_tensors)} tasks)...",
@@ -1735,6 +3955,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                 pad_token_id=eval_pad_id,
                 eval_batch_size=eval_batch_size,
                 category_weights=eval_cat_weights,
+                pp_coord=pp_coord if pp_active else None,
             )
         except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
             if is_oom_error(exc):
@@ -1742,6 +3963,8 @@ def run_continuous(args: argparse.Namespace) -> int:
                     "evaluating",
                     f"CUDA OOM during baseline blind audit evaluation ({type(exc).__name__}); requesting VRAM profile step-down...",
                     status_path=status_path,
+                    adapter_version=session_candidate_version,
+                    active_version=active_ver,
                 )
             raise
         log(
@@ -1752,9 +3975,7 @@ def run_continuous(args: argparse.Namespace) -> int:
         metrics["auditTestingLoss"] = audit_base.macro_loss
         metrics["liveAuditTaskLosses"] = dict(audit_base.task_losses)
         _atomic_write_json(metrics_path, metrics)
-        update_status(
-            status_path,
-            testingLoss=metrics.get("liveTestingLoss"),
+        _emit_status(
             baseTestingLoss=metrics.get("baseTestingLoss"),
             bestTestingLoss=metrics.get("bestTestingLoss"),
             liveTestingLoss=metrics.get("liveTestingLoss"),
@@ -1768,12 +3989,12 @@ def run_continuous(args: argparse.Namespace) -> int:
             holdoutRows=len(test_tensors),
         )
 
-    best_cpu_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+    best_cpu_sd = _get_full_peft_state()
     best_candidate_dir: Optional[Path] = None
     best_candidate_version: Optional[str] = None
     has_unpromoted_best = False
 
-    def save_best_peft(cand_ver: str) -> Path:
+    def save_best_peft(cand_ver: str, gathered_state: Optional[Mapping[str, Any]] = None) -> Path:
         nonlocal best_candidate_dir, best_candidate_version
         # Delete previous unpromoted candidate folder if we superseded it in-memory
         if best_candidate_dir is not None and best_candidate_dir.is_dir():
@@ -1783,43 +4004,13 @@ def run_continuous(args: argparse.Namespace) -> int:
                 metrics["diskFreedGb"] = round(float(metrics["diskFreedGb"]) + (sz / (1024**3)), 3)
         vdir = adapters_dir / cand_ver
         peft_dir = vdir / "peft"
-        peft_dir.mkdir(parents=True, exist_ok=True)
-        model.save_pretrained(str(peft_dir))
-        tokenizer.save_pretrained(str(peft_dir))
+        _save_peft_dir(peft_dir, gathered_state=gathered_state)
         best_candidate_dir = vdir
         best_candidate_version = cand_ver
         return vdir
 
-    round_num = int(metrics["round"])
-    global_step = int(metrics["globalStep"])
-    loss_history: List[float] = list(metrics.get("lossHistory", []))
-    loss_step_indices: List[int] = list(metrics.get("lossStepIndices", []))
-    test_loss_history: List[float] = list(metrics.get("testingLossHistory", []))
-    test_step_indices: List[int] = list(metrics.get("testingLossStepIndices", []))
-    if len(loss_step_indices) != len(loss_history):
-        start_g = max(0, global_step - len(loss_history))
-        loss_step_indices = [start_g + i for i in range(len(loss_history))]
     round_counter_session = 0
     prev_round_restored = bool(metrics.pop("pendingReloadRestored", False))
-    coord_url = (
-        str(getattr(args, "coordinator_url", None) or "").strip()
-        or os.environ.get("OFLO_CLUSTER_COORDINATOR_URL", "").strip()
-    )
-    cluster_session: Optional[DynamicClusterRoundSession] = None
-    if coord_url:
-        cluster_cfg_obj = cluster_trainer.ClusterTrainingConfig.from_dict(cfg)
-        cluster_session = DynamicClusterRoundSession(
-            coordinator_url=coord_url,
-            auth_token=getattr(args, "cluster_token", None),
-            server_node_id=getattr(args, "node_id", None),
-            outer_lr=cluster_cfg_obj.outer_lr,
-            outer_momentum=cluster_cfg_obj.outer_momentum,
-        )
-        log(
-            f"Unified dynamic cluster training enabled via :11438 coordinator={coord_url} "
-            f"(server_node_id={cluster_session.server_node_id}, outer_lr={cluster_session.outer_lr}, "
-            f"outer_momentum={cluster_session.outer_momentum})"
-        )
     prefetch_pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=1) if prefetch_enabled else None
     prefetch_future: Optional[Future] = None
     prefetched_round_num: Optional[int] = None
@@ -1872,8 +4063,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                 prefetch_future = None
                 prefetched_round_num = None
             else:
-                update_status(
-                    status_path,
+                _emit_status(
                     state="running",
                     stage="prepare_dataset",
                     stageIndex=2,
@@ -1900,8 +4090,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                 round_num -= 1
                 round_counter_session -= 1
                 metrics["round"] = round_num
-                update_status(
-                    status_path,
+                _emit_status(
                     state="running",
                     stage="prepare_dataset",
                     stageIndex=2,
@@ -1942,26 +4131,137 @@ def run_continuous(args: argparse.Namespace) -> int:
                 if not rows:
                     log(f"WARN: Round {round_num} produced 0 rows after filtering; skipping round cleanly.")
                     continue
+                if not test_tensors:
+                    rows, auto_holdout_rows = ensure_holdout_rows(rows, [])
+                    auto_tensors = prepare_frozen_test_tensors(auto_holdout_rows, tokenizer, eval_max_seq_len)
+                    if auto_tensors:
+                        test_tensors = auto_tensors
+                        # Persist auto-holdout hashes so future rounds never train on them
+                        try:
+                            cursor_file = Path(str(cfg.get("stream_cursor_file") or (state_dir / "stream-cursor.json")))
+                            c_store = dataset_cursor.LockedCursorStore(cursor_file)
+                            new_hashes = [str(tid) for tid, _, _, _ in auto_tensors if tid]
+                            if new_hashes:
+                                c_store.update(lambda st: st.add_eval_lockout_hashes(new_hashes))
+                        except Exception as h_exc:
+                            log(f"WARN: failed persisting auto-holdout hashes ({h_exc})")
+                        log(
+                            f"Holdout eval set was empty; auto-held out {len(test_tensors)} rows (10%, min 4, max 32) "
+                            f"from round {round_num} dataset ({len(rows)} train rows remaining)."
+                        )
+                        if not baseline_eval_done:
+                            oom_rc = _run_step0_baseline_eval(test_tensors, "auto-holdout")
+                            if oom_rc is not None:
+                                return oom_rc
+                    else:
+                        log(
+                            f"WARN: Holdout eval set empty and auto-holdout produced 0 valid tensors "
+                            f"(refusing eval-on-train rows[:4] fallback)."
+                        )
+                total_round_rows = len(rows)
                 if cluster_session is not None:
-                    raw_targets_list = (
-                        list(target_plan.target_modules)
-                        if isinstance(target_plan.target_modules, (list, tuple))
-                        else list(cfg.get("target_modules", ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj"]))
+                    if isinstance(target_plan.target_modules, str) and target_plan.target_modules.strip():
+                        raw_targets_list = [target_plan.target_modules.strip()]
+                    elif isinstance(target_plan.target_modules, (list, tuple)):
+                        raw_targets_list = [str(m) for m in target_plan.target_modules]
+                    else:
+                        raw_targets_list = list(cfg.get("target_modules", ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj"]))
+                    eff_cluster_tag = base_model_tag
+                    eff_cluster_digest = base_model_digest or active_digest
+                    if not eff_cluster_tag or not eff_cluster_digest:
+                        oflo_t, oflo_d = resolve_active_model_from_oflo_config(cfg, training_root=ctx["training_root"])
+                        eff_cluster_tag = eff_cluster_tag or oflo_t
+                        eff_cluster_digest = eff_cluster_digest or oflo_d
+                    eff_ga_begin = max(2, grad_accum, 8) if pp_active else max(1, 8 // max(1, batch_size))
+                    round_seed_val = dataset_cursor.derive_session_seed(
+                        training_session_id,
+                        session_started_utc,
+                        round_num,
                     )
                     round_cluster_info = cluster_session.begin_round(
                         round_num,
-                        base_model_tag=base_model_tag,
-                        base_model_digest=base_model_digest,
+                        base_model_tag=eff_cluster_tag,
+                        base_model_digest=eff_cluster_digest,
                         dataset_path=round_path,
-                        sample_count=len(rows),
+                        sample_count=total_round_rows,
                         lora_r=lora_r,
                         lora_alpha=lora_alpha,
+                        use_rslora=use_rslora,
                         target_modules=raw_targets_list,
+                        train_method=training_method,
+                        parallelism_mode="pipeline_model_parallel" if pp_active else parallelism_mode,
+                        pipeline_stage0_supported=pp_active,
+                        master_addr=pp_master_addr if pp_active else None,
+                        master_port=(int(pp_stage0_plan["masterPort"]) if (pp_active and pp_stage0_plan) else pp_master_port),
+                        learning_rate=base_lr,
+                        learning_rate_end=min_lr,
+                        weight_decay=weight_decay,
+                        max_grad_norm=max_grad_norm,
+                        train_on_responses_only=train_on_responses_only,
+                        packing=packing,
+                        grpo_beta=float(cfg.get("grpo_beta", 0.04)),
+                        dpo_beta=float(cfg.get("dpo_beta", 0.1)),
+                        session_seed=round_seed_val,
+                        global_step_start=global_step,
+                        warmup_steps_remaining=max(0, int(round(round_steps * float(cfg.get("warmup_ratio", 0.05)))) - global_step),
+                        extra={
+                            "useRslora": use_rslora,
+                            "batchSize": 1 if pp_active else batch_size,
+                            "gradAccumSteps": eff_ga_begin,
+                            "targetEffectiveBatch": max(1, (1 if pp_active else batch_size) * eff_ga_begin),
+                            "maxSeqLen": max_seq_len,
+                            "syncEverySteps": round_steps,
+                        },
                     )
+                    # Surface cluster errors / degraded solo loudly (never hide silently)
+                    if round_cluster_info.get("clusterError") or round_cluster_info.get("degradedSoloReason"):
+                        _emit_status(
+                            clusterError=round_cluster_info.get("clusterError"),
+                            degradedSoloReason=round_cluster_info.get("degradedSoloReason"),
+                            parallelismMode=round_cluster_info.get("parallelismMode") or "solo_degraded",
+                        )
+                    else:
+                        _emit_status(
+                            clusterError=None,
+                            degradedSoloReason=None,
+                            parallelismMode=(
+                                "pipeline_model_parallel"
+                                if pp_active
+                                else (round_cluster_info.get("parallelismMode") or parallelism_mode)
+                            ),
+                        )
+                    # Dual-phase Tier-3 producer: enqueue parallel eval/scoring/rollout tasks when Tier-3 nodes exist
+                    tier3_list = list(round_cluster_info.get("tier3Nodes") or [])
+                    if tier3_list and training_method == "grpo" and rows:
+                        cluster_session.enqueue_tier3_tasks(
+                            round_num,
+                            task_kind="grpo_rollout",
+                            items=rows[: min(16, len(rows))],
+                            base_model_digest=eff_cluster_digest,
+                        )
+                    elif tier3_list and rows:
+                        cluster_session.enqueue_tier3_tasks(
+                            round_num,
+                            task_kind="dataset_scoring",
+                            items=rows[: min(32, len(rows))],
+                            base_model_digest=eff_cluster_digest,
+                        )
                     srv_prof = round_cluster_info.get("serverProfile") or {}
-                    if srv_prof.get("syncEverySteps") or srv_prof.get("steps"):
-                        steps_this_round = max(1, int(srv_prof.get("syncEverySteps") or srv_prof.get("steps")))
-                    if not round_cluster_info.get("isSolo", True):
+                    if pp_active and pp_stage0_plan is not None:
+                        steps_this_round = round_steps
+                        stage_ids = list(pp_stage0_plan.get("stageNodeIds") or [cluster_session.server_node_id])
+                        log(
+                            f"Cluster round {round_num} Pipeline 1F1B: rows={len(rows)}, "
+                            f"steps={steps_this_round}, stages={stage_ids}"
+                        )
+                        _emit_status(
+                            clusterTrainingActive=True,
+                            cluster_training_active=True,
+                            parallelismMode="pipeline_model_parallel",
+                            participatingNodes=stage_ids,
+                            tier3Nodes=list(round_cluster_info.get("tier3Nodes") or []),
+                        )
+                    elif not round_cluster_info.get("isSolo", True):
                         theta_before_round = extract_peft_state_from_model(model)
                         srv_shard_tmp = state_dir / f"server_shard_r{round_num}.jsonl"
                         pulled_shard = cluster_session.maybe_pull_server_shard(round_num, srv_shard_tmp)
@@ -1973,152 +4273,50 @@ def run_continuous(args: argparse.Namespace) -> int:
                                 pulled_shard.unlink(missing_ok=True)
                             except Exception:
                                 pass
+                        steps_this_round = compute_proportional_node_steps(
+                            round_steps,
+                            len(rows),
+                            total_round_rows,
+                            batch_size=min(batch_size, int(srv_prof.get("batchSize") or batch_size)),
+                            grad_accum=max(1, 8 // max(1, min(batch_size, int(srv_prof.get("batchSize") or batch_size)))),
+                            server_profile=srv_prof,
+                            is_solo=False,
+                        )
                         participant_ids = [
                             str(p.get("nodeId") if isinstance(p, Mapping) else p)
                             for p in (round_cluster_info.get("participants") or [])
                         ]
-                        update_status(
-                            status_path,
+                        log(
+                            f"Cluster round {round_num} parallel split: server shard={len(rows)}/{total_round_rows} rows, "
+                            f"steps={steps_this_round}/{round_steps}, participants={participant_ids}"
+                        )
+                        _emit_status(
                             clusterTrainingActive=True,
                             cluster_training_active=True,
                             participatingNodes=participant_ids,
                             tier3Nodes=list(round_cluster_info.get("tier3Nodes") or []),
                         )
                     else:
-                        update_status(
-                            status_path,
+                        steps_this_round = compute_proportional_node_steps(
+                            round_steps,
+                            len(rows),
+                            total_round_rows,
+                            batch_size=batch_size,
+                            grad_accum=max(1, 8 // max(1, batch_size)),
+                            server_profile=srv_prof,
+                            is_solo=True,
+                        )
+                        _emit_status(
                             clusterTrainingActive=False,
                             cluster_training_active=False,
                             participatingNodes=[cluster_session.server_node_id],
                         )
-                train_dataset = _build_method_dataset(training_method, rows, tokenizer)
-                if len(train_dataset) == 0:
-                    log(f"WARN: Round {round_num} produced empty {training_method} dataset; skipping round cleanly.")
-                    continue
-                avg_seq_tokens = (
-                    estimate_avg_tokens(train_dataset, tokenizer, max_seq_len)
-                    if training_method == "sft"
-                    else float(min(max_seq_len, 512))
-                )
 
-                effective_bs = batch_size
-                if round_cluster_info and isinstance(round_cluster_info.get("serverProfile"), Mapping):
-                    sp_bs = round_cluster_info["serverProfile"].get("batchSize") or round_cluster_info["serverProfile"].get("batch_size")
-                    if sp_bs:
-                        effective_bs = max(1, int(sp_bs))
-                effective_ga = max(1, (8 // effective_bs))
-                if torch.cuda.is_available():
-                    torch.cuda.reset_peak_memory_stats(0)
-                ckpt_tmp_dir = checkpoints_dir
-                ckpt_tmp_dir.mkdir(parents=True, exist_ok=True)
-
-                round_train_t0 = time.time()
-
-                class ContinuousCallback(TrainerCallback):
-                    def __init__(self, r_begin_step: int, r_steps: int, eff_bs: int, eff_ga: int) -> None:
-                        self.r_begin_step = r_begin_step
-                        self.r_steps = max(1, r_steps)
-                        self.t0 = time.time()
-                        self.samples_per_step = max(1, eff_bs * eff_ga)
-
-                    def _check_stop(self, control: Any) -> bool:
-                        if is_stop_requested(cfg):
-                            control.should_training_stop = True
-                            return True
-                        return False
-
-                    def on_step_end(self, cb_args, state, control, **kwargs):
-                        stopped = self._check_stop(control)
-                        window_closed = is_schedule_window_closed(cfg)
-                        step_in_round = int(state.global_step)
-                        cur_global = self.r_begin_step + step_in_round
-                        elapsed_round = max(1e-3, time.time() - self.t0)
-                        eta_round = round(max(0.0, (self.r_steps - step_in_round) * (elapsed_round / max(1, step_in_round))), 1)
-                        tps = round((step_in_round * self.samples_per_step * max(256.0, avg_seq_tokens)) / elapsed_round, 1)
-                        pct = min(99, int(round((step_in_round / self.r_steps) * 100.0)))
-                        stop_detail = (
-                            f"Schedule window ended ({schedule_cfg['window_start_local']}-{schedule_cfg['window_end_local']}); saving checkpoint after step {step_in_round}/{self.r_steps}..."
-                            if window_closed
-                            else f"Stopping at step end ({step_in_round}/{self.r_steps})..."
-                        )
-                        update_status(
-                            status_path,
-                            state="running",
-                            stage="train_lora",
-                            stageIndex=3,
-                            stageTotal=5,
-                            round=round_num,
-                            step=step_in_round,
-                            totalSteps=self.r_steps,
-                            progressPct=pct,
-                            etaSec=eta_round,
-                            trainTokensPerSec=tps,
-                            samplesPerSec=round((step_in_round * self.samples_per_step) / elapsed_round, 3),
-                            continuousEnabled=is_continuous_armed(cfg),
-                            stopRequested=stopped or is_stop_requested(cfg),
-                            stageDetail=(
-                                stop_detail
-                                if stopped
-                                else f"Round {round_num} • Step {step_in_round}/{self.r_steps} (rsLoRA r={lora_r} packed {max_seq_len})"
-                            ),
-                        )
-
-                    def on_log(self, cb_args, state, control, logs=None, **kwargs):
-                        if not isinstance(logs, dict):
-                            return
-                        self._check_stop(control)
-                        lv = logs.get("loss")
-                        lr_v = logs.get("learning_rate")
-                        gn_v = logs.get("grad_norm")
-                        patch: Dict[str, Any] = {
-                            "state": "running",
-                            "stage": "train_lora",
-                            "stageIndex": 3,
-                            "round": round_num,
-                            "step": int(state.global_step),
-                            "totalSteps": self.r_steps,
-                            "method": training_method,
-                            "datasets": selected_dataset_ids,
-                            "baseModelTag": base_model_tag,
-                            "baseModelDigest": base_model_digest,
-                            "continuousEnabled": is_continuous_armed(cfg),
-                            "stopRequested": is_stop_requested(cfg),
-                        }
-                        method_telemetry = method_runners.extract_method_log_metrics(training_method, logs)
-                        if method_telemetry:
-                            patch.update(method_telemetry)
-                            metrics.update(method_telemetry)
-                        if _is_finite(lr_v):
-                            patch["learningRate"] = float(f"{float(lr_v):.8g}")
-                        if _is_finite(gn_v):
-                            patch["gradNorm"] = round(float(gn_v), 4)
-                        if _is_finite(lv):
-                            fval = round(float(lv), 4)
-                            round_losses.append(fval)
-                            loss_history.append(fval)
-                            loss_step_indices.append(int(global_step + int(state.global_step) - 1))
-                            if len(loss_history) > 120:
-                                del loss_history[:-120]
-                            if len(loss_step_indices) > 120:
-                                del loss_step_indices[:-120]
-                            if metrics.get("startLoss") is None:
-                                metrics["startLoss"] = fval
-                            if metrics.get("bestTrainLoss") is None or fval < float(metrics["bestTrainLoss"]):
-                                metrics["bestTrainLoss"] = fval
-                            patch["loss"] = fval
-                            patch["startLoss"] = metrics["startLoss"]
-                            patch["bestLoss"] = metrics["bestTrainLoss"]
-                            patch["lossHistory"] = list(loss_history)
-                            patch["lossStepIndices"] = list(loss_step_indices)
-                            patch["lossHistoryStartStep"] = loss_step_indices[0] if loss_step_indices else 0
-                            patch["stageDetail"] = f"Round {round_num} ({training_method.upper()}) • Step {int(state.global_step)}/{self.r_steps} • loss={fval:.4f}"
-                        update_status(status_path, **patch)
+                round_gathered_sd: Optional[Dict[str, Any]] = None
 
                 def _save_atomic_checkpoint(reason: str, eff_bs_val: int, eff_seq_val: int) -> Path:
                     ckpt_save_dir = checkpoints_dir / "latest_checkpoint"
-                    ckpt_save_dir.mkdir(parents=True, exist_ok=True)
-                    model.save_pretrained(str(ckpt_save_dir))
-                    tokenizer.save_pretrained(str(ckpt_save_dir))
+                    _save_peft_dir(ckpt_save_dir, gathered_state=round_gathered_sd)
                     save_checkpoint_meta(
                         state_dir,
                         {
@@ -2137,154 +4335,547 @@ def run_continuous(args: argparse.Namespace) -> int:
                     )
                     return ckpt_save_dir
 
-                def _run_method_round(eff_bs: int, eff_seq: int) -> Tuple[int, int, int]:
-                    eff_ga_local = max(1, (8 // max(1, eff_bs)))
-                    cb = ContinuousCallback(global_step, steps_this_round, eff_bs, eff_ga_local)
-                    vram_gb_est: Optional[float] = None
-                    if torch.cuda.is_available():
-                        try:
-                            vram_gb_est = torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
-                        except Exception:
-                            vram_gb_est = None
-                    trainer = method_runners.create_trainer(
-                        training_method,
-                        cfg=cfg,
-                        output_dir=ckpt_tmp_dir,
-                        model=model,
-                        tokenizer=tokenizer,
-                        train_dataset=train_dataset,
-                        callbacks=[cb],
-                        batch_size=eff_bs,
-                        grad_accum=eff_ga_local,
-                        learning_rate=base_lr,
-                        max_steps=steps_this_round,
-                        max_seq_len=eff_seq,
-                        weight_decay=weight_decay,
-                        packing=packing,
-                        seed=3407 + round_num,
-                        vram_gb=vram_gb_est,
+                if pp_active and pp_coord is not None and pp_stage0_plan is not None:
+                    pp_seed = dataset_cursor.derive_session_seed(
+                        training_session_id,
+                        session_started_utc,
+                        round_num,
                     )
-                    packed_len = max(1, len(getattr(trainer, "train_dataset", train_dataset)))
-                    result = trainer.train()
-                    ran = int(getattr(result, "global_step", 0) or 0)
-                    del trainer
-                    return ran, packed_len, eff_ga_local
-
-                update_status(
-                    status_path,
-                    state="running",
-                    stage="train_lora",
-                    stageIndex=3,
-                    stageTotal=5,
-                    method=training_method,
-                    datasets=selected_dataset_ids,
-                    baseModelTag=base_model_tag,
-                    baseModelDigest=base_model_digest,
-                    datasetRows=len(rows),
-                    loraConfigSummary=f"{training_method.upper()} rsLoRA r={lora_r} {gpu_layers_tag} pack={max_seq_len} bs={effective_bs}x{effective_ga} lr={base_lr:.1e}",
-                    stageDetail=f"Round {round_num} ({training_method.upper()}): Training {steps_this_round} steps ({gpu_layers_tag} GPU)...",
-                )
-
-                def _on_oom_stepdown(next_bs: int, next_seq: int, oom_exc: BaseException) -> None:
-                    nonlocal batch_size, max_seq_len, effective_bs, effective_ga
-                    next_ga = max(1, 8 // max(1, next_bs))
-                    log(
-                        f"CUDA OOM caught in round {round_num} ({type(oom_exc).__name__}: {oom_exc}); "
-                        f"gradient checkpointing ON, stepping down to bs={next_bs}, grad_accum={next_ga}, max_seq_len={next_seq}"
-                    )
-                    batch_size = next_bs
-                    max_seq_len = next_seq
-                    effective_bs = next_bs
-                    effective_ga = next_ga
-                    metrics["effectiveBatchSize"] = next_bs
-                    metrics["effectiveMaxSeqLen"] = next_seq
-                    update_status(
-                        status_path,
-                        loraConfigSummary=f"{training_method.upper()} rsLoRA r={lora_r} {gpu_layers_tag} pack={max_seq_len} bs={effective_bs}x{effective_ga} lr={base_lr:.1e}",
-                        stageDetail=f"CUDA OOM recovery: continuing round {round_num} at bs={effective_bs}, seq={max_seq_len}...",
-                    )
-
-                def _on_oom_checkpoint(next_bs: int, next_seq: int) -> None:
-                    try:
-                        _save_atomic_checkpoint("oom_stepdown", next_bs, next_seq)
-                    except Exception as ck_exc:
-                        log(f"WARN: checkpoint save on OOM step-down failed ({ck_exc})")
-
-                try:
-                    (ran_steps, packed_len, effective_ga), effective_bs, max_seq_len, _oom_retries = method_runners.run_with_oom_backoff(
-                        _run_method_round,
-                        batch_size=effective_bs,
+                    pp_microbatches = build_pipeline_sft_microbatches(
+                        rows,
+                        tokenizer,
                         max_seq_len=max_seq_len,
-                        model=model,
-                        on_stepdown=_on_oom_stepdown,
-                        on_checkpoint=_on_oom_checkpoint,
-                        cleanup_fn=cleanup_cuda_memory,
+                        train_on_responses_only=train_on_responses_only,
+                        packing=packing,
+                        seed=pp_seed,
                     )
-                    batch_size = effective_bs
-                    chunk_epochs = round((ran_steps * effective_bs * effective_ga) / max(1, packed_len), 3)
-                except (torch.cuda.OutOfMemoryError, Exception) as oom_exc:
-                    if not is_oom_error(oom_exc):
-                        raise
-                    if active_profile_idx + 1 < len(profiles):
-                        next_name = str(profiles[active_profile_idx + 1].get("name", f"profile-{active_profile_idx + 1}"))
+                    if not pp_microbatches:
+                        log(f"WARN: Round {round_num} produced 0 valid pipeline micro-batches; skipping round cleanly.")
+                        continue
+                    effective_bs = 1
+                    effective_ga = max(2, int(grad_accum), 8)
+                    avg_seq_tokens = float(
+                        sum(int(mb["input_ids"].size(1)) for mb in pp_microbatches) / max(1, len(pp_microbatches))
+                    )
+                    if torch.cuda.is_available():
+                        torch.cuda.reset_peak_memory_stats(0)
+                    round_train_t0 = time.time()
+                    stage_ids = list(pp_stage0_plan.get("stageNodeIds") or [cluster_session.server_node_id if cluster_session else "stage0"])
+                    _emit_status(
+                        state="running",
+                        stage="train_lora",
+                        stageIndex=3,
+                        stageTotal=5,
+                        method=training_method,
+                        datasets=selected_dataset_ids,
+                        baseModelTag=base_model_tag,
+                        baseModelDigest=base_model_digest,
+                        datasetRows=len(rows),
+                        parallelismMode="pipeline_model_parallel",
+                        clusterTrainingActive=True,
+                        cluster_training_active=True,
+                        participatingNodes=stage_ids,
+                        loraConfigSummary=f"PP-1F1B rsLoRA r={lora_r} {gpu_layers_tag} pack={max_seq_len} mb={effective_ga}x1 lr={base_lr:.1e}",
+                        stageDetail=f"Round {round_num} (Pipeline 1F1B): Training {steps_this_round} steps across {len(stage_ids)} GPUs...",
+                    )
+                    warmup_total = max(0, int(round(round_steps * float(cfg.get("warmup_ratio", 0.05)))))
+                    sched_slice = method_runners.RoundScheduleSlice(
+                        round_num=round_num,
+                        global_step_start=global_step,
+                        steps_this_round=steps_this_round,
+                        total_horizon_steps=max(global_step + steps_this_round, round_steps * 10),
+                        warmup_steps_total=warmup_total,
+                        lr_peak=base_lr,
+                        lr_end=min_lr,
+                        weight_decay=weight_decay,
+                        max_grad_norm=max_grad_norm,
+                        train_on_responses_only=train_on_responses_only,
+                        packing=packing,
+                    )
+                    mb_cursor = 0
+                    pp_tokens_total = 0
+                    for step_idx in range(1, steps_this_round + 1):
+                        if is_stop_requested(cfg):
+                            break
+                        step_mbs = [
+                            pp_microbatches[(mb_cursor + j) % len(pp_microbatches)]
+                            for j in range(effective_ga)
+                        ]
+                        mb_cursor = (mb_cursor + effective_ga) % len(pp_microbatches)
+                        step_lr = sched_slice.lr_at_global_step(global_step + step_idx - 1)
+                        step_res = pp_coord.run_train_step(
+                            step_mbs,
+                            lr=step_lr,
+                            step_id=global_step + step_idx,
+                        )
+                        ran_steps = step_idx
+                        lv = step_res.get("loss")
+                        gn_v = step_res.get("gradNorm")
+                        step_toks = int(step_res.get("tokens") or sum(int(mb["input_ids"].size(1)) for mb in step_mbs))
+                        pp_tokens_total += step_toks
+                        elapsed_round = max(1e-3, time.time() - round_train_t0)
+                        eta_round = round(max(0.0, (steps_this_round - step_idx) * (elapsed_round / max(1, step_idx))), 1)
+                        tps = round(pp_tokens_total / elapsed_round, 1)
+                        sps = round((step_idx * effective_ga) / elapsed_round, 3)
+                        pct = min(99, int(round((step_idx / max(1, steps_this_round)) * 100.0)))
+                        patch: Dict[str, Any] = {
+                            "state": "running",
+                            "stage": "train_lora",
+                            "stageIndex": 3,
+                            "stageTotal": 5,
+                            "round": round_num,
+                            "step": step_idx,
+                            "totalSteps": steps_this_round,
+                            "progressPct": pct,
+                            "etaSec": eta_round,
+                            "trainTokensPerSec": tps,
+                            "samplesPerSec": sps,
+                            "learningRate": float(f"{float(step_lr):.8g}"),
+                            "method": training_method,
+                            "datasets": selected_dataset_ids,
+                            "baseModelTag": base_model_tag,
+                            "baseModelDigest": base_model_digest,
+                            "parallelismMode": "pipeline_model_parallel",
+                            "clusterTrainingActive": True,
+                            "cluster_training_active": True,
+                            "participatingNodes": stage_ids,
+                            "continuousEnabled": is_continuous_armed(cfg),
+                            "stopRequested": is_stop_requested(cfg),
+                        }
+                        if _is_finite(gn_v):
+                            patch["gradNorm"] = round(float(gn_v), 4)
+                        if _is_finite(lv):
+                            fval = round(float(lv), 4)
+                            round_losses.append(fval)
+                            loss_history.append(fval)
+                            loss_step_indices.append(int(global_step + step_idx - 1))
+                            if len(loss_history) > 120:
+                                del loss_history[:-120]
+                            if len(loss_step_indices) > 120:
+                                del loss_step_indices[:-120]
+                            if metrics.get("startLoss") is None:
+                                metrics["startLoss"] = fval
+                            if metrics.get("bestTrainLoss") is None or fval < float(metrics["bestTrainLoss"]):
+                                metrics["bestTrainLoss"] = fval
+                            patch["loss"] = fval
+                            patch["startLoss"] = metrics["startLoss"]
+                            patch["bestLoss"] = metrics["bestTrainLoss"]
+                            patch["lossHistory"] = list(loss_history)
+                            patch["lossStepIndices"] = list(loss_step_indices)
+                            patch["lossHistoryStartStep"] = loss_step_indices[0] if loss_step_indices else 0
+                            patch["stageDetail"] = (
+                                f"Round {round_num} (PP-1F1B) • Step {step_idx}/{steps_this_round} • loss={fval:.4f}"
+                            )
+                        else:
+                            patch["stageDetail"] = (
+                                f"Round {round_num} (PP-1F1B) • Step {step_idx}/{steps_this_round}"
+                            )
+                        _emit_status(**patch)
+
+                    chunk_epochs = round((ran_steps * effective_ga) / max(1, len(pp_microbatches)), 3)
+                    if torch.cuda.is_available():
+                        peak_alloc = torch.cuda.max_memory_allocated(0) / (1024**3)
+                        peak_res = torch.cuda.max_memory_reserved(0) / (1024**3)
+                        log(f"Round {round_num} Pipeline Stage-0 peak VRAM: alloc={peak_alloc:.2f} GiB, reserved={peak_res:.2f} GiB ({gpu_layers_tag}, mb={effective_ga}x1)")
+                    pp_elapsed_s = max(1e-3, time.time() - round_train_t0)
+                    pp_samples_done = max(1, ran_steps * effective_ga)
+                    pp_sps = round(float(pp_samples_done) / pp_elapsed_s, 4)
+                    pp_tps = round(float(pp_tokens_total) / pp_elapsed_s, 1)
+                    if ran_steps > 0:
+                        round_gathered_sd = pp_coord.gather_full_peft_state()
+                        pipeline_peft_dir = checkpoints_dir / "latest_pipeline_peft"
+                        pipeline_parallel_runner.save_gathered_peft_adapter(
+                            model,
+                            round_gathered_sd,
+                            pipeline_peft_dir,
+                            _build_adapter_config_dict(),
+                        )
+                        if cluster_session is not None:
+                            cluster_session.publish_pipeline_round(
+                                round_num,
+                                gathered_weights=round_gathered_sd,
+                                sample_count=pp_samples_done,
+                                steps_completed=ran_steps,
+                                steps_per_sec=ran_steps / pp_elapsed_s,
+                                samples_per_sec=pp_sps,
+                                tokens_per_sec=pp_tps,
+                                adapter_config=_build_adapter_config_dict(),
+                                stage_node_ids=stage_ids,
+                            )
+                        solo_base = metrics.get("soloBaselineSamplesPerSec")
+                        if solo_base is None or float(solo_base) <= 0:
+                            solo_base = pp_sps
+                        speedup_pp = round(pp_sps / max(1e-6, float(solo_base)), 3)
+                        metrics["clusterSamplesPerSec"] = pp_sps
+                        metrics["clusterTokensPerSec"] = pp_tps
+                        metrics["clusterSpeedupRatio"] = speedup_pp
+                        log(
+                            f"Pipeline round {round_num} complete: steps={ran_steps}, "
+                            f"samples/s={pp_sps:.4f}, tok/s={pp_tps:.1f}, stages={stage_ids}"
+                        )
+                        _emit_status(
+                            clusterTrainingActive=True,
+                            cluster_training_active=True,
+                            parallelismMode="pipeline_model_parallel",
+                            participatingNodes=stage_ids,
+                            droppedNodes=[],
+                            clusterSamplesPerSec=pp_sps,
+                            clusterTokensPerSec=pp_tps,
+                            soloBaselineSamplesPerSec=round(float(solo_base), 4),
+                            clusterSpeedupRatio=speedup_pp,
+                            samplesPerSec=pp_sps,
+                            trainTokensPerSec=pp_tps,
+                        )
+                    global_step += ran_steps
+                    metrics["globalStep"] = global_step
+                    del pp_microbatches, rows
+                else:
+                    train_dataset = _build_method_dataset(training_method, rows, tokenizer)
+                    if len(train_dataset) == 0:
+                        log(f"WARN: Round {round_num} produced empty {training_method} dataset; skipping round cleanly.")
+                        continue
+                    avg_seq_tokens = (
+                        estimate_avg_tokens(train_dataset, tokenizer, max_seq_len)
+                        if training_method == "sft"
+                        else float(min(max_seq_len, 512))
+                    )
+
+                    effective_bs = batch_size
+                    if round_cluster_info and isinstance(round_cluster_info.get("serverProfile"), Mapping):
+                        sp_bs = round_cluster_info["serverProfile"].get("batchSize") or round_cluster_info["serverProfile"].get("batch_size")
+                        if sp_bs:
+                            effective_bs = min(batch_size, max(1, int(sp_bs)))
+                    effective_ga = max(grad_accum, max(1, (8 // max(1, effective_bs))))
+                    if torch.cuda.is_available():
+                        torch.cuda.reset_peak_memory_stats(0)
+                    ckpt_tmp_dir = checkpoints_dir
+                    ckpt_tmp_dir.mkdir(parents=True, exist_ok=True)
+
+                    round_train_t0 = time.time()
+
+                    class ContinuousCallback(TrainerCallback):
+                        def __init__(self, r_begin_step: int, r_steps: int, eff_bs: int, eff_ga: int) -> None:
+                            self.r_begin_step = r_begin_step
+                            self.r_steps = max(1, r_steps)
+                            self.t0 = time.time()
+                            self.samples_per_step = max(1, eff_bs * eff_ga)
+
+                        def _check_stop(self, control: Any) -> bool:
+                            if is_stop_requested(cfg):
+                                control.should_training_stop = True
+                                return True
+                            return False
+
+                        def on_step_end(self, cb_args, state, control, **kwargs):
+                            stopped = self._check_stop(control)
+                            window_closed = is_schedule_window_closed(cfg)
+                            step_in_round = int(state.global_step)
+                            cur_global = self.r_begin_step + step_in_round
+                            elapsed_round = max(1e-3, time.time() - self.t0)
+                            eta_round = round(max(0.0, (self.r_steps - step_in_round) * (elapsed_round / max(1, step_in_round))), 1)
+                            tps = round((step_in_round * self.samples_per_step * max(256.0, avg_seq_tokens)) / elapsed_round, 1)
+                            pct = min(99, int(round((step_in_round / self.r_steps) * 100.0)))
+                            stop_detail = (
+                                f"Schedule window ended ({schedule_cfg['window_start_local']}-{schedule_cfg['window_end_local']}); saving checkpoint after step {step_in_round}/{self.r_steps}..."
+                                if window_closed
+                                else f"Stopping at step end ({step_in_round}/{self.r_steps})..."
+                            )
+                            _emit_status(
+                                state="running",
+                                stage="train_lora",
+                                stageIndex=3,
+                                stageTotal=5,
+                                round=round_num,
+                                step=step_in_round,
+                                totalSteps=self.r_steps,
+                                progressPct=pct,
+                                etaSec=eta_round,
+                                trainTokensPerSec=tps,
+                                samplesPerSec=round((step_in_round * self.samples_per_step) / elapsed_round, 3),
+                                continuousEnabled=is_continuous_armed(cfg),
+                                stopRequested=stopped or is_stop_requested(cfg),
+                                stageDetail=(
+                                    stop_detail
+                                    if stopped
+                                    else f"Round {round_num} • Step {step_in_round}/{self.r_steps} (rsLoRA r={lora_r} packed {max_seq_len})"
+                                ),
+                            )
+
+                        def on_log(self, cb_args, state, control, logs=None, **kwargs):
+                            if not isinstance(logs, dict):
+                                return
+                            self._check_stop(control)
+                            lv = logs.get("loss")
+                            lr_v = logs.get("learning_rate")
+                            gn_v = logs.get("grad_norm")
+                            patch: Dict[str, Any] = {
+                                "state": "running",
+                                "stage": "train_lora",
+                                "stageIndex": 3,
+                                "round": round_num,
+                                "step": int(state.global_step),
+                                "totalSteps": self.r_steps,
+                                "method": training_method,
+                                "datasets": selected_dataset_ids,
+                                "baseModelTag": base_model_tag,
+                                "baseModelDigest": base_model_digest,
+                                "continuousEnabled": is_continuous_armed(cfg),
+                                "stopRequested": is_stop_requested(cfg),
+                            }
+                            method_telemetry = method_runners.extract_method_log_metrics(training_method, logs)
+                            if method_telemetry:
+                                patch.update(method_telemetry)
+                                metrics.update(method_telemetry)
+                            if _is_finite(lr_v):
+                                patch["learningRate"] = float(f"{float(lr_v):.8g}")
+                            if _is_finite(gn_v):
+                                patch["gradNorm"] = round(float(gn_v), 4)
+                            if _is_finite(lv):
+                                fval = round(float(lv), 4)
+                                round_losses.append(fval)
+                                loss_history.append(fval)
+                                loss_step_indices.append(int(global_step + int(state.global_step) - 1))
+                                if len(loss_history) > 120:
+                                    del loss_history[:-120]
+                                if len(loss_step_indices) > 120:
+                                    del loss_step_indices[:-120]
+                                if metrics.get("startLoss") is None:
+                                    metrics["startLoss"] = fval
+                                if metrics.get("bestTrainLoss") is None or fval < float(metrics["bestTrainLoss"]):
+                                    metrics["bestTrainLoss"] = fval
+                                patch["loss"] = fval
+                                patch["startLoss"] = metrics["startLoss"]
+                                patch["bestLoss"] = metrics["bestTrainLoss"]
+                                patch["lossHistory"] = list(loss_history)
+                                patch["lossStepIndices"] = list(loss_step_indices)
+                                patch["lossHistoryStartStep"] = loss_step_indices[0] if loss_step_indices else 0
+                                patch["stageDetail"] = f"Round {round_num} ({training_method.upper()}) • Step {int(state.global_step)}/{self.r_steps} • loss={fval:.4f}"
+                            _emit_status(**patch)
+
+                    def _run_method_round(eff_bs: int, eff_seq: int) -> Tuple[int, int, int]:
+                        eff_ga_local = max(1, (8 // max(1, eff_bs)))
+                        cb = ContinuousCallback(global_step, steps_this_round, eff_bs, eff_ga_local)
+                        vram_gb_est: Optional[float] = None
+                        if torch.cuda.is_available():
+                            try:
+                                vram_gb_est = torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
+                            except Exception:
+                                vram_gb_est = None
+                        round_seed_local = dataset_cursor.derive_session_seed(
+                            training_session_id,
+                            session_started_utc,
+                            round_num,
+                        )
+                        trainer = method_runners.create_trainer(
+                            training_method,
+                            cfg=cfg,
+                            output_dir=ckpt_tmp_dir,
+                            model=model,
+                            tokenizer=tokenizer,
+                            train_dataset=train_dataset,
+                            callbacks=[cb],
+                            batch_size=eff_bs,
+                            grad_accum=eff_ga_local,
+                            learning_rate=base_lr,
+                            max_steps=steps_this_round,
+                            max_seq_len=eff_seq,
+                            weight_decay=weight_decay,
+                            packing=packing,
+                            seed=round_seed_local,
+                            vram_gb=vram_gb_est,
+                        )
+                        if training_method == "sft":
+                            trainer, _ = method_runners.apply_response_only_masking(
+                                trainer,
+                                method=training_method,
+                                enabled=train_on_responses_only,
+                                log_fn=log,
+                            )
+                        if hasattr(trainer, "create_optimizer"):
+                            try:
+                                opt = trainer.create_optimizer()
+                                warm_optimizer_slot.restore_into(opt)
+                                warm_optimizer_slot.bind(optimizer=opt, model_digest=base_model_digest, method=training_method)
+                            except Exception:
+                                pass
+                        packed_len = max(1, len(getattr(trainer, "train_dataset", train_dataset)))
+                        result = trainer.train()
+                        warm_optimizer_slot.snapshot_state()
+                        ran = int(getattr(result, "global_step", 0) or 0)
+                        del trainer
+                        return ran, packed_len, eff_ga_local
+
+                    _emit_status(
+                        state="running",
+                        stage="train_lora",
+                        stageIndex=3,
+                        stageTotal=5,
+                        method=training_method,
+                        datasets=selected_dataset_ids,
+                        baseModelTag=base_model_tag,
+                        baseModelDigest=base_model_digest,
+                        datasetRows=len(rows),
+                        loraConfigSummary=f"{training_method.upper()} rsLoRA r={lora_r} {gpu_layers_tag} pack={max_seq_len} bs={effective_bs}x{effective_ga} lr={base_lr:.1e}",
+                        stageDetail=f"Round {round_num} ({training_method.upper()}): Training {steps_this_round} steps ({gpu_layers_tag} GPU)...",
+                    )
+
+                    def _on_oom_stepdown(next_bs: int, next_seq: int, oom_exc: BaseException) -> None:
+                        nonlocal batch_size, max_seq_len, effective_bs, effective_ga
+                        next_ga = max(1, 8 // max(1, next_bs))
+                        log(
+                            f"CUDA OOM caught in round {round_num} ({type(oom_exc).__name__}: {oom_exc}); "
+                            f"gradient checkpointing ON, stepping down to bs={next_bs}, grad_accum={next_ga}, max_seq_len={next_seq}"
+                        )
+                        batch_size = next_bs
+                        max_seq_len = next_seq
+                        effective_bs = next_bs
+                        effective_ga = next_ga
+                        metrics["effectiveBatchSize"] = next_bs
+                        metrics["effectiveMaxSeqLen"] = next_seq
+                        _emit_status(
+                            loraConfigSummary=f"{training_method.upper()} rsLoRA r={lora_r} {gpu_layers_tag} pack={max_seq_len} bs={effective_bs}x{effective_ga} lr={base_lr:.1e}",
+                            stageDetail=f"CUDA OOM recovery: continuing round {round_num} at bs={effective_bs}, seq={max_seq_len}...",
+                        )
+
+                    def _on_oom_checkpoint(next_bs: int, next_seq: int) -> None:
+                        try:
+                            _save_atomic_checkpoint("oom_stepdown", next_bs, next_seq)
+                        except Exception as ck_exc:
+                            log(f"WARN: checkpoint save on OOM step-down failed ({ck_exc})")
+
+                    try:
+                        (ran_steps, packed_len, effective_ga), effective_bs, max_seq_len, _oom_retries = method_runners.run_with_oom_backoff(
+                            _run_method_round,
+                            batch_size=effective_bs,
+                            max_seq_len=max_seq_len,
+                            model=model,
+                            on_stepdown=_on_oom_stepdown,
+                            on_checkpoint=_on_oom_checkpoint,
+                            cleanup_fn=cleanup_cuda_memory,
+                        )
+                        batch_size = effective_bs
+                        chunk_epochs = round((ran_steps * effective_bs * effective_ga) / max(1, packed_len), 3)
+                    except (torch.cuda.OutOfMemoryError, Exception) as oom_exc:
+                        if not is_oom_error(oom_exc):
+                            raise
+                        if active_profile_idx + 1 < len(profiles):
+                            next_name = str(profiles[active_profile_idx + 1].get("name", f"profile-{active_profile_idx + 1}"))
+                            return _handle_cuda_oom(
+                                "train_lora",
+                                f"CUDA OOM in round {round_num}; stepping down to '{next_name}'...",
+                                status_path=status_path,
+                                adapter_version=session_candidate_version,
+                                active_version=active_ver,
+                            )
                         return _handle_cuda_oom(
                             "train_lora",
-                            f"CUDA OOM in round {round_num}; stepping down to '{next_name}'...",
+                            f"CUDA OOM in round {round_num} on lowest VRAM profile ({type(oom_exc).__name__}); exiting for recovery.",
                             status_path=status_path,
+                            adapter_version=session_candidate_version,
+                            active_version=active_ver,
                         )
-                    return _handle_cuda_oom(
-                        "train_lora",
-                        f"CUDA OOM in round {round_num} on lowest VRAM profile ({type(oom_exc).__name__}); exiting for recovery.",
-                        status_path=status_path,
-                    )
-                if torch.cuda.is_available():
-                    peak_alloc = torch.cuda.max_memory_allocated(0) / (1024**3)
-                    peak_res = torch.cuda.max_memory_reserved(0) / (1024**3)
-                    log(f"Round {round_num} GPU peak VRAM: alloc={peak_alloc:.2f} GiB, reserved={peak_res:.2f} GiB ({gpu_layers_tag}, bs={effective_bs}x{effective_ga})")
-                if (
-                    cluster_session is not None
-                    and round_cluster_info is not None
-                    and not round_cluster_info.get("isSolo", True)
-                    and theta_before_round is not None
-                    and ran_steps > 0
-                ):
-                    round_elapsed_s = max(1e-3, time.time() - round_train_t0)
-                    local_after_w = extract_peft_state_from_model(model)
-                    merge_res = cluster_session.finish_round_and_merge(
-                        round_num,
-                        base_weights=theta_before_round,
-                        local_weights=local_after_w,
-                        local_sample_count=len(rows),
-                        steps_completed=ran_steps,
-                        steps_per_sec=ran_steps / round_elapsed_s,
-                        adapter_config={
-                            "peft_type": "LORA",
-                            "r": lora_r,
-                            "lora_alpha": lora_alpha,
-                            "lora_dropout": lora_dropout,
-                            "use_rslora": use_rslora,
-                            "target_modules": (
-                                list(target_plan.target_modules)
-                                if isinstance(target_plan.target_modules, (list, tuple))
-                                else list(cfg.get("target_modules", []))
-                            ),
-                            "task_type": "CAUSAL_LM",
-                        },
-                        round_info=round_cluster_info,
-                        stop_check=lambda: is_stop_requested(cfg),
-                        status_path=status_path,
-                        base_model=base_model_tag,
-                    )
-                    if merge_res.get("merged") and merge_res.get("weights"):
-                        load_peft_state_into_model(model, merge_res["weights"])
-                        update_status(
-                            status_path,
+                    if torch.cuda.is_available():
+                        peak_alloc = torch.cuda.max_memory_allocated(0) / (1024**3)
+                        peak_res = torch.cuda.max_memory_reserved(0) / (1024**3)
+                        log(f"Round {round_num} GPU peak VRAM: alloc={peak_alloc:.2f} GiB, reserved={peak_res:.2f} GiB ({gpu_layers_tag}, bs={effective_bs}x{effective_ga})")
+                        # Fix A: Post-round runtime WDDM spill guard (zero reload, zero GPU-SKU hardcodes)
+                        try:
+                            total_vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024.0**3)
+                            if total_vram_gb > 0.0 and peak_res >= (total_vram_gb * 0.90) and batch_size > 1:
+                                target_eff_post = max(8, int(batch_size) * int(grad_accum))
+                                old_bs_p, old_ga_p = batch_size, grad_accum
+                                batch_size = 1
+                                grad_accum = max(grad_accum, target_eff_post)
+                                metrics["effectiveBatchSize"] = batch_size
+                                log(
+                                    f"Avoiding Windows WDDM silent VRAM paging (post-round guard): "
+                                    f"round {round_num} peak_reserved={peak_res:.2f} GiB >= 90% of {total_vram_gb:.2f} GiB; "
+                                    f"stepping down bs={old_bs_p}x{old_ga_p} -> bs={batch_size}x{grad_accum} for subsequent rounds."
+                                )
+                        except Exception:
+                            pass
+                    local_train_elapsed_s = max(1e-3, time.time() - round_train_t0)
+                    local_samples_done = max(len(rows), ran_steps * max(1, effective_bs * effective_ga)) if ran_steps > 0 else len(rows)
+                    local_sps_measured = round(float(len(rows)) / local_train_elapsed_s, 4) if ran_steps > 0 else 0.0
+                    local_tps_measured = round(
+                        (ran_steps * max(1, effective_bs * effective_ga) * max(256.0, avg_seq_tokens)) / local_train_elapsed_s,
+                        1,
+                    ) if ran_steps > 0 else 0.0
+                    if (
+                        cluster_session is not None
+                        and round_cluster_info is not None
+                        and not round_cluster_info.get("isSolo", True)
+                        and theta_before_round is not None
+                        and ran_steps > 0
+                    ):
+                        local_after_w = extract_peft_state_from_model(model)
+                        merge_res = cluster_session.finish_round_and_merge(
+                            round_num,
+                            base_weights=theta_before_round,
+                            local_weights=local_after_w,
+                            local_sample_count=len(rows),
+                            steps_completed=ran_steps,
+                            steps_per_sec=ran_steps / local_train_elapsed_s,
+                            local_samples_per_sec=local_sps_measured,
+                            local_tokens_per_sec=local_tps_measured,
+                            adapter_config=_build_adapter_config_dict(),
+                            round_info=round_cluster_info,
+                            stop_check=lambda: is_stop_requested(cfg),
+                            status_path=status_path,
+                            base_model=base_model_tag,
+                        )
+                        round_wall_sec = max(1e-3, time.time() - round_train_t0)
+                        tot_cluster_samples = int(merge_res.get("totalSampleCount") or total_round_rows or len(rows))
+                        c_metrics = compute_cluster_round_metrics(
+                            total_samples=tot_cluster_samples,
+                            round_wall_sec=round_wall_sec,
+                            local_samples=len(rows),
+                            local_train_sec=local_train_elapsed_s,
+                            avg_seq_tokens=avg_seq_tokens,
+                            node_metrics=merge_res.get("nodeMetrics"),
+                            solo_baseline_samples_per_sec=metrics.get("soloBaselineSamplesPerSec"),
+                        )
+                        if metrics.get("soloBaselineSamplesPerSec") is None and c_metrics["soloBaselineSamplesPerSec"] > 0:
+                            metrics["soloBaselineSamplesPerSec"] = c_metrics["soloBaselineSamplesPerSec"]
+                        metrics["clusterSamplesPerSec"] = c_metrics["clusterSamplesPerSec"]
+                        metrics["clusterTokensPerSec"] = c_metrics["clusterTokensPerSec"]
+                        metrics["clusterSpeedupRatio"] = c_metrics["clusterSpeedupRatio"]
+                        if merge_res.get("merged") and merge_res.get("weights"):
+                            load_peft_state_into_model(model, merge_res["weights"])
+                        log(
+                            f"Cluster round {round_num} throughput: "
+                            f"clusterSamplesPerSec={c_metrics['clusterSamplesPerSec']:.4f} "
+                            f"(soloBaseline={c_metrics['soloBaselineSamplesPerSec']:.4f}, "
+                            f"speedup={c_metrics['clusterSpeedupRatio']:.2f}x), "
+                            f"clusterTokensPerSec={c_metrics['clusterTokensPerSec']:.1f}, "
+                            f"nodes={merge_res.get('completedNodes')}"
+                        )
+                        _emit_status(
+                            clusterTrainingActive=True,
+                            cluster_training_active=True,
                             participatingNodes=list(merge_res.get("completedNodes") or []),
                             droppedNodes=list(merge_res.get("droppedNodes") or []),
+                            clusterSamplesPerSec=c_metrics["clusterSamplesPerSec"],
+                            clusterTokensPerSec=c_metrics["clusterTokensPerSec"],
+                            soloBaselineSamplesPerSec=c_metrics["soloBaselineSamplesPerSec"],
+                            clusterSpeedupRatio=c_metrics["clusterSpeedupRatio"],
+                            samplesPerSec=c_metrics["clusterSamplesPerSec"],
+                            trainTokensPerSec=c_metrics["clusterTokensPerSec"],
                         )
-                global_step += ran_steps
-                metrics["globalStep"] = global_step
-                del train_dataset, rows
+                    elif ran_steps > 0 and local_sps_measured > 0:
+                        prev_solo = metrics.get("soloBaselineSamplesPerSec")
+                        if prev_solo is None or float(prev_solo) <= 0:
+                            metrics["soloBaselineSamplesPerSec"] = round(local_sps_measured, 4)
+                        else:
+                            metrics["soloBaselineSamplesPerSec"] = round(
+                                0.7 * float(prev_solo) + 0.3 * local_sps_measured, 4
+                            )
+                        _emit_status(
+                            soloBaselineSamplesPerSec=metrics["soloBaselineSamplesPerSec"],
+                        )
+                    global_step += ran_steps
+                    metrics["globalStep"] = global_step
+                    del train_dataset, rows
             finally:
                 # Auto-delete consumed round JSONL chunk & temp trainer checkpoints immediately after turn!
                 freed_round = dataset_stream.cleanup_round_data(round_path, cfg)
@@ -2304,8 +4895,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                 continue
 
             # Compute fast in-VRAM balanced Testing Loss (64 anchor + 32 brand-new rotating unseen tasks)
-            update_status(
-                status_path,
+            _emit_status(
                 state="evaluating",
                 stage="evaluating_test",
                 stageIndex=4,
@@ -2320,6 +4910,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                 anchor_summary, anchor_sec = evaluate_testing_loss(
                     model, test_tensors, pad_token_id=eval_pad_id, eval_batch_size=eval_batch_size,
                     category_weights=eval_cat_weights, ref_task_losses=best_task_ref,
+                    pp_coord=pp_coord if pp_active else None,
                 )
             except (torch.cuda.OutOfMemoryError, Exception) as eval_exc:
                 if is_oom_error(eval_exc):
@@ -2327,6 +4918,8 @@ def run_continuous(args: argparse.Namespace) -> int:
                         "evaluating_test",
                         f"CUDA OOM during round {round_num} anchor eval ({type(eval_exc).__name__}); requesting VRAM profile step-down...",
                         status_path=status_path,
+                        adapter_version=session_candidate_version,
+                        active_version=active_ver,
                     )
                 raise
 
@@ -2341,6 +4934,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                             fresh_summary, fresh_sec = evaluate_testing_loss(
                                 model, fresh_tensors, pad_token_id=eval_pad_id,
                                 eval_batch_size=eval_batch_size, category_weights=eval_cat_weights,
+                                pp_coord=pp_coord if pp_active else None,
                             )
                         except (torch.cuda.OutOfMemoryError, Exception) as fresh_exc:
                             if is_oom_error(fresh_exc):
@@ -2348,6 +4942,8 @@ def run_continuous(args: argparse.Namespace) -> int:
                                     "evaluating_test",
                                     f"CUDA OOM during round {round_num} fresh eval ({type(fresh_exc).__name__}); requesting VRAM profile step-down...",
                                     status_path=status_path,
+                                    adapter_version=session_candidate_version,
+                                    active_version=active_ver,
                                 )
                             raise
             finally:
@@ -2355,6 +4951,12 @@ def run_continuous(args: argparse.Namespace) -> int:
                 if freed_fresh > 0:
                     metrics["diskFreedGb"] = round(float(metrics["diskFreedGb"]) + (freed_fresh / (1024**3)), 3)
 
+            if (
+                (anchor_summary.task_count <= 0 or not _is_finite(anchor_summary.macro_loss))
+                and fresh_summary is not None
+                and fresh_summary.task_count > 0
+            ):
+                anchor_summary = fresh_summary
             test_loss = anchor_summary.macro_loss
             test_sec = round(anchor_sec + fresh_sec, 1)
             fresh_loss_val = fresh_summary.macro_loss if fresh_summary is not None else None
@@ -2375,12 +4977,10 @@ def run_continuous(args: argparse.Namespace) -> int:
             metrics["testingLossPairedZ"] = anchor_summary.paired_z
             metrics["testingLossCategories"] = anchor_summary.to_status_categories()
 
-            test_loss_history.append(test_loss)
-            if len(test_loss_history) > 120:
-                del test_loss_history[:-120]
-            test_step_indices.append(max(0, int(global_step) - 1))
-            if len(test_step_indices) > 120:
-                del test_step_indices[:-120]
+            eval_step_idx = max(0, int(global_step) - 1)
+            if test_step_indices and eval_step_idx <= test_step_indices[-1] and int(global_step) > test_step_indices[-1]:
+                eval_step_idx = int(global_step)
+            _record_eval_point(test_loss, eval_step_idx)
 
             prev_best = float(metrics.get("bestTestingLoss") or 999.0)
             live_test = float(metrics.get("liveTestingLoss") or prev_best)
@@ -2397,9 +4997,13 @@ def run_continuous(args: argparse.Namespace) -> int:
 
             is_better, better_reason = eval_metrics.is_statistically_better(anchor_summary, prev_best)
             if is_better:
-                cand_ver = best_candidate_version or next_candidate_version(adapters_dir, metrics=metrics, active_version=active_ver)
-                save_best_peft(cand_ver)
-                best_cpu_sd = {k: v.detach().cpu().clone() for k, v in get_peft_model_state_dict(model).items()}
+                cand_ver = best_candidate_version or session_candidate_version
+                save_best_peft(cand_ver, gathered_state=round_gathered_sd)
+                best_cpu_sd = (
+                    {k: v.detach().cpu().clone() for k, v in round_gathered_sd.items()}
+                    if round_gathered_sd is not None
+                    else _get_full_peft_state()
+                )
                 metrics["bestTestingLoss"] = test_loss
                 metrics["bestTaskLosses"] = dict(anchor_summary.task_losses)
                 metrics["improvedSincePromote"] = int(metrics.get("improvedSincePromote", 0)) + 1
@@ -2448,14 +5052,28 @@ def run_continuous(args: argparse.Namespace) -> int:
 
             if fit_cfg.mode == "act":
                 if fit_decision.restore_best:
-                    set_peft_model_state_dict(model, best_cpu_sd)
+                    _restore_full_peft_state(best_cpu_sd, reset_optimizer=True)
+                    warm_optimizer_slot.reset(reason="fit_control_rollback")
+                    if cluster_session is not None:
+                        cluster_session.reset_momentum_on_rollback(
+                            round_num,
+                            best_cpu_sd,
+                            adapter_config=_build_adapter_config_dict(),
+                        )
                     restored_this_round = True
                 base_lr = float(fit_decision.levers["lr"])
                 weight_decay = float(fit_decision.levers["wd"])
                 round_steps = int(fit_decision.levers["round_steps"])
                 gold_reuse_fraction = float(fit_decision.levers["reuse"])
             elif worse_streak_fired:
-                set_peft_model_state_dict(model, best_cpu_sd)
+                _restore_full_peft_state(best_cpu_sd, reset_optimizer=True)
+                warm_optimizer_slot.reset(reason="worse_streak_rollback")
+                if cluster_session is not None:
+                    cluster_session.reset_momentum_on_rollback(
+                        round_num,
+                        best_cpu_sd,
+                        adapter_config=_build_adapter_config_dict(),
+                    )
                 restored_this_round = True
                 base_lr = max(min_lr, base_lr * lr_decay)
                 log(f"Observe-mode overfit guard: restored best PEFT weights & decayed LR -> {base_lr:.2e}")
@@ -2488,8 +5106,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                 log(f"WARN: round {round_num} checkpoint save note: {ck_exc}")
 
             fit_status_payload = fit_control.build_status_payload(fit_env, fit_verdict, fit_cfg)
-            update_status(
-                status_path,
+            _emit_status(
                 method=training_method,
                 datasets=selected_datasets,
                 baseModelTag=base_model_tag,
@@ -2527,11 +5144,12 @@ def run_continuous(args: argparse.Namespace) -> int:
                 globalStep=int(global_step),
                 completedRounds=int(round_num),
                 highestVersionNum=int(metrics.get("highestVersionNum", 0) or 0),
-                candidateVersion=best_candidate_version or "",
+                candidateVersion=session_candidate_version,
                 evalLossHistory=list(test_loss_history),
                 improvedSincePromote=int(metrics.get("improvedSincePromote", 0)),
                 diskFreedGb=round(float(metrics["diskFreedGb"]), 2),
-                adapterVersion=best_candidate_version or active_ver,
+                adapterVersion=session_candidate_version,
+                activeVersion=active_ver,
                 continuousEnabled=is_continuous_armed(cfg),
                 stopRequested=is_stop_requested(cfg),
                 learningRate=base_lr,
@@ -2544,14 +5162,13 @@ def run_continuous(args: argparse.Namespace) -> int:
 
             def _run_sealed_blind_audit_and_stage(trigger_label: str) -> bool:
                 """Restore best_cpu_sd, run the 128-task sealed blind audit, and write pending-promotion.json only if it passes."""
-                nonlocal has_unpromoted_best, best_candidate_dir, best_candidate_version
+                nonlocal has_unpromoted_best, best_candidate_dir, best_candidate_version, session_candidate_version
                 if best_candidate_dir is None or best_candidate_version is None:
                     return False
-                set_peft_model_state_dict(model, best_cpu_sd)
+                _restore_full_peft_state(best_cpu_sd, reset_optimizer=False)
                 audit_summary: Optional[eval_metrics.EvalSummary] = None
                 if audit_tensors:
-                    update_status(
-                        status_path,
+                    _emit_status(
                         state="evaluating",
                         stage="evaluating_test",
                         stageIndex=4,
@@ -2565,6 +5182,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                         eval_batch_size=eval_batch_size,
                         category_weights=eval_cat_weights,
                         ref_task_losses=metrics.get("liveAuditTaskLosses") or {},
+                        pp_coord=pp_coord if pp_active else None,
                     )
                     live_audit_val = metrics.get("liveAuditTestingLoss")
                     if audit_summary.task_count <= 0 or not _is_finite(audit_summary.macro_loss):
@@ -2576,8 +5194,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                     metrics["auditPairedSe"] = audit_summary.paired_se
                     metrics["auditPairedZ"] = audit_summary.paired_z
                     _atomic_write_json(metrics_path, metrics)
-                    update_status(
-                        status_path,
+                    _emit_status(
                         auditTestingLoss=metrics["auditTestingLoss"],
                         liveAuditTestingLoss=live_audit_val,
                         auditPairedSe=audit_summary.paired_se,
@@ -2607,7 +5224,11 @@ def run_continuous(args: argparse.Namespace) -> int:
                         best_candidate_version = None
                         has_unpromoted_best = False
                         metrics["improvedSincePromote"] = 0
+                        session_candidate_version = next_candidate_version(
+                            adapters_dir, metrics=metrics, active_version=active_ver
+                        )
                         _atomic_write_json(metrics_path, metrics)
+                        _emit_status()
                         return False
                     log(
                         f"[audit-guard] PASSED 128-task Blind Audit ({a_sec:.1f}s): "
@@ -2645,9 +5266,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                 if is_schedule_window_closed(cfg) or is_window_end_epoch_reached(window_end_epoch) or is_pause_for_query_requested(cfg):
                     ckpt_save_dir = checkpoints_dir / "latest_schedule_checkpoint"
                     try:
-                        ckpt_save_dir.mkdir(parents=True, exist_ok=True)
-                        model.save_pretrained(str(ckpt_save_dir))
-                        tokenizer.save_pretrained(str(ckpt_save_dir))
+                        _save_peft_dir(ckpt_save_dir, gathered_state=round_gathered_sd)
                         save_checkpoint_meta(
                             state_dir,
                             {
@@ -2697,15 +5316,60 @@ def run_continuous(args: argparse.Namespace) -> int:
             if _run_sealed_blind_audit_and_stage("exit"):
                 return EXIT_PROMOTE_AND_STOP if (is_stop_requested(cfg) or getattr(args, "stage_on_exit", False)) else EXIT_PROMOTE_AND_CONTINUE
         return EXIT_CLEAN_STOP
-    except (torch.cuda.OutOfMemoryError, RuntimeError) as loop_exc:
+    except Exception as loop_exc:
         if is_oom_error(loop_exc):
             return _handle_cuda_oom(
                 "train_lora",
                 f"CUDA OOM in training/evaluation loop ({type(loop_exc).__name__}); requesting VRAM profile step-down...",
                 status_path=status_path,
+                adapter_version=session_candidate_version,
+                active_version=active_ver,
             )
+        try:
+            _emit_status(
+                lastError=f"{type(loop_exc).__name__}: {loop_exc}",
+                lastErrorStage="train_lora",
+            )
+        except Exception:
+            pass
         raise
     finally:
+        # Shut down Stage-0 pipeline coordinator cleanly so Stage-1 worker exits on MSG_DONE
+        if pp_coord is not None:
+            try:
+                pp_coord.shutdown()
+            except Exception as pp_shut_exc:
+                log(f"WARN: pipeline coordinator shutdown note ({pp_shut_exc})")
+        elif pp_link is not None:
+            try:
+                pp_link.close()
+            except Exception:
+                pass
+        # Notify :11438 cluster coordinator that training session is ending so workers exit training mode cleanly
+        if cluster_session is not None:
+            try:
+                end_reason = (
+                    "schedule_window_closed"
+                    if is_schedule_window_closed(cfg)
+                    else ("stop_requested" if is_stop_requested(cfg) else "session_complete")
+                )
+                cluster_session.end_session(reason=end_reason)
+                cluster_session.client.close()
+            except Exception:
+                pass
+            _set_windows_keep_awake(False)
+            try:
+                _emit_status(
+                    clusterTrainingActive=False,
+                    cluster_training_active=False,
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                _emit_status()
+            except Exception:
+                pass
         # Clean up any unused prefetched round bundle & thread pool
         if prefetch_future is not None:
             try:
@@ -2749,6 +5413,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--coordinator-url", default=None, help="Rust :11438 cluster coordinator URL (default env OFLO_CLUSTER_COORDINATOR_URL)")
     p.add_argument("--cluster-token", default=None, help="Cluster Bearer token (default env OFLO_CLUSTER_TOKEN)")
     p.add_argument("--node-id", default=None, help="Server nodeId for cluster rounds")
+    p.add_argument("--session-id", default=None, help="Explicit trainingSessionId (UUIDv4)")
+    p.add_argument("--fresh-session", action="store_true", help="Start a brand-new session (fresh UUID & step-0 eval)")
+    p.add_argument("--skip-prewarm", action="store_true", help="Skip initial cluster prewarm (used on VRAM profile step-down retries)")
+    p.add_argument("--parallelism-mode", default=None, choices=["auto", "data_parallel", "pipeline_model_parallel", "hybrid"], help="Override cluster parallelism mode")
+    p.add_argument("--require-cluster", action="store_true", help="Fail loudly instead of degrading to solo mode")
     return p
 
 

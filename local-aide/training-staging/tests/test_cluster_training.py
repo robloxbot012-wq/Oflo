@@ -117,6 +117,8 @@ class CamelCaseSchemaParityTests(unittest.TestCase):
         rust_projected = {
             "clusterTraining": {
                 "enabled": True,
+                "nodeMode": "server",  # stale nested value MUST lose to top-level
+                "networkLinkMode": "lan",  # stale nested value MUST lose to top-level
                 "syncStrategy": "diLoCo",
                 "syncEverySteps": 8,
                 "outerLr": 0.7,
@@ -407,127 +409,40 @@ class DiLoCoAggregationAndElasticDropTests(unittest.TestCase):
         self.assertAlmostEqual(val, 3.99, places=5)
 
 
-class SyncDdpLaunchSpecTests(unittest.TestCase):
-    def test_windows_prefers_gloo_linux_cuda_prefers_nccl_and_excludes_host(self) -> None:
-        peers = _make_sample_peers(host_contributes=False)
-        win_spec = ct.build_ddp_launch_spec(
-            peers,
-            local_node_id="server-5080",
-            script_path=TRAINING_ROOT / "train_lora.py",
-            network_link_mode="ethernet",
-            platform_name="win32",
+    def test_single_survivor_applies_exact_one_x_update_and_zeros_momentum(self) -> None:
+        base = {"w": [[1.0, 2.0]]}
+        updates = [
+            {"nodeId": "srv-1", "nodeMode": "server", "actualTrainedSamples": 16, "weights": {"w": [[3.0, 5.0]]}},
+            {"nodeId": "worker-1", "nodeMode": "worker", "dropped": True, "dropReason": "oom"},
+        ]
+        res = ct.aggregate_lora_deltas(
+            base,
+            updates,
+            prev_momentum={"w": [[10.0, -10.0]]},
+            outer_lr=0.7,
+            outer_momentum=0.9,
+            round_num=3,
         )
-        self.assertEqual(win_spec["backend"], "gloo")
-        self.assertEqual(win_spec["worldSize"], 2)
-        self.assertEqual(win_spec["nnodes"], 2)
-        self.assertEqual(win_spec["nodeRank"], 0)
-        self.assertEqual(win_spec["masterAddr"], "192.168.50.10")
-        self.assertEqual(win_spec["command"][0], "torchrun")
-        self.assertEqual(win_spec["env"]["MASTER_ADDR"], "192.168.50.10")
-        self.assertEqual(win_spec["env"]["MASTER_PORT"], "29500")
-        self.assertEqual(win_spec["env"]["WORLD_SIZE"], "2")
-        self.assertEqual(win_spec["env"]["NODE_RANK"], "0")
-        self.assertEqual(win_spec["env"]["GLOO_SOCKET_IFNAME"], "Ethernet")
-        self.assertEqual(win_spec["env"]["NCCL_SOCKET_IFNAME"], "Ethernet")
-        self.assertEqual(win_spec["env"]["TQDM_ASCII"], " 123456789#")
-        self.assertEqual([e["nodeId"] for e in win_spec["excludedNodes"]], ["host-workstation"])
-
-        # Excluded host cannot launch as an active rank
-        with self.assertRaises(ValueError):
-            ct.build_ddp_launch_spec(
-                peers,
-                local_node_id="host-workstation",
-                script_path=TRAINING_ROOT / "train_lora.py",
-                platform_name="win32",
-            )
-
-        # Linux CUDA prefers nccl and binds eth0
-        linux_spec = ct.build_ddp_launch_spec(
-            peers,
-            local_node_id="oflonode-4070",
-            script_path="/opt/oflo/train_lora.py",
-            network_link_mode="ethernet",
-            platform_name="linux",
-            cuda_available=True,
-        )
-        self.assertEqual(linux_spec["backend"], "nccl")
-        self.assertEqual(linux_spec["nodeRank"], 1)
-        self.assertEqual(linux_spec["env"]["NCCL_SOCKET_IFNAME"], "eth0")
-        self.assertEqual(linux_spec["env"]["GLOO_SOCKET_IFNAME"], "eth0")
-        self.assertEqual(linux_spec["env"]["NCCL_IB_DISABLE"], "1")
+        w = res["newWeights"]["w"]
+        v = res["momentum"]["w"]
+        w0 = float(w[0][0]) if not hasattr(w, "item") else float(w[0, 0])
+        w1 = float(w[0][1]) if not hasattr(w, "item") else float(w[0, 1])
+        v0 = float(v[0][0]) if not hasattr(v, "item") else float(v[0, 0])
+        self.assertAlmostEqual(w0, 3.0, places=5)
+        self.assertAlmostEqual(w1, 5.0, places=5)
+        self.assertAlmostEqual(v0, 0.0, places=5)
+        self.assertTrue(res["elasticDropSurvived"])
 
 
-class AuthenticatedHttpDeltaSyncTests(unittest.TestCase):
-    def test_auth_sha256_tamper_rejection_and_roundtrip_checkpoint_sync(self) -> None:
-        token = "test-cluster-bearer-secret"
-        state = ct.ClusterTrainCoordinatorState(
-            auth_token=token,
-            base_model="qwen3:14b",
-            peers=_make_sample_peers(host_contributes=True),
-        )
-        srv = ct.ClusterTrainHttpServer(state, host="127.0.0.1", port=0)
-        url = srv.start()
-        try:
-            unauth = ct.ClusterTrainHttpClient(url, auth_token="")
-            code, _ = unauth._request_json("GET", "/oflo/cluster/train/status")
-            self.assertEqual(code, 401)
-
-            client = ct.ClusterTrainHttpClient(url, auth_token=token)
-            st = client.get_status()
-            self.assertEqual(st["syncStrategy"], "diLoCo")
-            self.assertEqual(st["baseModel"], "qwen3:14b")
-
-            # SHA-256 tamper rejected with 400
-            bad_code, bad_body = client._request_json(
-                "POST",
-                "/oflo/cluster/train/upload-delta",
-                {
-                    "round": 1,
-                    "nodeId": "oflonode-4070",
-                    "sampleCount": 40,
-                    "sha256": "f" * 64,
-                    "payloadBase64": base64.b64encode(b"corrupted").decode("ascii"),
-                },
-            )
-            self.assertEqual(bad_code, 400)
-            self.assertIn("SHA-256 mismatch", bad_body.get("error", ""))
-
-            # Valid authenticated upload
-            worker_w = {"layer0.lora_A.weight": [[1.5, -0.5], [0.25, 0.75]]}
-            up = client.upload_delta(
-                round_num=1,
-                node_id="oflonode-4070",
-                sample_count=40,
-                weights=worker_w,
-                node_mode="node",
-                vram_total_mb=12288,
-            )
-            self.assertTrue(up["ok"])
-            self.assertEqual(up["deltasReceivedForRound"], 1)
-
-            # Publish merged checkpoint & verify worker downloads + checks SHA-256
-            acfg = {"peft_type": "LORA", "r": 16, "lora_alpha": 16}
-            state.publish_checkpoint(
-                round_num=1,
-                weights=worker_w,
-                adapter_config=acfg,
-                adapter_version="v1",
-                participating_nodes=2,
-                contributor_node_ids=["server-5080", "oflonode-4070"],
-                total_sample_count=100,
-            )
-            with tempfile.TemporaryDirectory() as td:
-                dest = Path(td) / "synced_peft"
-                ckpt = client.download_checkpoint(1, dest_peft_dir=dest)
-                self.assertEqual(ckpt["round"], 1)
-                self.assertEqual(ckpt["adapterVersion"], "v1")
-                self.assertTrue((dest / "adapter_model.safetensors").is_file())
-                self.assertTrue((dest / "adapter_config.json").is_file())
-                reloaded, reloaded_cfg, _ = ct.load_lora_weights(dest)
-                self.assertIn("layer0.lora_A.weight", reloaded)
-                self.assertEqual(reloaded_cfg["r"], 16)
-        finally:
-            srv.stop()
+class LegacyV24RemovalTests(unittest.TestCase):
+    def test_legacy_v24_symbols_are_removed_from_cluster_trainer(self) -> None:
+        for removed in (
+            "ClusterTrainHttpServer",
+            "ClusterTrainHttpClient",
+            "build_ddp_launch_spec",
+            "compute_hardware_training_profile",
+        ):
+            self.assertFalse(hasattr(ct, removed), f"Legacy v2.4 symbol {removed} must be deleted")
 
 
 class CliAndRunTrainingPs1ClusterIntegrationTests(unittest.TestCase):
@@ -754,42 +669,7 @@ class CliAndRunTrainingPs1ClusterIntegrationTests(unittest.TestCase):
             self.assertEqual(status_rust["combinedVramMb"], 16384 + 12288)
             self.assertEqual(status_rust["participatingNodes"], ["server-5080", "oflonode-4070"])
 
-    def test_hardware_maximizer_and_coordinator_shard_streaming(self) -> None:
-        peers = [
-            {"nodeId": "server-pro4000", "hostName": "ServerPC", "nodeMode": "server", "vramTotalMb": 24467, "gpuName": "RTX PRO 4000 Blackwell"},
-            {"nodeId": "host-5080", "hostName": "DESKTOP-UG77E1I", "nodeMode": "host", "vramTotalMb": 16303, "gpuName": "RTX 5080", "contributeHostHardware": True},
-        ]
-        srv_prof = ct.compute_hardware_training_profile(peers, "server-pro4000", {"batch_size": 2, "lora_r": 16})
-        host_prof = ct.compute_hardware_training_profile(peers, "host-5080", {"batch_size": 2, "lora_r": 16})
-        # Combined 40GB pool scales unified LoRA rank to 32 on BOTH nodes so DiLoCo averaging matches exact shapes
-        self.assertEqual(srv_prof["lora_r"], 32)
-        self.assertEqual(host_prof["lora_r"], 32)
-        self.assertEqual(srv_prof["batch_size"], 4)
-        self.assertEqual(srv_prof["eval_batch_size"], 4)
-        self.assertEqual(srv_prof["max_seq_len"], 2048)
-        self.assertEqual(host_prof["batch_size"], 4)
-        self.assertEqual(host_prof["eval_batch_size"], 2)
-        self.assertEqual(host_prof["max_seq_len"], 1536)
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            ds = root / "train.jsonl"
-            ds.write_text("\n".join(json.dumps({"id": i, "text": f"sample {i}"}) for i in range(20)) + "\n", encoding="utf-8")
-            plan = ct.plan_cluster_training_shards(peers, dataset_path=ds, output_dir=root / "shards", write_shards=True)
-            state = ct.ClusterTrainCoordinatorState(auth_token="test-tok", peers=peers)
-            state.plan = plan
-            state.active = True
-            srv = ct.ClusterTrainHttpServer(state, host="127.0.0.1", port=0)
-            url = srv.start()
-            try:
-                cli = ct.ClusterTrainHttpClient(url, auth_token="test-tok")
-                pulled = cli.download_shard(1, "host-5080", dest_path=root / "pulled_host.jsonl", poll_timeout_sec=5.0)
-                self.assertGreater(pulled["sampleCount"], 0)
-                self.assertTrue(Path(pulled["shardPath"]).is_file())
-            finally:
-                srv.stop()
-
-    def test_ensure_round_dataset_fallback_and_checkpoint_download_ack(self) -> None:
+    def test_ensure_round_dataset_fallback_without_missing_drive_crash(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             gold = root / "datasets" / "distilled" / "gold.jsonl"
@@ -799,7 +679,6 @@ class CliAndRunTrainingPs1ClusterIntegrationTests(unittest.TestCase):
                 encoding="utf-8",
             )
             missing_train = root / "datasets" / "train.jsonl"
-            # Missing train.jsonl + nonexistent drive letter in config must still produce a valid dataset
             cfg = {
                 "gold_dataset_path": r"Z:\nonexistent-drive-oflo-test\datasets\distilled\gold.jsonl",
                 "round_tmp_dir": r"Z:\nonexistent-drive-oflo-test\state\round_tmp",
@@ -809,28 +688,6 @@ class CliAndRunTrainingPs1ClusterIntegrationTests(unittest.TestCase):
             resolved = ct.ensure_round_dataset(cfg, missing_train, root, round_num=1)
             self.assertTrue(resolved.is_file())
             self.assertGreaterEqual(len(ct._read_jsonl_lines(resolved)), 2)
-
-            # Verify coordinator records per-node checkpoint downloads before server.stop()
-            state = ct.ClusterTrainCoordinatorState(auth_token="ack-tok", peers=[])
-            state.publish_checkpoint(
-                round_num=1,
-                weights={"layer.weight": [[1.0, 2.0]]},
-                adapter_version="v1",
-                participating_nodes=2,
-                contributor_node_ids=["server-1", "worker-1"],
-                total_sample_count=6,
-                fmt="json",
-            )
-            srv = ct.ClusterTrainHttpServer(state, host="127.0.0.1", port=0)
-            url = srv.start()
-            try:
-                cli = ct.ClusterTrainHttpClient(url, auth_token="ack-tok")
-                dl = cli.download_checkpoint(1, node_id="worker-1", poll_timeout_sec=5.0)
-                self.assertEqual(dl["adapterVersion"], "v1")
-                acked = state.wait_for_checkpoint_downloads(1, ["worker-1"], timeout_sec=1.0)
-                self.assertIn("worker-1", acked)
-            finally:
-                srv.stop()
 
 
 if __name__ == "__main__":

@@ -957,10 +957,12 @@ public sealed class OfloConfigStore
                     obj["clusterTraining"] = new JsonObject
                     {
                         ["enabled"] = clusterTrainEnabled,
-                        ["nodeMode"] = clusterCfg.NodeMode == ClusterMachineRole.Host ? "host" : "server",
                         ["contributeHostHardware"] = clusterCfg.ContributeHostHardware,
                         ["networkLinkMode"] = clusterCfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet ? "ethernet" : "lan",
                         ["syncStrategy"] = clusterTrain.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "syncDdpGloo" : "diLoCo",
+                        ["parallelismMode"] = clusterTrain.ParallelismMode.ToCliArg(),
+                        ["requireCluster"] = clusterTrain.RequireCluster,
+                        ["freshSession"] = clusterTrain.FreshSession,
                         ["syncEverySteps"] = clusterTrain.SyncEverySteps,
                         ["outerLr"] = clusterTrain.OuterLr,
                         ["outerMomentum"] = clusterTrain.OuterMomentum,

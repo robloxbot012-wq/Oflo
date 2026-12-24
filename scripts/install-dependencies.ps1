@@ -374,31 +374,50 @@ if (-not $CheckOnly) {
     if (Test-IsElevated) {
         $clusterPrivateSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
         $fwSpecs = @(
-            @{ Name = "Oflo Local Router (11434)"; Proto = "TCP"; Port = 11434; DirectSubnetScoped = $false },
-            @{ Name = "Oflo LAN Monitor & Control (11435)"; Proto = "TCP"; Port = 11435; DirectSubnetScoped = $false },
-            @{ Name = "Oflo LAN Discovery (11437)"; Proto = "UDP"; Port = 11437; DirectSubnetScoped = $false },
-            @{ Name = "Oflo Cluster Control Plane (11438)"; Proto = "TCP"; Port = 11438; DirectSubnetScoped = $true },
-            @{ Name = "Oflo Cluster Slot Guard (11442)"; Proto = "TCP"; Port = 11442; DirectSubnetScoped = $true },
-            @{ Name = "Oflo Cluster RPC Guard (50052)"; Proto = "TCP"; Port = 50052; DirectSubnetScoped = $true }
+            @{ Name = "Oflo Local Router (11434)"; Proto = "TCP"; Port = 11434 },
+            @{ Name = "Oflo LAN Monitor & Control (11435)"; Proto = "TCP"; Port = 11435 },
+            @{ Name = "Oflo LAN Discovery (11437)"; Proto = "UDP"; Port = 11437 },
+            @{ Name = "Oflo Cluster Control Plane (11438)"; Proto = "TCP"; Port = 11438 },
+            @{ Name = "Oflo Cluster Helper Draft (11440)"; Proto = "TCP"; Port = 11440 },
+            @{ Name = "Oflo Cluster Slot Guard (11442)"; Proto = "TCP"; Port = 11442 },
+            @{ Name = "Oflo Cluster Pipeline Rendezvous (29500)"; Proto = "TCP"; Port = 29500 },
+            @{ Name = "Oflo Cluster RPC Guard (50052)"; Proto = "TCP"; Port = 50052 }
         )
         foreach ($fw in $fwSpecs) {
             try {
                 $existing = Get-NetFirewallRule -DisplayName $fw.Name -ErrorAction SilentlyContinue
-                if ($fw.DirectSubnetScoped) {
-                    if (-not $existing) {
-                        New-NetFirewallRule -DisplayName $fw.Name -Direction Inbound -Action Allow -Protocol $fw.Proto -LocalPort $fw.Port -RemoteAddress $clusterPrivateSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
-                    } else {
-                        Set-NetFirewallRule -DisplayName $fw.Name -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
-                        $existing | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
-                    }
-                } elseif (-not $existing) {
-                    New-NetFirewallRule -DisplayName $fw.Name -Direction Inbound -Action Allow -Protocol $fw.Proto -LocalPort $fw.Port -Profile Private,Domain -ErrorAction SilentlyContinue | Out-Null
+                if (-not $existing) {
+                    New-NetFirewallRule -DisplayName $fw.Name -Direction Inbound -Action Allow -Protocol $fw.Proto -LocalPort $fw.Port -RemoteAddress $clusterPrivateSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
+                } else {
+                    Set-NetFirewallRule -DisplayName $fw.Name -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+                    $existing | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
                 }
             } catch {}
         }
-        Write-Ok "Verified Private/Domain & subnet-scoped direct-Ethernet Windows Firewall rules for Oflo LAN & Cluster ports."
+
+        $programRuleSpecs = @(
+            @{ Name = "Oflo Program Allow - oflo-mcp.exe"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-mcp.exe"), (Join-Path $InstallRoot "oflo-mcp.exe")) },
+            @{ Name = "Oflo Program Allow - oflo-node.exe"; Paths = @((Join-Path $InstallRoot "rust\bin\oflo-node.exe"), (Join-Path $InstallRoot "oflo-node.exe"), (Join-Path $InstallRoot "dist-node\oflo-node.exe")) },
+            @{ Name = "Oflo Program Allow - Oflo.exe"; Paths = @((Join-Path $InstallRoot "Oflo.exe"), (Join-Path $InstallRoot "dist\Oflo.exe")) },
+            @{ Name = "Oflo Program Allow - OfloNode.exe"; Paths = @((Join-Path $InstallRoot "OfloNode.exe"), (Join-Path $InstallRoot "dist-node\OfloNode.exe")) },
+            @{ Name = "Oflo Program Allow - training python.exe"; Paths = @($venvPy) }
+        )
+        foreach ($pr in $programRuleSpecs) {
+            $progPath = $pr.Paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+            if (-not $progPath) { continue }
+            try {
+                $existingProg = Get-NetFirewallRule -DisplayName $pr.Name -ErrorAction SilentlyContinue
+                if (-not $existingProg) {
+                    New-NetFirewallRule -DisplayName $pr.Name -Direction Inbound -Action Allow -Program $progPath -RemoteAddress $clusterPrivateSubnets -Profile Any -ErrorAction SilentlyContinue | Out-Null
+                } else {
+                    Set-NetFirewallRule -DisplayName $pr.Name -Program $progPath -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null
+                    $existingProg | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
+                }
+            } catch {}
+        }
+        Write-Ok "Verified subnet-scoped Profile-Any Windows Firewall port & program rules for Oflo LAN/Direct-Ethernet & Cluster ports."
     } else {
-        Write-WarnMsg "Not elevated; skipping Private LAN Windows Firewall rules (re-run as Administrator on Server/Node PCs if needed)."
+        Write-WarnMsg "Not elevated; skipping subnet-scoped Windows Firewall rules (re-run as Administrator on Server/Node PCs if needed)."
     }
 
     if ($RegisterStartup) {

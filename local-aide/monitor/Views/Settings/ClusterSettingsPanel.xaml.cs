@@ -24,6 +24,22 @@ public sealed record WifiBackboneDecision(
     string AdvisoryMessage
 );
 
+public enum WorkerIssueSeverity
+{
+    None,
+    Transitional,
+    Error
+}
+
+public sealed record ClusterBannerPresentation(
+    bool Visible,
+    WorkerIssueSeverity Severity,
+    string Prefix,
+    string Text,
+    string ToneResourceKey,
+    string BackgroundResourceKey
+);
+
 public partial class ClusterSettingsPanel : UserControl
 {
     private static readonly JsonSerializerOptions PairJsonOpts = new()
@@ -433,24 +449,444 @@ public partial class ClusterSettingsPanel : UserControl
         }
     }
 
+    private static readonly string[] NodeIdPrefixes = { "node-", "server-", "host-", "local-" };
+
+    private static readonly string[] GenuineErrorMarkers =
+    {
+        "failed", "failure", "error", "refusing", "rejected", "corrupt",
+        "mismatch", "checksum", "not found", "missing", "denied",
+        "unauthorized", "forbidden", "timed out", "timeout", "crashed",
+        "exception", "exit code", "killed", "unreachable", "cannot ",
+        "could not", "unable to", "invalid ", "out of memory", "oom",
+        "connection refused"
+    };
+
+    private static readonly string[] TransitionalWaitKeywords =
+    {
+        "relay", "llama.cpp", "rpc binary", "binary", "model", "coordinator",
+        "shard", "sync", "artifact", "daemon", "connection", "peer", "server"
+    };
+
+    private static readonly string[] TransitionalRelayPhrases =
+    {
+        "binary relay", "model relay", "artifact relay", "relaying ",
+        "awaiting relay", "relay pending", "syncing binary", "staging binary",
+        "downloading binary", "fetching binary", "provisioning"
+    };
+
+    public static string CanonicalizeMachineName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string cur = raw.Trim();
+        bool stripped = true;
+        while (stripped && cur.Length > 0)
+        {
+            stripped = false;
+            foreach (var prefix in NodeIdPrefixes)
+            {
+                if (cur.Length > prefix.Length && cur.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    cur = cur[prefix.Length..].Trim();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        return cur;
+    }
+
+    private static bool LooksLikeIpAddress(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && System.Net.IPAddress.TryParse(value.Trim(), out _);
+
+    private static string NormalizeNonLoopbackIp(string? ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip)) return "";
+        string trimmed = ip.Trim();
+        if (string.Equals(trimmed, "localhost", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "127.0.0.1", StringComparison.Ordinal)
+            || string.Equals(trimmed, "::1", StringComparison.Ordinal)
+            || string.Equals(trimmed, "0.0.0.0", StringComparison.Ordinal)
+            || string.Equals(trimmed, "::", StringComparison.Ordinal)
+            || trimmed.StartsWith("127.", StringComparison.Ordinal))
+        {
+            return "";
+        }
+        return trimmed;
+    }
+
+    public static bool IsBenignTransitionalRelayMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        string s = message.Trim();
+
+        foreach (var marker in GenuineErrorMarkers)
+        {
+            if (s.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        if (s.Contains("waiting for", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var kw in TransitionalWaitKeywords)
+            {
+                if (s.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        foreach (var phrase in TransitionalRelayPhrases)
+        {
+            if (s.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    public static WorkerIssueSeverity ClassifyWorkerIssue(string? workerPhase, string? workerError)
+    {
+        if (!string.IsNullOrWhiteSpace(workerError))
+        {
+            return IsBenignTransitionalRelayMessage(workerError)
+                ? WorkerIssueSeverity.Transitional
+                : WorkerIssueSeverity.Error;
+        }
+        return string.Equals(workerPhase?.Trim(), "error", StringComparison.OrdinalIgnoreCase)
+            ? WorkerIssueSeverity.Error
+            : WorkerIssueSeverity.None;
+    }
+
+    private static string ExtractCanonicalNodeName(ContributingGpuNodeDto node)
+    {
+        string fromMachine = CanonicalizeMachineName(node.MachineName);
+        string fromId = CanonicalizeMachineName(node.NodeId);
+        if (!string.IsNullOrEmpty(fromMachine) && !LooksLikeIpAddress(fromMachine))
+            return fromMachine;
+        if (!string.IsNullOrEmpty(fromId) && !LooksLikeIpAddress(fromId))
+            return fromId;
+        return !string.IsNullOrEmpty(fromMachine) ? fromMachine : fromId;
+    }
+
+    private static string ExtractCanonicalNodeIp(ContributingGpuNodeDto node)
+    {
+        string ip = NormalizeNonLoopbackIp(node.PreferredIp);
+        if (!string.IsNullOrEmpty(ip)) return ip;
+        string fromMachine = CanonicalizeMachineName(node.MachineName);
+        if (LooksLikeIpAddress(fromMachine))
+            return NormalizeNonLoopbackIp(fromMachine);
+        string fromId = CanonicalizeMachineName(node.NodeId);
+        if (LooksLikeIpAddress(fromId))
+            return NormalizeNonLoopbackIp(fromId);
+        return "";
+    }
+
+    private static bool HasPrefix(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string trimmed = raw.Trim();
+        foreach (var p in NodeIdPrefixes)
+        {
+            if (trimmed.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static int ScoreWorkerNode(ContributingGpuNodeDto n)
+    {
+        int score = 0;
+        if (n.Online) score += 100;
+        string phase = ClusterTelemetryFormatter.NormalizeWorkerPhaseKey(n.WorkerPhase);
+        if (!string.IsNullOrEmpty(phase) && phase != "idle" && phase != "offline_solo")
+            score += phase == "error" ? 10 : 40;
+        if (n.VramTotalMb > 0) score += 20;
+        if (n.UtilPct > 0 || n.VramUsedMb > 0) score += 15;
+        if (n.ThroughputMetric > 0) score += 10;
+        if (n.IsLocalMachine) score += 10;
+        if (!string.IsNullOrWhiteSpace(n.MachineName) && !HasPrefix(n.MachineName) && !LooksLikeIpAddress(n.MachineName))
+            score += 8;
+        if (!string.IsNullOrEmpty(NormalizeNonLoopbackIp(n.PreferredIp)))
+            score += 5;
+        return score;
+    }
+
+    private static string ChooseBetterDisplayName(ContributingGpuNodeDto primary, ContributingGpuNodeDto secondary)
+    {
+        string pCanon = ExtractCanonicalNodeName(primary);
+        string sCanon = ExtractCanonicalNodeName(secondary);
+        if (string.IsNullOrEmpty(pCanon)) return sCanon;
+        if (string.IsNullOrEmpty(sCanon)) return pCanon;
+
+        bool pRealHost = !LooksLikeIpAddress(pCanon);
+        bool sRealHost = !LooksLikeIpAddress(sCanon);
+        if (pRealHost != sRealHost) return pRealHost ? pCanon : sCanon;
+
+        bool pUnprefixed = !HasPrefix(primary.MachineName) && !string.IsNullOrWhiteSpace(primary.MachineName);
+        bool sUnprefixed = !HasPrefix(secondary.MachineName) && !string.IsNullOrWhiteSpace(secondary.MachineName);
+        if (pUnprefixed != sUnprefixed) return pUnprefixed ? pCanon : sCanon;
+
+        bool pHasUpper = pCanon.Any(char.IsUpper);
+        bool sHasUpper = sCanon.Any(char.IsUpper);
+        if (pHasUpper != sHasUpper) return pHasUpper ? pCanon : sCanon;
+
+        return pCanon;
+    }
+
+    private static bool IsGenericGpuName(string? gpu) =>
+        string.IsNullOrWhiteSpace(gpu)
+        || string.Equals(gpu.Trim(), "Cluster GPU", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(gpu.Trim(), "Unavailable", StringComparison.OrdinalIgnoreCase);
+
+    private static ContributingGpuNodeDto MergeDuplicateWorkerNode(
+        ContributingGpuNodeDto existing,
+        ContributingGpuNodeDto incoming,
+        string canonLocalMachine)
+    {
+        var (primary, secondary) = ScoreWorkerNode(incoming) > ScoreWorkerNode(existing)
+            ? (incoming, existing)
+            : (existing, incoming);
+
+        string displayName = ChooseBetterDisplayName(primary, secondary);
+        string canonIp = ExtractCanonicalNodeIp(primary);
+        if (string.IsNullOrEmpty(canonIp)) canonIp = ExtractCanonicalNodeIp(secondary);
+
+        bool isLocal = primary.IsLocalMachine
+            || secondary.IsLocalMachine
+            || (!string.IsNullOrEmpty(canonLocalMachine)
+                && string.Equals(displayName, canonLocalMachine, StringComparison.OrdinalIgnoreCase));
+
+        string pPhase = ClusterTelemetryFormatter.NormalizeWorkerPhaseKey(primary.WorkerPhase);
+        string sPhase = ClusterTelemetryFormatter.NormalizeWorkerPhaseKey(secondary.WorkerPhase);
+        string mergedPhase = !string.IsNullOrEmpty(pPhase) && pPhase != "idle"
+            ? primary.WorkerPhase
+            : (!string.IsNullOrEmpty(sPhase) ? secondary.WorkerPhase : primary.WorkerPhase);
+
+        string? mergedErr = !string.IsNullOrWhiteSpace(primary.WorkerError)
+            ? primary.WorkerError
+            : ((string.IsNullOrEmpty(pPhase) || pPhase == "idle" || pPhase == "error")
+                ? secondary.WorkerError
+                : null);
+
+        string mergedGpu = !IsGenericGpuName(primary.GpuName)
+            ? primary.GpuName
+            : (!IsGenericGpuName(secondary.GpuName) ? secondary.GpuName : primary.GpuName);
+
+        string mergedTier = !string.IsNullOrWhiteSpace(primary.AssignedTrainingTier)
+            && !string.Equals(primary.AssignedTrainingTier, "solo_excluded", StringComparison.OrdinalIgnoreCase)
+            ? primary.AssignedTrainingTier
+            : (!string.IsNullOrWhiteSpace(secondary.AssignedTrainingTier) ? secondary.AssignedTrainingTier : primary.AssignedTrainingTier);
+
+        string mergedInfRole = !string.IsNullOrWhiteSpace(primary.AssignedInferenceRole)
+            && !string.Equals(primary.AssignedInferenceRole, "offline", StringComparison.OrdinalIgnoreCase)
+            ? primary.AssignedInferenceRole
+            : (!string.IsNullOrWhiteSpace(secondary.AssignedInferenceRole) ? secondary.AssignedInferenceRole : primary.AssignedInferenceRole);
+
+        return primary with
+        {
+            MachineName = string.IsNullOrWhiteSpace(displayName) ? primary.MachineName : displayName,
+            GpuName = mergedGpu,
+            VramTotalMb = Math.Max(primary.VramTotalMb, secondary.VramTotalMb),
+            VramUsedMb = Math.Max(primary.VramUsedMb, secondary.VramUsedMb),
+            RamTotalMb = Math.Max(primary.RamTotalMb, secondary.RamTotalMb),
+            UtilPct = Math.Max(primary.UtilPct, secondary.UtilPct),
+            Online = primary.Online || secondary.Online,
+            IsLocalMachine = isLocal,
+            WorkerPhase = mergedPhase,
+            WorkerError = mergedErr,
+            AssignedTrainingTier = mergedTier,
+            AssignedInferenceRole = mergedInfRole,
+            ThroughputMetric = Math.Max(primary.ThroughputMetric, secondary.ThroughputMetric),
+            PreferredIp = !string.IsNullOrEmpty(canonIp) ? canonIp : primary.PreferredIp,
+            EstimatedBandwidthMbps = Math.Max(primary.EstimatedBandwidthMbps, secondary.EstimatedBandwidthMbps),
+            FreeDiskGb = Math.Max(primary.FreeDiskGb, secondary.FreeDiskGb)
+        };
+    }
+
+    public static List<ContributingGpuNodeDto> DeduplicateWorkerNodes(
+        IEnumerable<ContributingGpuNodeDto>? nodes,
+        string? localMachineName = null)
+    {
+        var result = new List<ContributingGpuNodeDto>();
+        if (nodes == null) return result;
+
+        string canonLocal = CanonicalizeMachineName(localMachineName);
+        var keys = new List<(string CanonName, string CanonIp, bool IsLocal)>();
+
+        foreach (var rawNode in nodes)
+        {
+            if (rawNode == null) continue;
+            string canonName = ExtractCanonicalNodeName(rawNode);
+            string canonIp = ExtractCanonicalNodeIp(rawNode);
+            bool isLocal = rawNode.IsLocalMachine
+                || (!string.IsNullOrEmpty(canonLocal)
+                    && !string.IsNullOrEmpty(canonName)
+                    && string.Equals(canonName, canonLocal, StringComparison.OrdinalIgnoreCase));
+
+            var normalized = string.IsNullOrEmpty(canonName)
+                ? rawNode with { IsLocalMachine = isLocal }
+                : rawNode with { MachineName = canonName, IsLocalMachine = isLocal };
+
+            int matchIdx = -1;
+            for (int i = 0; i < result.Count; i++)
+            {
+                var k = keys[i];
+                bool nameMatch = !string.IsNullOrEmpty(canonName)
+                    && !string.IsNullOrEmpty(k.CanonName)
+                    && string.Equals(canonName, k.CanonName, StringComparison.OrdinalIgnoreCase);
+                bool ipMatch = !string.IsNullOrEmpty(canonIp)
+                    && !string.IsNullOrEmpty(k.CanonIp)
+                    && string.Equals(canonIp, k.CanonIp, StringComparison.OrdinalIgnoreCase);
+                bool localMatch = isLocal && k.IsLocal;
+
+                if (nameMatch || ipMatch || localMatch)
+                {
+                    matchIdx = i;
+                    break;
+                }
+            }
+
+            if (matchIdx >= 0)
+            {
+                var merged = MergeDuplicateWorkerNode(result[matchIdx], normalized, canonLocal);
+                result[matchIdx] = merged;
+                keys[matchIdx] = (
+                    ExtractCanonicalNodeName(merged),
+                    ExtractCanonicalNodeIp(merged),
+                    merged.IsLocalMachine
+                );
+            }
+            else
+            {
+                result.Add(normalized);
+                keys.Add((canonName, canonIp, isLocal));
+            }
+        }
+
+        return result;
+    }
+
+    public static ClusterBannerPresentation BuildClusterBannerPresentation(
+        IEnumerable<ContributingGpuNodeDto>? nodes,
+        IEnumerable<string>? clusterErrors = null,
+        string? daemonLastError = null,
+        string? localMachineName = null)
+    {
+        var genuineErrors = new List<string>();
+        var transitional = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddItem(string displayText, string rawReason)
+        {
+            if (string.IsNullOrWhiteSpace(displayText)) return;
+            string trimmed = displayText.Trim();
+            if (!seen.Add(trimmed)) return;
+            if (IsBenignTransitionalRelayMessage(rawReason))
+                transitional.Add(trimmed);
+            else
+                genuineErrors.Add(trimmed);
+        }
+
+        if (!string.IsNullOrWhiteSpace(daemonLastError))
+        {
+            string trimmed = daemonLastError.Trim();
+            AddItem($"Daemon: {trimmed}", trimmed);
+        }
+
+        if (clusterErrors != null)
+        {
+            foreach (var err in clusterErrors)
+            {
+                if (!string.IsNullOrWhiteSpace(err))
+                {
+                    string trimmed = err.Trim();
+                    AddItem(trimmed, trimmed);
+                }
+            }
+        }
+
+        var dedupedNodes = DeduplicateWorkerNodes(nodes, localMachineName);
+        foreach (var node in dedupedNodes)
+        {
+            var sev = ClassifyWorkerIssue(node.WorkerPhase, node.WorkerError);
+            if (sev == WorkerIssueSeverity.None) continue;
+            string name = !string.IsNullOrWhiteSpace(node.MachineName)
+                ? node.MachineName.Trim()
+                : CanonicalizeMachineName(node.NodeId);
+            string reason = !string.IsNullOrWhiteSpace(node.WorkerError)
+                ? node.WorkerError!.Trim()
+                : "Worker reported error phase";
+            AddItem($"{name}: {reason}", reason);
+        }
+
+        if (genuineErrors.Count > 0)
+        {
+            var all = new List<string>(genuineErrors.Count + transitional.Count);
+            all.AddRange(genuineErrors);
+            all.AddRange(transitional);
+            string combined = string.Join("  |  ", all);
+            return new ClusterBannerPresentation(
+                Visible: true,
+                Severity: WorkerIssueSeverity.Error,
+                Prefix: "[ CLUSTER ERROR ]",
+                Text: $"[ CLUSTER ERROR ] {combined}",
+                ToneResourceKey: "SignalDanger",
+                BackgroundResourceKey: "SurfaceControl");
+        }
+
+        if (transitional.Count > 0)
+        {
+            string combined = string.Join("  |  ", transitional);
+            return new ClusterBannerPresentation(
+                Visible: true,
+                Severity: WorkerIssueSeverity.Transitional,
+                Prefix: "[ CLUSTER STATUS ]",
+                Text: $"[ CLUSTER STATUS ] {combined}",
+                ToneResourceKey: "SignalWarning",
+                BackgroundResourceKey: "TintWarningBg");
+        }
+
+        return new ClusterBannerPresentation(
+            Visible: false,
+            Severity: WorkerIssueSeverity.None,
+            Prefix: "",
+            Text: "",
+            ToneResourceKey: "SignalDanger",
+            BackgroundResourceKey: "SurfaceControl");
+    }
+
     private void UpdateClusterErrorsBanner(ClusterStatusSnapshot? status, string? extraError = null)
     {
         if (ClusterErrorsBanner == null || ClusterErrorsBannerText == null) return;
+        var cfg = _configStore?.Load();
+        string localMachine = !string.IsNullOrWhiteSpace(cfg?.MachineName)
+            ? cfg!.MachineName.Trim()
+            : Environment.MachineName;
+        string localNodeId = cfg != null ? StatsPoller.BuildLocalHostNodeId(cfg) : "";
+
         var nodes = new List<ContributingGpuNodeDto>();
         if (status?.Leases is { Count: > 0 } leases)
         {
             foreach (var l in leases)
-                nodes.Add(ClusterTelemetryFormatter.FromLease(l));
+                nodes.Add(ClusterTelemetryFormatter.FromLease(l, localMachine, localNodeId));
         }
         else if (status?.ContributingNodes is { Count: > 0 } cn)
         {
             nodes.AddRange(cn);
         }
         string daemonErr = !string.IsNullOrWhiteSpace(extraError) ? extraError! : (_daemonService?.LastError ?? "");
-        string combined = ClusterTelemetryFormatter.FormatWorkerErrorBanner(nodes, status?.ClusterErrors, daemonErr);
-        if (!string.IsNullOrEmpty(combined))
+        var extraErrors = new List<string>();
+        if (status?.ClusterErrors is { Count: > 0 })
+            extraErrors.AddRange(status.ClusterErrors);
+        if (!string.IsNullOrWhiteSpace(status?.LocalWorkerError))
+            extraErrors.Add(status!.LocalWorkerError!.Trim());
+
+        var pres = BuildClusterBannerPresentation(nodes, extraErrors, daemonErr, localMachine);
+        if (pres.Visible)
         {
-            ClusterErrorsBannerText.Text = $"[ CLUSTER ERROR ] {combined}";
+            ClusterErrorsBanner.SetResourceReference(Border.BorderBrushProperty, pres.ToneResourceKey);
+            ClusterErrorsBanner.SetResourceReference(Border.BackgroundProperty, pres.BackgroundResourceKey);
+            ClusterErrorsBannerText.SetResourceReference(TextBlock.ForegroundProperty, pres.ToneResourceKey);
+            ClusterErrorsBannerText.Text = pres.Text;
             ClusterErrorsBanner.Visibility = Visibility.Visible;
         }
         else
@@ -465,15 +901,61 @@ public partial class ClusterSettingsPanel : UserControl
         if (ClusterWorkerLeasesPanel == null) return;
         ClusterWorkerLeasesPanel.Children.Clear();
 
-        var nodes = new List<ContributingGpuNodeDto>();
+        var cfg = _configStore?.Load();
+        string localMachine = !string.IsNullOrWhiteSpace(cfg?.MachineName)
+            ? cfg!.MachineName.Trim()
+            : Environment.MachineName;
+        string localNodeId = cfg != null ? StatsPoller.BuildLocalHostNodeId(cfg) : "";
+        string canonLocalMachine = CanonicalizeMachineName(localMachine);
+
+        var rawNodes = new List<ContributingGpuNodeDto>();
         if (status.Leases is { Count: > 0 } leases)
         {
             foreach (var l in leases)
-                nodes.Add(ClusterTelemetryFormatter.FromLease(l));
+                rawNodes.Add(ClusterTelemetryFormatter.FromLease(l, localMachine, localNodeId));
         }
         else if (status.ContributingNodes is { Count: > 0 } cn && cn.Any(n => !string.IsNullOrWhiteSpace(n.WorkerPhase) || !string.IsNullOrWhiteSpace(n.WorkerError)))
         {
-            nodes.AddRange(cn);
+            rawNodes.AddRange(cn);
+        }
+
+        // Deduplicate by canonical machine name / IP (+ deviceSlotId for multi-PCIe GPUs)
+        var nodes = DeduplicateWorkerNodes(rawNodes, localMachine);
+        if (status.ConfiguredPendingNodes is { Count: > 0 } pendingNodes)
+        {
+            foreach (var p in pendingNodes)
+            {
+                if (p == null) continue;
+                nodes.Add(p with { IsPendingLease = true, LeaseState = "pending" });
+            }
+        }
+
+        // Overlay local daemon worker phase/error/throughput if present on this status snapshot
+        string normLocalPhase = ClusterTelemetryFormatter.NormalizeWorkerPhaseKey(status.LocalWorkerPhase);
+        bool localPhaseAuthoritative = !status.IsCoordinator;
+        string? localWorkerErr = string.IsNullOrWhiteSpace(status.LocalWorkerError) ? null : status.LocalWorkerError.Trim();
+        if (!string.IsNullOrEmpty(normLocalPhase) || localWorkerErr != null || status.LocalWorkerThroughput is > 0)
+        {
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                var n = nodes[i];
+                bool isLocalNode = n.IsLocalMachine
+                    || (!string.IsNullOrEmpty(canonLocalMachine)
+                        && string.Equals(CanonicalizeMachineName(n.MachineName), canonLocalMachine, StringComparison.OrdinalIgnoreCase));
+                if (!isLocalNode)
+                    continue;
+                bool applyLocalPhase = !string.IsNullOrEmpty(normLocalPhase)
+                    && (localPhaseAuthoritative
+                        || !string.Equals(normLocalPhase, "idle", StringComparison.OrdinalIgnoreCase)
+                        || string.IsNullOrWhiteSpace(n.WorkerPhase));
+                nodes[i] = n with
+                {
+                    IsLocalMachine = true,
+                    WorkerPhase = applyLocalPhase ? normLocalPhase : n.WorkerPhase,
+                    WorkerError = localWorkerErr ?? (applyLocalPhase && normLocalPhase != "error" ? null : n.WorkerError),
+                    ThroughputMetric = status.LocalWorkerThroughput is double lt && double.IsFinite(lt) && lt > 0 ? lt : n.ThroughputMetric
+                };
+            }
         }
 
         if (nodes.Count == 0)
@@ -485,8 +967,22 @@ public partial class ClusterSettingsPanel : UserControl
         ClusterWorkerLeasesPanel.Visibility = Visibility.Visible;
         foreach (var node in nodes)
         {
-            bool hasErr = !string.IsNullOrWhiteSpace(node.WorkerError)
-                || string.Equals(node.WorkerPhase, "error", StringComparison.OrdinalIgnoreCase);
+            var severity = ClassifyWorkerIssue(node.WorkerPhase, node.WorkerError);
+            bool isPending = node.IsPendingLease || string.Equals(node.LeaseState, "pending", StringComparison.OrdinalIgnoreCase);
+            bool isFatalErr = !isPending && severity == WorkerIssueSeverity.Error;
+            bool isTransitional = isPending || severity == WorkerIssueSeverity.Transitional;
+            string conciseMsg = isPending
+                ? "Waiting for active :11438 worker lease heartbeat"
+                : (!string.IsNullOrWhiteSpace(node.WorkerError)
+                    ? node.WorkerError!.Trim()
+                    : "Worker entered error state");
+
+            string borderTone = isFatalErr
+                ? "SignalDanger"
+                : (isTransitional ? "SignalWarning" : (node.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
+            string accentTone = isFatalErr
+                ? "SignalDanger"
+                : (isTransitional ? "SignalWarning" : "SignalLocal");
 
             var card = new Border
             {
@@ -495,17 +991,32 @@ public partial class ClusterSettingsPanel : UserControl
                 Padding = new Thickness(8, 5, 8, 5),
                 Margin = new Thickness(0, 0, 0, 4)
             };
-            card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
-            card.SetResourceReference(Border.BorderBrushProperty, hasErr ? "SignalDanger" : (node.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
+            card.SetResourceReference(Border.BackgroundProperty, isTransitional ? "TintWarningBg" : "SurfaceWindow");
+            card.SetResourceReference(Border.BorderBrushProperty, borderTone);
 
             var stack = new StackPanel();
             var topDock = new DockPanel();
 
-            string phaseBadge = ClusterTelemetryFormatter.FormatWorkerPhase(node.WorkerPhase);
-            string tierBadge = ClusterTelemetryFormatter.FormatTrainingTierBadge(node.AssignedTrainingTier);
-            string roleBadge = ClusterTelemetryFormatter.FormatInferenceRoleBadge(node.AssignedInferenceRole);
-            string linkBadge = ClusterTelemetryFormatter.FormatLinkClassBadge(node.LinkClass, node.EstimatedBandwidthMbps);
-            string badgeLine = string.Join(" · ", new[] { phaseBadge, tierBadge, roleBadge, linkBadge }.Where(s => !string.IsNullOrEmpty(s)));
+            string displayPhase = isPending
+                ? "waiting_for_lease"
+                : (isTransitional && string.Equals(node.WorkerPhase?.Trim(), "error", StringComparison.OrdinalIgnoreCase)
+                    ? "relay_pending"
+                    : (node.WorkerPhase ?? ""));
+            string badgeLine = isPending
+                ? "WAITING FOR LEASE"
+                : (node.PipelineStageIndex.HasValue
+                    ? ClusterTelemetryFormatter.FormatPipelineStageOrTierBadge(node)
+                    : ClusterTelemetryFormatter.FormatNodePhaseAndRoleBadges(
+                        displayPhase,
+                        node.AssignedTrainingTier,
+                        node.AssignedInferenceRole,
+                        node.LinkClass,
+                        node.EstimatedBandwidthMbps));
+            card.ToolTip = isFatalErr
+                ? $"{node.MachineName} · {node.GpuName}\nERROR: {conciseMsg}"
+                : (isTransitional
+                    ? $"{node.MachineName} · {node.GpuName}\nSTATUS: {conciseMsg}"
+                    : $"{node.MachineName} · {node.GpuName}{(string.IsNullOrEmpty(badgeLine) ? "" : $"\n{badgeLine}")}");
 
             var rightBadges = new TextBlock
             {
@@ -515,7 +1026,7 @@ public partial class ClusterSettingsPanel : UserControl
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            rightBadges.SetResourceReference(TextBlock.ForegroundProperty, hasErr ? "SignalDanger" : "SignalLocal");
+            rightBadges.SetResourceReference(TextBlock.ForegroundProperty, accentTone);
             DockPanel.SetDock(rightBadges, Dock.Right);
             topDock.Children.Add(rightBadges);
 
@@ -523,11 +1034,17 @@ public partial class ClusterSettingsPanel : UserControl
                 ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.1}/{node.VramTotalMb / 1024.0:0.1} GB")
                 : "0 GB";
             string tpsLabel = node.ThroughputMetric > 0.05
-                ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.0}/s")
+                ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.0} samp/s")
                 : "";
+            string rttLabel = node.LastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0
+                ? string.Create(CultureInfo.InvariantCulture, $" · {rtt:0.#}ms")
+                : "";
+            string slotLabel = !string.IsNullOrWhiteSpace(node.DeviceSlotId) ? $" ({node.DeviceSlotId.Trim()})" : "";
             var title = new TextBlock
             {
-                Text = $"{node.MachineName} [{node.Role.ToUpperInvariant()}] · {node.GpuName} · GPU {node.UtilPct}% · VRAM {vramLabel}{tpsLabel}",
+                Text = isPending
+                    ? $"{node.MachineName}{slotLabel} [WAITING FOR LEASE] · {node.GpuName} · VRAM {vramLabel}"
+                    : $"{node.MachineName}{slotLabel} [{node.Role.ToUpperInvariant()}] · {node.GpuName} · GPU {node.UtilPct}% · VRAM {vramLabel}{rttLabel}{tpsLabel}",
                 FontFamily = (FontFamily)FindResource("MonoFontFamily"),
                 FontSize = 10,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -549,21 +1066,21 @@ public partial class ClusterSettingsPanel : UserControl
                 BorderThickness = new Thickness(0)
             };
             bar.SetResourceReference(ProgressBar.BackgroundProperty, "SurfaceControl");
-            bar.SetResourceReference(ProgressBar.ForegroundProperty, hasErr ? "SignalDanger" : "SignalLocal");
+            bar.SetResourceReference(ProgressBar.ForegroundProperty, accentTone);
             stack.Children.Add(bar);
 
-            if (hasErr)
+            if (isFatalErr || isTransitional)
             {
-                var errTxt = new TextBlock
+                var statusTxt = new TextBlock
                 {
-                    Text = $"ERROR: {(string.IsNullOrWhiteSpace(node.WorkerError) ? "Worker entered error state" : node.WorkerError)}",
+                    Text = isFatalErr ? $"ERROR: {conciseMsg}" : $"STATUS: {conciseMsg}",
                     FontFamily = (FontFamily)FindResource("MonoFontFamily"),
                     FontSize = 9.5,
                     TextWrapping = TextWrapping.Wrap,
                     Margin = new Thickness(0, 3, 0, 0)
                 };
-                errTxt.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
-                stack.Children.Add(errTxt);
+                statusTxt.SetResourceReference(TextBlock.ForegroundProperty, accentTone);
+                stack.Children.Add(statusTxt);
             }
 
             card.Child = stack;
@@ -1302,11 +1819,14 @@ public partial class ClusterSettingsPanel : UserControl
         ClusterTrainingSummaryPill.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
         if (active)
         {
-            string strat = train.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "Sync DDP" : "DiLoCo";
+            string strat = train.ParallelismMode != ClusterParallelismMode.Auto
+                ? train.ParallelismMode.ToDisplayLabel()
+                : (train.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "Sync DDP" : "DiLoCo");
+            string strictNote = train.RequireCluster ? " · STRICT" : "";
             string hostNote = !cluster.EffectiveIsServer() && !cluster.ContributeHostHardware
                 ? " · Host excl."
                 : "";
-            ClusterTrainingSummaryPillText.Text = $"TRAIN POOL: {strat} ({train.SyncEverySteps}st){hostNote}";
+            ClusterTrainingSummaryPillText.Text = $"TRAIN POOL: {strat} ({train.SyncEverySteps}st){strictNote}{hostNote}";
         }
     }
 

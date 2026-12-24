@@ -1,32 +1,35 @@
 use crate::cluster::halda::rank_drives_fastest_first;
 use crate::cluster::model_relay::{
-    download_file_resumable, extract_ustar_archive, ModelCacheManager, ModelManifest,
-    TrainingBundleManifest,
+    download_file_resumable, extract_ustar_archive, EngineBundleManifest, ModelCacheManager,
+    ModelManifest, TrainingBundleManifest,
 };
 use crate::cluster::models::{
-    ClusterNodeCapability, HeartbeatDirective, LinkClass, StorageDriveProfile,
-    WorkUnitSpec, WorkerPhase, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_LEASE_TTL_SEC,
-    DEFAULT_MODEL_CACHE_CAP_GB, DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT,
-    DEFAULT_SLOT_GUARD_PORT,
+    ClusterNodeCapability, ClusterTransportMode, HeartbeatDirective, LinkClass,
+    StorageDriveProfile, TrainingTier, WorkUnitSpec, WorkerPhase, DEFAULT_CLUSTER_DAEMON_PORT,
+    DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_LEASE_TTL_SEC, DEFAULT_MODEL_CACHE_CAP_GB,
+    DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT,
 };
 use crate::cluster::profiler;
 use crate::cluster::rpc_guard::{start_rpc_guard, RpcGuardConfig, RpcGuardHandle};
 use crate::cluster::slot_guard::{start_slot_guard, SlotGuardConfig, SlotGuardHandle};
 use crate::cluster::supervisor::ZeroZombieChildGuard;
-use crate::engine::{resolve_llama_server_exe, resolve_rpc_server_exe};
+use crate::lan_policy;
 use chrono::Utc;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::Notify;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{watch, Notify};
 
 #[derive(Debug, Clone)]
 pub struct WorkerAgentConfig {
     pub coordinator_url: String,
+    pub backup_coordinator_urls: Vec<String>,
     pub auth_token: String,
     pub node_id: String,
     pub host_name: String,
@@ -34,9 +37,12 @@ pub struct WorkerAgentConfig {
     pub state_dir: PathBuf,
     pub engine_dir: PathBuf,
     pub bundle_source_dir: Option<PathBuf>,
+    pub transport_mode: ClusterTransportMode,
     pub preferred_nic_name: Option<String>,
+    pub gpu_device_index: Option<u32>,
     pub slot_guard_port: u16,
     pub local_llama_port: u16,
+    pub local_daemon_port: u16,
     pub rpc_guard_port: u16,
     pub rpc_backend_port: u16,
     pub heartbeat_interval_sec: u64,
@@ -57,6 +63,7 @@ impl WorkerAgentConfig {
     ) -> Self {
         Self {
             coordinator_url,
+            backup_coordinator_urls: Vec::new(),
             auth_token,
             node_id,
             host_name,
@@ -64,9 +71,12 @@ impl WorkerAgentConfig {
             state_dir,
             engine_dir,
             bundle_source_dir: None,
+            transport_mode: ClusterTransportMode::Auto,
             preferred_nic_name: None,
+            gpu_device_index: None,
             slot_guard_port: DEFAULT_SLOT_GUARD_PORT,
             local_llama_port: 11436,
+            local_daemon_port: DEFAULT_CLUSTER_DAEMON_PORT,
             rpc_guard_port: DEFAULT_RPC_GUARD_PORT,
             rpc_backend_port: DEFAULT_RPC_BACKEND_PORT,
             heartbeat_interval_sec: DEFAULT_HEARTBEAT_INTERVAL_SEC,
@@ -74,6 +84,272 @@ impl WorkerAgentConfig {
             model_cache_cap_gb: DEFAULT_MODEL_CACHE_CAP_GB,
             contribute_hardware: true,
         }
+    }
+}
+
+/// Sweeps orphaned `%TEMP%\oflo_worker_*` directories older than `max_age` to prevent multi-hour disk leaks.
+pub fn sweep_orphaned_worker_temp_dirs(max_age: Duration) -> usize {
+    let temp_dir = std::env::temp_dir();
+    sweep_orphaned_worker_temp_dirs_in(&temp_dir, max_age)
+}
+
+pub fn sweep_orphaned_worker_temp_dirs_in(base_dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("oflo_worker_") {
+            continue;
+        }
+        let age = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .unwrap_or_default();
+        if age >= max_age && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Sets Windows `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` while training
+/// is active so unattended multi-hour sessions never sleep mid-round.
+#[cfg(windows)]
+pub fn set_training_keep_awake(active: bool) {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    let flags = if active {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe {
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_training_keep_awake(_active: bool) {}
+
+/// Multi-NIC Coordinator endpoint pool providing seamless failover across Ethernet + Wi-Fi LAN.
+#[derive(Debug)]
+pub struct CoordinatorEndpointPool {
+    endpoints: Mutex<Vec<String>>,
+    active_idx: AtomicUsize,
+}
+
+impl CoordinatorEndpointPool {
+    pub fn new(primary: String, backups: Vec<String>) -> Self {
+        let mut list = Vec::new();
+        let p = primary.trim_end_matches('/').to_string();
+        if !p.is_empty() {
+            list.push(p);
+        }
+        for b in backups {
+            let norm = b.trim_end_matches('/').to_string();
+            if !norm.is_empty() && !list.contains(&norm) {
+                list.push(norm);
+            }
+        }
+        Self {
+            endpoints: Mutex::new(list),
+            active_idx: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn current(&self) -> String {
+        let list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            return String::new();
+        }
+        let idx = self.active_idx.load(Ordering::Relaxed) % list.len();
+        list[idx].clone()
+    }
+
+    pub fn rotate_next(&self) -> String {
+        let list = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            return String::new();
+        }
+        let next = (self.active_idx.fetch_add(1, Ordering::Relaxed) + 1) % list.len();
+        list[next].clone()
+    }
+
+    pub fn retarget(&self, primary: String, backups: Vec<String>) {
+        let mut list = Vec::new();
+        let p = primary.trim_end_matches('/').to_string();
+        if !p.is_empty() {
+            list.push(p);
+        }
+        for b in backups {
+            let norm = b.trim_end_matches('/').to_string();
+            if !norm.is_empty() && !list.contains(&norm) {
+                list.push(norm);
+            }
+        }
+        *self.endpoints.lock().unwrap_or_else(|e| e.into_inner()) = list;
+        self.active_idx.store(0, Ordering::SeqCst);
+    }
+
+    pub fn len(&self) -> usize {
+        self.endpoints.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AsyncVenvProbeState {
+    python_exe: Option<PathBuf>,
+    training_venv_ready: bool,
+    unsloth_available: bool,
+    last_probed: Option<Instant>,
+}
+
+/// Non-blocking venv probe running `import torch; import unsloth` on `spawn_blocking`
+/// so `send_heartbeat_once()` NEVER stalls past the `12s` lease TTL.
+pub struct AsyncVenvProbe {
+    state: Arc<Mutex<AsyncVenvProbeState>>,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl Default for AsyncVenvProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncVenvProbe {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AsyncVenvProbeState::default())),
+            in_flight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn get_cached(&self) -> (Option<PathBuf>, bool, bool) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.python_exe.clone(), st.training_venv_ready, st.unsloth_available)
+    }
+
+    pub fn invalidate(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_probed = None;
+    }
+
+    /// Returns cached `(training_venv_ready, unsloth_available)` immediately and triggers a
+    /// background `spawn_blocking` refresh if stale (`300s` TTL when ready, `30s` retry when
+    /// not yet ready / timed out) or never probed.
+    pub fn get_or_trigger_refresh(
+        &self,
+        workspace_root: PathBuf,
+        bundle_source_dir: Option<PathBuf>,
+    ) -> (bool, bool) {
+        let (stale, cached_res) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let ttl_sec = if st.training_venv_ready {
+                VENV_PROBE_CACHE_TTL_SEC
+            } else {
+                VENV_PROBE_RETRY_TTL_SEC
+            };
+            let is_stale = st
+                .last_probed
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(ttl_sec));
+            (is_stale, (st.training_venv_ready, st.unsloth_available))
+        };
+        if stale
+            && self
+                .in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let st_arc = Arc::clone(&self.state);
+            let flag = Arc::clone(&self.in_flight);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let (py_opt, unsloth_ok) =
+                        probe_worker_venv_with_extras(&workspace_root, bundle_source_dir.as_deref());
+                    let ready = py_opt.is_some();
+                    let mut st = st_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    st.python_exe = py_opt;
+                    st.training_venv_ready = ready;
+                    st.unsloth_available = unsloth_ok;
+                    st.last_probed = Some(Instant::now());
+                    flag.store(false, Ordering::SeqCst);
+                });
+            } else {
+                // Unit test context without Tokio runtime: mark not in flight without blocking.
+                self.in_flight.store(false, Ordering::SeqCst);
+            }
+        }
+        cached_res
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ArtifactSyncRequest {
+    training_bundle_version: Option<String>,
+    engine_bundle_version: Option<String>,
+    desired_model_digest: Option<String>,
+}
+
+/// Cloneable live control handle attached to `ClusterSupervisorState` so config toggles
+/// and `OfloNode` GUI pairing immediately retarget the running `WorkerAgent` without restarts.
+#[derive(Clone)]
+pub struct WorkerControlHandle {
+    agent: Arc<WorkerAgent>,
+}
+
+impl WorkerControlHandle {
+    pub fn set_contribute_hardware(&self, contribute: bool) {
+        self.agent.set_contribute_hardware(contribute);
+    }
+
+    pub fn retarget_coordinator(&self, coordinator_url: String, auth_token: String) {
+        self.agent.retarget_coordinator(coordinator_url, auth_token);
+    }
+
+    pub fn live_appliance_snapshot(
+        &self,
+    ) -> (WorkerPhase, Option<String>, Option<f64>, WorkUnitSpec, String) {
+        let phase = *self.agent.phase.lock().unwrap_or_else(|e| e.into_inner());
+        let err = self
+            .agent
+            .worker_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let pct = *self
+            .agent
+            .sync_progress_pct
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let wu = self
+            .agent
+            .active_work_unit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let coord = self.agent.endpoint_pool.current();
+        (phase, err, pct, wu, coord)
+    }
+
+    pub fn coordinator_url(&self) -> String {
+        self.agent.endpoint_pool.current()
     }
 }
 
@@ -85,11 +361,236 @@ pub fn select_worker_workspace_root(
     let ranked = rank_drives_fastest_first(drives);
     let min_bytes = min_free_gb.saturating_mul(1024 * 1024 * 1024);
     for d in ranked {
-        if d.free_bytes >= min_bytes && !d.drive_root.trim().is_empty() {
-            return PathBuf::from(&d.drive_root).join("OfloClusterWorker");
+        let root = d.drive_root.trim();
+        if d.free_bytes >= min_bytes && !root.is_empty() {
+            let normalized = if root.len() == 2 && root.as_bytes()[1] == b':' {
+                format!("{root}\\")
+            } else {
+                root.to_string()
+            };
+            return PathBuf::from(normalized).join("OfloClusterWorker");
         }
     }
     fallback_dir.join("cluster-worker")
+}
+
+fn bundle_sha_short(sha: &str) -> String {
+    let trimmed = sha.trim();
+    let hex_part = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    let prefix: String = hex_part
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if prefix.is_empty() {
+        "latest".to_string()
+    } else {
+        prefix
+    }
+}
+
+fn cleanup_old_bundle_archives(workspace_root: &Path, prefix: &str, keep_path: &Path) {
+    let Ok(entries) = fs::read_dir(workspace_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_path || !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(prefix) && (name.ends_with(".tar") || name.ends_with(".part")) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+const VENV_PROBE_CACHE_TTL_SEC: u64 = 300;
+const VENV_PROBE_RETRY_TTL_SEC: u64 = 30;
+// Runs strictly off-heartbeat on spawn_blocking, so allow full cold Windows torch+unsloth import.
+const PYTHON_PROBE_TIMEOUT_SEC: u64 = 90;
+const PYTHON_CRASH_BACKOFF_SEC: u64 = 15;
+const PYTHON_QUICK_CRASH_SEC: u64 = 30;
+const RPC_MISSING_BACKOFF_SEC: u64 = 30;
+const WORKER_TRAIN_LOG_FILE: &str = "worker-train.log";
+const WORKER_RPC_LOG_FILE: &str = "worker-rpc.log";
+const WORKER_SLOT_LOG_FILE: &str = "worker-slot.log";
+const RPC_MISSING_WAIT_MSG: &str =
+    "Waiting for llama.cpp RPC binary relay (training remains ready)";
+const LLAMA_MISSING_WAIT_MSG: &str =
+    "Waiting for llama.cpp engine binary relay (training remains ready)";
+
+#[derive(Debug, Clone)]
+struct CachedVenvProbe {
+    probed_at: Instant,
+    watched_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    result: (Option<PathBuf>, bool),
+}
+
+type VenvProbeCacheKey = (PathBuf, Option<PathBuf>, Option<String>);
+
+fn venv_probe_cache() -> &'static Mutex<HashMap<VenvProbeCacheKey, CachedVenvProbe>> {
+    static CACHE: OnceLock<Mutex<HashMap<VenvProbeCacheKey, CachedVenvProbe>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn collect_venv_candidates(
+    workspace_root: &Path,
+    bundle_source_dir: Option<&Path>,
+) -> Vec<(PathBuf, bool)> {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    if let Ok(env_py) = std::env::var("OFLO_TRAINING_PYTHON") {
+        let trimmed = env_py.trim();
+        if !trimmed.is_empty() {
+            candidates.push((PathBuf::from(trimmed), true));
+        }
+    }
+    candidates.push((workspace_root.join(".venv").join("Scripts").join("python.exe"), false));
+    candidates.push((workspace_root.join("training").join(".venv").join("Scripts").join("python.exe"), false));
+    candidates.push((workspace_root.join(".venv").join("bin").join("python"), false));
+    candidates.push((workspace_root.join("training").join(".venv").join("bin").join("python"), false));
+    if let Some(bdir) = bundle_source_dir {
+        candidates.push((bdir.join(".venv").join("Scripts").join("python.exe"), false));
+        candidates.push((bdir.join(".venv").join("bin").join("python"), false));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            candidates.push((
+                root.join("local-aide")
+                    .join("training-staging")
+                    .join(".venv")
+                    .join("Scripts")
+                    .join("python.exe"),
+                false,
+            ));
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let home_path = PathBuf::from(home);
+        candidates.push((
+            home_path
+                .join("local-aide")
+                .join("training")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe"),
+            false,
+        ));
+        candidates.push((
+            home_path
+                .join("local-aide")
+                .join("training")
+                .join(".venv")
+                .join("bin")
+                .join("python"),
+            false,
+        ));
+        candidates.push((
+            home_path
+                .join("local-aide")
+                .join("training-staging")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe"),
+            false,
+        ));
+        candidates.push((
+            home_path
+                .join("oflo")
+                .join("training")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe"),
+            false,
+        ));
+    }
+    candidates
+}
+
+fn find_site_packages_dir(python_exe: &Path) -> Option<PathBuf> {
+    let venv_root = python_exe.parent()?.parent()?;
+    let win_sp = venv_root.join("Lib").join("site-packages");
+    if win_sp.is_dir() {
+        return Some(win_sp);
+    }
+    let unix_lib = venv_root.join("lib");
+    if let Ok(entries) = fs::read_dir(&unix_lib) {
+        for entry in entries.flatten() {
+            let p = entry.path().join("site-packages");
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn snapshot_candidate_mtimes(candidates: &[(PathBuf, bool)]) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let mut watched = Vec::new();
+    for (py, _) in candidates {
+        let py_mtime = fs::metadata(py).ok().and_then(|m| m.modified().ok());
+        watched.push((py.clone(), py_mtime));
+        if let Some(venv_root) = py.parent().and_then(|p| p.parent()) {
+            let root_mtime = fs::metadata(venv_root).ok().and_then(|m| m.modified().ok());
+            watched.push((venv_root.to_path_buf(), root_mtime));
+            let sp = find_site_packages_dir(py).unwrap_or_else(|| venv_root.join("Lib").join("site-packages"));
+            let sp_mtime = fs::metadata(&sp).ok().and_then(|m| m.modified().ok());
+            watched.push((sp.clone(), sp_mtime));
+            let uns_dir = sp.join("unsloth");
+            let uns_mtime = fs::metadata(&uns_dir).ok().and_then(|m| m.modified().ok());
+            watched.push((uns_dir, uns_mtime));
+        }
+    }
+    watched
+}
+
+fn run_python_cuda_unsloth_probe(python_exe: &Path) -> Option<(bool, bool)> {
+    const PROBE_SCRIPT: &str = "import json\ntry:\n import torch\n cuda = bool(torch.cuda.is_available())\nexcept Exception:\n cuda = False\ntry:\n import unsloth\n uns = True\nexcept Exception:\n uns = False\nprint('OFLO_PROBE_JSON:' + json.dumps({'cuda': cuda, 'unsloth': uns}))\n";
+
+    let mut cmd = Command::new(python_exe);
+    cmd.args(["-c", PROBE_SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(PYTHON_PROBE_TIMEOUT_SEC);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => return None,
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines().rev() {
+        if let Some(json_str) = line.trim().strip_prefix("OFLO_PROBE_JSON:") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                let cuda = v.get("cuda").and_then(|b| b.as_bool()).unwrap_or(false);
+                let unsloth = v.get("unsloth").and_then(|b| b.as_bool()).unwrap_or(false);
+                return Some((cuda, unsloth));
+            }
+        }
+    }
+    None
 }
 
 pub fn probe_worker_venv(workspace_root: &Path) -> (Option<PathBuf>, bool) {
@@ -100,42 +601,644 @@ pub fn probe_worker_venv_with_extras(
     workspace_root: &Path,
     bundle_source_dir: Option<&Path>,
 ) -> (Option<PathBuf>, bool) {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_py) = std::env::var("OFLO_TRAINING_PYTHON") {
-        let p = PathBuf::from(env_py.trim());
-        if !env_py.trim().is_empty() {
-            candidates.push(p);
-        }
-    }
-    candidates.push(workspace_root.join(".venv").join("Scripts").join("python.exe"));
-    candidates.push(workspace_root.join("training").join(".venv").join("Scripts").join("python.exe"));
-    candidates.push(workspace_root.join(".venv").join("bin").join("python"));
-    if let Some(bdir) = bundle_source_dir {
-        candidates.push(bdir.join(".venv").join("Scripts").join("python.exe"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-            candidates.push(root.join("local-aide").join("training-staging").join(".venv").join("Scripts").join("python.exe"));
-        }
-    }
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        candidates.push(PathBuf::from(home).join("oflo").join("training").join(".venv").join("Scripts").join("python.exe"));
-    }
-    for py in candidates {
-        if py.is_file() {
-            let site_pkgs = py.parent().and_then(|p| p.parent()).map(|v| v.join("Lib").join("site-packages"));
-            let has_torch = site_pkgs.as_ref().map(|sp| sp.join("torch").exists()).unwrap_or(true);
-            // Allow bare workspace venvs in unit tests only when no external torch-ready venv exists;
-            // skip bare non-workspace venvs that lack torch.
-            let is_workspace_candidate = py.starts_with(workspace_root);
-            if !has_torch && !is_workspace_candidate {
-                continue;
+    let env_override = std::env::var("OFLO_TRAINING_PYTHON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cache_key: VenvProbeCacheKey = (
+        workspace_root.to_path_buf(),
+        bundle_source_dir.map(Path::to_path_buf),
+        env_override,
+    );
+    let candidates = collect_venv_candidates(workspace_root, bundle_source_dir);
+    let current_mtimes = snapshot_candidate_mtimes(&candidates);
+
+    {
+        let cache = venv_probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&cache_key) {
+            if entry.probed_at.elapsed() < Duration::from_secs(VENV_PROBE_CACHE_TTL_SEC)
+                && entry.watched_mtimes == current_mtimes
+            {
+                return entry.result.clone();
             }
-            let site_unsloth = site_pkgs.as_ref().map(|sp| sp.join("unsloth").exists()).unwrap_or(false);
-            return (Some(py), site_unsloth);
         }
     }
-    (None, false)
+
+    let mut result: (Option<PathBuf>, bool) = (None, false);
+    for (py, is_env_override) in &candidates {
+        if !py.is_file() {
+            continue;
+        }
+        let site_pkgs = find_site_packages_dir(py);
+        let has_torch_dir = site_pkgs
+            .as_ref()
+            .map(|sp| sp.join("torch").exists())
+            .unwrap_or(*is_env_override);
+        if !has_torch_dir && !is_env_override {
+            continue;
+        }
+        if let Some((cuda_ok, unsloth_ok)) = run_python_cuda_unsloth_probe(py) {
+            if cuda_ok {
+                result = (Some(py.clone()), unsloth_ok);
+                break;
+            }
+        }
+    }
+
+    // Only cache negative probe results briefly so transient post-boot slow imports recover quickly.
+    if result.0.is_some() {
+        let mut cache = venv_probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            cache_key,
+            CachedVenvProbe {
+                probed_at: Instant::now(),
+                watched_mtimes: current_mtimes,
+                result: result.clone(),
+            },
+        );
+    }
+    result
+}
+
+fn find_exe_in_path_env(exe_names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in exe_names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn collect_engine_search_dirs(workspace_root: &Path, engine_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs_to_search = Vec::with_capacity(8);
+    // 1) <workspace_root>/engine and <workspace_root>/engine/bin
+    if !workspace_root.as_os_str().is_empty() {
+        let ws_engine = workspace_root.join("engine");
+        dirs_to_search.push(ws_engine.clone());
+        dirs_to_search.push(ws_engine.join("bin"));
+    }
+    // 2) <cfg.engine_dir> and <cfg.engine_dir>/bin
+    if !engine_dir.as_os_str().is_empty() {
+        dirs_to_search.push(engine_dir.to_path_buf());
+        dirs_to_search.push(engine_dir.join("bin"));
+    }
+    // 2.5) <RepoRoot>/local-aide/llama-cpp (where install-dependencies.ps1 places llama.cpp)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(repo_root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            let repo_llama = repo_root.join("local-aide").join("llama-cpp");
+            dirs_to_search.push(repo_llama.clone());
+            dirs_to_search.push(repo_llama.join("bin"));
+        }
+    }
+    // 3) %USERPROFILE%/local-aide/engine and %USERPROFILE%/local-aide/llama-cpp
+    let user_profile = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    if let Some(home) = user_profile {
+        let local_aide_engine = home.join("local-aide").join("engine");
+        dirs_to_search.push(local_aide_engine.clone());
+        dirs_to_search.push(local_aide_engine.join("bin"));
+        let local_aide_llama = home.join("local-aide").join("llama-cpp");
+        dirs_to_search.push(local_aide_llama.clone());
+        dirs_to_search.push(local_aide_llama.join("bin"));
+    }
+    // 4) %LOCALAPPDATA%/llama.cpp and %LOCALAPPDATA%/Programs/llama.cpp
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::data_local_dir);
+    if let Some(local_app) = local_app_data {
+        dirs_to_search.push(local_app.join("llama.cpp"));
+        dirs_to_search.push(local_app.join("Programs").join("llama.cpp"));
+    }
+    dirs_to_search
+}
+
+/// Resolves the llama.cpp RPC server executable (`rpc-server.exe` or `ggml-rpc-server.exe`)
+/// across workspace engine cache, configured engine dir, user local-aide dir, LocalAppData, and PATH.
+pub fn resolve_rpc_server_exe(workspace_root: &Path, engine_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_exe) = std::env::var("OFLO_RPC_SERVER_EXE") {
+        let trimmed = env_exe.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["rpc-server.exe", "ggml-rpc-server.exe"]
+    } else {
+        &["rpc-server", "ggml-rpc-server"]
+    };
+    for dir in collect_engine_search_dirs(workspace_root, engine_dir) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    find_exe_in_path_env(names)
+}
+
+/// Resolves `llama-server.exe` across workspace engine cache, configured engine dir,
+/// user local-aide dir, LocalAppData, and PATH.
+pub fn resolve_llama_server_exe(workspace_root: &Path, engine_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_exe) = std::env::var("OFLO_LLAMA_SERVER_EXE") {
+        let trimmed = env_exe.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["llama-server.exe"]
+    } else {
+        &["llama-server"]
+    };
+    for dir in collect_engine_search_dirs(workspace_root, engine_dir) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    find_exe_in_path_env(names)
+}
+
+/// Probes live worker runtime readiness:
+/// `(training_venv_ready, unsloth_available, llama_cpp_ready, rpc_server_ready)`.
+pub fn probe_worker_capabilities(
+    workspace_root: &Path,
+    engine_dir: &Path,
+    bundle_source_dir: Option<&Path>,
+) -> (bool, bool, bool, bool) {
+    let (py, unsloth) = probe_worker_venv_with_extras(workspace_root, bundle_source_dir);
+    let llama_ready = resolve_llama_server_exe(workspace_root, engine_dir).is_some();
+    let rpc_ready = resolve_rpc_server_exe(workspace_root, engine_dir).is_some();
+    (py.is_some(), unsloth, llama_ready, rpc_ready)
+}
+
+pub fn is_gguf_magic_file(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+/// Resolves the primary GGUF file in `dir`, supporting both `.gguf` files
+/// (preferring `*-00001-of-*.gguf`, else largest `.gguf`) and headerless/extensionless
+/// Ollama GGUF blobs whose first 4 bytes are `b"GGUF"` (selecting the largest).
+pub fn find_primary_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut first_shards: Vec<(PathBuf, u64)> = Vec::new();
+    let mut gguf_files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut magic_files: Vec<(PathBuf, u64)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "part" | "tmp" | "json" | "txt" | "log" | "md")
+            || file_name.ends_with(".part")
+            || file_name.ends_with(".tmp")
+        {
+            continue;
+        }
+        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if ext == "gguf" {
+            if file_name.contains("-00001-of-") {
+                first_shards.push((path, len));
+            } else {
+                gguf_files.push((path, len));
+            }
+        } else if is_gguf_magic_file(&path) {
+            magic_files.push((path, len));
+        }
+    }
+
+    if !first_shards.is_empty() {
+        first_shards.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return first_shards.into_iter().next().map(|(p, _)| p);
+    }
+    if !gguf_files.is_empty() {
+        gguf_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return gguf_files.into_iter().next().map(|(p, _)| p);
+    }
+    if !magic_files.is_empty() {
+        magic_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return magic_files.into_iter().next().map(|(p, _)| p);
+    }
+    None
+}
+
+/// Returns `true` when `a` and `b` belong to the same persistent warm training session so
+/// prewarm (`round = 0` / `start_round`) -> round `R` and round advances (`round 1 -> round 2`)
+/// keep the live Python worker warm instead of restarting it.
+pub fn is_same_warm_training_session(a: &WorkUnitSpec, b: &WorkUnitSpec) -> bool {
+    match (a, b) {
+        (
+            WorkUnitSpec::TrainShard {
+                session_id: sa,
+                tier: ta,
+                base_model_tag: tag_a,
+                base_model_digest: da,
+                ..
+            },
+            WorkUnitSpec::TrainShard {
+                session_id: sb,
+                tier: tb,
+                base_model_tag: tag_b,
+                base_model_digest: db,
+                ..
+            },
+        ) => {
+            let same_digest = da == db
+                || ((da.is_empty() || db.is_empty())
+                    && (tag_a.is_empty()
+                        || tag_b.is_empty()
+                        || tag_a.eq_ignore_ascii_case(tag_b)));
+            !sa.is_empty() && sa == sb && ta == tb && same_digest
+        }
+        (
+            WorkUnitSpec::TrainPipelineStage {
+                session_id: sa,
+                base_model_tag: tag_a,
+                base_model_digest: da,
+                ..
+            },
+            WorkUnitSpec::TrainPipelineStage {
+                session_id: sb,
+                base_model_tag: tag_b,
+                base_model_digest: db,
+                ..
+            },
+        ) => {
+            let same_digest = da == db
+                || ((da.is_empty() || db.is_empty())
+                    && (tag_a.is_empty()
+                        || tag_b.is_empty()
+                        || tag_a.eq_ignore_ascii_case(tag_b)));
+            !sa.is_empty() && sa == sb && same_digest
+        }
+        (
+            WorkUnitSpec::TrainEvalOffload { session_id: sa, .. },
+            WorkUnitSpec::TrainEvalOffload { session_id: sb, .. },
+        ) => !sa.is_empty() && sa == sb,
+        _ => false,
+    }
+}
+
+fn training_tier_to_cli_str(tier: TrainingTier) -> &'static str {
+    match tier {
+        TrainingTier::FullGpu => "full_gpu",
+        TrainingTier::CpuOffload => "cpu_offload",
+        TrainingTier::EvalOffload => "eval_offload",
+        TrainingTier::SoloExcluded => "solo_excluded",
+    }
+}
+
+fn normalize_recovered_digest(dir_name: &str) -> String {
+    if dir_name.starts_with("sha256")
+        && dir_name.len() == 70
+        && dir_name[6..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        format!("sha256:{}", &dir_name[6..])
+    } else if dir_name.starts_with("sha256-")
+        && dir_name.len() == 71
+        && dir_name[7..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        format!("sha256:{}", &dir_name[7..])
+    } else {
+        dir_name.to_string()
+    }
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> String {
+    let Ok(raw) = fs::read(path) else {
+        return String::new();
+    };
+    let content = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let joined = lines[start..].join(" | ");
+    if joined.chars().count() > 500 {
+        let truncated: String = joined.chars().take(500).collect();
+        format!("{truncated}...")
+    } else {
+        joined
+    }
+}
+
+fn log_indicates_error(tail: &str) -> bool {
+    let lower = tail.to_ascii_lowercase();
+    lower.contains("traceback")
+        || lower.contains("error:")
+        || lower.contains("exception")
+        || lower.contains("out of memory")
+        || lower.contains("cuda error")
+        || lower.contains("modulenotfounderror")
+        || lower.contains("importerror")
+        || lower.contains("unrecognized arguments")
+        || lower.contains("usage:")
+        || lower.contains("failed")
+}
+
+pub fn build_python_worker_args(
+    cfg: &WorkerAgentConfig,
+    workspace_root: &Path,
+    work_unit: &WorkUnitSpec,
+) -> Vec<String> {
+    let model_cache_dir = workspace_root.join("model-cache");
+    let local_agent_url = format!("http://127.0.0.1:{}", cfg.local_daemon_port);
+    let mut args = Vec::new();
+    match work_unit {
+        WorkUnitSpec::TrainShard {
+            session_id,
+            round,
+            tier,
+            base_model_tag,
+            base_model_digest,
+            lora_r,
+            lora_alpha,
+            target_modules,
+            batch_size,
+            grad_accum_steps,
+            max_seq_len,
+            offload_layers,
+            offload_embedding,
+            sync_every_steps,
+            recipe,
+            base_checkpoint_round,
+            base_checkpoint_sha256,
+            assigned_steps,
+            allow_disk_offload,
+            gpu_device_index,
+            max_seq_len_cap,
+            ..
+        } => {
+            args.extend([
+                "--coordinator-url".to_string(),
+                cfg.coordinator_url.clone(),
+                "--node-id".to_string(),
+                cfg.node_id.clone(),
+                "--session-id".to_string(),
+                session_id.clone(),
+                "--round".to_string(),
+                round.to_string(),
+                "--workspace".to_string(),
+                workspace_root.to_string_lossy().to_string(),
+                "--model-cache-dir".to_string(),
+                model_cache_dir.to_string_lossy().to_string(),
+                "--local-agent-url".to_string(),
+                local_agent_url,
+                "--tier".to_string(),
+                training_tier_to_cli_str(*tier).to_string(),
+            ]);
+            if !base_model_tag.trim().is_empty() {
+                args.extend(["--base-model-tag".to_string(), base_model_tag.clone()]);
+            }
+            if !base_model_digest.trim().is_empty() {
+                args.extend(["--base-model-digest".to_string(), base_model_digest.clone()]);
+            }
+            if *lora_r > 0 {
+                args.extend(["--lora-r".to_string(), lora_r.to_string()]);
+            }
+            if *lora_alpha > 0 {
+                args.extend(["--lora-alpha".to_string(), lora_alpha.to_string()]);
+            }
+            if !target_modules.is_empty() {
+                args.extend(["--target-modules".to_string(), target_modules.join(",")]);
+            }
+            if *batch_size > 0 {
+                args.extend(["--batch-size".to_string(), batch_size.to_string()]);
+            }
+            if *grad_accum_steps > 0 {
+                args.extend(["--grad-accum".to_string(), grad_accum_steps.to_string()]);
+            }
+            if *max_seq_len > 0 {
+                let effective_seq = max_seq_len_cap
+                    .map(|c| (*max_seq_len).min(c))
+                    .unwrap_or(*max_seq_len);
+                args.extend(["--max-seq-len".to_string(), effective_seq.to_string()]);
+            }
+            if *offload_layers > 0 {
+                args.extend(["--offload-layers".to_string(), offload_layers.to_string()]);
+            }
+            if *offload_embedding {
+                args.push("--offload-embedding".to_string());
+            }
+            if *sync_every_steps > 0 {
+                args.extend(["--sync-every-steps".to_string(), sync_every_steps.to_string()]);
+            }
+            if *allow_disk_offload {
+                args.push("--allow-disk-offload".to_string());
+            }
+            if let Some(steps) = assigned_steps {
+                args.extend(["--assigned-steps".to_string(), steps.to_string()]);
+            }
+            if let Some(r0) = base_checkpoint_round {
+                args.extend(["--base-checkpoint-round".to_string(), r0.to_string()]);
+            }
+            if let Some(sha) = base_checkpoint_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+                args.extend(["--base-checkpoint-sha256".to_string(), sha.to_string()]);
+            }
+            if let Some(idx) = gpu_device_index.or(cfg.gpu_device_index) {
+                args.extend(["--gpu-device-index".to_string(), idx.to_string()]);
+            }
+            if let Some(rec) = recipe {
+                args.extend(["--train-method".to_string(), rec.train_method.as_str().to_string()]);
+                if let Some(lr) = rec.learning_rate {
+                    args.extend(["--learning-rate".to_string(), lr.to_string()]);
+                }
+                if let Some(lr_end) = rec.learning_rate_end {
+                    args.extend(["--learning-rate-end".to_string(), lr_end.to_string()]);
+                }
+                if let Some(wd) = rec.weight_decay {
+                    args.extend(["--weight-decay".to_string(), wd.to_string()]);
+                }
+                if let Some(gn) = rec.max_grad_norm {
+                    args.extend(["--max-grad-norm".to_string(), gn.to_string()]);
+                }
+                if let Some(resp_only) = rec.train_on_responses_only {
+                    args.extend(["--train-on-responses-only".to_string(), resp_only.to_string()]);
+                }
+                if let Some(pack) = rec.packing {
+                    args.extend(["--packing".to_string(), pack.to_string()]);
+                }
+                if let Some(gb) = rec.grpo_beta {
+                    args.extend(["--grpo-beta".to_string(), gb.to_string()]);
+                }
+                if let Some(db) = rec.dpo_beta {
+                    args.extend(["--dpo-beta".to_string(), db.to_string()]);
+                }
+            }
+        }
+        WorkUnitSpec::TrainPipelineStage {
+            session_id,
+            round,
+            base_model_tag,
+            base_model_digest,
+            lora_r,
+            lora_alpha,
+            target_modules,
+            batch_size,
+            grad_accum_steps,
+            max_seq_len,
+            stage_plan,
+            base_checkpoint_round,
+            base_checkpoint_sha256,
+            ..
+        } => {
+            args.extend([
+                "--coordinator-url".to_string(),
+                cfg.coordinator_url.clone(),
+                "--node-id".to_string(),
+                cfg.node_id.clone(),
+                "--session-id".to_string(),
+                session_id.clone(),
+                "--round".to_string(),
+                round.to_string(),
+                "--workspace".to_string(),
+                workspace_root.to_string_lossy().to_string(),
+                "--model-cache-dir".to_string(),
+                model_cache_dir.to_string_lossy().to_string(),
+                "--local-agent-url".to_string(),
+                local_agent_url,
+                "--stage-index".to_string(),
+                stage_plan.stage_index.to_string(),
+                "--total-stages".to_string(),
+                stage_plan.total_stages.to_string(),
+                "--layer-start".to_string(),
+                stage_plan.layer_start.to_string(),
+                "--layer-end".to_string(),
+                stage_plan.layer_end.to_string(),
+                "--master-addr".to_string(),
+                stage_plan.master_addr.clone(),
+                "--master-port".to_string(),
+                stage_plan.master_port.to_string(),
+                "--peer-rank".to_string(),
+                stage_plan.peer_rank.to_string(),
+                "--world-size".to_string(),
+                stage_plan.world_size.to_string(),
+                "--schedule".to_string(),
+                stage_plan.schedule.clone(),
+                "--transport".to_string(),
+                stage_plan.transport.clone(),
+            ]);
+            if !base_model_tag.trim().is_empty() {
+                args.extend(["--base-model-tag".to_string(), base_model_tag.clone()]);
+            }
+            if !base_model_digest.trim().is_empty() {
+                args.extend(["--base-model-digest".to_string(), base_model_digest.clone()]);
+            }
+            if *lora_r > 0 {
+                args.extend(["--lora-r".to_string(), lora_r.to_string()]);
+            }
+            if *lora_alpha > 0 {
+                args.extend(["--lora-alpha".to_string(), lora_alpha.to_string()]);
+            }
+            if !target_modules.is_empty() {
+                args.extend(["--target-modules".to_string(), target_modules.join(",")]);
+            }
+            if *batch_size > 0 {
+                args.extend(["--batch-size".to_string(), batch_size.to_string()]);
+            }
+            if *grad_accum_steps > 0 {
+                args.extend(["--grad-accum".to_string(), grad_accum_steps.to_string()]);
+            }
+            if *max_seq_len > 0 {
+                args.extend(["--max-seq-len".to_string(), max_seq_len.to_string()]);
+            }
+            if let Some(r0) = base_checkpoint_round {
+                args.extend(["--base-checkpoint-round".to_string(), r0.to_string()]);
+            }
+            if let Some(sha) = base_checkpoint_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+                args.extend(["--base-checkpoint-sha256".to_string(), sha.to_string()]);
+            }
+            if let Some(idx) = stage_plan.gpu_device_index.or(cfg.gpu_device_index) {
+                args.extend(["--gpu-device-index".to_string(), idx.to_string()]);
+            }
+        }
+        WorkUnitSpec::TrainEvalOffload {
+            session_id,
+            round,
+            base_model_tag,
+            base_model_digest,
+            task_kinds,
+            checkpoint_round,
+            checkpoint_sha256,
+            gpu_device_index,
+        } => {
+            args.extend([
+                "--coordinator-url".to_string(),
+                cfg.coordinator_url.clone(),
+                "--node-id".to_string(),
+                cfg.node_id.clone(),
+                "--session-id".to_string(),
+                session_id.clone(),
+                "--round".to_string(),
+                round.to_string(),
+                "--workspace".to_string(),
+                workspace_root.to_string_lossy().to_string(),
+                "--model-cache-dir".to_string(),
+                model_cache_dir.to_string_lossy().to_string(),
+                "--local-agent-url".to_string(),
+                local_agent_url,
+                "--tier".to_string(),
+                "eval_offload".to_string(),
+                "--eval-offload".to_string(),
+            ]);
+            if !base_model_tag.trim().is_empty() {
+                args.extend(["--base-model-tag".to_string(), base_model_tag.clone()]);
+            }
+            if !base_model_digest.trim().is_empty() {
+                args.extend(["--base-model-digest".to_string(), base_model_digest.clone()]);
+            }
+            if !task_kinds.is_empty() {
+                args.extend(["--task-kinds".to_string(), task_kinds.join(",")]);
+            }
+            if let Some(r0) = checkpoint_round {
+                args.extend(["--checkpoint-round".to_string(), r0.to_string()]);
+            }
+            if let Some(sha) = checkpoint_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+                args.extend(["--checkpoint-sha256".to_string(), sha.to_string()]);
+            }
+            if let Some(idx) = gpu_device_index.or(cfg.gpu_device_index) {
+                args.extend(["--gpu-device-index".to_string(), idx.to_string()]);
+            }
+        }
+        _ => {}
+    }
+    args
 }
 
 #[derive(Debug, Clone)]
@@ -148,15 +1251,23 @@ pub struct WorkerRuntimeSnapshot {
     pub training_venv_ready: bool,
     pub unsloth_available: bool,
     pub llama_cpp_ready: bool,
+    pub rpc_server_ready: bool,
     pub synced_bundle_version: Option<String>,
+    pub synced_engine_bundle_version: Option<String>,
 }
+
+pub type WorkerAgentSnapshot = WorkerRuntimeSnapshot;
 
 #[derive(Default)]
 struct ActiveWorkerHandles {
     slot_guard: Option<SlotGuardHandle>,
     rpc_guard: Option<RpcGuardHandle>,
     rpc_child: Option<ZeroZombieChildGuard>,
+    rpc_retry_not_before: Option<Instant>,
+    slot_retry_not_before: Option<Instant>,
     python_child: Option<ZeroZombieChildGuard>,
+    python_started_at: Option<Instant>,
+    python_retry_not_before: Option<Instant>,
     venv_bootstrap_child: Option<ZeroZombieChildGuard>,
 }
 
@@ -168,11 +1279,20 @@ pub struct WorkerAgent {
     sync_progress_pct: Mutex<Option<f64>>,
     active_work_unit: Mutex<WorkUnitSpec>,
     synced_bundle_version: Mutex<Option<String>>,
+    synced_engine_bundle_version: Mutex<Option<String>>,
     workspace_root: PathBuf,
     model_cache: Arc<ModelCacheManager>,
     handles: tokio::sync::Mutex<ActiveWorkerHandles>,
     wake_notify: Arc<Notify>,
+    snapshot_callback: Mutex<Option<Arc<dyn Fn(WorkerAgentSnapshot) + Send + Sync>>>,
+    endpoint_pool: Arc<CoordinatorEndpointPool>,
+    async_venv_probe: Arc<AsyncVenvProbe>,
+    last_rtt_ms: Mutex<Option<f64>>,
+    sync_tx: watch::Sender<ArtifactSyncRequest>,
+    sync_rx: Mutex<Option<watch::Receiver<ArtifactSyncRequest>>>,
+    heartbeat_http_client: reqwest::Client,
     http_client: reqwest::Client,
+    download_client: reqwest::Client,
 }
 
 impl WorkerAgent {
@@ -184,6 +1304,15 @@ impl WorkerAgent {
             .find(|d| workspace_root.to_string_lossy().starts_with(&d.drive_root))
             .map(|d| d.free_bytes)
             .unwrap_or(0);
+        Self::new_with_workspace(config, workspace_root, free_bytes, wake_notify)
+    }
+
+    pub fn new_with_workspace(
+        config: WorkerAgentConfig,
+        workspace_root: PathBuf,
+        free_bytes: u64,
+        wake_notify: Arc<Notify>,
+    ) -> Self {
         let cap_bytes = ModelCacheManager::compute_effective_cap_bytes(
             config.model_cache_cap_gb,
             free_bytes,
@@ -193,9 +1322,30 @@ impl WorkerAgent {
             cap_bytes,
         ));
         let contribute = config.contribute_hardware;
+        let endpoint_pool = Arc::new(CoordinatorEndpointPool::new(
+            config.coordinator_url.clone(),
+            config.backup_coordinator_urls.clone(),
+        ));
+        let (sync_tx, sync_rx) = watch::channel(ArtifactSyncRequest::default());
+        // Dedicated 2.5s timeout keep-alive client strictly for heartbeats (tcp_nodelay=true).
+        let heartbeat_http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_millis(2500))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(2)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        // Streaming GGUF downloads (10-40GB) must not hit a 10s total request timeout.
+        let download_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -207,20 +1357,67 @@ impl WorkerAgent {
             sync_progress_pct: Mutex::new(None),
             active_work_unit: Mutex::new(WorkUnitSpec::Standby),
             synced_bundle_version: Mutex::new(None),
+            synced_engine_bundle_version: Mutex::new(None),
             workspace_root,
             model_cache,
             handles: tokio::sync::Mutex::new(ActiveWorkerHandles::default()),
             wake_notify,
+            snapshot_callback: Mutex::new(None),
+            endpoint_pool,
+            async_venv_probe: Arc::new(AsyncVenvProbe::new()),
+            last_rtt_ms: Mutex::new(None),
+            sync_tx,
+            sync_rx: Mutex::new(Some(sync_rx)),
+            heartbeat_http_client,
             http_client,
+            download_client,
         }
+    }
+
+    pub fn control_handle(self: &Arc<Self>) -> WorkerControlHandle {
+        WorkerControlHandle {
+            agent: Arc::clone(self),
+        }
+    }
+
+    pub fn retarget_coordinator(&self, coordinator_url: String, auth_token: String) {
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.coordinator_url = coordinator_url.clone();
+        if !auth_token.trim().is_empty() {
+            cfg.auth_token = auth_token;
+        }
+        let backups = cfg.backup_coordinator_urls.clone();
+        drop(cfg);
+        self.endpoint_pool.retarget(coordinator_url, backups);
+        self.wake_notify.notify_one();
     }
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
 
+    pub fn model_cache(&self) -> &Arc<ModelCacheManager> {
+        &self.model_cache
+    }
+
     pub fn wake_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.wake_notify)
+    }
+
+    pub fn set_snapshot_callback(&self, cb: Arc<dyn Fn(WorkerAgentSnapshot) + Send + Sync>) {
+        *self.snapshot_callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        self.emit_snapshot();
+    }
+
+    fn emit_snapshot(&self) {
+        let cb_opt = self
+            .snapshot_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb_opt {
+            cb(self.snapshot());
+        }
     }
 
     pub fn set_contribute_hardware(&self, contribute: bool) {
@@ -232,24 +1429,206 @@ impl WorkerAgent {
     pub fn set_phase(&self, phase: WorkerPhase, error: Option<String>) {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase;
         *self.worker_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+        self.emit_snapshot();
+    }
+
+    fn set_phase_if_changed(&self, phase: WorkerPhase, error: Option<String>) {
+        let changed = {
+            let mut p = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            let mut e = self.worker_error.lock().unwrap_or_else(|e| e.into_inner());
+            if *p == phase && *e == error {
+                false
+            } else {
+                *p = phase;
+                *e = error;
+                true
+            }
+        };
+        if changed {
+            self.emit_snapshot();
+        }
+    }
+
+    pub fn invalidate_capability_probe_cache(&self) {
+        self.async_venv_probe.invalidate();
+        let mut cache = venv_probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(ws, _, _), _| ws != &self.workspace_root);
+    }
+
+    fn configure_child_io_and_window(
+        &self,
+        cmd: &mut Command,
+        log_file_name: &str,
+        exe: &Path,
+        args: &[String],
+    ) -> Result<PathBuf, String> {
+        cmd.stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let logs_dir = self.workspace_root.join("logs");
+        fs::create_dir_all(&logs_dir)
+            .map_err(|e| format!("Failed creating logs dir '{}': {e}", logs_dir.display()))?;
+        let log_path = logs_dir.join(log_file_name);
+        let mut log_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .or_else(|_| {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+            })
+            .map_err(|e| format!("Failed opening log file '{}': {e}", log_path.display()))?;
+        let _ = writeln!(
+            log_file,
+            "[{}] Launching {} {}",
+            Utc::now().to_rfc3339(),
+            exe.display(),
+            args.join(" ")
+        );
+        log_file
+            .flush()
+            .map_err(|e| format!("Failed flushing log file '{}': {e}", log_path.display()))?;
+        let _ = log_file.sync_data();
+        match log_file.try_clone() {
+            Ok(stderr_file) => {
+                cmd.stdout(Stdio::from(log_file));
+                cmd.stderr(Stdio::from(stderr_file));
+            }
+            Err(_) => {
+                cmd.stdout(Stdio::from(log_file));
+            }
+        }
+        Ok(log_path)
+    }
+
+    fn append_child_log_line(&self, log_file_name: &str, line: &str) {
+        let logs_dir = self.workspace_root.join("logs");
+        if fs::create_dir_all(&logs_dir).is_err() {
+            return;
+        }
+        let log_path = logs_dir.join(log_file_name);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = writeln!(f, "[{}] {}", Utc::now().to_rfc3339(), line);
+            let _ = f.flush();
+        }
+    }
+
+    fn set_sync_progress_pct(&self, pct: Option<f64>) {
+        let changed = {
+            let mut guard = self.sync_progress_pct.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *guard;
+            *guard = pct;
+            prev != pct
+        };
+        if changed {
+            self.emit_snapshot();
+        }
+    }
+
+    fn list_all_cached_model_digests(&self) -> Vec<String> {
+        let mut digests = self.model_cache.list_cached_digests();
+        let mut known_dirs: HashSet<PathBuf> = digests
+            .iter()
+            .map(|d| self.model_cache.digest_dir(d))
+            .collect();
+        if let Ok(entries) = fs::read_dir(self.model_cache.root_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() || known_dirs.contains(&path) {
+                    continue;
+                }
+                if let Some(gguf_path) = find_primary_gguf_in_dir(&path) {
+                    let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if dir_name.is_empty() {
+                        continue;
+                    }
+                    let recovered_digest = normalize_recovered_digest(dir_name);
+                    // Sum ALL split GGUF shards in the directory (not just shard 1).
+                    let bytes: u64 = fs::read_dir(&path)
+                        .ok()
+                        .map(|rd| {
+                            rd.flatten()
+                                .filter_map(|e| {
+                                    let p = e.path();
+                                    let is_gguf = p
+                                        .extension()
+                                        .and_then(|ext| ext.to_str())
+                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+                                    if p.is_file() && (is_gguf || p == gguf_path) {
+                                        fs::metadata(&p).ok().map(|m| m.len())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .sum()
+                        })
+                        .unwrap_or_else(|| fs::metadata(&gguf_path).map(|m| m.len()).unwrap_or(0));
+                    let _ = self.model_cache.record_cached(
+                        &recovered_digest,
+                        &recovered_digest,
+                        bytes,
+                        Utc::now(),
+                    );
+                    known_dirs.insert(path);
+                    if !digests.iter().any(|d| d == &recovered_digest) {
+                        digests.push(recovered_digest);
+                    }
+                }
+            }
+        }
+        digests.sort();
+        digests.dedup();
+        digests
     }
 
     pub fn snapshot(&self) -> WorkerRuntimeSnapshot {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let (py, unsloth) = probe_worker_venv_with_extras(&self.workspace_root, cfg.bundle_source_dir.as_deref());
-        let llama_ready = resolve_llama_server_exe(&cfg.engine_dir).is_file()
-            || resolve_rpc_server_exe(&cfg.engine_dir).is_file();
+        // Non-blocking venv probe: returns cached readiness instantly and refreshes on spawn_blocking.
+        let (training_venv_ready, unsloth_available) = self
+            .async_venv_probe
+            .get_or_trigger_refresh(self.workspace_root.clone(), cfg.bundle_source_dir.clone());
+        let llama_ready = resolve_llama_server_exe(&self.workspace_root, &cfg.engine_dir).is_some();
+        let rpc_ready = resolve_rpc_server_exe(&self.workspace_root, &cfg.engine_dir).is_some();
         WorkerRuntimeSnapshot {
             phase: *self.phase.lock().unwrap_or_else(|e| e.into_inner()),
             worker_error: self.worker_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             sync_progress_pct: *self.sync_progress_pct.lock().unwrap_or_else(|e| e.into_inner()),
             active_work_unit: self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             workspace_root: self.workspace_root.clone(),
-            training_venv_ready: py.is_some(),
-            unsloth_available: unsloth,
+            training_venv_ready,
+            unsloth_available,
             llama_cpp_ready: llama_ready,
+            rpc_server_ready: rpc_ready,
             synced_bundle_version: self.synced_bundle_version.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            synced_engine_bundle_version: self
+                .synced_engine_bundle_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
+    }
+
+    fn resolve_active_link_class(cfg: &WorkerAgentConfig) -> LinkClass {
+        let ifaces = lan_policy::get_local_cluster_interfaces(
+            cfg.transport_mode,
+            cfg.preferred_nic_name.as_deref(),
+        );
+        ifaces
+            .first()
+            .map(|c| c.iface.link_class)
+            .unwrap_or(LinkClass::Unknown)
     }
 
     pub fn build_capability(&self) -> ClusterNodeCapability {
@@ -260,38 +1639,50 @@ impl WorkerAgent {
             &cfg.host_name,
             &cfg.role,
             self.contribute_hardware.load(Ordering::SeqCst),
+            cfg.transport_mode,
             cfg.preferred_nic_name.as_deref(),
             cfg.rpc_guard_port,
             cfg.slot_guard_port,
         );
         cap.fastest_drive_path = self.workspace_root.to_string_lossy().to_string();
-        cap.cached_model_digests = self.model_cache.list_cached_digests();
+        cap.cached_model_digests = self.list_all_cached_model_digests();
         cap.training_venv_ready = snap.training_venv_ready;
         cap.unsloth_available = snap.unsloth_available;
         cap.llama_cpp_ready = snap.llama_cpp_ready;
+        cap.rpc_server_ready = snap.rpc_server_ready;
         cap.worker_phase = snap.phase;
         cap.worker_error = snap.worker_error;
         cap.sync_progress_pct = snap.sync_progress_pct;
+        cap.gpu_device_index = cfg.gpu_device_index;
+        cap.device_slot_id = match cfg.gpu_device_index {
+            Some(idx) => format!("{}:gpu{idx}", cfg.node_id),
+            None => cfg.node_id.clone(),
+        };
         cap.last_heartbeat_utc = Utc::now();
         cap
     }
 
     /// Stops every active GPU child / guard immediately (single-tenant VRAM release <= 2s).
     pub async fn stop_active_workload(&self) {
-        let mut h = self.handles.lock().await;
-        if let Some(sg) = h.slot_guard.take() {
-            sg.shutdown().await;
+        {
+            let mut h = self.handles.lock().await;
+            if let Some(sg) = h.slot_guard.take() {
+                sg.shutdown().await;
+            }
+            if let Some(rg) = h.rpc_guard.take() {
+                rg.shutdown().await;
+            }
+            if let Some(mut c) = h.rpc_child.take() {
+                c.terminate_now();
+            }
+            if let Some(mut p) = h.python_child.take() {
+                p.terminate_now();
+            }
+            h.python_started_at = None;
         }
-        if let Some(rg) = h.rpc_guard.take() {
-            rg.shutdown().await;
-        }
-        if let Some(mut c) = h.rpc_child.take() {
-            c.terminate_now();
-        }
-        if let Some(mut p) = h.python_child.take() {
-            p.terminate_now();
-        }
+        set_training_keep_awake(false);
         *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+        self.emit_snapshot();
     }
 
     /// Renews deadman timers on any running `slot_guard` or `rpc_guard`.
@@ -305,8 +1696,108 @@ impl WorkerAgent {
         }
     }
 
+    /// Checks whether the live Python worker child is still running.
+    /// If it exited unexpectedly, captures the last 10 lines of `worker-train.log`,
+    /// surfaces `WorkerPhase::Error`, clears `active_work_unit` to `Standby`, and arms a 15s retry backoff.
+    async fn check_python_child_health(&self) -> bool {
+        enum ExitOutcome {
+            Alive,
+            NotRunning,
+            Crashed(String),
+            ExitedCleanly,
+        }
+
+        let outcome = {
+            let mut h = self.handles.lock().await;
+            match h.python_child.as_mut() {
+                Some(child) => {
+                    if child.is_alive() {
+                        ExitOutcome::Alive
+                    } else {
+                        h.python_child = None;
+                        let elapsed = h
+                            .python_started_at
+                            .take()
+                            .map(|t| t.elapsed())
+                            .unwrap_or_default();
+                        h.python_retry_not_before =
+                            Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                        let log_path = self.workspace_root.join("logs").join(WORKER_TRAIN_LOG_FILE);
+                        let tail = read_log_tail(&log_path, 10);
+                        if log_indicates_error(&tail)
+                            || elapsed < Duration::from_secs(PYTHON_QUICK_CRASH_SEC)
+                        {
+                            let snippet = if tail.is_empty() {
+                                format!("process exited after {:.1}s (no log output)", elapsed.as_secs_f64())
+                            } else {
+                                tail
+                            };
+                            ExitOutcome::Crashed(snippet)
+                        } else {
+                            ExitOutcome::ExitedCleanly
+                        }
+                    }
+                }
+                None => ExitOutcome::NotRunning,
+            }
+        };
+
+        match outcome {
+            ExitOutcome::Alive => true,
+            ExitOutcome::NotRunning => false,
+            ExitOutcome::Crashed(tail_snippet) => {
+                *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+                self.set_phase(
+                    WorkerPhase::Error,
+                    Some(format!("Worker exited: {tail_snippet}")),
+                );
+                false
+            }
+            ExitOutcome::ExitedCleanly => {
+                *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+                self.set_phase(WorkerPhase::Ready, None);
+                false
+            }
+        }
+    }
+
+    fn phase_for_active_work_unit(work_unit: &WorkUnitSpec) -> WorkerPhase {
+        match work_unit {
+            WorkUnitSpec::Standby => WorkerPhase::Ready,
+            WorkUnitSpec::RpcBackbone { .. } => WorkerPhase::RpcServing,
+            WorkUnitSpec::SlotWorker { .. } => WorkerPhase::SlotServing,
+            WorkUnitSpec::TrainShard { .. } | WorkUnitSpec::TrainPipelineStage { .. } => {
+                WorkerPhase::Training
+            }
+            WorkUnitSpec::TrainEvalOffload { .. } => WorkerPhase::EvalOffload,
+        }
+    }
+
+    /// Clears transient `OfflineSolo` / `Heartbeat unreachable` errors across ALL work-unit
+    /// variants once a heartbeat succeeds, without interrupting healthy running workloads.
+    fn clear_transient_reconnect_error(&self, active_work_unit: &WorkUnitSpec) {
+        let should_clear = {
+            let phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            let err = self
+                .worker_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let is_transient_hb_err = err.as_deref().is_some_and(|e| {
+                e.starts_with("Heartbeat unreachable")
+                    || e.starts_with("Heartbeat HTTP ")
+                    || e.starts_with("Invalid directive JSON")
+            });
+            phase == WorkerPhase::OfflineSolo || is_transient_hb_err
+        };
+        if should_clear {
+            self.set_phase(Self::phase_for_active_work_unit(active_work_unit), None);
+        }
+    }
+
     /// Single-tenant WorkUnitSpec FSM transition: tears down any prior workload before starting
-    /// the newly assigned workload so dual-workload VRAM collisions are impossible.
+    /// the newly assigned workload so dual-workload VRAM collisions are impossible, while
+    /// keeping warm Python training sessions alive across DiLoCo round transitions.
     pub async fn apply_directive(&self, directive: &HeartbeatDirective) {
         if !self.contribute_hardware.load(Ordering::SeqCst) {
             self.stop_active_workload().await;
@@ -314,80 +1805,248 @@ impl WorkerAgent {
             return;
         }
 
-        let current = self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ttl = Duration::from_secs(directive.lease_ttl_sec.clamp(6, 15));
+        let mut current = self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        if matches!(
+            current,
+            WorkUnitSpec::TrainShard { .. }
+                | WorkUnitSpec::TrainPipelineStage { .. }
+                | WorkUnitSpec::TrainEvalOffload { .. }
+        ) {
+            let py_alive = self.check_python_child_health().await;
+            current = self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if py_alive
+                && (current == directive.work_unit
+                    || is_same_warm_training_session(&current, &directive.work_unit))
+            {
+                if current != directive.work_unit {
+                    *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) =
+                        directive.work_unit.clone();
+                    self.emit_snapshot();
+                }
+                self.clear_transient_reconnect_error(&directive.work_unit);
+                return;
+            }
+        }
+
         if current == directive.work_unit {
             self.renew_active_guards(ttl).await;
+            self.clear_transient_reconnect_error(&current);
             if matches!(current, WorkUnitSpec::Standby) {
                 let cur_phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(cur_phase, WorkerPhase::Idle | WorkerPhase::Probing | WorkerPhase::OfflineSolo) {
+                let cur_err = self
+                    .worker_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let has_bundle = self
+                    .synced_bundle_version
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                let has_engine_bundle = self
+                    .synced_engine_bundle_version
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                let is_calm_wait_msg = matches!(
+                    cur_err.as_deref(),
+                    Some(RPC_MISSING_WAIT_MSG) | Some(LLAMA_MISSING_WAIT_MSG)
+                );
+                if matches!(
+                    cur_phase,
+                    WorkerPhase::Idle | WorkerPhase::Probing | WorkerPhase::OfflineSolo
+                ) || (cur_phase == WorkerPhase::SyncingScripts
+                    && (has_bundle || has_engine_bundle))
+                    || (cur_phase == WorkerPhase::Ready && is_calm_wait_msg)
+                {
                     self.set_phase(WorkerPhase::Ready, None);
                 }
             }
             return;
         }
 
-        self.set_phase(WorkerPhase::Draining, None);
-        self.stop_active_workload().await;
+        let target_is_training = matches!(
+            directive.work_unit,
+            WorkUnitSpec::TrainShard { .. }
+                | WorkUnitSpec::TrainPipelineStage { .. }
+                | WorkUnitSpec::TrainEvalOffload { .. }
+        );
+        if target_is_training {
+            let backoff_active = self
+                .handles
+                .lock()
+                .await
+                .python_retry_not_before
+                .is_some_and(|until| Instant::now() < until);
+            if backoff_active {
+                return;
+            }
+        } else {
+            self.handles.lock().await.python_retry_not_before = None;
+        }
 
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let next = directive.work_unit.clone();
-        match &next {
-            WorkUnitSpec::Standby => {
-                self.set_phase(WorkerPhase::Ready, None);
+        match &directive.work_unit {
+            WorkUnitSpec::RpcBackbone { .. } => {
+                let backoff_active = self
+                    .handles
+                    .lock()
+                    .await
+                    .rpc_retry_not_before
+                    .is_some_and(|until| Instant::now() < until);
+                if backoff_active
+                    && resolve_rpc_server_exe(&self.workspace_root, &cfg.engine_dir).is_none()
+                {
+                    return;
+                }
             }
-            WorkUnitSpec::RpcBackbone { rpc_guard_port, rpc_backend_port, coordinator_ip, .. } => {
-                self.start_rpc_backbone_unit(&cfg, *rpc_guard_port, *rpc_backend_port, coordinator_ip, ttl).await;
+            WorkUnitSpec::SlotWorker { .. } => {
+                let backoff_active = self
+                    .handles
+                    .lock()
+                    .await
+                    .slot_retry_not_before
+                    .is_some_and(|until| Instant::now() < until);
+                if backoff_active
+                    && resolve_llama_server_exe(&self.workspace_root, &cfg.engine_dir).is_none()
+                {
+                    return;
+                }
             }
-            WorkUnitSpec::SlotWorker { model_digest, slot_guard_port, local_llama_port, parallel_slots, ctx_size, gpu_layers, coordinator_ip, .. } => {
-                self.start_slot_worker_unit(&cfg, model_digest, *slot_guard_port, *local_llama_port, *parallel_slots, *ctx_size, *gpu_layers, coordinator_ip, ttl).await;
-            }
-            WorkUnitSpec::TrainShard { session_id, round, .. } => {
-                self.start_python_worker_unit(&cfg, session_id, *round, false).await;
-            }
-            WorkUnitSpec::TrainEvalOffload { session_id, round, .. } => {
-                self.start_python_worker_unit(&cfg, session_id, *round, true).await;
+            _ => {
+                let mut h = self.handles.lock().await;
+                h.rpc_retry_not_before = None;
+                h.slot_retry_not_before = None;
             }
         }
-        *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = next;
+
+        if !matches!(current, WorkUnitSpec::Standby) {
+            self.set_phase(WorkerPhase::Draining, None);
+        }
+        self.stop_active_workload().await;
+
+        let next = directive.work_unit.clone();
+        let started = match &next {
+            WorkUnitSpec::Standby => {
+                self.set_phase(WorkerPhase::Ready, None);
+                true
+            }
+            WorkUnitSpec::RpcBackbone {
+                rpc_guard_port,
+                rpc_backend_port,
+                coordinator_ip,
+                ..
+            } => {
+                self.start_rpc_backbone_unit(
+                    &cfg,
+                    *rpc_guard_port,
+                    *rpc_backend_port,
+                    coordinator_ip,
+                    ttl,
+                )
+                .await
+            }
+            WorkUnitSpec::SlotWorker {
+                model_digest,
+                slot_guard_port,
+                local_llama_port,
+                parallel_slots,
+                ctx_size,
+                gpu_layers,
+                coordinator_ip,
+                ..
+            } => {
+                self.start_slot_worker_unit(
+                    &cfg,
+                    model_digest,
+                    *slot_guard_port,
+                    *local_llama_port,
+                    *parallel_slots,
+                    *ctx_size,
+                    *gpu_layers,
+                    coordinator_ip,
+                    ttl,
+                )
+                .await
+            }
+            WorkUnitSpec::TrainShard { .. }
+            | WorkUnitSpec::TrainPipelineStage { .. }
+            | WorkUnitSpec::TrainEvalOffload { .. } => {
+                self.start_python_worker_unit(&cfg, &next).await
+            }
+        };
+        *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = if started {
+            next
+        } else {
+            WorkUnitSpec::Standby
+        };
+        self.emit_snapshot();
     }
 
     async fn start_rpc_backbone_unit(
         &self, cfg: &WorkerAgentConfig, rpc_guard_port: u16, rpc_backend_port: u16,
         coordinator_ip: &str, ttl: Duration,
-    ) {
+    ) -> bool {
         let coord_ip: IpAddr = match coordinator_ip.parse() {
             Ok(ip) => ip,
-            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}"))); return; }
+            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}"))); return false; }
         };
-        let rpc_exe = resolve_rpc_server_exe(&cfg.engine_dir);
-        if !rpc_exe.is_file() {
-            self.set_phase(WorkerPhase::Error, Some(format!("ggml-rpc-server not found at {}", rpc_exe.display())));
-            return;
-        }
+        let Some(rpc_exe) = resolve_rpc_server_exe(&self.workspace_root, &cfg.engine_dir) else {
+            self.handles.lock().await.rpc_retry_not_before =
+                Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+            self.set_phase_if_changed(
+                WorkerPhase::Ready,
+                Some(RPC_MISSING_WAIT_MSG.to_string()),
+            );
+            return false;
+        };
+        let rpc_args = vec![
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            rpc_backend_port.to_string(),
+        ];
         let mut cmd = Command::new(&rpc_exe);
-        cmd.args(["--host", "127.0.0.1", "--port", &rpc_backend_port.to_string()]);
+        cmd.args(&rpc_args);
+        if let Some(parent) = rpc_exe.parent() {
+            if !parent.as_os_str().is_empty() && parent.is_dir() {
+                cmd.current_dir(parent);
+            }
+        }
+        let _ = self.configure_child_io_and_window(&mut cmd, WORKER_RPC_LOG_FILE, &rpc_exe, &rpc_args);
         let child = match ZeroZombieChildGuard::spawn(cmd) {
             Ok(c) => c,
-            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning rpc-server: {e}"))); return; }
+            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning rpc-server: {e}"))); return false; }
         };
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), rpc_guard_port);
         let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rpc_backend_port);
+        let bind_link_class = Self::resolve_active_link_class(cfg);
         let rg = match start_rpc_guard(RpcGuardConfig {
-            listen_addr: bind_addr, backend_addr, coordinator_ip: coord_ip,
-            bind_link_class: LinkClass::WiredEthernet, lease_ttl: ttl, cluster_epoch: 1,
+            listen_addr: bind_addr,
+            backend_addr,
+            coordinator_ip: coord_ip,
+            coordinator_ips: vec![coord_ip],
+            bind_link_class,
+            lease_ttl: ttl,
+            cluster_epoch: 1,
         }).await {
             Ok(g) => g,
             Err(e) => {
                 let mut c = child; c.terminate_now();
                 self.set_phase(WorkerPhase::Error, Some(format!("Failed starting rpc_guard :{rpc_guard_port}: {e}")));
-                return;
+                return false;
             }
         };
-        let mut h = self.handles.lock().await;
-        h.rpc_child = Some(child);
-        h.rpc_guard = Some(rg);
+        {
+            let mut h = self.handles.lock().await;
+            h.rpc_child = Some(child);
+            h.rpc_guard = Some(rg);
+            h.rpc_retry_not_before = None;
+        }
         self.set_phase(WorkerPhase::RpcServing, None);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -395,63 +2054,110 @@ impl WorkerAgent {
         &self, cfg: &WorkerAgentConfig, model_digest: &str, slot_guard_port: u16,
         local_llama_port: u16, parallel_slots: u32, ctx_size: u32, gpu_layers: i32,
         coordinator_ip: &str, ttl: Duration,
-    ) {
+    ) -> bool {
         let coord_ip: IpAddr = match coordinator_ip.parse() {
             Ok(ip) => ip,
-            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}"))); return; }
+            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}"))); return false; }
         };
-        let llama_exe = resolve_llama_server_exe(&cfg.engine_dir);
-        if !llama_exe.is_file() {
-            self.set_phase(WorkerPhase::Error, Some(format!("llama-server.exe not found at {}", llama_exe.display())));
-            return;
-        }
+        let Some(llama_exe) = resolve_llama_server_exe(&self.workspace_root, &cfg.engine_dir) else {
+            self.handles.lock().await.slot_retry_not_before =
+                Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+            self.set_phase_if_changed(
+                WorkerPhase::Ready,
+                Some(LLAMA_MISSING_WAIT_MSG.to_string()),
+            );
+            return false;
+        };
         let model_dir = self.model_cache.digest_dir(model_digest);
-        let gguf_file = fs::read_dir(&model_dir).ok().and_then(|rd| {
-            rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
-        });
-        let Some(model_path) = gguf_file else {
+        let Some(model_path) = find_primary_gguf_in_dir(&model_dir) else {
             self.set_phase(WorkerPhase::SyncingModel, Some(format!("Waiting for cached GGUF for digest '{model_digest}'")));
-            return;
+            return false;
         };
+        let llama_args = vec![
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            local_llama_port.to_string(),
+            "--model".to_string(),
+            model_path.to_string_lossy().into_owned(),
+            "--no-webui".to_string(),
+            "--offline".to_string(),
+            "-ngl".to_string(),
+            gpu_layers.to_string(),
+            "-np".to_string(),
+            parallel_slots.max(1).to_string(),
+            "-c".to_string(),
+            ctx_size.max(2048).to_string(),
+            "--slots".to_string(),
+        ];
         let mut cmd = Command::new(&llama_exe);
-        cmd.args([
-            "--host", "127.0.0.1", "--port", &local_llama_port.to_string(),
-            "--model", &model_path.to_string_lossy(),
-            "--no-webui", "--offline", "-ngl", &gpu_layers.to_string(),
-            "-np", &parallel_slots.max(1).to_string(), "-c", &ctx_size.max(2048).to_string(), "--slots",
-        ]);
+        cmd.args(&llama_args);
+        if let Some(parent) = llama_exe.parent() {
+            if !parent.as_os_str().is_empty() && parent.is_dir() {
+                cmd.current_dir(parent);
+            }
+        }
+        let _ = self.configure_child_io_and_window(&mut cmd, WORKER_SLOT_LOG_FILE, &llama_exe, &llama_args);
         let child = match ZeroZombieChildGuard::spawn(cmd) {
             Ok(c) => c,
-            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning llama-server: {e}"))); return; }
+            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning llama-server: {e}"))); return false; }
         };
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), slot_guard_port);
         let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_llama_port);
+        let coord_link_class = Self::resolve_active_link_class(cfg);
         match start_slot_guard(SlotGuardConfig {
-            bind_addr, backend_addr, coordinator_ip: coord_ip,
-            coordinator_link_class: LinkClass::WiredEthernet, auth_token: cfg.auth_token.clone(), lease_ttl: ttl,
+            bind_addr,
+            backend_addr,
+            coordinator_ip: coord_ip,
+            coordinator_ips: vec![coord_ip],
+            coordinator_link_class: coord_link_class,
+            auth_token: cfg.auth_token.clone(),
+            lease_ttl: ttl,
         }).await {
             Ok(sg) => {
                 sg.attach_child(child);
-                self.handles.lock().await.slot_guard = Some(sg);
+                let mut h = self.handles.lock().await;
+                h.slot_guard = Some(sg);
+                h.slot_retry_not_before = None;
+                drop(h);
                 self.set_phase(WorkerPhase::SlotServing, None);
+                true
             }
             Err(e) => {
                 let mut c = child; c.terminate_now();
                 self.set_phase(WorkerPhase::Error, Some(format!("Failed starting slot_guard :{slot_guard_port}: {e}")));
+                false
             }
         }
     }
 
     async fn start_python_worker_unit(
-        &self, cfg: &WorkerAgentConfig, session_id: &str, round: u32, eval_offload_only: bool,
-    ) {
+        &self, cfg: &WorkerAgentConfig, work_unit: &WorkUnitSpec,
+    ) -> bool {
+        let eval_offload_only = matches!(work_unit, WorkUnitSpec::TrainEvalOffload { .. });
+        let is_pipeline = matches!(work_unit, WorkUnitSpec::TrainPipelineStage { .. });
         let scripts_dir = self.workspace_root.join("training");
-        let runner = scripts_dir.join("cluster_worker_runner.py");
+        let runner_name = if is_pipeline {
+            "pipeline_parallel_runner.py"
+        } else {
+            "cluster_worker_runner.py"
+        };
+        let runner = scripts_dir.join(runner_name);
         if !runner.is_file() {
+            self.append_child_log_line(
+                WORKER_TRAIN_LOG_FILE,
+                &format!(
+                    "Waiting for training-bundle script sync (missing '{}')",
+                    runner.display()
+                ),
+            );
             self.set_phase(WorkerPhase::SyncingScripts, Some("Waiting for training-bundle script sync".to_string()));
-            return;
+            return false;
         }
-        let (py_opt, _) = probe_worker_venv_with_extras(&self.workspace_root, cfg.bundle_source_dir.as_deref());
+        let (py_opt, _, _) = self.async_venv_probe.get_cached();
+        let py_opt = py_opt.or_else(|| {
+            probe_worker_venv_with_extras(&self.workspace_root, cfg.bundle_source_dir.as_deref()).0
+        });
         let python_exe = match py_opt {
             Some(p) => p,
             None => {
@@ -459,29 +2165,88 @@ impl WorkerAgent {
                 if eval_offload_only {
                     PathBuf::from("python")
                 } else {
+                    self.append_child_log_line(
+                        WORKER_TRAIN_LOG_FILE,
+                        &format!("No CUDA-ready Python .venv found yet; provisioning .venv before launching {runner_name}"),
+                    );
                     self.set_phase(
                         WorkerPhase::ProvisioningVenv,
                         Some("Bootstrapping Python .venv (Inference & Tier-3 EvalOffload remain available)".to_string()),
                     );
-                    return;
+                    return false;
                 }
             }
         };
+
+        let cli_args = build_python_worker_args(cfg, &self.workspace_root, work_unit);
         let mut cmd = Command::new(&python_exe);
-        cmd.arg(&runner)
-            .args(["--coordinator-url", &cfg.coordinator_url])
-            .args(["--node-id", &cfg.node_id])
-            .args(["--session-id", session_id])
-            .args(["--round", &round.to_string()])
-            .args(["--workspace", &self.workspace_root.to_string_lossy()]);
-        if eval_offload_only { cmd.arg("--eval-offload"); }
-        if !cfg.auth_token.trim().is_empty() { cmd.env("OFLO_CLUSTER_TOKEN", cfg.auth_token.trim()); }
+        cmd.arg(&runner).args(&cli_args);
+        cmd.env("PYTHONUNBUFFERED", "1");
+        if !cfg.auth_token.trim().is_empty() {
+            cmd.env("OFLO_CLUSTER_TOKEN", cfg.auth_token.trim());
+        }
+        // Pin per-GPU CUDA_VISIBLE_DEVICES on multi-PCIe hosts.
+        let gpu_pin = match work_unit {
+            WorkUnitSpec::TrainShard { gpu_device_index, .. } => *gpu_device_index,
+            WorkUnitSpec::TrainPipelineStage { stage_plan, .. } => stage_plan.gpu_device_index,
+            WorkUnitSpec::TrainEvalOffload { gpu_device_index, .. } => *gpu_device_index,
+            _ => None,
+        }
+        .or(cfg.gpu_device_index);
+        if let Some(idx) = gpu_pin {
+            cmd.env("CUDA_VISIBLE_DEVICES", idx.to_string());
+        }
+
+        let mut full_args = Vec::with_capacity(cli_args.len() + 1);
+        full_args.push(runner.to_string_lossy().into_owned());
+        full_args.extend(cli_args.iter().cloned());
+        if let Err(log_err) = self.configure_child_io_and_window(
+            &mut cmd,
+            WORKER_TRAIN_LOG_FILE,
+            &python_exe,
+            &full_args,
+        ) {
+            self.handles.lock().await.python_retry_not_before =
+                Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+            self.set_phase(
+                WorkerPhase::Error,
+                Some(format!("Failed preparing worker-train.log: {log_err}")),
+            );
+            return false;
+        }
+
         match ZeroZombieChildGuard::spawn(cmd) {
             Ok(child) => {
-                self.handles.lock().await.python_child = Some(child);
-                self.set_phase(if eval_offload_only { WorkerPhase::EvalOffload } else { WorkerPhase::Training }, None);
+                {
+                    let mut h = self.handles.lock().await;
+                    h.python_child = Some(child);
+                    h.python_started_at = Some(Instant::now());
+                    h.python_retry_not_before = None;
+                }
+                set_training_keep_awake(true);
+                self.set_phase(
+                    if eval_offload_only {
+                        WorkerPhase::EvalOffload
+                    } else {
+                        WorkerPhase::Training
+                    },
+                    None,
+                );
+                true
             }
-            Err(e) => self.set_phase(WorkerPhase::Error, Some(format!("Failed launching cluster_worker_runner.py: {e}"))),
+            Err(e) => {
+                self.append_child_log_line(
+                    WORKER_TRAIN_LOG_FILE,
+                    &format!("Spawn error launching {runner_name}: {e}"),
+                );
+                self.handles.lock().await.python_retry_not_before =
+                    Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                self.set_phase(
+                    WorkerPhase::Error,
+                    Some(format!("Failed launching {runner_name}: {e}")),
+                );
+                false
+            }
         }
     }
 
@@ -512,34 +2277,210 @@ impl WorkerAgent {
     }
 
     pub async fn sync_training_bundle_if_needed(&self, desired_version: Option<&str>) {
-        let Some(ver) = desired_version.filter(|s| !s.trim().is_empty()) else { return; };
-        if self.synced_bundle_version.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(ver) { return; }
+        let Some(ver) = desired_version.map(str::trim).filter(|s| !s.is_empty()) else { return; };
+        let runner_present = self.workspace_root.join("training").join("cluster_worker_runner.py").is_file();
+        let already_synced = self
+            .synced_bundle_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(ver));
+        if runner_present && already_synced {
+            let cur_phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            let is_standby = matches!(
+                *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+                WorkUnitSpec::Standby
+            );
+            if is_standby && cur_phase == WorkerPhase::SyncingScripts {
+                self.set_phase(WorkerPhase::Ready, None);
+            }
+            return;
+        }
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let base = cfg.coordinator_url.trim_end_matches('/');
         let mut req = self.http_client.get(format!("{base}/oflo/cluster/training-bundle/manifest"));
         if !cfg.auth_token.trim().is_empty() { req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim())); }
         let Ok(resp) = req.send().await else { return; };
+        if !resp.status().is_success() { return; }
         let Ok(manifest) = resp.json::<TrainingBundleManifest>().await else { return; };
-        self.set_phase(WorkerPhase::SyncingScripts, None);
-        let dest_tar = self.workspace_root.join("training-bundle.tar");
+        if manifest.version_sha256.trim().is_empty() { return; }
+        let is_standby = matches!(
+            *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+            WorkUnitSpec::Standby
+        );
+        if is_standby {
+            self.set_phase(WorkerPhase::SyncingScripts, None);
+        }
+        let sha8 = bundle_sha_short(&manifest.version_sha256);
+        let dest_tar = self.workspace_root.join(format!("training-bundle-{sha8}.tar"));
         match download_file_resumable(
-            &self.http_client, &format!("{base}/oflo/cluster/training-bundle/archive"),
+            &self.download_client, &format!("{base}/oflo/cluster/training-bundle/archive"),
             &cfg.auth_token, &dest_tar, &manifest.version_sha256, manifest.byte_length, |_, _| {},
         ).await {
             Ok(_) => {
                 if let Err(e) = extract_ustar_archive(&dest_tar, &self.workspace_root.join("training")) {
                     self.set_phase(WorkerPhase::Error, Some(format!("Failed extracting bundle: {e}")));
                 } else {
-                    *self.synced_bundle_version.lock().unwrap_or_else(|e| e.into_inner()) = Some(manifest.version_sha256);
+                    cleanup_old_bundle_archives(&self.workspace_root, "training-bundle", &dest_tar);
+                    *self.synced_bundle_version.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(manifest.version_sha256.trim().to_string());
+                    self.handles.lock().await.python_retry_not_before = None;
+                    let still_standby = matches!(
+                        *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+                        WorkUnitSpec::Standby
+                    );
+                    if still_standby {
+                        self.set_phase(WorkerPhase::Ready, None);
+                    }
                 }
             }
             Err(e) => self.set_phase(WorkerPhase::Error, Some(format!("Bundle sync failed: {e}"))),
         }
     }
 
+    pub async fn sync_engine_bundle_if_needed(&self, desired_version: Option<&str>) {
+        let Some(ver) = desired_version.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rpc_present = resolve_rpc_server_exe(&self.workspace_root, &cfg.engine_dir).is_some();
+        let already_synced = self
+            .synced_engine_bundle_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(ver);
+        if rpc_present && already_synced {
+            let cur_phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            let is_standby = matches!(
+                *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+                WorkUnitSpec::Standby
+            );
+            if is_standby && cur_phase == WorkerPhase::SyncingScripts {
+                self.set_phase(WorkerPhase::Ready, None);
+            }
+            return;
+        }
+        // Avoid overwriting locked running engine binaries on Windows while RPC/Slot is active.
+        let active_is_engine_workload = matches!(
+            *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+            WorkUnitSpec::RpcBackbone { .. } | WorkUnitSpec::SlotWorker { .. }
+        );
+        if rpc_present && active_is_engine_workload {
+            return;
+        }
+
+        let base = cfg.coordinator_url.trim_end_matches('/');
+        let mut req = self
+            .http_client
+            .get(format!("{base}/oflo/cluster/engine-bundle/manifest"));
+        if !cfg.auth_token.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
+        }
+        let Ok(resp) = req.send().await else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(manifest) = resp.json::<EngineBundleManifest>().await else {
+            return;
+        };
+        if manifest.version_sha256.trim().is_empty() {
+            return;
+        }
+        if already_synced && !manifest.has_rpc_server {
+            return;
+        }
+
+        let is_standby = matches!(
+            *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+            WorkUnitSpec::Standby
+        );
+        if is_standby {
+            self.set_phase(WorkerPhase::SyncingScripts, None);
+        }
+
+        let sha8 = bundle_sha_short(&manifest.version_sha256);
+        let dest_tar = self.workspace_root.join(format!("engine-bundle-{sha8}.tar"));
+        let archive_url = format!("{base}/oflo/cluster/engine-bundle/archive");
+        let download_res = download_file_resumable(
+            &self.download_client,
+            &archive_url,
+            &cfg.auth_token,
+            &dest_tar,
+            &manifest.version_sha256,
+            manifest.byte_length,
+            |done, total| {
+                if total > 0 {
+                    let pct = ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                    self.set_sync_progress_pct(Some((pct * 10.0).round() / 10.0));
+                }
+            },
+        )
+        .await;
+        self.set_sync_progress_pct(None);
+
+        match download_res {
+            Ok(_) => {
+                let engine_dest = self.workspace_root.join("engine");
+                if extract_ustar_archive(&dest_tar, &engine_dest).is_ok() {
+                    cleanup_old_bundle_archives(&self.workspace_root, "engine-bundle", &dest_tar);
+                    *self
+                        .synced_engine_bundle_version
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(manifest.version_sha256.trim().to_string());
+                    {
+                        let mut h = self.handles.lock().await;
+                        h.rpc_retry_not_before = None;
+                        h.slot_retry_not_before = None;
+                    }
+                    self.invalidate_capability_probe_cache();
+                    let still_standby = matches!(
+                        *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+                        WorkUnitSpec::Standby
+                    );
+                    if still_standby {
+                        self.set_phase(WorkerPhase::Ready, None);
+                    } else {
+                        self.emit_snapshot();
+                    }
+                    let newly_ready = !already_synced
+                        || (!rpc_present
+                            && resolve_rpc_server_exe(&self.workspace_root, &cfg.engine_dir)
+                                .is_some());
+                    if newly_ready {
+                        self.wake_notify.notify_one();
+                    }
+                } else {
+                    let still_standby = matches!(
+                        *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+                        WorkUnitSpec::Standby
+                    );
+                    let cur_phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
+                    if still_standby && cur_phase == WorkerPhase::SyncingScripts {
+                        self.set_phase(WorkerPhase::Ready, None);
+                    }
+                }
+            }
+            Err(_) => {
+                // Skip calmly on 404 or transient network miss without entering Error or sticking in SyncingScripts.
+                let still_standby = matches!(
+                    *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+                    WorkUnitSpec::Standby
+                );
+                let cur_phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
+                if still_standby && cur_phase == WorkerPhase::SyncingScripts {
+                    self.set_phase(WorkerPhase::Ready, None);
+                }
+            }
+        }
+    }
+
     pub async fn sync_model_if_needed(&self, desired_digest: Option<&str>) {
         let Some(digest) = desired_digest.filter(|s| !s.trim().is_empty()) else { return; };
-        if self.model_cache.list_cached_digests().iter().any(|d| d == digest) {
+        if self.list_all_cached_model_digests().iter().any(|d| d == digest) {
             self.model_cache.touch(digest, Utc::now());
             return;
         }
@@ -549,7 +2490,13 @@ impl WorkerAgent {
         if !cfg.auth_token.trim().is_empty() { req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim())); }
         let Ok(resp) = req.send().await else { return; };
         let Ok(manifest) = resp.json::<ModelManifest>().await else { return; };
-        self.set_phase(WorkerPhase::SyncingModel, None);
+        let is_standby = matches!(
+            *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+            WorkUnitSpec::Standby
+        );
+        if is_standby {
+            self.set_phase(WorkerPhase::SyncingModel, None);
+        }
         let target_dir = self.model_cache.digest_dir(&manifest.digest);
         let mut acc_done = 0u64;
         for entry in &manifest.files {
@@ -557,24 +2504,29 @@ impl WorkerAgent {
             let url = format!("{base}/oflo/cluster/models/{}/files/{}", manifest.digest, entry.index);
             let total = manifest.total_bytes.max(1);
             let res = download_file_resumable(
-                &self.http_client, &url, &cfg.auth_token, &dest, &entry.sha256, entry.byte_length,
+                &self.download_client, &url, &cfg.auth_token, &dest, &entry.sha256, entry.byte_length,
                 |done, _| {
                     let pct = (((acc_done + done) as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
-                    *self.sync_progress_pct.lock().unwrap_or_else(|e| e.into_inner()) = Some((pct * 10.0).round() / 10.0);
+                    self.set_sync_progress_pct(Some((pct * 10.0).round() / 10.0));
                 },
             ).await;
             match res {
                 Ok(n) => acc_done += n,
                 Err(e) => {
-                    *self.sync_progress_pct.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.set_sync_progress_pct(None);
                     self.set_phase(WorkerPhase::Error, Some(format!("Model sync failed: {e}")));
                     return;
                 }
             }
         }
-        *self.sync_progress_pct.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_sync_progress_pct(None);
         let _ = self.model_cache.record_cached(&manifest.digest, &manifest.model_tag, manifest.total_bytes, Utc::now());
-        self.set_phase(WorkerPhase::Ready, None);
+        if matches!(
+            *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()),
+            WorkUnitSpec::Standby
+        ) {
+            self.set_phase(WorkerPhase::Ready, None);
+        }
     }
 
     pub async fn send_release_lease(&self, reason: &str) {
@@ -599,38 +2551,115 @@ impl WorkerAgent {
             return Err("contribute_hardware_disabled".to_string());
         }
         let cap = self.build_capability();
-        let url = format!("{}/oflo/cluster/heartbeat", cfg.coordinator_url.trim_end_matches('/'));
-        let mut req = self.http_client.post(&url).json(&serde_json::json!({
+        let active_base = self.endpoint_pool.current();
+        let url = format!("{}/oflo/cluster/heartbeat", active_base.trim_end_matches('/'));
+        let prev_rtt_ms = *self.last_rtt_ms.lock().unwrap_or_else(|e| e.into_inner());
+        let mut body = serde_json::json!({
             "leaseTtlSec": cfg.lease_ttl_sec.clamp(6, 15),
             "capability": cap,
-        }));
+        });
+        if let Some(rtt) = prev_rtt_ms {
+            body["lastRttMs"] = serde_json::json!(rtt);
+        }
+        let mut req = self.heartbeat_http_client.post(&url).json(&body);
         if !cfg.auth_token.trim().is_empty() {
             req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
         }
-        let resp = req.send().await.map_err(|e| format!("Heartbeat unreachable: {e}"))?;
+        let rtt_start = Instant::now();
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                // Multi-NIC failover: rotate to backup Coordinator IP on transport error.
+                if self.endpoint_pool.len() > 1 {
+                    let next_base = self.endpoint_pool.rotate_next();
+                    self.config.lock().unwrap_or_else(|e| e.into_inner()).coordinator_url = next_base;
+                }
+                return Err(format!("Heartbeat unreachable: {e}"));
+            }
+        };
+        let rtt_ms = (rtt_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         if !resp.status().is_success() {
             return Err(format!("Heartbeat HTTP {}", resp.status()));
         }
-        let directive = resp.json::<HeartbeatDirective>().await.map_err(|e| format!("Invalid directive JSON: {e}"))?;
-        self.sync_training_bundle_if_needed(directive.training_bundle_version.as_deref()).await;
-        self.sync_model_if_needed(directive.desired_model_digest.as_deref()).await;
+        *self.last_rtt_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(rtt_ms);
+        let directive = resp
+            .json::<HeartbeatDirective>()
+            .await
+            .map_err(|e| format!("Invalid directive JSON: {e}"))?;
+        // Single-flight ArtifactSyncActor: enqueue sync non-blockingly so heartbeats stay <200ms!
+        let sync_req = ArtifactSyncRequest {
+            training_bundle_version: directive.training_bundle_version.clone(),
+            engine_bundle_version: directive.engine_bundle_version.clone(),
+            desired_model_digest: directive.desired_model_digest.clone(),
+        };
+        self.sync_tx.send_if_modified(|cur| {
+            if *cur == sync_req {
+                false
+            } else {
+                *cur = sync_req;
+                true
+            }
+        });
         self.apply_directive(&directive).await;
         Ok(directive)
     }
 
-    /// Runs the 3s pull-heartbeat + `<200ms` `/worker/wake` loop until `shutdown_rx` resolves.
+    /// Runs the 3s pull-heartbeat + `<200ms` `/worker/wake` loop together with the single-flight
+    /// background `ArtifactSyncActor` and orphaned temp-dir sweeper until `shutdown_rx` resolves.
     pub async fn run_loop(
         self: Arc<Self>,
         mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     ) {
-        let interval_sec = self.config.lock().unwrap_or_else(|e| e.into_inner()).heartbeat_interval_sec.clamp(1, 5);
+        // Sweep orphaned `%TEMP%\oflo_worker_*` dirs > 1h old on startup.
+        let _ = sweep_orphaned_worker_temp_dirs(Duration::from_secs(3600));
+
+        // Spawn single-flight ArtifactSyncActor detached from heartbeat ticks.
+        let sync_actor_task = self
+            .sync_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|mut rx| {
+                let agent = Arc::clone(&self);
+                tokio::spawn(async move {
+                    loop {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                        let req = rx.borrow_and_update().clone();
+                        agent
+                            .sync_training_bundle_if_needed(req.training_bundle_version.as_deref())
+                            .await;
+                        agent
+                            .sync_engine_bundle_if_needed(req.engine_bundle_version.as_deref())
+                            .await;
+                        agent
+                            .sync_model_if_needed(req.desired_model_digest.as_deref())
+                            .await;
+                    }
+                })
+            });
+
+        let interval_sec = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .heartbeat_interval_sec
+            .clamp(1, 5);
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_sec));
+        let mut gc_ticker = tokio::time::interval(Duration::from_secs(1800));
+        gc_ticker.tick().await;
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
+                    if let Some(t) = sync_actor_task { t.abort(); }
                     self.stop_active_workload().await;
                     self.send_release_lease("worker_shutdown").await;
+                    set_training_keep_awake(false);
                     break;
+                }
+                _ = gc_ticker.tick() => {
+                    let _ = sweep_orphaned_worker_temp_dirs(Duration::from_secs(3600));
                 }
                 _ = ticker.tick() => {
                     if let Err(e) = self.send_heartbeat_once().await {
@@ -640,7 +2669,12 @@ impl WorkerAgent {
                     }
                 }
                 _ = self.wake_notify.notified() => {
-                    let _ = self.send_heartbeat_once().await;
+                    if let Err(e) = self.send_heartbeat_once().await {
+                        if e != "contribute_hardware_disabled" {
+                            self.set_phase(WorkerPhase::OfflineSolo, Some(e));
+                        }
+                    }
+                    ticker.reset();
                 }
             }
         }
@@ -715,6 +2749,7 @@ mod tests {
             work_unit_id: None,
             work_unit: WorkUnitSpec::Standby,
             training_bundle_version: None,
+            engine_bundle_version: None,
             desired_model_digest: None,
             desired_model_tag: None,
             message: "ok".into(),
@@ -726,5 +2761,1010 @@ mod tests {
         agent.apply_directive(&dir).await;
         assert_eq!(agent.snapshot().phase, WorkerPhase::Idle);
         assert_eq!(agent.snapshot().active_work_unit, WorkUnitSpec::Standby);
+    }
+
+    #[test]
+    fn find_primary_gguf_handles_headerless_blobs_and_sharded_gguf() {
+        let tmp = tempdir().unwrap();
+
+        // 1) Headerless Ollama GGUF blobs: picks largest valid b"GGUF", ignores non-GGUF & .part
+        let dir_blobs = tmp.path().join("blobs");
+        fs::create_dir_all(&dir_blobs).unwrap();
+        let small_blob = dir_blobs.join("sha256-111111");
+        let big_blob = dir_blobs.join("sha256-222222");
+        let non_gguf = dir_blobs.join("sha256-333333");
+        let partial_blob = dir_blobs.join("sha256-444444.part");
+        fs::write(&small_blob, b"GGUF\x03\x00\x00\x00small").unwrap();
+        fs::write(&big_blob, b"GGUF\x03\x00\x00\x00much-larger-model-payload").unwrap();
+        fs::write(&non_gguf, vec![b'X'; 4096]).unwrap();
+        fs::write(&partial_blob, {
+            let mut v = b"GGUF".to_vec();
+            v.extend(vec![0u8; 8192]);
+            v
+        })
+        .unwrap();
+        assert_eq!(find_primary_gguf_in_dir(&dir_blobs), Some(big_blob));
+
+        // 2) Sharded .gguf files: prefers *-00001-of-*.gguf over larger second shard
+        let dir_shards = tmp.path().join("shards");
+        fs::create_dir_all(&dir_shards).unwrap();
+        let shard1 = dir_shards.join("model-00001-of-00002.gguf");
+        let shard2 = dir_shards.join("model-00002-of-00002.gguf");
+        fs::write(&shard1, b"GGUFsmall1").unwrap();
+        fs::write(&shard2, b"GGUFmuch-bigger-shard-2").unwrap();
+        assert_eq!(find_primary_gguf_in_dir(&dir_shards), Some(shard1));
+
+        // 3) Multiple regular .gguf files: picks largest
+        let dir_multi = tmp.path().join("multi");
+        fs::create_dir_all(&dir_multi).unwrap();
+        let mmproj = dir_multi.join("mmproj.gguf");
+        let main_gguf = dir_multi.join("qwen4-35b-iq4xs.gguf");
+        fs::write(&mmproj, b"GGUFtiny").unwrap();
+        fs::write(&main_gguf, b"GGUFmain-model-larger").unwrap();
+        assert_eq!(find_primary_gguf_in_dir(&dir_multi), Some(main_gguf));
+    }
+
+    #[test]
+    fn is_same_warm_training_session_keeps_warm_across_rounds() {
+        let r1 = WorkUnitSpec::TrainShard {
+            session_id: "sess-abc".into(),
+            round: 1,
+            tier: TrainingTier::CpuOffload,
+            base_model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            base_model_digest: "sha256:7ba9".into(),
+            lora_r: 16,
+            lora_alpha: 32,
+            target_modules: vec!["q_proj".into(), "v_proj".into()],
+            batch_size: 1,
+            grad_accum_steps: 4,
+            max_seq_len: 1024,
+            offload_layers: 20,
+            offload_embedding: true,
+            sync_every_steps: 8,
+            shard_url: "http://192.168.1.10:11438/shard/1".into(),
+            recipe: None,
+            base_checkpoint_round: None,
+            base_checkpoint_sha256: None,
+            assigned_steps: None,
+            allow_disk_offload: false,
+            gpu_device_index: None,
+            max_seq_len_cap: None,
+            weight_source: None,
+        };
+        let mut r2 = r1.clone();
+        if let WorkUnitSpec::TrainShard { ref mut round, ref mut shard_url, .. } = r2 {
+            *round = 2;
+            *shard_url = "http://192.168.1.10:11438/shard/2".into();
+        }
+        assert!(is_same_warm_training_session(&r1, &r2));
+
+        let mut diff_tier = r2.clone();
+        if let WorkUnitSpec::TrainShard { ref mut tier, .. } = diff_tier {
+            *tier = TrainingTier::FullGpu;
+        }
+        assert!(!is_same_warm_training_session(&r1, &diff_tier));
+
+        let mut diff_session = r2.clone();
+        if let WorkUnitSpec::TrainShard { ref mut session_id, .. } = diff_session {
+            *session_id = "sess-xyz".into();
+        }
+        assert!(!is_same_warm_training_session(&r1, &diff_session));
+
+        let mut diff_digest = r2.clone();
+        if let WorkUnitSpec::TrainShard { ref mut base_model_digest, .. } = diff_digest {
+            *base_model_digest = "sha256:deadbeef".into();
+        }
+        assert!(!is_same_warm_training_session(&r1, &diff_digest));
+
+        let eval1 = WorkUnitSpec::TrainEvalOffload {
+            session_id: "sess-eval".into(),
+            round: 1,
+            base_model_tag: "m".into(),
+            base_model_digest: "sha256:1".into(),
+            task_kinds: vec!["eval".into()],
+            checkpoint_round: None,
+            checkpoint_sha256: None,
+            gpu_device_index: None,
+        };
+        let eval2 = WorkUnitSpec::TrainEvalOffload {
+            session_id: "sess-eval".into(),
+            round: 2,
+            base_model_tag: "m".into(),
+            base_model_digest: "sha256:1".into(),
+            task_kinds: vec!["eval".into()],
+            checkpoint_round: None,
+            checkpoint_sha256: None,
+            gpu_device_index: None,
+        };
+        assert!(is_same_warm_training_session(&eval1, &eval2));
+        assert!(!is_same_warm_training_session(&r1, &eval1));
+    }
+
+    #[tokio::test]
+    async fn syncing_scripts_transitions_cleanly_to_ready_and_notifies_callback() {
+        let tmp = tempdir().unwrap();
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://127.0.0.1:11438".into(),
+            "token-12345678901234567890123456".into(),
+            "worker-sync-test".into(),
+            "SYNC-HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            tmp.path().join("workspace"),
+            100 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        let observed: Arc<Mutex<Vec<WorkerPhase>>> = Arc::new(Mutex::new(Vec::new()));
+        let obs_clone = Arc::clone(&observed);
+        agent.set_snapshot_callback(Arc::new(move |snap| {
+            obs_clone.lock().unwrap().push(snap.phase);
+        }));
+
+        // Simulate being stuck in SyncingScripts after bundle version is synced
+        agent.set_phase(WorkerPhase::SyncingScripts, None);
+        *agent.synced_bundle_version.lock().unwrap() = Some("sha256-bundle-v1".into());
+
+        let standby_dir = HeartbeatDirective {
+            ok: true,
+            cluster_epoch: 1,
+            lease_state: LeaseState::Active,
+            lease_ttl_sec: 12,
+            expires_utc: Utc::now() + chrono::Duration::seconds(12),
+            next_heartbeat_sec: 3,
+            assigned_training_tier: TrainingTier::CpuOffload,
+            assigned_inference_role: InferenceRole::Offline,
+            work_unit_id: None,
+            work_unit: WorkUnitSpec::Standby,
+            training_bundle_version: Some("sha256-bundle-v1".into()),
+            engine_bundle_version: None,
+            desired_model_digest: None,
+            desired_model_tag: None,
+            message: "ok".into(),
+        };
+        agent.apply_directive(&standby_dir).await;
+        assert_eq!(agent.snapshot().phase, WorkerPhase::Ready);
+        let phases = observed.lock().unwrap().clone();
+        assert!(phases.contains(&WorkerPhase::SyncingScripts));
+        assert_eq!(phases.last().copied(), Some(WorkerPhase::Ready));
+    }
+
+    #[test]
+    fn build_capability_reports_cached_models_from_index_and_headerless_disk_cache() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://127.0.0.1:11438".into(),
+            "token-12345678901234567890123456".into(),
+            "worker-cache-test".into(),
+            "CACHE-HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            ws.clone(),
+            500 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+
+        // 1) Indexed digest via ModelCacheManager
+        let digest1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        agent
+            .model_cache()
+            .record_cached(digest1, "model-a", 1024, Utc::now())
+            .unwrap();
+
+        // 2) Unindexed directory on disk containing a headerless GGUF blob (like live DESKTOP-UG77E1I)
+        let digest2_hex = "7ba9983ad09aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let digest2_dir = ws.join("model-cache").join(format!("sha256{digest2_hex}"));
+        fs::create_dir_all(&digest2_dir).unwrap();
+        fs::write(digest2_dir.join("sha256-6762535a"), b"GGUF\x03\x00\x00\x00headerless-blob").unwrap();
+
+        let cap = agent.build_capability();
+        assert!(cap.cached_model_digests.contains(&digest1.to_string()));
+        assert!(cap.cached_model_digests.contains(&format!("sha256:{digest2_hex}")));
+    }
+
+    #[test]
+    fn build_python_worker_args_forwards_all_train_shard_hyperparameters() {
+        let tmp = tempdir().unwrap();
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://192.168.1.10:11438".into(),
+            "secret-tok".into(),
+            "node-5080".into(),
+            "DESKTOP-UG77E1I".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        let unit = WorkUnitSpec::TrainShard {
+            session_id: "sess-99".into(),
+            round: 3,
+            tier: TrainingTier::CpuOffload,
+            base_model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            base_model_digest: "sha256:7ba9".into(),
+            lora_r: 16,
+            lora_alpha: 32,
+            target_modules: vec!["q_proj".into(), "k_proj".into(), "v_proj".into()],
+            batch_size: 2,
+            grad_accum_steps: 4,
+            max_seq_len: 2048,
+            offload_layers: 18,
+            offload_embedding: true,
+            sync_every_steps: 12,
+            shard_url: "http://192.168.1.10:11438/shard".into(),
+            recipe: None,
+            base_checkpoint_round: None,
+            base_checkpoint_sha256: None,
+            assigned_steps: None,
+            allow_disk_offload: false,
+            gpu_device_index: None,
+            max_seq_len_cap: None,
+            weight_source: None,
+        };
+        let args = build_python_worker_args(&cfg, tmp.path(), &unit);
+        let has_pair = |flag: &str, val: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == val)
+        };
+        assert!(has_pair("--coordinator-url", "http://192.168.1.10:11438"));
+        assert!(has_pair("--node-id", "node-5080"));
+        assert!(has_pair("--session-id", "sess-99"));
+        assert!(has_pair("--round", "3"));
+        assert!(has_pair("--local-agent-url", "http://127.0.0.1:11438"));
+        assert!(has_pair("--tier", "cpu_offload"));
+        assert!(has_pair("--base-model-tag", "qwen4-35b-a3b:iq4xs"));
+        assert!(has_pair("--base-model-digest", "sha256:7ba9"));
+        assert!(has_pair("--lora-r", "16"));
+        assert!(has_pair("--lora-alpha", "32"));
+        assert!(has_pair("--target-modules", "q_proj,k_proj,v_proj"));
+        assert!(has_pair("--batch-size", "2"));
+        assert!(has_pair("--grad-accum", "4"));
+        assert!(has_pair("--max-seq-len", "2048"));
+        assert!(has_pair("--offload-layers", "18"));
+        assert!(args.iter().any(|a| a == "--offload-embedding"));
+        assert!(has_pair("--sync-every-steps", "12"));
+        assert!(args.iter().any(|a| a == "--model-cache-dir"));
+    }
+
+    #[test]
+    fn resolve_rpc_server_exe_finds_both_names_in_workspace_engine_and_sub_bin() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        let cfg_engine = tmp.path().join("cfg-engine");
+        let ws_engine = ws.join("engine");
+        let ws_engine_bin = ws_engine.join("bin");
+        fs::create_dir_all(&ws_engine_bin).unwrap();
+        fs::create_dir_all(&cfg_engine).unwrap();
+
+        let rpc_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
+        let ggml_rpc_name = if cfg!(windows) {
+            "ggml-rpc-server.exe"
+        } else {
+            "ggml-rpc-server"
+        };
+        let llama_name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+
+        // 1) Finds rpc-server.exe inside <workspace>/engine/ and prioritizes it over <cfg.engine_dir>
+        let ws_rpc = ws_engine.join(rpc_name);
+        let cfg_ggml = cfg_engine.join(ggml_rpc_name);
+        fs::write(&ws_rpc, b"MZ-rpc").unwrap();
+        fs::write(&cfg_ggml, b"MZ-cfg-ggml").unwrap();
+        assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(ws_rpc.clone()));
+
+        // 2) Finds ggml-rpc-server.exe inside <workspace>/engine/ when rpc-server.exe is absent
+        fs::remove_file(&ws_rpc).unwrap();
+        let ws_ggml = ws_engine.join(ggml_rpc_name);
+        fs::write(&ws_ggml, b"MZ-ggml").unwrap();
+        assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(ws_ggml.clone()));
+
+        // 3) Finds rpc-server.exe inside <workspace>/engine/bin/ before falling back to <cfg.engine_dir>
+        fs::remove_file(&ws_ggml).unwrap();
+        let ws_bin_rpc = ws_engine_bin.join(rpc_name);
+        fs::write(&ws_bin_rpc, b"MZ-bin-rpc").unwrap();
+        assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(ws_bin_rpc.clone()));
+
+        // 4) Falls back to <cfg.engine_dir> when <workspace>/engine is empty
+        fs::remove_file(&ws_bin_rpc).unwrap();
+        assert_eq!(resolve_rpc_server_exe(&ws, &cfg_engine), Some(cfg_ggml));
+
+        // 5) resolve_llama_server_exe finds llama-server.exe inside <workspace>/engine/ and bin/
+        let ws_llama = ws_engine.join(llama_name);
+        fs::write(&ws_llama, b"MZ-llama").unwrap();
+        assert_eq!(resolve_llama_server_exe(&ws, &cfg_engine), Some(ws_llama.clone()));
+        fs::remove_file(&ws_llama).unwrap();
+        let ws_bin_llama = ws_engine_bin.join(llama_name);
+        fs::write(&ws_bin_llama, b"MZ-bin-llama").unwrap();
+        assert_eq!(resolve_llama_server_exe(&ws, &cfg_engine), Some(ws_bin_llama));
+    }
+
+    #[test]
+    fn build_capability_toggles_rpc_server_ready_and_llama_cpp_ready_accurately() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        let cfg_engine = tmp.path().join("empty-engine");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cfg_engine).unwrap();
+
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://127.0.0.1:11438".into(),
+            "token-12345678901234567890123456".into(),
+            "worker-cap-toggle".into(),
+            "CAP-HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            cfg_engine.clone(),
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            ws.clone(),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+
+        let rpc_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
+        let ggml_rpc_name = if cfg!(windows) {
+            "ggml-rpc-server.exe"
+        } else {
+            "ggml-rpc-server"
+        };
+        let llama_name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+
+        let global_rpc = resolve_rpc_server_exe(&ws, &cfg_engine).is_some();
+        let global_llama = resolve_llama_server_exe(&ws, &cfg_engine).is_some();
+
+        let cap_initial = agent.build_capability();
+        assert_eq!(cap_initial.rpc_server_ready, global_rpc);
+        assert_eq!(cap_initial.llama_cpp_ready, global_llama);
+
+        // Place only rpc-server.exe in <workspace>/engine -> rpc_server_ready flips true independently
+        let ws_engine = ws.join("engine");
+        fs::create_dir_all(&ws_engine).unwrap();
+        let ws_rpc = ws_engine.join(rpc_name);
+        fs::write(&ws_rpc, b"MZ-rpc").unwrap();
+        let cap_rpc_only = agent.build_capability();
+        assert!(cap_rpc_only.rpc_server_ready);
+        assert_eq!(cap_rpc_only.llama_cpp_ready, global_llama);
+
+        // Swap rpc-server.exe -> ggml-rpc-server.exe + add llama-server.exe -> both true
+        fs::remove_file(&ws_rpc).unwrap();
+        let ws_ggml = ws_engine.join(ggml_rpc_name);
+        let ws_llama = ws_engine.join(llama_name);
+        fs::write(&ws_ggml, b"MZ-ggml").unwrap();
+        fs::write(&ws_llama, b"MZ-llama").unwrap();
+        let cap_both = agent.build_capability();
+        assert!(cap_both.rpc_server_ready);
+        assert!(cap_both.llama_cpp_ready);
+
+        // Remove ggml-rpc-server.exe -> rpc_server_ready drops back cleanly while llama_cpp_ready stays true
+        fs::remove_file(&ws_ggml).unwrap();
+        let cap_llama_only = agent.build_capability();
+        assert_eq!(cap_llama_only.rpc_server_ready, global_rpc);
+        assert!(cap_llama_only.llama_cpp_ready);
+    }
+
+    #[tokio::test]
+    async fn sync_engine_bundle_downloads_extracts_and_handles_404_calmly() {
+        use crate::cluster::model_relay::{
+            stream_file_response, streaming_file_sha256, write_ustar_archive,
+        };
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src-engine");
+        fs::create_dir_all(&src_dir).unwrap();
+        let rpc_name = if cfg!(windows) { "rpc-server.exe" } else { "rpc-server" };
+        let llama_name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        let src_rpc = src_dir.join(rpc_name);
+        let src_llama = src_dir.join(llama_name);
+        let src_dll = src_dir.join("ggml-rpc.dll");
+        fs::write(&src_rpc, b"MZ-rpc-binary-payload").unwrap();
+        fs::write(&src_llama, b"MZ-llama-binary-payload").unwrap();
+        fs::write(&src_dll, b"MZ-dll-payload").unwrap();
+
+        let archive_path = tmp.path().join("coordinator-engine-bundle.tar");
+        write_ustar_archive(
+            &archive_path,
+            &[
+                (rpc_name.to_string(), src_rpc),
+                (llama_name.to_string(), src_llama),
+                ("ggml-rpc.dll".to_string(), src_dll),
+            ],
+        )
+        .unwrap();
+        let (sha256, byte_length) = streaming_file_sha256(&archive_path).unwrap();
+        let manifest = EngineBundleManifest {
+            version_sha256: sha256.clone(),
+            byte_length,
+            files: vec![
+                rpc_name.to_string(),
+                llama_name.to_string(),
+                "ggml-rpc.dll".to_string(),
+            ],
+            has_rpc_server: true,
+            has_llama_server: true,
+            built_utc: Utc::now().to_rfc3339(),
+        };
+
+        let manifest_for_route = manifest.clone();
+        let archive_for_route = archive_path.clone();
+        let sha_for_route = sha256.clone();
+        let app = Router::new()
+            .route(
+                "/oflo/cluster/engine-bundle/manifest",
+                get(move || {
+                    let m = manifest_for_route.clone();
+                    async move { Json(m) }
+                }),
+            )
+            .route(
+                "/oflo/cluster/engine-bundle/archive",
+                get(move |headers: HeaderMap| {
+                    let p = archive_for_route.clone();
+                    let s = sha_for_route.clone();
+                    async move {
+                        let range = headers
+                            .get(axum::http::header::RANGE)
+                            .and_then(|v| v.to_str().ok());
+                        stream_file_response(p, Some(s), range, "application/x-tar").await
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws = tmp.path().join("worker-ws");
+        let cfg = WorkerAgentConfig::default_for_node(
+            format!("http://{addr}"),
+            "token-sync-engine".into(),
+            "worker-engine-sync".into(),
+            "SYNC-ENGINE-HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("empty-engine"),
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            ws.clone(),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        agent.set_phase(WorkerPhase::Ready, None);
+
+        agent.sync_engine_bundle_if_needed(Some(&sha256)).await;
+
+        assert!(ws.join("engine").join(rpc_name).is_file());
+        assert!(ws.join("engine").join(llama_name).is_file());
+        assert!(ws.join("engine").join("ggml-rpc.dll").is_file());
+        let snap = agent.snapshot();
+        assert_eq!(snap.phase, WorkerPhase::Ready);
+        assert_eq!(snap.worker_error, None);
+        assert_eq!(snap.synced_engine_bundle_version.as_deref(), Some(sha256.as_str()));
+        let cap = agent.build_capability();
+        assert!(cap.rpc_server_ready);
+        assert!(cap.llama_cpp_ready);
+        server_task.abort();
+
+        // 404 on manifest AND 404 on archive must skip calmly without entering Error or sticking in SyncingScripts
+        let manifest_404_arc = manifest.clone();
+        let app_404 = Router::new()
+            .route(
+                "/oflo/cluster/engine-bundle/manifest",
+                get(|| async { StatusCode::NOT_FOUND.into_response() }),
+            )
+            .route(
+                "/oflo/cluster/engine-bundle/archive",
+                get(|| async { StatusCode::NOT_FOUND.into_response() }),
+            );
+        let listener_404 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_404 = listener_404.local_addr().unwrap();
+        let server_404 = tokio::spawn(async move {
+            let _ = axum::serve(listener_404, app_404).await;
+        });
+
+        let cfg_404 = WorkerAgentConfig::default_for_node(
+            format!("http://{addr_404}"),
+            "token-404".into(),
+            "worker-404".into(),
+            "HOST-404".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("empty-engine-404"),
+        );
+        let agent_404 = WorkerAgent::new_with_workspace(
+            cfg_404,
+            tmp.path().join("ws-404"),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        agent_404.set_phase(WorkerPhase::Ready, None);
+        agent_404.sync_engine_bundle_if_needed(Some("missing-v2")).await;
+        assert_eq!(agent_404.snapshot().phase, WorkerPhase::Ready);
+        assert_eq!(agent_404.snapshot().worker_error, None);
+        server_404.abort();
+
+        // Manifest 200 OK + archive 404 must transition SyncingScripts -> Ready cleanly (never stuck, never Error)
+        let app_arc_404 = Router::new()
+            .route(
+                "/oflo/cluster/engine-bundle/manifest",
+                get(move || {
+                    let m = manifest_404_arc.clone();
+                    async move { Json(m) }
+                }),
+            )
+            .route(
+                "/oflo/cluster/engine-bundle/archive",
+                get(|| async { StatusCode::NOT_FOUND.into_response() }),
+            );
+        let listener_arc_404 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_arc_404 = listener_arc_404.local_addr().unwrap();
+        let server_arc_404 = tokio::spawn(async move {
+            let _ = axum::serve(listener_arc_404, app_arc_404).await;
+        });
+        let cfg_arc_404 = WorkerAgentConfig::default_for_node(
+            format!("http://{addr_arc_404}"),
+            "token-arc-404".into(),
+            "worker-arc-404".into(),
+            "HOST-ARC-404".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("empty-engine-arc-404"),
+        );
+        let agent_arc_404 = WorkerAgent::new_with_workspace(
+            cfg_arc_404,
+            tmp.path().join("ws-arc-404"),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        agent_arc_404.set_phase(WorkerPhase::Ready, None);
+        agent_arc_404
+            .sync_engine_bundle_if_needed(Some(&sha256))
+            .await;
+        assert_eq!(agent_arc_404.snapshot().phase, WorkerPhase::Ready);
+        assert_eq!(agent_arc_404.snapshot().worker_error, None);
+        assert_eq!(agent_arc_404.snapshot().sync_progress_pct, None);
+        server_arc_404.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_rpc_server_uses_calm_backoff_instead_of_error_loop() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("workspace-missing-rpc");
+        let empty_engine = tmp.path().join("empty-engine");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&empty_engine).unwrap();
+        if resolve_rpc_server_exe(&ws, &empty_engine).is_some() {
+            // Host already has a global rpc-server installed; skip missing-binary assertion.
+            return;
+        }
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://127.0.0.1:11438".into(),
+            "token-12345678901234567890123456".into(),
+            "worker-missing-rpc".into(),
+            "MISSING-RPC-HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            empty_engine,
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            ws,
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        let emissions = Arc::new(Mutex::new(0usize));
+        let em_clone = Arc::clone(&emissions);
+        agent.set_snapshot_callback(Arc::new(move |_| {
+            *em_clone.lock().unwrap() += 1;
+        }));
+        let rpc_dir = HeartbeatDirective {
+            ok: true,
+            cluster_epoch: 1,
+            lease_state: LeaseState::Active,
+            lease_ttl_sec: 12,
+            expires_utc: Utc::now() + chrono::Duration::seconds(12),
+            next_heartbeat_sec: 3,
+            assigned_training_tier: TrainingTier::CpuOffload,
+            assigned_inference_role: InferenceRole::RpcBackend,
+            work_unit_id: Some("rpc-1".into()),
+            work_unit: WorkUnitSpec::RpcBackbone {
+                model_digest: "sha256:test".into(),
+                rpc_guard_port: 50052,
+                rpc_backend_port: 50053,
+                coordinator_ip: "127.0.0.1".into(),
+            },
+            training_bundle_version: None,
+            engine_bundle_version: None,
+            desired_model_digest: None,
+            desired_model_tag: None,
+            message: "ok".into(),
+        };
+
+        agent.apply_directive(&rpc_dir).await;
+        let snap1 = agent.snapshot();
+        assert_eq!(snap1.phase, WorkerPhase::Ready);
+        assert_eq!(snap1.worker_error.as_deref(), Some(RPC_MISSING_WAIT_MSG));
+        let count_after_first = *emissions.lock().unwrap();
+
+        // Repeated heartbeats during backoff must not spam snapshots or enter Error
+        agent.apply_directive(&rpc_dir).await;
+        assert_eq!(agent.snapshot().phase, WorkerPhase::Ready);
+        assert_eq!(*emissions.lock().unwrap(), count_after_first);
+    }
+
+    #[tokio::test]
+    async fn sync_training_bundle_overwrites_old_scripts_with_versioned_archive_and_cleans_stale_tars() {
+        use crate::cluster::model_relay::{stream_file_response, ModelRelayStore};
+        use axum::http::HeaderMap;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("workspace-bundle-upgrade");
+        let training_dir = ws.join("training");
+        fs::create_dir_all(&training_dir).unwrap();
+
+        // Seed old v2.5.1 script + old unversioned and old versioned tar + stale .part
+        fs::write(training_dir.join("cluster_worker_runner.py"), b"# old v2.5.1 script\n").unwrap();
+        let stale_unversioned = ws.join("training-bundle.tar");
+        let stale_versioned = ws.join("training-bundle-deadbeef.tar");
+        let stale_part = ws.join("training-bundle.tar.part");
+        fs::write(&stale_unversioned, b"stale-v251-tar-bytes").unwrap();
+        fs::write(&stale_versioned, b"stale-old-version-tar").unwrap();
+        fs::write(&stale_part, b"stale-partial").unwrap();
+
+        // Build new v2.6.0 training bundle in relay store
+        let staging = tmp.path().join("staging-v260");
+        fs::create_dir_all(&staging).unwrap();
+        let new_runner_src = "# new v2.6.0 script supporting --model-cache-dir --base-model-tag\nprint('v2.6.0')\n";
+        fs::write(staging.join("cluster_worker_runner.py"), new_runner_src).unwrap();
+        let relay = Arc::new(ModelRelayStore::new(tmp.path().join("relay")));
+        let manifest = relay.build_training_bundle(&staging).unwrap();
+
+        let r_manifest = Arc::clone(&relay);
+        let r_archive = Arc::clone(&relay);
+        let app = Router::new()
+            .route(
+                "/oflo/cluster/training-bundle/manifest",
+                get(move || {
+                    let r = Arc::clone(&r_manifest);
+                    async move { Json(r.get_training_bundle_manifest().unwrap()) }
+                }),
+            )
+            .route(
+                "/oflo/cluster/training-bundle/archive",
+                get(move |headers: HeaderMap| {
+                    let r = Arc::clone(&r_archive);
+                    async move {
+                        let (sha, path) = r.get_training_bundle_archive().unwrap();
+                        let range_hdr = headers.get(axum::http::header::RANGE).and_then(|v| v.to_str().ok());
+                        stream_file_response(path, Some(sha), range_hdr, "application/x-tar").await
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        let cfg = WorkerAgentConfig::default_for_node(
+            format!("http://{addr}"),
+            String::new(),
+            "worker-upgrade".into(),
+            "DESKTOP-UG77E1I".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            ws.clone(),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        agent.sync_training_bundle_if_needed(Some(&manifest.version_sha256)).await;
+
+        assert_eq!(
+            fs::read_to_string(training_dir.join("cluster_worker_runner.py")).unwrap(),
+            new_runner_src,
+            "new v2.6.0 script must overwrite old v2.5.1 script on disk"
+        );
+        let expected_tar = ws.join(format!(
+            "training-bundle-{}.tar",
+            bundle_sha_short(&manifest.version_sha256)
+        ));
+        assert!(expected_tar.is_file(), "versioned tar must be present");
+        assert!(!stale_unversioned.exists(), "stale unversioned tar must be deleted");
+        assert!(!stale_versioned.exists(), "stale old versioned tar must be deleted");
+        assert!(!stale_part.exists(), "stale .part must be deleted");
+        assert_eq!(
+            agent.snapshot().synced_bundle_version.as_deref(),
+            Some(manifest.version_sha256.as_str())
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn is_same_warm_training_session_preserves_prewarm_round_zero_into_round_four() {
+        let prewarm_r0 = WorkUnitSpec::TrainShard {
+            session_id: "sess-prewarm-live".into(),
+            round: 0,
+            tier: TrainingTier::CpuOffload,
+            base_model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            base_model_digest: "sha256:abc123".into(),
+            lora_r: 32,
+            lora_alpha: 64,
+            target_modules: vec!["q_proj".into(), "v_proj".into()],
+            batch_size: 1,
+            grad_accum_steps: 8,
+            max_seq_len: 2048,
+            offload_layers: 22,
+            offload_embedding: true,
+            sync_every_steps: 20,
+            shard_url: "http://192.168.1.10:11438/oflo/cluster/train/rounds/0/shard/node-host".into(),
+            recipe: None,
+            base_checkpoint_round: None,
+            base_checkpoint_sha256: None,
+            assigned_steps: None,
+            allow_disk_offload: false,
+            gpu_device_index: None,
+            max_seq_len_cap: None,
+            weight_source: None,
+        };
+        let mut real_r4 = prewarm_r0.clone();
+        if let WorkUnitSpec::TrainShard { ref mut round, ref mut shard_url, .. } = real_r4 {
+            *round = 4;
+            *shard_url = "http://192.168.1.10:11438/oflo/cluster/train/rounds/4/shard/node-host".into();
+        }
+        assert!(
+            is_same_warm_training_session(&prewarm_r0, &real_r4),
+            "prewarm round 0 -> round 4 with identical session/tier/digest MUST keep warm worker alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_python_worker_unit_always_creates_and_flushes_worker_train_log() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("workspace-train-log");
+        let training_dir = ws.join("training");
+        fs::create_dir_all(&training_dir).unwrap();
+        fs::write(
+            training_dir.join("cluster_worker_runner.py"),
+            b"import sys\nprint('worker-train-log-probe-ok')\nsys.exit(0)\n",
+        )
+        .unwrap();
+
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://127.0.0.1:11438".into(),
+            String::new(),
+            "worker-log-test".into(),
+            "DESKTOP-UG77E1I".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg.clone(),
+            ws.clone(),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        let unit = WorkUnitSpec::TrainEvalOffload {
+            session_id: "sess-log".into(),
+            round: 0,
+            base_model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            base_model_digest: "sha256:logtest".into(),
+            task_kinds: vec!["grpo_rollout".into()],
+            checkpoint_round: None,
+            checkpoint_sha256: None,
+            gpu_device_index: None,
+        };
+
+        let _ = agent.start_python_worker_unit(&cfg, &unit).await;
+        let log_path = ws.join("logs").join(WORKER_TRAIN_LOG_FILE);
+        assert!(log_path.is_file(), "logs/worker-train.log MUST always be created before spawning Python");
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            content.contains("Launching ") && content.contains("cluster_worker_runner.py"),
+            "worker-train.log must contain flushed launch command, got: {content}"
+        );
+        agent.stop_active_workload().await;
+    }
+
+    #[test]
+    fn endpoint_pool_failover_temp_sweep_and_pipeline_args() {
+        let pool = CoordinatorEndpointPool::new(
+            "http://192.168.137.1:11438/".into(),
+            vec!["http://192.168.1.29:11438".into()],
+        );
+        assert_eq!(pool.current(), "http://192.168.137.1:11438");
+        assert_eq!(pool.rotate_next(), "http://192.168.1.29:11438");
+        assert_eq!(pool.rotate_next(), "http://192.168.137.1:11438");
+        pool.retarget("http://192.168.1.50:11438".into(), vec![]);
+        assert_eq!(pool.current(), "http://192.168.1.50:11438");
+
+        // Orphan temp dir sweep (> 1h old)
+        let tmp = tempdir().unwrap();
+        let fresh = tmp.path().join("oflo_worker_fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        let unrelated = tmp.path().join("other_dir");
+        fs::create_dir_all(&unrelated).unwrap();
+        assert_eq!(sweep_orphaned_worker_temp_dirs_in(tmp.path(), Duration::from_secs(3600)), 0);
+        assert!(fresh.is_dir() && unrelated.is_dir());
+
+        // Pipeline args include stage/layer/master flags
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://192.168.137.1:11438".into(),
+            String::new(),
+            "node-b".into(),
+            "HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        let pp = WorkUnitSpec::TrainPipelineStage {
+            session_id: "s1".into(),
+            round: 2,
+            base_model_tag: "qwen4-35b-a3b:iq4xs".into(),
+            base_model_digest: "d1".into(),
+            lora_r: 16,
+            lora_alpha: 32,
+            target_modules: vec!["q_proj".into()],
+            batch_size: 1,
+            grad_accum_steps: 8,
+            max_seq_len: 1536,
+            stage_plan: crate::cluster::models::PipelineStagePlan {
+                node_id: "node-b".into(),
+                stage_index: 1,
+                total_stages: 2,
+                layer_start: 22,
+                layer_end: 40,
+                master_addr: "192.168.137.1".into(),
+                master_port: 29500,
+                peer_rank: 1,
+                world_size: 2,
+                schedule: "1f1b".into(),
+                transport: "tcp_1f1b".into(),
+                gpu_device_index: Some(1),
+                has_embed: false,
+                has_lm_head: true,
+                vram_budget_mb: 14000,
+                replica_group: 0,
+            },
+            recipe: None,
+            base_checkpoint_round: None,
+            base_checkpoint_sha256: None,
+            shard_url: None,
+        };
+        let args = build_python_worker_args(&cfg, tmp.path(), &pp);
+        let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("--local-agent-url", "http://127.0.0.1:11438"));
+        assert!(has_pair("--stage-index", "1"));
+        assert!(has_pair("--layer-start", "22"));
+        assert!(has_pair("--layer-end", "40"));
+        assert!(has_pair("--master-addr", "192.168.137.1"));
+        assert!(has_pair("--gpu-device-index", "1"));
+
+        // Warm pipeline session survives prewarm (round 0, empty digest) -> round 1 -> round 2
+        let mut pp_prewarm = pp.clone();
+        if let WorkUnitSpec::TrainPipelineStage {
+            round,
+            base_model_digest,
+            ..
+        } = &mut pp_prewarm
+        {
+            *round = 0;
+            base_model_digest.clear();
+        }
+        assert!(is_same_warm_training_session(&pp_prewarm, &pp));
+    }
+
+    #[tokio::test]
+    async fn apply_directive_clears_sticky_offline_solo_on_active_rpc_and_reports_rtt() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let captured_rtts = Arc::new(Mutex::new(Vec::<Option<f64>>::new()));
+        let rtts_srv = Arc::clone(&captured_rtts);
+        let app = Router::new().route(
+            "/oflo/cluster/heartbeat",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let rtts_srv = Arc::clone(&rtts_srv);
+                async move {
+                    rtts_srv
+                        .lock()
+                        .unwrap()
+                        .push(body.get("lastRttMs").and_then(|v| v.as_f64()));
+                    Json(HeartbeatDirective {
+                        ok: true,
+                        cluster_epoch: 1,
+                        lease_state: crate::cluster::models::LeaseState::Active,
+                        lease_ttl_sec: 12,
+                        expires_utc: Utc::now() + chrono::Duration::seconds(12),
+                        next_heartbeat_sec: 3,
+                        assigned_training_tier: TrainingTier::SoloExcluded,
+                        assigned_inference_role: crate::cluster::models::InferenceRole::RpcBackend,
+                        work_unit_id: Some("inf-ep1".into()),
+                        work_unit: WorkUnitSpec::RpcBackbone {
+                            model_digest: "d1".into(),
+                            rpc_guard_port: 50052,
+                            rpc_backend_port: 50053,
+                            coordinator_ip: "192.168.137.1".into(),
+                        },
+                        training_bundle_version: None,
+                        engine_bundle_version: None,
+                        desired_model_digest: None,
+                        desired_model_tag: None,
+                        message: "ok".into(),
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempdir().unwrap();
+        let cfg = WorkerAgentConfig::default_for_node(
+            format!("http://{addr}"),
+            String::new(),
+            "node-rtt".into(),
+            "HOST".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            tmp.path().join("ws"),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+        // Simulate active RpcBackbone stuck in OfflineSolo after coordinator restart
+        *agent.active_work_unit.lock().unwrap() = WorkUnitSpec::RpcBackbone {
+            model_digest: "d1".into(),
+            rpc_guard_port: 50052,
+            rpc_backend_port: 50053,
+            coordinator_ip: "192.168.137.1".into(),
+        };
+        agent.set_phase(
+            WorkerPhase::OfflineSolo,
+            Some("Heartbeat unreachable: error sending request for url (http://192.168.137.1:11438/oflo/cluster/heartbeat)".into()),
+        );
+
+        let _ = agent.send_heartbeat_once().await.unwrap();
+        assert_eq!(*agent.phase.lock().unwrap(), WorkerPhase::RpcServing);
+        assert!(agent.worker_error.lock().unwrap().is_none());
+
+        // Second heartbeat sends measured lastRttMs > 0
+        let _ = agent.send_heartbeat_once().await.unwrap();
+        let rtts = captured_rtts.lock().unwrap().clone();
+        assert!(rtts.len() >= 2);
+        assert!(rtts[1].is_some_and(|ms| ms >= 0.0));
+        srv.abort();
     }
 }

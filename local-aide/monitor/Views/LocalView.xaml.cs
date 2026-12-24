@@ -372,16 +372,23 @@ public partial class LocalView : UserControl
             bool startingNew = false;
             bool nextPersisted = _persistedContinuous;
 
+            var cfgStore = _ofloConfigStore ?? new OfloConfigStore(System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state"));
+            var cfg = cfgStore.Load();
             if (isFinalizing) { endpoint = "/train/stop?force=1"; nextPersisted = false; }
             else if (isContinuousArmed || isRunning) { endpoint = "/train/stop"; nextPersisted = false; }
-            else { endpoint = "/train/start"; startingNew = true; nextPersisted = true; _userOverrodeToInference = false; }
+            else
+            {
+                bool freshSession = cfg.Cluster?.Training?.FreshSession == true;
+                endpoint = freshSession ? "/train/start?fresh=1" : "/train/start";
+                startingNew = true;
+                nextPersisted = true;
+                _userOverrodeToInference = false;
+            }
 
             _persistedContinuous = nextPersisted;
             StatsPoller.SavePersistedContinuousMode(nextPersisted);
 
-            var cfgStore = _ofloConfigStore ?? new OfloConfigStore(System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state"));
-            var cfg = cfgStore.Load();
             var secrets = cfgStore.LoadSecrets();
             int monitorPort = cfg.LanHost != null && cfg.LanHost.MonitorPort is >= 1 and <= 65535
                 ? cfg.LanHost.MonitorPort

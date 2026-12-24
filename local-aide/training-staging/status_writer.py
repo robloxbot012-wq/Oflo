@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import random
 import tempfile
@@ -37,6 +38,8 @@ DEFAULT_STATUS_KEYS = [
     "consecutiveRejections", "maxConsecutiveRejections", "pauseReason", "loopHealth",
     "aaSuiteHash", "aaProbeDelta", "diskWarnings",
     "lastError", "lastErrorStage", "recoveryAction",
+    "trainingSessionId", "runOrigin", "freshSession",
+    "parallelismMode", "clusterError", "degradedSoloReason",
     "pid", "childPid", "logTail",
 ]
 
@@ -161,31 +164,191 @@ def normalize_dataset_ids(datasets: Any) -> List[str]:
     return out
 
 
-def update_status(path: str, **fields: Any) -> Dict[str, Any]:
+def _is_finite_number(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_float_list(raw: Any) -> List[float]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[float] = []
+    for item in raw:
+        if _is_finite_number(item):
+            out.append(float(item))
+    return out
+
+
+def _sanitize_int_list(raw: Any) -> List[int]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[int] = []
+    for item in raw:
+        if item is None or isinstance(item, bool):
+            continue
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _is_fresh_session_patch(
+    current: Dict[str, Any],
+    patch: Dict[str, Any],
+    explicit_fresh: bool,
+) -> bool:
+    if explicit_fresh:
+        return True
+    for flag_key in ("freshSession", "resetSession", "resetEvalHistory"):
+        if patch.get(flag_key) is True:
+            return True
+    # Detect explicit PowerShell / coordinator fresh-session initialization:
+    # new startedUtc timestamp + step == 0 + explicitly emptied lossHistory.
+    new_started = str(patch.get("startedUtc") or "").strip()
+    old_started = str(current.get("startedUtc") or "").strip()
+    if (
+        new_started
+        and new_started != old_started
+        and patch.get("step") == 0
+        and isinstance(patch.get("lossHistory"), list)
+        and len(patch["lossHistory"]) == 0
+    ):
+        return True
+    return False
+
+
+def _apply_status_patch(
+    current: Dict[str, Any],
+    fields: Dict[str, Any],
+    *,
+    fresh_session: bool = False,
+) -> Dict[str, Any]:
+    clean_fields = dict(fields)
+    popped_fresh = False
+    for ctrl_key in ("_freshSession", "fresh_session", "reset_eval_history"):
+        if ctrl_key in clean_fields:
+            popped_fresh = popped_fresh or bool(clean_fields.pop(ctrl_key))
+    is_fresh = _is_fresh_session_patch(current, clean_fields, bool(fresh_session or popped_fresh))
+
+    prev_eval_loss: Optional[float] = None
+    if _is_finite_number(current.get("evalLoss")):
+        prev_eval_loss = float(current["evalLoss"])
+    elif _is_finite_number(current.get("testingLoss")):
+        prev_eval_loss = float(current["testingLoss"])
+
+    prev_test_hist = _sanitize_float_list(current.get("testingLossHistory"))
+    prev_eval_hist = _sanitize_float_list(current.get("evalLossHistory"))
+    prev_canon_hist = prev_test_hist if prev_test_hist else prev_eval_hist
+    prev_test_steps = _sanitize_int_list(current.get("testingLossStepIndices"))
+    prev_adapter_ver = str(current.get("adapterVersion") or "").strip()
+    prev_cand_ver = str(current.get("candidateVersion") or "").strip()
+
+    for k, v in clean_fields.items():
+        if k == "datasets" and v is not None:
+            current[k] = normalize_dataset_ids(v)
+            continue
+        if not is_fresh:
+            if k in ("evalLoss", "testingLoss") and not _is_finite_number(v):
+                if prev_eval_loss is not None or prev_canon_hist:
+                    continue
+            if k in ("evalLossHistory", "testingLossHistory"):
+                sanitized = _sanitize_float_list(v)
+                if not sanitized and prev_canon_hist:
+                    continue
+                current[k] = sanitized
+                continue
+            if k == "testingLossStepIndices":
+                sanitized_steps = _sanitize_int_list(v)
+                if not sanitized_steps and prev_test_steps:
+                    continue
+                current[k] = sanitized_steps
+                continue
+            if k == "adapterVersion" and (v is None or str(v).strip() == "") and prev_adapter_ver:
+                continue
+            if k == "candidateVersion" and (v is None or str(v).strip() == "") and prev_cand_ver:
+                continue
+        current[k] = v
+
+    # Lockstep reconciliation: evalLossHistory == testingLossHistory and evalLoss == latest measured value
+    new_test_hist = _sanitize_float_list(clean_fields.get("testingLossHistory")) if "testingLossHistory" in clean_fields else []
+    new_eval_hist = _sanitize_float_list(clean_fields.get("evalLossHistory")) if "evalLossHistory" in clean_fields else []
+    if new_test_hist:
+        canon_hist = new_test_hist
+    elif new_eval_hist:
+        canon_hist = new_eval_hist
+    elif not is_fresh:
+        cur_test_hist = _sanitize_float_list(current.get("testingLossHistory"))
+        cur_eval_hist = _sanitize_float_list(current.get("evalLossHistory"))
+        canon_hist = cur_test_hist if cur_test_hist else (cur_eval_hist if cur_eval_hist else prev_canon_hist)
+    else:
+        canon_hist = []
+
+    if canon_hist:
+        current["testingLossHistory"] = list(canon_hist)
+        current["evalLossHistory"] = list(canon_hist)
+        cur_steps = _sanitize_int_list(current.get("testingLossStepIndices"))
+        if len(cur_steps) != len(canon_hist):
+            if len(prev_test_steps) == len(canon_hist) and not is_fresh:
+                current["testingLossStepIndices"] = list(prev_test_steps)
+            elif not cur_steps:
+                current["testingLossStepIndices"] = list(range(len(canon_hist)))
+
+    latest_eval: Optional[float] = None
+    if "evalLoss" in clean_fields and _is_finite_number(clean_fields["evalLoss"]):
+        latest_eval = float(clean_fields["evalLoss"])
+    elif "testingLoss" in clean_fields and _is_finite_number(clean_fields["testingLoss"]):
+        latest_eval = float(clean_fields["testingLoss"])
+    elif not is_fresh:
+        if _is_finite_number(current.get("evalLoss")):
+            latest_eval = float(current["evalLoss"])
+        elif _is_finite_number(current.get("testingLoss")):
+            latest_eval = float(current["testingLoss"])
+        elif canon_hist:
+            latest_eval = float(canon_hist[-1])
+        elif prev_eval_loss is not None:
+            latest_eval = prev_eval_loss
+    elif canon_hist:
+        latest_eval = float(canon_hist[-1])
+
+    if latest_eval is not None:
+        current["evalLoss"] = latest_eval
+        current["testingLoss"] = latest_eval
+
+    return current
+
+
+def update_status(path: str, *, fresh_session: bool = False, **fields: Any) -> Dict[str, Any]:
     p = Path(path)
     with file_lock(p):
         current = read_status(path)
-        for k, v in fields.items():
-            if k == "datasets" and v is not None:
-                current[k] = normalize_dataset_ids(v)
-            else:
-                current[k] = v
+        _apply_status_patch(current, fields, fresh_session=fresh_session)
         current["updatedUtc"] = datetime.now(timezone.utc).isoformat()
         atomic_write_json(p, current)
         return current
 
 
-def patch_json_file(path: str | Path, patch: Dict[str, Any], touch_updated_utc: bool = True) -> Dict[str, Any]:
+def patch_json_file(
+    path: str | Path,
+    patch: Dict[str, Any],
+    touch_updated_utc: bool = True,
+    *,
+    fresh_session: bool = False,
+) -> Dict[str, Any]:
     p = Path(path)
     is_status_file = p.name.lower() == "training-status.json"
     with file_lock(p):
         current = read_json(p, default={})
         if not isinstance(current, dict):
             current = {}
-        for k, v in patch.items():
-            if is_status_file and k == "datasets" and v is not None:
-                current[k] = normalize_dataset_ids(v)
-            else:
+        if is_status_file:
+            _apply_status_patch(current, patch, fresh_session=fresh_session)
+        else:
+            for k, v in patch.items():
                 current[k] = v
         if touch_updated_utc:
             current["updatedUtc"] = datetime.now(timezone.utc).isoformat()
@@ -209,13 +372,36 @@ def append_loss(path: str, loss: float, eval_loss: Optional[float] = None) -> Di
         prev_best = current.get("bestLoss")
         if prev_best is None or val < float(prev_best):
             current["bestLoss"] = val
-        if eval_loss is not None:
-            eval_history: List[float] = list(current.get("evalLossHistory") or [])
-            eval_history.append(float(eval_loss))
+        if _is_finite_number(eval_loss):
+            ev = float(eval_loss)  # type: ignore[arg-type]
+            eval_history: List[float] = _sanitize_float_list(
+                current.get("testingLossHistory") or current.get("evalLossHistory")
+            )
+            step_indices: List[int] = _sanitize_int_list(current.get("testingLossStepIndices"))
+            if len(step_indices) != len(eval_history):
+                step_indices = list(range(len(eval_history)))
+            eval_history.append(ev)
+            step_indices.append(max(0, len(history) - 1))
             if len(eval_history) > 120:
                 eval_history = eval_history[-120:]
-            current["evalLossHistory"] = eval_history
-            current["evalLoss"] = float(eval_loss)
+                step_indices = step_indices[-120:]
+            current["evalLossHistory"] = list(eval_history)
+            current["testingLossHistory"] = list(eval_history)
+            current["testingLossStepIndices"] = list(step_indices)
+            current["evalLoss"] = ev
+            current["testingLoss"] = ev
+        else:
+            # Preserve existing evalLoss / histories and keep lockstep if evalLoss was missing
+            canon_hist = _sanitize_float_list(
+                current.get("testingLossHistory") or current.get("evalLossHistory")
+            )
+            if canon_hist:
+                current["evalLossHistory"] = list(canon_hist)
+                current["testingLossHistory"] = list(canon_hist)
+                if not _is_finite_number(current.get("evalLoss")):
+                    current["evalLoss"] = float(canon_hist[-1])
+                if not _is_finite_number(current.get("testingLoss")):
+                    current["testingLoss"] = float(current["evalLoss"])
         current["updatedUtc"] = datetime.now(timezone.utc).isoformat()
         atomic_write_json(p, current)
         return current
@@ -276,12 +462,18 @@ def _cli_main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--file", required=True, help="Target JSON file path")
     ap.add_argument("--patch-json", required=True, help="JSON object string or @path to patch into target")
     ap.add_argument("--no-timestamp", action="store_true", help="Do not set updatedUtc")
+    ap.add_argument("--fresh-session", action="store_true", help="Allow clearing evalLoss/evalLossHistory on fresh session start")
     args = ap.parse_args(argv)
     raw = args.patch_json
     patch_obj = json.loads(Path(raw[1:]).read_text(encoding="utf-8-sig")) if raw.startswith("@") else json.loads(raw)
     if not isinstance(patch_obj, dict):
         raise SystemExit("--patch-json must decode to a JSON object")
-    patch_json_file(args.file, patch_obj, touch_updated_utc=not args.no_timestamp)
+    patch_json_file(
+        args.file,
+        patch_obj,
+        touch_updated_utc=not args.no_timestamp,
+        fresh_session=bool(args.fresh_session),
+    )
     return 0
 
 

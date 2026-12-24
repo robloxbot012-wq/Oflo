@@ -96,6 +96,12 @@ public sealed class NodeActiveLease
     public string ModelTag { get; set; } = string.Empty;
     public int LayerStart { get; set; }
     public int LayerEnd { get; set; }
+    public int? PipelineStageIndex { get; set; }
+    public int? PipelineTotalStages { get; set; }
+    public string ObservedPeerIp { get; set; } = string.Empty;
+    public string CoordinatorRouteIp { get; set; } = string.Empty;
+    public double? LastRttMs { get; set; }
+    public string DeviceSlotId { get; set; } = string.Empty;
     public int RpcPort { get; set; } = 50052;
     public int DraftPort { get; set; } = 11440;
     public string? ExpiresAtUtc { get; set; }
@@ -150,6 +156,10 @@ public sealed class NodeApplianceStatus
     public string AssignedInferenceRole { get; set; } = string.Empty;
     public double ThroughputMetric { get; set; }
     public double EstimatedBandwidthMbps { get; set; }
+    public double? LastRttMs { get; set; }
+    public string DeviceSlotId { get; set; } = string.Empty;
+    public string ObservedPeerIp { get; set; } = string.Empty;
+    public string CoordinatorRouteIp { get; set; } = string.Empty;
     public double? ModelCacheCapGb { get; set; }
     public int LeaseTtlSec { get; set; } = 12;
     public string StatusMessage { get; set; } = "Cluster appliance standby";
@@ -318,16 +328,23 @@ public static class NodeApplianceFormatting
     {
         if (status == null) return "IDLE";
         var parts = new List<string>();
-        string phase = string.IsNullOrWhiteSpace(status.WorkerPhase)
+        string normPhase = (status.WorkerPhase ?? "").Trim().ToLowerInvariant();
+        string phase = string.IsNullOrWhiteSpace(normPhase)
             ? "IDLE"
-            : status.WorkerPhase.Trim().Replace('_', ' ').ToUpperInvariant();
+            : normPhase.Replace('_', ' ').ToUpperInvariant();
         parts.Add(phase);
+
+        bool suppressInfRole = normPhase is "training" or "pulling_shard" or "uploading_delta"
+            or "eval_offload" or "syncing_scripts" or "provisioning_venv" or "syncing_model" or "error";
+
         if (!string.IsNullOrWhiteSpace(status.AssignedTrainingTier) &&
-            !status.AssignedTrainingTier.Equals("solo_excluded", StringComparison.OrdinalIgnoreCase))
+            !status.AssignedTrainingTier.Equals("solo_excluded", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(normPhase, "error", StringComparison.OrdinalIgnoreCase))
         {
             parts.Add($"TRAIN:{status.AssignedTrainingTier.Trim().Replace('_', ' ').ToUpperInvariant()}");
         }
-        if (!string.IsNullOrWhiteSpace(status.AssignedInferenceRole) &&
+        if (!suppressInfRole &&
+            !string.IsNullOrWhiteSpace(status.AssignedInferenceRole) &&
             !status.AssignedInferenceRole.Equals("offline", StringComparison.OrdinalIgnoreCase))
         {
             parts.Add($"INF:{status.AssignedInferenceRole.Trim().Replace('_', ' ').ToUpperInvariant()}");
@@ -339,6 +356,18 @@ public static class NodeApplianceFormatting
         if (status.ThroughputMetric > 0.05)
         {
             parts.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{status.ThroughputMetric:0.0}/s"));
+        }
+        double? rtt = status.LastRttMs ?? status.ActiveLease?.LastRttMs ?? status.Network?.RttMs;
+        if (rtt is double rttVal && double.IsFinite(rttVal) && rttVal >= 0)
+        {
+            parts.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{rttVal:0.#} ms"));
+        }
+        string slotId = !string.IsNullOrWhiteSpace(status.DeviceSlotId)
+            ? status.DeviceSlotId.Trim()
+            : (status.ActiveLease?.DeviceSlotId ?? string.Empty).Trim();
+        if (!string.IsNullOrEmpty(slotId))
+        {
+            parts.Add(slotId);
         }
         return string.Join(" · ", parts);
     }
@@ -427,6 +456,10 @@ public static class NodeApplianceFormatting
             return "IDLE — AWAITING COORDINATOR LEASE";
         }
         string model = string.IsNullOrWhiteSpace(lease.ModelTag) ? "cluster-model" : lease.ModelTag;
+        if (lease.PipelineStageIndex is int stageIdx && lease.PipelineTotalStages is int totalStages && totalStages > 0)
+        {
+            return $"PIPELINE STAGE {stageIdx}/{totalStages} (LAYERS {lease.LayerStart}-{lease.LayerEnd}) · {model} · EPOCH #{lease.ClusterEpoch}";
+        }
         if (lease.Role.Equals("Backbone", StringComparison.OrdinalIgnoreCase))
         {
             return $"BACKBONE · {model} · LAYERS {lease.LayerStart}..{lease.LayerEnd} · RPC :{lease.RpcPort} · EPOCH #{lease.ClusterEpoch}";

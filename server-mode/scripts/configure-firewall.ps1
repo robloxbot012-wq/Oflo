@@ -64,28 +64,22 @@ if ($Remove) {
     foreach ($r in @($baseline['firewallRulesAdded'])) { if ($r) { [void]$addedList.Add([string]$r) } }
 
     $clusterPrivateSubnets = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16')
-    $clusterDirectPorts = @(11438, 11442, 50052)
+    $clusterAllPorts = @(11434, 11435, 11437, 11438, 11440, 11442, 29500, 50052)
     $effectivePorts = New-Object System.Collections.ArrayList
     foreach ($p in $Ports) { if ($effectivePorts -notcontains [int]$p) { [void]$effectivePorts.Add([int]$p) } }
-    foreach ($cp in $clusterDirectPorts) { if ($effectivePorts -notcontains $cp) { [void]$effectivePorts.Add($cp) } }
+    foreach ($cp in $clusterAllPorts) { if ($effectivePorts -notcontains $cp) { [void]$effectivePorts.Add($cp) } }
 
     foreach ($port in $effectivePorts) {
         $proto = if ($port -eq 11437) { 'UDP' } else { 'TCP' }
-        $isClusterDirect = $clusterDirectPorts -contains [int]$port
         $ruleName = "$RulePrefix-$port"
         $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-        if ($existing) { continue }
         if ($simOnly) {
-            if ($isClusterDirect) {
-                Write-Host "[DryRun] Would add subnet-scoped direct-Ethernet $proto firewall rule $ruleName (port $port, Profile Any, RFC1918+169.254/16)" -ForegroundColor Cyan
-            } else {
-                Write-Host "[DryRun] Would add Private $proto firewall rule $ruleName (port $port)" -ForegroundColor Cyan
-            }
+            Write-Host "[DryRun] Would ensure subnet-scoped $proto firewall rule $ruleName (port $port, Profile Any, RFC1918+169.254/16)" -ForegroundColor Cyan
             $changes++
             continue
         }
         try {
-            if ($isClusterDirect) {
+            if (-not $existing) {
                 New-NetFirewallRule `
                     -DisplayName $ruleName `
                     -Direction Inbound `
@@ -96,21 +90,54 @@ if ($Remove) {
                     -Profile Any `
                     -Description "Offload Cluster private-subnet LAN/direct-Ethernet access for $proto/$port" `
                     -ErrorAction Stop | Out-Null
+                if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
+                $changes++
             } else {
+                Set-NetFirewallRule -DisplayName $ruleName -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                $existing | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
+            }
+        } catch {
+            $errors += "Could not configure rule ${ruleName}: $_"
+        }
+    }
+
+    $repoRoot = Split-Path -Parent $scriptRoot
+    $programRuleSpecs = @(
+        @{ Name = "$RulePrefix-Prog-oflo-mcp"; Paths = @((Join-Path $repoRoot 'rust\bin\oflo-mcp.exe'), (Join-Path $repoRoot 'oflo-mcp.exe')) },
+        @{ Name = "$RulePrefix-Prog-oflo-node"; Paths = @((Join-Path $repoRoot 'rust\bin\oflo-node.exe'), (Join-Path $repoRoot 'oflo-node.exe'), (Join-Path $repoRoot 'dist-node\oflo-node.exe')) },
+        @{ Name = "$RulePrefix-Prog-Oflo"; Paths = @((Join-Path $repoRoot 'Oflo.exe'), (Join-Path $repoRoot 'dist\Oflo.exe')) },
+        @{ Name = "$RulePrefix-Prog-OfloNode"; Paths = @((Join-Path $repoRoot 'OfloNode.exe'), (Join-Path $repoRoot 'dist-node\OfloNode.exe')) },
+        @{ Name = "$RulePrefix-Prog-PythonVenv"; Paths = @((Join-Path $repoRoot 'local-aide\training-staging\.venv\Scripts\python.exe')) }
+    )
+    foreach ($pr in $programRuleSpecs) {
+        $progPath = $pr.Paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+        if (-not $progPath) { continue }
+        $ruleName = $pr.Name
+        $existingProg = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+        if ($simOnly) {
+            Write-Host "[DryRun] Would ensure program firewall rule $ruleName ($progPath, Profile Any, RFC1918+169.254/16)" -ForegroundColor Cyan
+            $changes++
+            continue
+        }
+        try {
+            if (-not $existingProg) {
                 New-NetFirewallRule `
                     -DisplayName $ruleName `
                     -Direction Inbound `
-                    -Protocol $proto `
-                    -LocalPort $port `
+                    -Program $progPath `
+                    -RemoteAddress $clusterPrivateSubnets `
                     -Action Allow `
-                    -Profile Private `
-                    -Description "Offload Server Mode LAN access for $proto/$port" `
+                    -Profile Any `
+                    -Description "Offload Cluster program allow rule for $progPath" `
                     -ErrorAction Stop | Out-Null
+                if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
+                $changes++
+            } else {
+                Set-NetFirewallRule -DisplayName $ruleName -Program $progPath -Profile Any -Action Allow -ErrorAction Stop | Out-Null
+                $existingProg | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue | Set-NetFirewallAddressFilter -RemoteAddress $clusterPrivateSubnets -ErrorAction SilentlyContinue | Out-Null
             }
-            if ($addedList -notcontains $ruleName) { [void]$addedList.Add($ruleName); $baselineDirty = $true }
-            $changes++
         } catch {
-            $errors += "Could not add rule ${ruleName}: $_"
+            $errors += "Could not configure program rule ${ruleName}: $_"
         }
     }
     $baseline['firewallRulesAdded'] = @($addedList.ToArray())

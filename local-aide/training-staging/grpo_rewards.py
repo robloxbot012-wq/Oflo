@@ -615,8 +615,17 @@ def run_python_sandboxed(
         else:
             popen_kwargs["start_new_session"] = True
 
+        # On Windows `uv` venvs, `sys.executable` is a trampoline that spawns `sys._base_executable`
+        # as a second process, which violates `ActiveProcessLimit = 1` (os error 1816). Since we
+        # run isolated (`-I -S -B`), invoke the real base interpreter directly when available.
+        base_exe = getattr(sys, "_base_executable", None)
+        sandbox_python = (
+            base_exe
+            if (isinstance(base_exe, str) and base_exe and os.path.isfile(base_exe))
+            else sys.executable
+        )
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", "-c", _SANDBOX_CHILD_RUNNER],
+            [sandbox_python, "-I", "-S", "-B", "-c", _SANDBOX_CHILD_RUNNER],
             **popen_kwargs,
         )
         try:

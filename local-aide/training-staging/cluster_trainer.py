@@ -68,11 +68,6 @@ try:
 except Exception:
     _status_writer = None  # type: ignore
 
-try:
-    import adapter_state as _adapter_state  # type: ignore
-except Exception:
-    _adapter_state = None  # type: ignore
-
 # ---------------------------------------------------------------------------
 # Cross-layer camelCase schema constants (parity with Rust & C#)
 # ---------------------------------------------------------------------------
@@ -318,47 +313,48 @@ class ClusterTrainingConfig:
             tr_obj, "includeContributingHost", "include_contributing_host", default=True
         )
 
-        # Cluster-level role / host contribution / link mode (supports nested cluster.*, clusterTraining.*, and Rust-projected top-level fields)
+        # Cluster-level role / host contribution / link mode:
+        # Rust-projected top-level fields (`clusterNodeMode`, `clusterNetworkLinkMode`, `contributeHostHardware`)
+        # MUST win over stale nested `clusterTraining.*` / `cluster.*` defaults.
         is_coord = _bool_field(cluster_obj, "isCoordinator", "is_coordinator", default=True)
         raw_mode = _str_field(
-            tr_obj,
+            root,
+            "clusterNodeMode",
+            "cluster_node_mode",
             "nodeMode",
             "node_mode",
             default=_str_field(
                 cluster_obj,
                 "nodeMode",
                 "node_mode",
-                default=_str_field(root, "clusterNodeMode", "cluster_node_mode", "nodeMode", "node_mode", default=""),
+                default=_str_field(tr_obj, "nodeMode", "node_mode", default=""),
             ),
         )
         node_mode = normalize_node_mode(raw_mode, is_coordinator=is_coord)
         contribute_host = _bool_field(
-            tr_obj,
+            root,
             "contributeHostHardware",
             "contribute_host_hardware",
             default=_bool_field(
                 cluster_obj,
                 "contributeHostHardware",
                 "contribute_host_hardware",
-                default=_bool_field(root, "contributeHostHardware", "contribute_host_hardware", default=True),
+                default=_bool_field(tr_obj, "contributeHostHardware", "contribute_host_hardware", default=True),
             ),
         )
         raw_net = _str_field(
-            tr_obj,
+            root,
+            "clusterNetworkLinkMode",
+            "cluster_network_link_mode",
             "networkLinkMode",
             "network_link_mode",
             default=_str_field(
                 cluster_obj,
                 "networkLinkMode",
                 "network_link_mode",
-                default=_str_field(
-                    root,
-                    "clusterNetworkLinkMode",
-                    "cluster_network_link_mode",
-                    "networkLinkMode",
-                    "network_link_mode",
-                    default=_str_field(cluster_obj, "transportMode", "transport_mode", default=NETWORK_LINK_LAN),
-                ),
+                "transportMode",
+                "transport_mode",
+                default=_str_field(tr_obj, "networkLinkMode", "network_link_mode", default=NETWORK_LINK_LAN),
             ),
         )
         network_link_mode = normalize_network_link_mode(raw_net)
@@ -1271,6 +1267,7 @@ def aggregate_lora_deltas(
     round_num: int = 1,
     adapters_dir: Optional[Union[str, Path]] = None,
     version: Optional[str] = None,
+    adapter_version: Optional[str] = None,
     adapter_config: Optional[Mapping[str, Any]] = None,
     state_path: Optional[Union[str, Path]] = None,
     status_path: Optional[Union[str, Path]] = None,
@@ -1333,7 +1330,15 @@ def aggregate_lora_deltas(
         status_str = _str_field(upd, "status", default="completed").lower()
         is_dropped = _bool_field(upd, "dropped", default=False) or status_str in ("dropped", "failed", "timeout", "excluded", "aborted")
         contrib_host = _bool_field(upd, "contributeHostHardware", "contribute_host_hardware", default=True)
-        sample_count = _int_field(upd, "sampleCount", "sample_count", "n", default=0)
+        sample_count = _int_field(
+            upd,
+            "actualTrainedSamples",
+            "actual_trained_samples",
+            "sampleCount",
+            "sample_count",
+            "n",
+            default=0,
+        )
         vram_mb = _float_field(upd, "vramTotalMb", "vram_total_mb", default=0.0)
         drop_reason = _str_field(upd, "dropReason", "drop_reason", "error", default="")
 
@@ -1404,6 +1409,7 @@ def aggregate_lora_deltas(
     total_samples = sum(u["sampleCount"] for u in valid_updates)
     beta = float(outer_momentum)
     eta = float(outer_lr)
+    is_single_survivor = len(valid_updates) == 1
     norm_strategy = normalize_sync_strategy(sync_strategy)
 
     delta_f64: Dict[str, Any] = {}
@@ -1425,17 +1431,21 @@ def aggregate_lora_deltas(
         delta_f64[key] = acc_delta
         delta_l2_sq += _tensor_l2_sq(acc_delta)
 
-        # Outer momentum: v^(r+1) = beta * v^(r) + delta_theta
-        if key in prev_v_raw:
-            prev_v_arr, _ = _to_float64_array(prev_v_raw[key])
+        if is_single_survivor:
+            # Exact 1.0x single-survivor update with zero outer momentum (prevents 1.33x overshoot)
+            v_next = _tensor_zeros_like(base_arr)
+            theta_next = _tensor_add(base_arr, acc_delta)
         else:
-            prev_v_arr = _tensor_zeros_like(base_arr)
-        v_next = _tensor_add(_tensor_scale(prev_v_arr, beta), acc_delta)
+            # Outer momentum: v^(r+1) = beta * v^(r) + delta_theta
+            if key in prev_v_raw:
+                prev_v_arr, _ = _to_float64_array(prev_v_raw[key])
+            else:
+                prev_v_arr = _tensor_zeros_like(base_arr)
+            v_next = _tensor_add(_tensor_scale(prev_v_arr, beta), acc_delta)
+            # Nesterov DiLoCo update: theta^(r+1) = theta^(r) + outer_lr * (beta * v^(r+1) + delta_theta)
+            nesterov_step = _tensor_add(_tensor_scale(v_next, beta), acc_delta)
+            theta_next = _tensor_add(base_arr, _tensor_scale(nesterov_step, eta))
         new_v_f64[key] = v_next
-
-        # Nesterov DiLoCo update: theta^(r+1) = theta^(r) + outer_lr * (beta * v^(r+1) + delta_theta)
-        nesterov_step = _tensor_add(_tensor_scale(v_next, beta), acc_delta)
-        theta_next = _tensor_add(base_arr, _tensor_scale(nesterov_step, eta))
         new_theta_f64[key] = theta_next
 
         new_weights[key] = _from_float64_array(theta_next, base_meta[key])
@@ -1470,14 +1480,11 @@ def aggregate_lora_deltas(
     # Save unified merged PEFT adapter (`adapters/<version>/peft`) with intact `adapter_config.json`
     merged_peft_dir: Optional[Path] = None
     merged_weight_file: Optional[Path] = None
-    resolved_version = version or ""
+    resolved_version = (adapter_version or version or "").strip()
     if adapters_dir is not None:
         ad_root = Path(adapters_dir)
         if not resolved_version:
-            if _adapter_state is not None:
-                resolved_version = _adapter_state.next_candidate_version(ad_root)
-            else:
-                resolved_version = f"v{int(round_num)}"
+            resolved_version = f"r{int(round_num)}"
         merged_peft_dir = ad_root / resolved_version / "peft"
         merged_weight_file = save_lora_weights(
             new_weights,
@@ -1588,857 +1595,10 @@ def aggregate_lora_deltas(
 # ---------------------------------------------------------------------------
 # 3. Sync DDP (`torchrun` Gloo/NCCL) Launch Spec Builder
 # ---------------------------------------------------------------------------
-def build_ddp_launch_spec(
-    peers: Sequence[Mapping[str, Any]],
-    *,
-    local_node_id: str,
-    script_path: Union[str, Path],
-    script_args: Optional[Sequence[str]] = None,
-    master_addr: Optional[str] = None,
-    master_port: int = DEFAULT_DDP_MASTER_PORT,
-    network_link_mode: str = NETWORK_LINK_ETHERNET,
-    nic_name: Optional[str] = None,
-    platform_name: Optional[str] = None,
-    cuda_available: Optional[bool] = None,
-    python_exe: Optional[str] = None,
-    include_contributing_host: bool = True,
-) -> Dict[str, Any]:
-    """Generate the exact `torchrun` command and environment for SyncDdpGloo / NCCL training.
-
-    - Strictly excludes any `host` node with `contributeHostHardware == False`.
-    - Prefers `gloo` on Windows and `nccl` on Linux CUDA (`gloo` on Linux CPU / macOS).
-    - Binds `GLOO_SOCKET_IFNAME` and `NCCL_SOCKET_IFNAME` to the Ethernet or LAN NIC.
-    """
-    active_peers, excluded_nodes = filter_training_peers(
-        peers, include_contributing_host=include_contributing_host
-    )
-    if not active_peers:
-        raise ValueError("No eligible participating GPUs available to build SyncDDP launch spec.")
-
-    node_rank: Optional[int] = None
-    local_peer: Optional[ClusterPeer] = None
-    for idx, p in enumerate(active_peers):
-        if p.node_id == local_node_id:
-            node_rank = idx
-            local_peer = p
-            break
-    if node_rank is None or local_peer is None:
-        raise ValueError(
-            f"local_node_id={local_node_id!r} is not an active participating GPU "
-            f"(active={[p.node_id for p in active_peers]}, excluded={[e['nodeId'] for e in excluded_nodes]})."
-        )
-
-    nnodes = len(active_peers)
-    nproc_per_node = max(1, int(local_peer.gpu_count))
-    world_size = sum(max(1, int(p.gpu_count)) for p in active_peers)
-
-    # Resolve master address (rank-0 server LAN IP, or 127.0.0.1 for same-host multi-GPU)
-    rank0 = active_peers[0]
-    resolved_master_addr = (
-        str(master_addr).strip()
-        if master_addr and str(master_addr).strip()
-        else (rank0.lan_ip if (nnodes > 1 and rank0.lan_ip) else "127.0.0.1")
-    )
-    resolved_port = int(master_port or DEFAULT_DDP_MASTER_PORT)
-    norm_net_mode = normalize_network_link_mode(network_link_mode)
-
-    plat = (platform_name or sys.platform).strip().lower()
-    is_windows = plat.startswith("win") or plat == "nt"
-    is_linux = plat.startswith("linux")
-
-    if cuda_available is None:
-        torch_mod = _try_import_torch()
-        if torch_mod is not None:
-            try:
-                has_cuda = bool(torch_mod.cuda.is_available())
-            except Exception:
-                has_cuda = False
-        else:
-            has_cuda = any(p.vram_total_mb > 0 for p in active_peers)
-    else:
-        has_cuda = bool(cuda_available)
-
-    # Prefer gloo on Windows, nccl on Linux CUDA
-    if is_windows:
-        backend = "gloo"
-    elif is_linux and has_cuda:
-        backend = "nccl"
-    else:
-        backend = "gloo"
-
-    # Bind GLOO_SOCKET_IFNAME / NCCL_SOCKET_IFNAME to Ethernet or LAN NIC
-    resolved_nic = (nic_name or local_peer.nic_name or "").strip()
-    if not resolved_nic:
-        if nnodes == 1 and resolved_master_addr in ("127.0.0.1", "localhost"):
-            resolved_nic = "Loopback Pseudo-Interface 1" if is_windows else "lo"
-        elif norm_net_mode == NETWORK_LINK_ETHERNET:
-            resolved_nic = "Ethernet" if is_windows else "eth0"
-        else:
-            resolved_nic = "Ethernet" if is_windows else "eth0"
-
-    extra_args = [str(a) for a in (script_args or [])]
-    script_str = str(script_path)
-    py_bin = str(python_exe or sys.executable)
-
-    common_ddp_flags = [
-        f"--nnodes={nnodes}",
-        f"--nproc_per_node={nproc_per_node}",
-        f"--node_rank={node_rank}",
-        f"--master_addr={resolved_master_addr}",
-        f"--master_port={resolved_port}",
-        "--rdzv_backend=static",
-        script_str,
-        *extra_args,
-    ]
-    command = ["torchrun", *common_ddp_flags]
-    module_command = [py_bin, "-m", "torch.distributed.run", *common_ddp_flags]
-
-    env: Dict[str, str] = {
-        "MASTER_ADDR": resolved_master_addr,
-        "MASTER_PORT": str(resolved_port),
-        "WORLD_SIZE": str(world_size),
-        "NODE_RANK": str(node_rank),
-        "LOCAL_WORLD_SIZE": str(nproc_per_node),
-        "GLOO_SOCKET_IFNAME": resolved_nic,
-        "NCCL_SOCKET_IFNAME": resolved_nic,
-        "OFLO_DDP_BACKEND": backend,
-        "TORCH_DISTRIBUTED_BACKEND": backend,
-        "OFLO_CLUSTER_NETWORK_MODE": norm_net_mode,
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8",
-        "TQDM_ASCII": " 123456789#",
-    }
-    if backend == "nccl":
-        env["NCCL_IB_DISABLE"] = "1"
-        env["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
-    if backend == "gloo":
-        env["USE_LIBUV"] = "0" if is_windows else "1"
-
-    combined_vram_mb = int(round(sum(p.vram_total_mb for p in active_peers)))
-    return {
-        "syncStrategy": SYNC_STRATEGY_DDP_GLOO,
-        "backend": backend,
-        "platform": plat,
-        "networkLinkMode": norm_net_mode,
-        "masterAddr": resolved_master_addr,
-        "masterPort": resolved_port,
-        "worldSize": world_size,
-        "nnodes": nnodes,
-        "nodeRank": node_rank,
-        "nprocPerNode": nproc_per_node,
-        "nicName": resolved_nic,
-        "command": command,
-        "moduleCommand": module_command,
-        "commandLine": " ".join(command),
-        "env": env,
-        "participatingNodes": nnodes,
-        "combinedVramMb": combined_vram_mb,
-        "participants": [p.to_dict() for p in active_peers],
-        "excludedNodes": excluded_nodes,
-    }
-
-
-# ---------------------------------------------------------------------------
-# 4. Authenticated Coordinator / Worker HTTP Delta Sync
-# ---------------------------------------------------------------------------
-class ClusterTrainCoordinatorState:
-    """Thread-safe coordinator state managing rounds, uploaded deltas, and merged checkpoints."""
-
-    def __init__(
-        self,
-        *,
-        auth_token: str,
-        base_model: str = "",
-        method: str = "sft",
-        sync_strategy: str = SYNC_STRATEGY_DILOCO,
-        sync_every_steps: int = DEFAULT_SYNC_EVERY_STEPS,
-        outer_lr: float = DEFAULT_OUTER_LR,
-        outer_momentum: float = DEFAULT_OUTER_MOMENTUM,
-        total_rounds: int = 1,
-        peers: Optional[Sequence[Mapping[str, Any]]] = None,
-    ) -> None:
-        self.auth_token = auth_token
-        self.base_model = base_model
-        self.method = method
-        self.sync_strategy = normalize_sync_strategy(sync_strategy)
-        self.sync_every_steps = max(1, int(sync_every_steps))
-        self.outer_lr = float(outer_lr)
-        self.outer_momentum = float(outer_momentum)
-        self.total_rounds = max(1, int(total_rounds))
-        self.peers = list(peers or [])
-
-        self._lock = threading.Lock()
-        self.active = False
-        self.stop_requested = False
-        self.current_round = 0
-        self.merged_adapter_path: Optional[str] = None
-        self.last_error: Optional[str] = None
-        self.plan: Optional[Dict[str, Any]] = None
-        # round -> nodeId -> {nodeId, sampleCount, sha256, rawBytes, format, receivedUtc}
-        self._deltas: Dict[int, Dict[str, Dict[str, Any]]] = {}
-        # round -> {round, adapterVersion, sha256, payloadBase64, format, participatingNodes, droppedNodes}
-        self._checkpoints: Dict[int, Dict[str, Any]] = {}
-        self._round_events: Dict[int, threading.Event] = {}
-        self._checkpoint_downloads: Dict[int, set] = {}
-        self._checkpoint_download_events: Dict[int, threading.Event] = {}
-
-    def verify_bearer(self, auth_header: Optional[str]) -> bool:
-        if not self.auth_token:
-            return True
-        if not auth_header:
-            return False
-        parts = auth_header.strip().split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            return False
-        return hmac.compare_digest(parts[1].strip(), self.auth_token)
-
-    def record_delta(
-        self,
-        *,
-        round_num: int,
-        node_id: str,
-        sample_count: int,
-        sha256_hex: str,
-        payload_b64: str,
-        fmt: str = "safetensors",
-        node_mode: str = "node",
-        vram_total_mb: float = 0.0,
-    ) -> Dict[str, Any]:
-        if sample_count <= 0:
-            raise ValueError("sampleCount must be > 0")
-        raw = base64.b64decode(payload_b64.encode("ascii"), validate=True)
-        actual = hashlib.sha256(raw).hexdigest()
-        clean_expected = sha256_hex.strip().lower()
-        if clean_expected.startswith("sha256:"):
-            clean_expected = clean_expected[len("sha256:") :]
-        if not hmac.compare_digest(actual, clean_expected):
-            raise ValueError(f"SHA-256 mismatch for node {node_id}: expected {clean_expected}, got {actual}")
-
-        with self._lock:
-            rd = self._deltas.setdefault(int(round_num), {})
-            rd[node_id] = {
-                "nodeId": node_id,
-                "nodeMode": normalize_node_mode(node_mode),
-                "sampleCount": int(sample_count),
-                "vramTotalMb": float(vram_total_mb),
-                "sha256": actual,
-                "rawBytes": raw,
-                "format": (fmt or "safetensors").strip().lower(),
-                "receivedUtc": utc_now_iso(),
-            }
-            ev = self._round_events.setdefault(int(round_num), threading.Event())
-            ev.set()
-            return {
-                "ok": True,
-                "round": int(round_num),
-                "nodeId": node_id,
-                "sampleCount": int(sample_count),
-                "sha256": actual,
-                "bytesStored": len(raw),
-                "deltasReceivedForRound": len(rd),
-                "receivedDeltas": len(rd),
-                "message": f"Stored delta for round {round_num} from {node_id}",
-            }
-
-    def get_round_deltas(self, round_num: int) -> List[Dict[str, Any]]:
-        with self._lock:
-            return list(self._deltas.get(int(round_num), {}).values())
-
-    def wait_for_round_deltas(
-        self,
-        round_num: int,
-        expected_count: int,
-        timeout_sec: float,
-    ) -> List[Dict[str, Any]]:
-        deadline = time.monotonic() + max(0.05, float(timeout_sec))
-        while True:
-            with self._lock:
-                cur = list(self._deltas.get(int(round_num), {}).values())
-                if len(cur) >= expected_count or self.stop_requested:
-                    return cur
-                ev = self._round_events.setdefault(int(round_num), threading.Event())
-                ev.clear()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return self.get_round_deltas(round_num)
-            ev.wait(timeout=min(0.25, remaining))
-
-    def publish_checkpoint(
-        self,
-        *,
-        round_num: int,
-        weights: Mapping[str, Any],
-        adapter_config: Optional[Mapping[str, Any]] = None,
-        adapter_version: str = "",
-        participating_nodes: int = 1,
-        contributor_node_ids: Optional[Sequence[str]] = None,
-        total_sample_count: int = 0,
-        dropped_nodes: Optional[List[Dict[str, Any]]] = None,
-        merged_adapter_path: Optional[str] = None,
-        fmt: str = "safetensors",
-    ) -> Dict[str, Any]:
-        raw, digest, norm_fmt = serialize_weights_payload(
-            weights,
-            adapter_config=adapter_config,
-            fmt=fmt,
-            metadata={"oflo_cluster_round": str(round_num), "oflo_adapter_version": adapter_version},
-        )
-        entry = {
-            "ok": True,
-            "round": int(round_num),
-            "adapterVersion": adapter_version,
-            "sha256": digest,
-            "payloadBase64": base64.b64encode(raw).decode("ascii"),
-            "format": norm_fmt,
-            "byteLength": len(raw),
-            "contributorNodeIds": list(contributor_node_ids or []),
-            "totalSampleCount": int(total_sample_count),
-            "mergedAdapterPath": merged_adapter_path,
-            "participatingNodes": int(participating_nodes),
-            "droppedNodes": list(dropped_nodes or []),
-            "publishedUtc": utc_now_iso(),
-        }
-        with self._lock:
-            self._checkpoints[int(round_num)] = entry
-            self.current_round = max(self.current_round, int(round_num))
-            if merged_adapter_path:
-                self.merged_adapter_path = merged_adapter_path
-        return entry
-
-    def get_checkpoint(self, round_num: int) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            cp = self._checkpoints.get(int(round_num))
-            return dict(cp) if cp is not None else None
-
-    def record_checkpoint_download(self, round_num: int, node_id: str) -> None:
-        with self._lock:
-            dl = self._checkpoint_downloads.setdefault(int(round_num), set())
-            key = node_id.strip() if node_id and node_id.strip() else f"anon-{len(dl) + 1}"
-            dl.add(key)
-            ev = self._checkpoint_download_events.setdefault(int(round_num), threading.Event())
-            ev.set()
-
-    def wait_for_checkpoint_downloads(
-        self,
-        round_num: int,
-        expected_node_ids: Sequence[str],
-        *,
-        timeout_sec: float = 30.0,
-    ) -> set:
-        expected_norm = {str(n).strip().lower() for n in expected_node_ids if str(n).strip()}
-        if not expected_norm:
-            return set()
-        deadline = time.monotonic() + max(0.5, float(timeout_sec))
-        while True:
-            with self._lock:
-                seen = set(self._checkpoint_downloads.get(int(round_num), set()))
-                seen_norm = {s.lower() for s in seen}
-                if expected_norm.issubset(seen_norm) or len(seen) >= len(expected_norm):
-                    return seen
-                ev = self._checkpoint_download_events.setdefault(int(round_num), threading.Event())
-                ev.clear()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                with self._lock:
-                    return set(self._checkpoint_downloads.get(int(round_num), set()))
-            ev.wait(timeout=min(0.25, remaining))
-
-    def status_snapshot(self) -> Dict[str, Any]:
-        with self._lock:
-            participants = (self.plan or {}).get("participants", [])
-            combined_vram = int((self.plan or {}).get("combinedVramMb", 0) or 0)
-            return {
-                "active": self.active,
-                "baseModel": self.base_model,
-                "method": self.method,
-                "syncStrategy": self.sync_strategy,
-                "currentRound": self.current_round,
-                "totalRounds": self.total_rounds,
-                "syncEverySteps": self.sync_every_steps,
-                "participants": participants,
-                "combinedVramMb": combined_vram,
-                "mergedAdapterPath": self.merged_adapter_path,
-                "lastError": self.last_error,
-                "updatedUtc": utc_now_iso(),
-            }
-
-
-class ClusterTrainHttpServer:
-    """Lightweight authenticated HTTP server implementing `/oflo/cluster/train/*`."""
-
-    def __init__(
-        self,
-        state: ClusterTrainCoordinatorState,
-        host: str = "127.0.0.1",
-        port: int = DEFAULT_COORDINATOR_PORT,
-    ) -> None:
-        self.state = state
-        self.host = host
-        self.port = port
-        self._httpd: Optional[http.server.ThreadingHTTPServer] = None
-        self._thread: Optional[threading.Thread] = None
-
-    @property
-    def base_url(self) -> str:
-        actual_port = self._httpd.server_address[1] if self._httpd is not None else self.port
-        return f"http://{self.host}:{actual_port}"
-
-    def start(self) -> str:
-        coord_state = self.state
-
-        class _Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, fmt: str, *args: Any) -> None:
-                return None
-
-            def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status_code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _read_json_body(self) -> Dict[str, Any]:
-                cl = int(self.headers.get("Content-Length", "0") or "0")
-                raw = self.rfile.read(cl) if cl > 0 else b"{}"
-                obj = json.loads(raw.decode("utf-8"))
-                if not isinstance(obj, dict):
-                    raise ValueError("JSON body must be an object")
-                return obj
-
-            def _require_auth(self) -> bool:
-                if not coord_state.verify_bearer(self.headers.get("Authorization")):
-                    self._send_json(401, {"ok": False, "error": "unauthorized"})
-                    return False
-                return True
-
-            def do_GET(self) -> None:
-                if not self._require_auth():
-                    return
-                raw_path, _, raw_query = self.path.partition("?")
-                path = raw_path.rstrip("/")
-                if path == "/oflo/cluster/train/status":
-                    self._send_json(200, coord_state.status_snapshot())
-                    return
-                prefix = "/oflo/cluster/train/checkpoint/"
-                if path.startswith(prefix):
-                    round_str = path[len(prefix) :]
-                    try:
-                        round_num = int(round_str)
-                    except ValueError:
-                        self._send_json(400, {"ok": False, "error": "invalid round number"})
-                        return
-                    cp = coord_state.get_checkpoint(round_num)
-                    if cp is None:
-                        self._send_json(404, {"ok": False, "error": f"checkpoint for round {round_num} not ready"})
-                        return
-                    qparams = urllib.parse.parse_qs(raw_query)
-                    req_node = (qparams.get("nodeId") or [""])[0]
-                    self._send_json(200, cp)
-                    coord_state.record_checkpoint_download(round_num, req_node)
-                    return
-                shard_prefix = "/oflo/cluster/train/shard/"
-                if path.startswith(shard_prefix):
-                    rest = path[len(shard_prefix) :].strip("/")
-                    parts = rest.split("/", 1)
-                    if len(parts) != 2:
-                        self._send_json(400, {"ok": False, "error": "expected /shard/<round>/<nodeId>"})
-                        return
-                    try:
-                        req_round = int(parts[0])
-                    except ValueError:
-                        self._send_json(400, {"ok": False, "error": "invalid round number"})
-                        return
-                    req_node = parts[1].strip()
-                    plan_obj = coord_state.plan or {}
-                    participants_list = plan_obj.get("participants") or []
-                    match = next(
-                        (
-                            p
-                            for p in participants_list
-                            if str(p.get("nodeId") or "").lower() == req_node.lower()
-                            or str(p.get("hostName") or "").lower() == req_node.lower()
-                        ),
-                        None,
-                    )
-                    if match is None and len(participants_list) > 1:
-                        match = next(
-                            (p for p in participants_list if str(p.get("nodeMode") or "").lower() != "server"),
-                            participants_list[-1],
-                        )
-                    if match is None or not match.get("shardPath"):
-                        self._send_json(404, {"ok": False, "error": f"shard not ready for round {req_round} node {req_node}"})
-                        return
-                    sp = Path(str(match["shardPath"]))
-                    if not sp.is_file():
-                        self._send_json(404, {"ok": False, "error": f"shard file missing: {sp.name}"})
-                        return
-                    raw_shard = sp.read_bytes()
-                    sha_hex = hashlib.sha256(raw_shard).hexdigest()
-                    self._send_json(
-                        200,
-                        {
-                            "ok": True,
-                            "round": req_round,
-                            "nodeId": str(match.get("nodeId") or req_node),
-                            "sampleCount": int(match.get("sampleCount") or 0),
-                            "vramTotalMb": int(match.get("vramTotalMb") or 0),
-                            "sha256": sha_hex,
-                            "payloadBase64": base64.b64encode(raw_shard).decode("ascii"),
-                            "participants": participants_list,
-                        },
-                    )
-                    return
-                self._send_json(404, {"ok": False, "error": "not found"})
-
-            def do_POST(self) -> None:
-                if not self._require_auth():
-                    return
-                path = self.path.split("?", 1)[0].rstrip("/")
-                try:
-                    body = self._read_json_body()
-                except Exception as exc:
-                    self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
-                    return
-
-                if path == "/oflo/cluster/train/upload-delta":
-                    try:
-                        res = coord_state.record_delta(
-                            round_num=int(body["round"]),
-                            node_id=str(body["nodeId"]),
-                            sample_count=int(body["sampleCount"]),
-                            sha256_hex=str(body["sha256"]),
-                            payload_b64=str(body["payloadBase64"]),
-                            fmt=str(body.get("format") or "safetensors"),
-                            node_mode=str(body.get("nodeMode") or "node"),
-                            vram_total_mb=float(body.get("vramTotalMb") or 0.0),
-                        )
-                        self._send_json(200, res)
-                    except (KeyError, ValueError, TypeError) as exc:
-                        self._send_json(400, {"ok": False, "error": str(exc)})
-                    return
-
-                if path == "/oflo/cluster/train/plan":
-                    try:
-                        peers_in = body.get("peers") or coord_state.peers
-                        plan = plan_cluster_training_shards(
-                            peers_in,
-                            rows=body.get("rows"),
-                            dataset_path=body.get("datasetPath"),
-                            round_num=int(body.get("round", 1)),
-                            base_model=str(body.get("baseModel") or coord_state.base_model),
-                            include_contributing_host=body.get("includeContributingHost"),
-                            write_shards=bool(body.get("writeShards", False)),
-                        )
-                        coord_state.plan = plan
-                        self._send_json(200, plan)
-                    except Exception as exc:
-                        self._send_json(400, {"ok": False, "error": str(exc)})
-                    return
-
-                if path == "/oflo/cluster/train/start":
-                    coord_state.active = True
-                    coord_state.stop_requested = False
-                    self._send_json(200, {"ok": True, "status": coord_state.status_snapshot()})
-                    return
-
-                if path == "/oflo/cluster/train/stop":
-                    coord_state.active = False
-                    coord_state.stop_requested = True
-                    self._send_json(200, {"ok": True, "status": coord_state.status_snapshot()})
-                    return
-
-                self._send_json(404, {"ok": False, "error": "not found"})
-
-        class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
-            allow_reuse_address = True
-
-        self._httpd = _ReusableThreadingHTTPServer((self.host, self.port), _Handler)
-        self._httpd.daemon_threads = True
-        self._thread = threading.Thread(target=self._httpd.serve_forever, name="oflo-cluster-train-http", daemon=True)
-        self._thread.start()
-        return self.base_url
-
-    def stop(self) -> None:
-        if self._httpd is not None:
-            try:
-                self._httpd.shutdown()
-                self._httpd.server_close()
-            except Exception:
-                pass
-            self._httpd = None
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-
-
-class ClusterTrainHttpClient:
-    """Authenticated HTTP client talking to Server PC `:11438` (or `:11435` proxy)."""
-
-    def __init__(
-        self,
-        base_url: str,
-        auth_token: str = "",
-        timeout_sec: float = 60.0,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.auth_token = auth_token
-        self.timeout_sec = float(timeout_sec)
-
-    def _headers(self, content_type: Optional[str] = None) -> Dict[str, str]:
-        hdrs: Dict[str, str] = {"Accept": "application/json"}
-        if content_type:
-            hdrs["Content-Type"] = content_type
-        if self.auth_token:
-            hdrs["Authorization"] = f"Bearer {self.auth_token}"
-        return hdrs
-
-    def _request_json(
-        self,
-        method: str,
-        path: str,
-        body: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[int, Dict[str, Any]]:
-        url = f"{self.base_url}{path}"
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers=self._headers("application/json" if data is not None else None),
-            method=method.upper(),
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                raw = resp.read()
-                obj = json.loads(raw.decode("utf-8")) if raw else {}
-                return int(resp.status), obj
-        except urllib.error.HTTPError as exc:
-            try:
-                err_raw = exc.read()
-            finally:
-                exc.close()
-            try:
-                err_obj = json.loads(err_raw.decode("utf-8"))
-            except Exception:
-                err_obj = {"ok": False, "error": err_raw.decode("utf-8", errors="replace")}
-            return int(exc.code), err_obj
-
-    def get_status(self) -> Dict[str, Any]:
-        code, obj = self._request_json("GET", "/oflo/cluster/train/status")
-        if code != 200:
-            raise RuntimeError(f"GET /oflo/cluster/train/status failed (HTTP {code}): {obj}")
-        return obj
-
-    def upload_delta(
-        self,
-        *,
-        round_num: int,
-        node_id: str,
-        sample_count: int,
-        weights: Union[Mapping[str, Any], str, Path],
-        adapter_config: Optional[Mapping[str, Any]] = None,
-        fmt: str = "safetensors",
-        node_mode: str = "node",
-        vram_total_mb: float = 0.0,
-    ) -> Dict[str, Any]:
-        w_dict, loaded_acfg, _ = load_lora_weights(weights)
-        raw, sha256_hex, norm_fmt = serialize_weights_payload(
-            w_dict, adapter_config=adapter_config or loaded_acfg, fmt=fmt
-        )
-        payload = {
-            "round": int(round_num),
-            "nodeId": str(node_id),
-            "nodeMode": normalize_node_mode(node_mode),
-            "vramTotalMb": int(round(vram_total_mb)),
-            "sampleCount": int(sample_count),
-            "sha256": sha256_hex,
-            "payloadBase64": base64.b64encode(raw).decode("ascii"),
-            "format": norm_fmt,
-        }
-        code, obj = self._request_json("POST", "/oflo/cluster/train/upload-delta", payload)
-        if code != 200:
-            raise RuntimeError(f"POST /oflo/cluster/train/upload-delta failed (HTTP {code}): {obj}")
-        return obj
-
-    def download_checkpoint(
-        self,
-        round_num: int,
-        *,
-        dest_peft_dir: Optional[Union[str, Path]] = None,
-        poll_timeout_sec: float = 30.0,
-        poll_interval_sec: float = 0.25,
-        node_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        deadline = time.monotonic() + max(0.1, float(poll_timeout_sec))
-        last_err: Optional[Exception] = None
-        endpoint = f"/oflo/cluster/train/checkpoint/{int(round_num)}"
-        if node_id:
-            endpoint += f"?nodeId={urllib.parse.quote(str(node_id), safe='')}"
-        while True:
-            try:
-                code, obj = self._request_json("GET", endpoint)
-            except (OSError, urllib.error.URLError) as exc:
-                last_err = exc
-                if time.monotonic() < deadline:
-                    time.sleep(min(poll_interval_sec, max(0.05, deadline - time.monotonic())))
-                    continue
-                raise RuntimeError(f"GET /oflo/cluster/train/checkpoint/{round_num} unreachable: {exc}") from exc
-            if code == 200:
-                payload_b64 = str(obj.get("payloadBase64") or "")
-                expected_sha = str(obj.get("sha256") or "")
-                fmt = str(obj.get("format") or "safetensors")
-                raw = base64.b64decode(payload_b64.encode("ascii"), validate=True)
-                weights, acfg = deserialize_weights_payload(raw, expected_sha256=expected_sha, fmt=fmt)
-                saved_path: Optional[str] = None
-                if dest_peft_dir is not None:
-                    saved_file = save_lora_weights(
-                        weights,
-                        dest_peft_dir,
-                        adapter_config=acfg,
-                        output_format="safetensors",
-                    )
-                    saved_path = str(saved_file)
-                return {
-                    "round": int(obj.get("round", round_num)),
-                    "adapterVersion": str(obj.get("adapterVersion") or ""),
-                    "sha256": expected_sha,
-                    "format": fmt,
-                    "weights": weights,
-                    "adapterConfig": acfg,
-                    "savedPath": saved_path,
-                    "participatingNodes": int(obj.get("participatingNodes", 0) or 0),
-                    "droppedNodes": list(obj.get("droppedNodes") or []),
-                }
-            if code in (404, 202) and time.monotonic() < deadline:
-                time.sleep(min(poll_interval_sec, max(0.05, deadline - time.monotonic())))
-                continue
-            raise RuntimeError(f"GET /oflo/cluster/train/checkpoint/{round_num} failed (HTTP {code}): {obj}")
-
-
-    def download_shard(
-        self,
-        round_num: int,
-        node_id: str,
-        *,
-        dest_path: Union[str, Path],
-        poll_timeout_sec: float = 45.0,
-        poll_interval_sec: float = 0.5,
-    ) -> Dict[str, Any]:
-        deadline = time.monotonic() + max(0.2, float(poll_timeout_sec))
-        while True:
-            try:
-                code, obj = self._request_json("GET", f"/oflo/cluster/train/shard/{int(round_num)}/{node_id}")
-            except (OSError, urllib.error.URLError) as exc:
-                if time.monotonic() < deadline:
-                    time.sleep(min(poll_interval_sec, max(0.05, deadline - time.monotonic())))
-                    continue
-                raise RuntimeError(f"GET /oflo/cluster/train/shard/{round_num}/{node_id} unreachable: {exc}") from exc
-            if code == 200:
-                payload_b64 = str(obj.get("payloadBase64") or "")
-                expected_sha = str(obj.get("sha256") or "")
-                raw = base64.b64decode(payload_b64.encode("ascii"), validate=True)
-                actual_sha = hashlib.sha256(raw).hexdigest()
-                if expected_sha and actual_sha.lower() != expected_sha.lower():
-                    raise RuntimeError(f"Shard SHA-256 mismatch for {node_id}: expected {expected_sha}, got {actual_sha}")
-                atomic_write_bytes(dest_path, raw)
-                return {
-                    "round": int(obj.get("round", round_num)),
-                    "nodeId": str(obj.get("nodeId") or node_id),
-                    "sampleCount": int(obj.get("sampleCount") or 0),
-                    "vramTotalMb": int(obj.get("vramTotalMb") or 0),
-                    "shardPath": str(dest_path),
-                    "participants": list(obj.get("participants") or []),
-                }
-            if code in (404, 202) and time.monotonic() < deadline:
-                time.sleep(min(poll_interval_sec, max(0.05, deadline - time.monotonic())))
-                continue
-            raise RuntimeError(f"GET /oflo/cluster/train/shard/{round_num}/{node_id} failed (HTTP {code}): {obj}")
-
-
-def compute_hardware_training_profile(
-    participants: Sequence[Mapping[str, Any]],
-    local_node_id: str,
-    base_cfg: Optional[Mapping[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Maximizes local GPU utilization while keeping LoRA rank unified across all cluster GPUs.
-
-    Each GPU gets its own optimal micro-batch size, sequence length, and gradient accumulation
-    based on its individual VRAM tier, while unified LoRA rank (`lora_r`, `lora_alpha`) and
-    effective cluster step budget scale up with the combined cluster VRAM pool (e.g. 24 GB + 16 GB).
-    """
-    cfg = dict(base_cfg or {})
-    total_vram_mb = sum(max(0.0, _float_field(p, "vramTotalMb", "vram_total_mb", default=0.0)) for p in participants)
-    active_count = max(1, len(participants))
-    local_entry = next(
-        (
-            p
-            for p in participants
-            if str(p.get("nodeId") or "").lower() == str(local_node_id or "").lower()
-            or str(p.get("hostName") or "").lower() == str(local_node_id or "").lower()
-        ),
-        participants[0] if participants else {},
-    )
-    local_vram_gb = max(0.0, _float_field(local_entry, "vramTotalMb", "vram_total_mb", default=0.0)) / 1024.0
-    combined_vram_gb = total_vram_mb / 1024.0
-
-    # Per-GPU hardware-maximized micro-batch & context length to saturate every GPU near 100% compute
-    if local_vram_gb >= 22.0:
-        batch_size = max(int(cfg.get("batch_size") or 2), 4)
-        eval_batch_size = max(int(cfg.get("eval_batch_size") or 1), 4)
-        max_seq_len = max(int(cfg.get("max_seq_len") or 1536), 2048)
-        grad_accum = 2
-    elif local_vram_gb >= 14.5:
-        batch_size = max(int(cfg.get("batch_size") or 2), 4)
-        eval_batch_size = max(int(cfg.get("eval_batch_size") or 1), 2)
-        max_seq_len = max(int(cfg.get("max_seq_len") or 1536), 1536)
-        grad_accum = 2
-    elif local_vram_gb >= 10.5:
-        batch_size = 2
-        eval_batch_size = 2
-        max_seq_len = 1280
-        grad_accum = 4
-    else:
-        batch_size = 1
-        eval_batch_size = 1
-        max_seq_len = 1024
-        grad_accum = 8
-
-    # Unified LoRA rank across ALL participating GPUs (mandatory for exact DiLoCo weight averaging)
-    base_lora_r = int(cfg.get("lora_r") or 16)
-    if combined_vram_gb >= 36.0 and active_count >= 2:
-        unified_lora_r = max(base_lora_r, 32)
-    elif combined_vram_gb >= 22.0:
-        unified_lora_r = max(base_lora_r, 24)
-    else:
-        unified_lora_r = base_lora_r
-    unified_lora_alpha = int(cfg.get("lora_alpha") or (unified_lora_r * 2))
-    if unified_lora_alpha < unified_lora_r:
-        unified_lora_alpha = unified_lora_r * 2
-
-    # Scale effective sync steps smoothly with combined hardware capacity (capped to avoid stale drift)
-    base_steps = max(1, int(cfg.get("sync_every_steps") or DEFAULT_SYNC_EVERY_STEPS))
-    hw_scale = 1.0 + min(0.75, max(0.0, (active_count - 1) * 0.35))
-
-    return {
-        "localNodeId": str(local_entry.get("nodeId") or local_node_id),
-        "localVramGb": round(local_vram_gb, 1),
-        "combinedVramGb": round(combined_vram_gb, 1),
-        "activeNodes": active_count,
-        "batch_size": batch_size,
-        "eval_batch_size": eval_batch_size,
-        "gradient_accumulation_steps": grad_accum,
-        "max_seq_len": max_seq_len,
-        "lora_r": unified_lora_r,
-        "lora_alpha": unified_lora_alpha,
-        "dataloader_pin_memory": True,
-        "bf16": True,
-        "tf32": True,
-        "gradient_checkpointing": True,
-        "recommended_sync_steps": max(base_steps, int(round(base_steps * hw_scale))),
-    }
+# Legacy v2.4 ClusterTrainHttpServer, ClusterTrainHttpClient, build_ddp_launch_spec,
+# and static 4-bucket compute_hardware_training_profile removed in v2.6.
+# Use Rust :11438 coordinator + cluster_client.py + cluster_worker_runner.py +
+# pipeline_parallel_runner.py instead.
 
 
 def _safe_path(raw: Any, fallback: Path) -> Path:
@@ -3043,77 +2203,16 @@ def run_self_test() -> int:
         assert len(drop_agg["droppedNodes"]) == 1
         assert drop_agg["droppedNodes"][0]["nodeId"] == "host-workstation"
 
-        # 4. Authenticated HTTP Delta Sync + Tamper Rejection + SyncDDP Launch Spec
-        token = "oflo-selftest-secret-token"
-        coord_state = ClusterTrainCoordinatorState(
-            auth_token=token, base_model="qwen3:14b", peers=peers_host_off
-        )
-        server = ClusterTrainHttpServer(coord_state, host="127.0.0.1", port=0)
-        url = server.start()
-        try:
-            # Unauth client must get 401
-            bad_client = ClusterTrainHttpClient(url, auth_token="wrong-token")
-            unauth_code, _ = bad_client._request_json("GET", "/oflo/cluster/train/status")
-            assert unauth_code == 401, f"Expected 401 Unauthorized, got {unauth_code}"
-
-            # Tampered SHA-256 delta must get 400
-            good_client = ClusterTrainHttpClient(url, auth_token=token)
-            tamper_code, _ = good_client._request_json(
-                "POST",
-                "/oflo/cluster/train/upload-delta",
-                {
-                    "round": 1,
-                    "nodeId": "oflonode-rtx4070",
-                    "sampleCount": 20,
-                    "sha256": "0" * 64,
-                    "payloadBase64": base64.b64encode(b"tampered").decode("ascii"),
-                },
-            )
-            assert tamper_code == 400, f"Expected 400 on SHA-256 mismatch, got {tamper_code}"
-
-            # Authenticated upload + publish + verified checkpoint download
-            up_res = good_client.upload_delta(
-                round_num=1,
-                node_id="oflonode-rtx4070",
-                sample_count=20,
-                weights=theta,
-            )
-            assert up_res["ok"] is True
-            coord_state.publish_checkpoint(
-                round_num=1,
-                weights=theta,
-                adapter_config=last_agg["adapterConfig"],
-                adapter_version="v13",
-                participating_nodes=2,
-            )
-            dl = good_client.download_checkpoint(1, dest_peft_dir=root / "worker_ckpt_r1")
-            assert dl["round"] == 1
-            assert (root / "worker_ckpt_r1" / "adapter_model.safetensors").is_file()
-        finally:
-            server.stop()
-
-        ddp_win = build_ddp_launch_spec(
-            peers_host_off,
-            local_node_id="server-rtx5080",
-            script_path=SCRIPT_DIR / "train_lora.py",
-            network_link_mode="ethernet",
-            platform_name="win32",
-        )
-        assert ddp_win["backend"] == "gloo"
-        assert ddp_win["worldSize"] == 2
-        assert ddp_win["env"]["GLOO_SOCKET_IFNAME"] == "Ethernet"
-
-        ddp_linux = build_ddp_launch_spec(
-            peers_host_off,
-            local_node_id="server-rtx5080",
-            script_path=SCRIPT_DIR / "train_lora.py",
-            network_link_mode="ethernet",
-            nic_name="eth0",
-            platform_name="linux",
-            cuda_available=True,
-        )
-        assert ddp_linux["backend"] == "nccl"
-        assert ddp_linux["env"]["NCCL_SOCKET_IFNAME"] == "eth0"
+        # 4. Single-survivor exact 1.0x update with zero momentum (prevents 1.33x overshoot)
+        solo_base = {"w": [[1.0, 2.0]]}
+        solo_upd = [{"nodeId": "server-rtx5080", "nodeMode": "server", "sampleCount": 16, "weights": {"w": [[2.0, 4.0]]}}]
+        solo_agg = aggregate_lora_deltas(solo_base, solo_upd, prev_momentum={"w": [[5.0, 5.0]]}, round_num=14)
+        sw = solo_agg["newWeights"]["w"]
+        sv = solo_agg["momentum"]["w"]
+        sw0 = float(sw[0][0]) if not hasattr(sw, "item") else float(sw[0, 0])
+        sv0 = float(sv[0][0]) if not hasattr(sv, "item") else float(sv[0, 0])
+        assert abs(sw0 - 2.0) < 1e-6, f"Expected exact 1.0x solo update (2.0), got {sw0}"
+        assert abs(sv0 - 0.0) < 1e-6, f"Expected zeroed solo momentum (0.0), got {sv0}"
 
         summary = {
             "selfTest": "PASS",
@@ -3123,9 +2222,7 @@ def run_self_test() -> int:
             "lossReductionPct": round((1.0 - (final_loss / max(1e-9, initial_loss))) * 100.0, 2),
             "rounds": 12,
             "elasticHostDropSurvived": True,
-            "httpAuthAndSha256Verified": True,
-            "ddpWindowsBackend": ddp_win["backend"],
-            "ddpLinuxCudaBackend": ddp_linux["backend"],
+            "singleSurvivorExactOneXVerified": True,
         }
         print(json.dumps(summary, indent=2), flush=True)
         log("Self-test passed 100%.")
@@ -3184,14 +2281,9 @@ def run_cli(args: argparse.Namespace) -> int:
     network_mode = normalize_network_link_mode(args.network_mode or tcfg.network_link_mode)
 
     dataset_path = _safe_path(args.dataset or cfg.get("dataset_train_path"), train_root / "datasets" / "train.jsonl")
-    adapters_dir = _safe_path(cfg.get("adapters_dir"), train_root / "adapters")
     state_dir = train_root / "state"
     status_path = _safe_path(args.status_file or cfg.get("status_file"), state_dir / "training-status.json")
-    cluster_state_path = state_dir / "cluster_training_state.json"
     base_model = str(cfg.get("base_model_tag") or cfg.get("baseModelTag") or cfg.get("ollama_live_tag") or "")
-
-    if not args.dry_run and args.role == "server":
-        dataset_path = ensure_round_dataset(cfg, dataset_path, train_root, round_num=1)
 
     peers = parse_nodes_json(args.nodes_json, cfg=cfg)
     plan = plan_cluster_training_shards(
@@ -3213,20 +2305,7 @@ def run_cli(args: argparse.Namespace) -> int:
 
     local_node_id = (args.node_id or "").strip()
     if not local_node_id:
-        if args.role == "server":
-            local_node_id = plan["participants"][0]["nodeId"]
-        else:
-            local_node_id = plan["participants"][-1]["nodeId"]
-
-    ddp_spec = build_ddp_launch_spec(
-        peers,
-        local_node_id=local_node_id if any(p["nodeId"] == local_node_id for p in plan["participants"]) else plan["participants"][0]["nodeId"],
-        script_path=SCRIPT_DIR / f"{args.trainer_script}.py",
-        script_args=["--config", str(config_path)],
-        network_link_mode=network_mode,
-        nic_name=args.nic_name,
-        include_contributing_host=tcfg.include_contributing_host,
-    )
+        local_node_id = plan["participants"][0]["nodeId"] if args.role == "server" else plan["participants"][-1]["nodeId"]
 
     if args.dry_run:
         dry_summary = {
@@ -3243,7 +2322,6 @@ def run_cli(args: argparse.Namespace) -> int:
             "combinedVramMb": plan["combinedVramMb"],
             "combinedFp16Tflops": plan["combinedFp16Tflops"],
             "shardPlan": plan,
-            "ddpLaunchSpec": ddp_spec,
         }
         print(json.dumps(dry_summary, indent=2), flush=True)
         try:
@@ -3262,7 +2340,10 @@ def run_cli(args: argparse.Namespace) -> int:
                 syncStrategy=sync_strategy,
                 combined_vram_mb=plan["combinedVramMb"],
                 combinedVramMb=plan["combinedVramMb"],
-                stageDetail=f"Cluster dry-run planned {plan['participatingNodes']} GPU(s) ({plan['combinedVramMb']} MiB combined VRAM, {sync_strategy})",
+                stageDetail=(
+                    f"Cluster dry-run planned {plan['participatingNodes']} GPU(s) "
+                    f"({plan['combinedVramMb']} MiB combined VRAM, {sync_strategy})"
+                ),
             )
         except OSError as exc:
             if args.status_file:
@@ -3270,277 +2351,11 @@ def run_cli(args: argparse.Namespace) -> int:
             log(f"Dry-run skipped status_file write ({status_path}): {exc}")
         return 0
 
-    # Live SyncDdpGloo execution path
-    if sync_strategy == SYNC_STRATEGY_DDP_GLOO:
-        ddp_node_ids = [p["nodeId"] for p in ddp_spec["participants"]]
-        update_training_telemetry(
-            status_path,
-            cluster_training_active=True,
-            clusterTrainingActive=True,
-            participating_nodes=ddp_node_ids,
-            participatingNodes=ddp_node_ids,
-            participatingNodeCount=ddp_spec["participatingNodes"],
-            round=1,
-            clusterSyncRound=1,
-            cluster_sync_round=1,
-            sync_strategy=SYNC_STRATEGY_DDP_GLOO,
-            syncStrategy=SYNC_STRATEGY_DDP_GLOO,
-            combined_vram_mb=ddp_spec["combinedVramMb"],
-            combinedVramMb=ddp_spec["combinedVramMb"],
-            stageDetail=f"Launching SyncDDP ({ddp_spec['backend']}) across {ddp_spec['worldSize']} GPU process(es)...",
-        )
-        env = dict(os.environ)
-        env.update(ddp_spec["env"])
-        env["OFLO_TRAINING_DIR"] = str(train_root)
-        cmd = ddp_spec["moduleCommand"]
-        log(f"Starting SyncDDP: {' '.join(cmd)}")
-        proc = subprocess.run(cmd, env=env)
-        update_training_telemetry(
-            status_path,
-            cluster_training_active=False,
-            clusterTrainingActive=False,
-            stageDetail=f"SyncDDP exited with code {proc.returncode}",
-        )
-        return int(proc.returncode)
-
-    # Live DiLoCo execution path
-    auth_token = (
-        args.auth_token
-        or os.environ.get("OFLO_CLUSTER_TOKEN")
-        or os.environ.get("OFLO_AUTH_TOKEN")
-        or str(cfg.get("cluster_auth_token") or "")
-    ).strip()
-    coordinator_url = (
-        args.coordinator_url
-        or os.environ.get("OFLO_CLUSTER_COORDINATOR_URL")
-        or os.environ.get("OFLO_CLUSTER_URL")
-        or tcfg.coordinator_url
-        or f"http://127.0.0.1:{DEFAULT_COORDINATOR_PORT}"
-    ).strip()
-
-    if args.role == "worker":
-        client = ClusterTrainHttpClient(coordinator_url, auth_token=auth_token)
-        my_entry = next((p for p in plan["participants"] if p["nodeId"] == local_node_id), plan["participants"][-1])
-        worker_shards_dir = state_dir / "cluster_worker_shards"
-        worker_shards_dir.mkdir(parents=True, exist_ok=True)
-        for rd in range(1, max(1, int(args.rounds)) + 1):
-            round_ver = f"cluster_worker_{local_node_id}_r{rd}"
-            shard_file = Path(my_entry["shardPath"] or dataset_path)
-            active_participants_for_hw = list(plan["participants"])
-            sample_count = max(1, int(my_entry["sampleCount"]))
-            try:
-                pulled = client.download_shard(
-                    rd,
-                    local_node_id,
-                    dest_path=worker_shards_dir / f"round_{rd}_{local_node_id}.jsonl",
-                    poll_timeout_sec=min(45.0, float(args.round_timeout_sec)),
-                )
-                shard_file = Path(pulled["shardPath"])
-                if pulled.get("sampleCount"):
-                    sample_count = max(1, int(pulled["sampleCount"]))
-                if pulled.get("participants"):
-                    active_participants_for_hw = list(pulled["participants"])
-                log(f"Worker {local_node_id} pulled round {rd} shard ({sample_count} samples) from coordinator.")
-            except Exception as exc:
-                log(f"Worker {local_node_id} using local shard fallback ({shard_file}): {exc}")
-
-            hw_profile = compute_hardware_training_profile(active_participants_for_hw, local_node_id, cfg)
-            node_cfg_path = state_dir / f"cluster_worker_cfg_{local_node_id}.json"
-            log(
-                f"Worker {local_node_id} maximized hardware profile: {hw_profile['localVramGb']}GB/{hw_profile['combinedVramGb']}GB "
-                f"batch={hw_profile['batch_size']} grad_accum={hw_profile['gradient_accumulation_steps']} "
-                f"seq={hw_profile['max_seq_len']} lora_r={hw_profile['lora_r']}"
-            )
-            rc = _run_local_shard_training_with_retry(
-                trainer_script=args.trainer_script,
-                base_config_path=config_path,
-                hw_profile=hw_profile,
-                node_cfg_path=node_cfg_path,
-                shard_path=shard_file,
-                sync_every_steps=sync_every_steps,
-                version=round_ver,
-                training_root=train_root,
-            )
-            if rc != 0:
-                return rc
-            peft_dir = adapters_dir / round_ver / "peft"
-            client.upload_delta(
-                round_num=rd,
-                node_id=local_node_id,
-                sample_count=sample_count,
-                weights=peft_dir,
-                node_mode=my_entry["nodeMode"],
-                vram_total_mb=my_entry["vramTotalMb"],
-            )
-            ckpt = client.download_checkpoint(
-                rd,
-                dest_peft_dir=adapters_dir / f"cluster_synced_r{rd}" / "peft",
-                poll_timeout_sec=args.round_timeout_sec,
-                node_id=local_node_id,
-            )
-            log(f"Worker {local_node_id} synced round {rd} merged checkpoint ({ckpt['adapterVersion']}).")
-        return 0
-
-    # Server / Coordinator DiLoCo loop
-    coord_state = ClusterTrainCoordinatorState(
-        auth_token=auth_token,
-        base_model=base_model,
-        method=str(cfg.get("method") or cfg.get("training_method") or "sft"),
-        sync_strategy=SYNC_STRATEGY_DILOCO,
-        sync_every_steps=sync_every_steps,
-        outer_lr=outer_lr,
-        outer_momentum=outer_momentum,
-        total_rounds=max(1, int(args.rounds)),
-        peers=peers,
+    raise SystemExit(
+        "Legacy v2.4 HTTP coordinator/worker mode was removed from cluster_trainer.py. "
+        "Use continuous_trainer.py (server), cluster_worker_runner.py (worker), or "
+        "pipeline_parallel_runner.py (pipeline model parallel) against Rust :11438."
     )
-    coord_state.plan = plan
-    coord_state.active = True
-    server = ClusterTrainHttpServer(coord_state, host=args.bind_host, port=args.bind_port)
-    url = server.start()
-    log(f"Coordinator HTTP delta server listening at {url}")
-
-    try:
-        server_entry = plan["participants"][0]
-        prev_momentum_path: Optional[Path] = None
-        base_adapter_path: Optional[Path] = None
-
-        for rd in range(1, max(1, int(args.rounds)) + 1):
-            round_ds = ensure_round_dataset(cfg, dataset_path, train_root, round_num=rd)
-            round_rows = _read_jsonl_lines(round_ds)
-            if not round_rows:
-                raise RuntimeError(
-                    f"Cluster round {rd} has 0 training rows (checked {round_ds}, dataset_stream, and gold.jsonl)."
-                )
-            round_plan = plan_cluster_training_shards(
-                peers,
-                dataset_path=round_ds,
-                output_dir=state_dir / "cluster_shards" / f"round_{rd}",
-                training_config=tcfg.to_dict(),
-                round_num=rd,
-                base_model=base_model,
-                write_shards=True,
-            )
-            coord_state.plan = round_plan
-            server_entry = round_plan["participants"][0]
-            round_ver = f"cluster_srv_r{rd}"
-            srv_hw_profile = compute_hardware_training_profile(round_plan["participants"], server_entry["nodeId"], cfg)
-            srv_cfg_path = state_dir / f"cluster_server_cfg_r{rd}.json"
-            log(
-                f"Server {server_entry['nodeId']} maximized hardware profile: {srv_hw_profile['localVramGb']}GB/{srv_hw_profile['combinedVramGb']}GB "
-                f"({srv_hw_profile['activeNodes']} GPUs) batch={srv_hw_profile['batch_size']} grad_accum={srv_hw_profile['gradient_accumulation_steps']} "
-                f"seq={srv_hw_profile['max_seq_len']} lora_r={srv_hw_profile['lora_r']}"
-            )
-            rc = _run_local_shard_training_with_retry(
-                trainer_script=args.trainer_script,
-                base_config_path=config_path,
-                hw_profile=srv_hw_profile,
-                node_cfg_path=srv_cfg_path,
-                shard_path=Path(server_entry["shardPath"] or dataset_path),
-                sync_every_steps=sync_every_steps,
-                version=round_ver,
-                training_root=train_root,
-            )
-            if rc != 0:
-                return rc
-
-            local_peft = adapters_dir / round_ver / "peft"
-            local_w, local_acfg, _ = load_lora_weights(local_peft)
-            if base_adapter_path is None:
-                # First round baseline is zero-delta base; subsequent rounds use prior merged PEFT
-                base_w_map = {k: _tensor_zeros_like(_to_float64_array(v)[0]) for k, v in local_w.items()}
-            else:
-                base_w_map, _, _ = load_lora_weights(base_adapter_path)
-
-            expected_remote = max(0, round_plan["participatingNodes"] - 1)
-            remote_raw = (
-                coord_state.wait_for_round_deltas(rd, expected_remote, timeout_sec=args.round_timeout_sec)
-                if expected_remote > 0
-                else []
-            )
-            updates: List[Dict[str, Any]] = [
-                {
-                    "nodeId": server_entry["nodeId"],
-                    "nodeMode": server_entry["nodeMode"],
-                    "sampleCount": max(1, int(server_entry["sampleCount"])),
-                    "vramTotalMb": server_entry["vramTotalMb"],
-                    "weights": local_w,
-                }
-            ]
-            for r_item in remote_raw:
-                try:
-                    rw, _ = deserialize_weights_payload(r_item["rawBytes"], expected_sha256=r_item["sha256"], fmt=r_item["format"])
-                    updates.append(
-                        {
-                            "nodeId": r_item["nodeId"],
-                            "nodeMode": r_item["nodeMode"],
-                            "sampleCount": r_item["sampleCount"],
-                            "vramTotalMb": r_item["vramTotalMb"],
-                            "weights": rw,
-                        }
-                    )
-                except Exception as exc:
-                    updates.append(
-                        {
-                            "nodeId": r_item["nodeId"],
-                            "nodeMode": r_item["nodeMode"],
-                            "dropped": True,
-                            "dropReason": str(exc),
-                        }
-                    )
-
-            agg = aggregate_lora_deltas(
-                base_w_map,
-                updates,
-                prev_momentum=prev_momentum_path,
-                outer_lr=outer_lr,
-                outer_momentum=outer_momentum,
-                round_num=rd,
-                adapters_dir=adapters_dir,
-                adapter_config=local_acfg,
-                state_path=cluster_state_path,
-                status_path=status_path,
-                expected_nodes=round_plan["participants"],
-                sync_strategy=SYNC_STRATEGY_DILOCO,
-                base_model=base_model,
-            )
-            base_adapter_path = Path(agg["mergedPeftDir"]) if agg["mergedPeftDir"] else None
-            prev_momentum_path = Path(agg["momentumPath"]) if agg["momentumPath"] else None
-            coord_state.publish_checkpoint(
-                round_num=rd,
-                weights=agg["newWeights"],
-                adapter_config=agg["adapterConfig"],
-                adapter_version=agg["adapterVersion"],
-                participating_nodes=agg["participatingNodes"],
-                contributor_node_ids=[c["nodeId"] for c in agg["completedNodes"]],
-                total_sample_count=agg["totalSamples"],
-                dropped_nodes=agg["droppedNodes"],
-                merged_adapter_path=agg["mergedPeftDir"],
-            )
-            remote_contributors = [
-                c["nodeId"]
-                for c in agg["completedNodes"]
-                if str(c.get("nodeId") or "").lower() != str(server_entry.get("nodeId") or "").lower()
-            ]
-            if remote_contributors:
-                synced_workers = coord_state.wait_for_checkpoint_downloads(
-                    rd,
-                    remote_contributors,
-                    timeout_sec=min(45.0, float(args.round_timeout_sec)),
-                )
-                log(
-                    f"Coordinator round {rd} checkpoint synced to {len(synced_workers)}/{len(remote_contributors)} remote worker(s): "
-                    f"{sorted(synced_workers)}"
-                )
-        return 0
-    finally:
-        coord_state.active = False
-        server.stop()
-        update_training_telemetry(
-            status_path,
-            cluster_training_active=False,
-            clusterTrainingActive=False,
-        )
-
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()

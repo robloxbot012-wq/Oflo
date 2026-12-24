@@ -1185,23 +1185,58 @@ public sealed class ClusterUiAndProxyTests
                 UtilizationPct = 25,
                 TempC = 54
             };
-            server.ClusterPeersProviderOverride = () => new List<ClusterPeerDto>
+            bool includeHostLease = false;
+            server.ClusterStatusProviderOverride = () =>
             {
-                new()
+                var leases = new List<ClusterLeaseRecordDto>
                 {
-                    NodeId = "oflonode-rig1",
-                    HostName = "OfloNode-Rig",
-                    LanIp = "192.168.1.30",
-                    NodeMode = "node",
-                    ContributeHostHardware = true,
-                    Online = true,
-                    Healthy = true,
-                    VramTotalMb = 24576,
-                    Gpus = new List<GpuDeviceSpecDto>
+                    new()
                     {
-                        new() { Name = "RTX 3090", VramTotalMb = 24576, VramFreeMb = 20480 }
+                        NodeId = "oflonode-rig1",
+                        LeaseId = "lease-rig1",
+                        LeaseState = ClusterLeaseState.Active,
+                        Capability = new ClusterNodeCapabilityDto
+                        {
+                            NodeId = "oflonode-rig1",
+                            HostName = "OfloNode-Rig",
+                            Role = "node",
+                            ContributeHardware = true,
+                            Online = true,
+                            GpuName = "RTX 3090",
+                            VramTotalMb = 24576,
+                            VramFreeMb = 20480,
+                            PreferredIp = "192.168.1.30"
+                        }
                     }
+                };
+                if (includeHostLease)
+                {
+                    leases.Add(new ClusterLeaseRecordDto
+                    {
+                        NodeId = "host-workstation",
+                        LeaseId = "lease-host1",
+                        LeaseState = ClusterLeaseState.Active,
+                        Capability = new ClusterNodeCapabilityDto
+                        {
+                            NodeId = "host-workstation",
+                            HostName = "WorkstationHost",
+                            Role = "host",
+                            ContributeHardware = true,
+                            Online = true,
+                            GpuName = "HostLocal-RTX5070Ti",
+                            VramTotalMb = 12288,
+                            VramFreeMb = 10240,
+                            GpuUtilPct = 40,
+                            PreferredIp = "192.168.1.25"
+                        }
+                    });
                 }
+                return new ClusterStatusSnapshot
+                {
+                    Active = true,
+                    IsCoordinator = true,
+                    Leases = leases
+                };
             };
 
             IPAddress? simulatedPeer = IPAddress.Parse("192.168.1.25");
@@ -1345,7 +1380,8 @@ public sealed class ClusterUiAndProxyTests
             Assert.Contains("[NODE] RTX 3090", summaryOff);
             Assert.DoesNotContain("HostLocal-RTX5070Ti", summaryOff);
 
-            // Case C: Toggle Contribute = ON -> immediately pushes Host contribution & pools Server + OfloNode + Host (53248 MiB) with ZERO double-counting!
+            // Case C1: Passive /peers/contribute WITHOUT an active :11438 lease MUST stay in ConfiguredPendingNodes
+            // and MUST NOT inflate active ContributingNodes or pooled VRAM on Server!
             var pairedOnCfg = pairedOffCfg with
             {
                 Cluster = pairedOffCfg.Cluster with { ContributeHostHardware = true }
@@ -1354,6 +1390,13 @@ public sealed class ClusterUiAndProxyTests
             poller.ReloadOfloConfig();
             Assert.True(await poller.NotifyHostContributionChangedAsync(pairedOnCfg));
 
+            var srvPendingCheck = server.GetSnapshot();
+            Assert.Equal(2, srvPendingCheck.ContributingNodes.Count);
+            Assert.Equal(16384 + 24576, srvPendingCheck.Gpu.VramTotalMb);
+            Assert.Contains(srvPendingCheck.ConfiguredPendingNodes, n => n.MachineName == "WorkstationHost" && n.IsPendingLease);
+
+            // Case C2: Once WorkstationHost holds an active :11438 lease -> pools Server + OfloNode + Host (53248 MiB) with ZERO double-counting!
+            includeHostLease = true;
             var snapOn1 = await poller.PollOnceAsync();
             var snapOn2 = await poller.PollOnceAsync(); // Repeat poll verifies zero double-counting!
             Assert.Equal(3, snapOn1.ContributingNodes.Count);
@@ -1374,6 +1417,7 @@ public sealed class ClusterUiAndProxyTests
             Assert.Equal(16384 + 24576 + 12288, modelsRes.Data!.GpuVramTotalMb);
 
             // Case D: Toggle Contribute ON -> OFF -> IMMEDIATELY removes local Host GPU from both Server and Host!
+            includeHostLease = false;
             hostConfigStore.Save(pairedOffCfg, projectCompatFiles: false);
             poller.ReloadOfloConfig();
             Assert.True(await poller.NotifyHostContributionChangedAsync(pairedOffCfg));
@@ -1861,9 +1905,11 @@ public sealed class ClusterUiAndProxyTests
                 Assert.Equal(HttpStatusCode.OK, contribResp.StatusCode);
             }
             Assert.Single(srvPairing.GetPairedClients());
-            Assert.Contains(srv.BuildClusterContributingNodes(srvStore.Load()), n => n.MachineName == "DESKTOP-HOST");
+            // Passive unleased /peers/contribute must appear ONLY in ConfiguredPendingNodes, never active ContributingNodes
+            Assert.DoesNotContain(srv.BuildClusterContributingNodes(srvStore.Load()), n => n.MachineName == "DESKTOP-HOST");
+            Assert.Contains(srv.BuildConfiguredPendingNodes(srvStore.Load()), n => n.MachineName == "DESKTOP-HOST" && n.IsPendingLease);
 
-            // Direction A: Host calls POST /oflo/pair/unpair -> Server immediately drops client AND GPU contribution!
+            // Direction A: Host calls POST /oflo/pair/unpair -> Server immediately drops client AND pending GPU contribution!
             using (var unpairReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/oflo/pair/unpair")
             {
                 Content = new StringContent(JsonSerializer.Serialize(new PairUnpairRequest("DESKTOP-HOST", "host-desktop-host")), Encoding.UTF8, "application/json")
@@ -1875,6 +1921,7 @@ public sealed class ClusterUiAndProxyTests
             }
             Assert.Empty(srvPairing.GetPairedClients());
             Assert.DoesNotContain(srv.BuildClusterContributingNodes(srvStore.Load()), n => n.MachineName == "DESKTOP-HOST");
+            Assert.DoesNotContain(srv.BuildConfiguredPendingNodes(srvStore.Load()), n => n.MachineName == "DESKTOP-HOST");
 
             // Direction B: Host re-pairs -> Server unpairs/removes that single client -> Host StatsPoller auto-unpairs on 401!
             var start2 = srvPairing.StartPairing(11434, srv.BoundPort);

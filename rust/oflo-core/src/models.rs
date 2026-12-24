@@ -1571,6 +1571,32 @@ pub struct TrainingStatus {
     pub dpo_reward_margin: Option<f64>,
     #[serde(default)]
     pub dpo_win_accuracy: Option<f64>,
+    #[serde(default)]
+    pub training_session_id: String,
+    #[serde(default)]
+    pub run_origin: String,
+    #[serde(default)]
+    pub fresh_session: bool,
+    #[serde(default)]
+    pub parallelism_mode: String,
+    #[serde(default)]
+    pub cluster_error: Option<String>,
+    #[serde(default)]
+    pub degraded_solo_reason: Option<String>,
+    #[serde(default)]
+    pub fresh_testing_loss: Option<f64>,
+    #[serde(default)]
+    pub micro_testing_loss: Option<f64>,
+    #[serde(default)]
+    pub testing_loss_categories: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub fit_timeline: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub candidate_version: String,
+    #[serde(default)]
+    pub cluster_training_active: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub participating_nodes: Vec<String>,
 }
 
 fn default_idle() -> String {
@@ -1653,6 +1679,19 @@ impl Default for TrainingStatus {
             grpo_pass_rate: None,
             dpo_reward_margin: None,
             dpo_win_accuracy: None,
+            training_session_id: String::new(),
+            run_origin: String::new(),
+            fresh_session: false,
+            parallelism_mode: String::new(),
+            cluster_error: None,
+            degraded_solo_reason: None,
+            fresh_testing_loss: None,
+            micro_testing_loss: None,
+            testing_loss_categories: None,
+            fit_timeline: Vec::new(),
+            candidate_version: String::new(),
+            cluster_training_active: false,
+            participating_nodes: Vec::new(),
         }
     }
 }

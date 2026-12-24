@@ -15,8 +15,20 @@ import os
 import random
 import re
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from dataset_cursor import (
+    MAX_EVAL_LOCKOUT_HASHES,
+    MAX_FRESH_EVAL_HASHES,
+    MAX_RECENT_HASHES,
+    CursorState,
+    LockedCursorStore,
+    _append_bounded_unique,
+    derive_session_seed,
+)
 
 # Import update_status from status_writer (same directory)
 try:
@@ -273,6 +285,11 @@ def write_jsonl(path: Path, rows: Iterable[Dict[str, Any]]) -> int:
     return count
 
 
+def _normalize_prompt_hash(text: str) -> str:
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     training_dir = _training_dir()
     parser = argparse.ArgumentParser(
@@ -280,7 +297,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--live-inbox",
-        default=r"~\\local-aide\state\training-inbox.jsonl",
+        default=str(Path.home() / "local-aide" / "state" / "training-inbox.jsonl"),
         help="Path to live local-aide training-inbox.jsonl",
     )
     parser.add_argument(
@@ -304,6 +321,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="File storing SHA256 hashes of already-trained samples",
     )
     parser.add_argument(
+        "--cursor-file",
+        default=str(training_dir / "state" / "stream-cursor.json"),
+        help="Path to locked stream-cursor.json shared across dataset tools",
+    )
+    parser.add_argument(
+        "--session-id",
+        default=os.environ.get("OFLO_TRAINING_SESSION_ID", ""),
+        help="Optional session ID for deterministic non-repeating seed derivation",
+    )
+    parser.add_argument(
+        "--started-utc",
+        default=os.environ.get("OFLO_SESSION_STARTED_UTC", ""),
+        help="Optional session start UTC timestamp for seed derivation",
+    )
+    parser.add_argument(
+        "--round-num",
+        type=int,
+        default=0,
+        help="Round number for deterministic non-repeating seed derivation",
+    )
+    parser.add_argument(
+        "--max-gold-rows",
+        type=int,
+        default=0,
+        help="Optional cap on distilled gold rows selected per run (0 = no cap)",
+    )
+    parser.add_argument(
         "--commit-hashes",
         action="store_true",
         help="Append accepted sample hashes to trained_hashes.txt",
@@ -317,18 +361,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--min-prompt-chars", type=int, default=10)
     parser.add_argument("--min-response-chars", type=int, default=15)
     parser.add_argument("--max-chars", type=int, default=24000)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional explicit shuffle seed (default: derived via derive_session_seed)",
+    )
     parser.add_argument(
         "--replay-gold",
         action="store_true",
         default=True,
-        help="Always replay curated distilled/*.jsonl rows as regularization (default: True)",
+        help="Replay distilled/*.jsonl rows across epochs once unconsumed rows are exhausted (default: True)",
     )
     parser.add_argument(
         "--no-replay-gold",
         action="store_false",
         dest="replay_gold",
-        help="Disable replay of distilled rows (not recommended)",
+        help="Disable replay of distilled rows once consumed",
     )
     parser.add_argument(
         "--status-file",
@@ -337,12 +386,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    live_inbox = Path(args.live_inbox)
-    inbox_dir = Path(args.inbox_dir)
-    distilled_dir = Path(args.distilled_dir)
-    out_dir = Path(args.out_dir)
-    trained_hashes_path = Path(args.trained_hashes)
+    live_inbox = Path(args.live_inbox).expanduser()
+    inbox_dir = Path(args.inbox_dir).expanduser()
+    distilled_dir = Path(args.distilled_dir).expanduser()
+    out_dir = Path(args.out_dir).expanduser()
+    trained_hashes_path = Path(args.trained_hashes).expanduser()
+    cursor_path = Path(args.cursor_file).expanduser()
     status_path = args.status_file
+
+    cursor_store = LockedCursorStore(cursor_path)
+    cursor_snap = cursor_store.load()
+    gold_epoch_key = "prepare_dataset:gold"
+    cursor_epoch = int(cursor_snap.local_epochs.get(gold_epoch_key, 0))
+    recent_hashes = set(cursor_snap.recent_hashes)
+    eval_lockout_hashes = set(cursor_snap.eval_lockout_hashes) | set(cursor_snap.fresh_eval_hashes)
 
     # Update status: starting prepare_dataset stage
     update_status(
@@ -363,6 +420,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "accepted": 0,
         "train_count": 0,
         "holdout_count": 0,
+        "cursor_file": str(cursor_path),
+        "cursor_epoch": cursor_epoch,
         "dropped": {},
     }
 
@@ -371,6 +430,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     accepted_rows: List[Dict[str, Any]] = []
     accepted_hashes: List[str] = []
+    replay_candidates: List[Dict[str, Any]] = []
 
     input_files = iter_input_files(live_inbox, inbox_dir, distilled_dir)
     for source_kind, file_path in input_files:
@@ -413,41 +473,90 @@ def main(argv: Optional[List[str]] = None) -> int:
                     continue
 
                 h = compute_sample_hash(sys_prompt, prompt, response)
-                
-                # Only skip by trained_hashes for live inbox rows, NOT distilled rows
-                # Distilled rows are always replayed as regularization when --replay-gold is True
-                if source_kind != "distilled" and h in trained_hashes:
-                    drop("duplicate_trained")
+                ph = _normalize_prompt_hash(prompt)
+
+                # Hard eval lockout prevents any holdout/eval sample from ever re-entering train
+                if h in eval_lockout_hashes or ph in eval_lockout_hashes:
+                    drop("eval_lockout")
                     continue
-                    
+
                 if h in seen_hashes:
                     drop("duplicate_in_batch")
                     continue
-                seen_hashes.add(h)
-                # Only commit hashes for non-distilled sources
-                if source_kind != "distilled":
-                    accepted_hashes.append(h)
 
                 messages = [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": prompt},
                     {"role": "assistant", "content": response},
                 ]
-                accepted_rows.append(
-                    {
-                        "messages": messages,
-                        "text": format_chatml(sys_prompt, prompt, response),
-                        "mode": mode,
-                        "source": source_kind,
-                        "sha256": h,
-                    }
-                )
+                record = {
+                    "messages": messages,
+                    "text": format_chatml(sys_prompt, prompt, response),
+                    "mode": mode,
+                    "source": source_kind,
+                    "sha256": h,
+                    "prompt_hash": ph,
+                }
 
-    rng = random.Random(args.seed)
+                if source_kind != "distilled":
+                    if h in trained_hashes or h in recent_hashes or ph in recent_hashes:
+                        drop("duplicate_trained")
+                        continue
+                    seen_hashes.add(h)
+                    accepted_hashes.append(h)
+                    accepted_rows.append(record)
+                else:
+                    # Prefer unconsumed distilled rows so repeated runs never replay identical gold.jsonl slices
+                    already_consumed = (h in recent_hashes) or (ph in recent_hashes) or (h in trained_hashes)
+                    if already_consumed:
+                        if args.replay_gold:
+                            replay_candidates.append(record)
+                        else:
+                            drop("duplicate_recent")
+                        continue
+                    seen_hashes.add(h)
+                    accepted_rows.append(record)
+
+    # Rotate distilled gold epoch ONLY when no fresh unconsumed rows exist and --replay-gold is enabled
+    gold_epoch_wrapped = False
+    if not accepted_rows and args.replay_gold and replay_candidates:
+        gold_epoch_wrapped = True
+        cursor_epoch += 1
+        stats["cursor_epoch"] = cursor_epoch
+        for rec in replay_candidates:
+            if rec["sha256"] not in seen_hashes:
+                seen_hashes.add(rec["sha256"])
+                accepted_rows.append(rec)
+    elif replay_candidates:
+        stats["dropped"]["duplicate_recent"] = stats["dropped"].get("duplicate_recent", 0) + len(replay_candidates)
+
+    # Apply optional per-run cap on distilled rows after non-repeating shuffle
+    if args.seed is not None:
+        resolved_seed = int(args.seed)
+    else:
+        eff_session_id = str(args.session_id or uuid.uuid4().hex[:12])
+        eff_started_utc = str(args.started_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        resolved_seed = derive_session_seed(
+            eff_session_id,
+            eff_started_utc,
+            int(args.round_num),
+            cursor_epoch,
+            salt="prepare_dataset",
+        )
+    stats["seed"] = resolved_seed
+
+    rng = random.Random(resolved_seed)
+    if args.max_gold_rows and int(args.max_gold_rows) > 0:
+        cap = int(args.max_gold_rows)
+        non_distilled = [r for r in accepted_rows if r.get("source") != "distilled"]
+        distilled_only = [r for r in accepted_rows if r.get("source") == "distilled"]
+        rng.shuffle(distilled_only)
+        accepted_rows = non_distilled + distilled_only[:cap]
+
     rng.shuffle(accepted_rows)
 
     n_total = len(accepted_rows)
-    
+
     # Guarantee at least 2 holdout rows when accepted_rows >= 10
     if n_total >= 10 and args.holdout_ratio > 0:
         n_holdout = max(2, int(round(n_total * args.holdout_ratio)))
@@ -468,6 +577,38 @@ def main(argv: Optional[List[str]] = None) -> int:
     stats["accepted"] = n_total
     stats["train_count"] = write_jsonl(train_path, train_rows)
     stats["holdout_count"] = write_jsonl(holdout_path, holdout_rows)
+
+    # Record consumed train & eval lockout hashes in LockedCursorStore so repeated runs never replay identical slices
+    train_consumed_hashes: List[str] = []
+    for r in train_rows:
+        if r.get("sha256"):
+            train_consumed_hashes.append(str(r["sha256"]))
+        if r.get("prompt_hash"):
+            train_consumed_hashes.append(str(r["prompt_hash"]))
+    holdout_lockout_hashes: List[str] = []
+    for r in holdout_rows:
+        if r.get("sha256"):
+            holdout_lockout_hashes.append(str(r["sha256"]))
+        if r.get("prompt_hash"):
+            holdout_lockout_hashes.append(str(r["prompt_hash"]))
+
+    def _commit_cursor(state: CursorState) -> None:
+        if gold_epoch_wrapped:
+            state.local_epochs[gold_epoch_key] = cursor_epoch
+        if train_consumed_hashes:
+            state.recent_hashes, _ = _append_bounded_unique(
+                state.recent_hashes, train_consumed_hashes, MAX_RECENT_HASHES
+            )
+        if holdout_lockout_hashes:
+            state.fresh_eval_hashes, _ = _append_bounded_unique(
+                state.fresh_eval_hashes, holdout_lockout_hashes, MAX_FRESH_EVAL_HASHES
+            )
+            state.eval_lockout_hashes, _ = _append_bounded_unique(
+                state.eval_lockout_hashes, holdout_lockout_hashes, MAX_EVAL_LOCKOUT_HASHES
+            )
+
+    if gold_epoch_wrapped or train_consumed_hashes or holdout_lockout_hashes:
+        cursor_store.update(_commit_cursor)
 
     if args.commit_hashes and accepted_hashes:
         trained_hashes_path.parent.mkdir(parents=True, exist_ok=True)

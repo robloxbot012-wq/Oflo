@@ -867,7 +867,7 @@ impl OfloConfigStore {
                 }
             }
         }
-        clean_peer_ips.sort();
+        // Preserve insertion priority order (index 0 = most recently paired / joined Coordinator IP).
         cfg.cluster.manual_peer_ips = clean_peer_ips;
 
         let mut clean_overrides = Vec::new();
@@ -1183,9 +1183,10 @@ mod cluster_config_tests {
         assert_eq!(saved.config.role, OfloRole::Cluster);
         assert_eq!(saved.config.cluster.lease_ttl_ms, 3_000);
         assert_eq!(saved.config.cluster.manual_k_override, Some(32));
+        // Preserves insertion priority order (index 0 = most recently joined Coordinator IP).
         assert_eq!(
             saved.config.cluster.manual_peer_ips,
-            vec!["169.254.10.2".to_string(), "192.168.1.20".to_string()]
+            vec!["192.168.1.20".to_string(), "169.254.10.2".to_string()]
         );
         assert_eq!(saved.config.cluster.peer_overrides.len(), 1);
         assert_eq!(

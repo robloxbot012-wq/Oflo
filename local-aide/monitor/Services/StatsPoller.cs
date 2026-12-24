@@ -276,6 +276,7 @@ public sealed class StatsPoller : IDisposable
 
     public ClusterDaemonService? ClusterDaemon { get; set; }
     public ClusterStatusSnapshot? LatestClusterStatus { get; private set; }
+    public ClusterStatusSnapshot? LatestLocalClusterStatus { get; private set; }
     public string LastClusterDaemonError { get; private set; } = "";
     private DateTime _lastClusterStatusFetchUtc = DateTime.MinValue;
 
@@ -301,68 +302,135 @@ public sealed class StatsPoller : IDisposable
     /// <summary>
     /// Merges live Rust <c>:11438</c> lease telemetry (<c>WorkerPhase</c>, <c>WorkerError</c>,
     /// <c>AssignedTrainingTier</c>, <c>AssignedInferenceRole</c>, <c>LinkClass</c>,
-    /// <c>ThroughputMetric</c>, GPU %, and VRAM) into <paramref name="snap"/>.<see cref="StatsSnapshot.ContributingNodes"/>.
+    /// <c>ThroughputMetric</c>, GPU %, and VRAM) AND local daemon worker status
+    /// (<c>localWorkerPhase</c>, <c>localWorkerError</c>, <c>localWorkerThroughput</c>)
+    /// plus live local <c>nvidia-smi</c> GPU % into <paramref name="snap"/>.<see cref="StatsSnapshot.ContributingNodes"/>.
     /// </summary>
     public static void EnrichContributingNodesFromStatus(
         StatsSnapshot snap,
         ClusterStatusSnapshot? status,
-        OfloConfig? cfg = null)
+        OfloConfig? cfg = null,
+        ClusterStatusSnapshot? localStatus = null,
+        GpuInfo? liveLocalGpu = null)
     {
-        if (snap == null || status?.Leases is not { Count: > 0 } leases)
+        if (snap == null)
             return;
+
+        var effectiveLocalStatus = localStatus ?? status;
+        bool hasLeases = status?.Leases is { Count: > 0 };
+        bool hasLocalWorkerFields = effectiveLocalStatus != null
+            && (!string.IsNullOrWhiteSpace(effectiveLocalStatus.LocalWorkerPhase)
+                || !string.IsNullOrWhiteSpace(effectiveLocalStatus.LocalWorkerError)
+                || effectiveLocalStatus.LocalWorkerThroughput.HasValue);
+        bool hasLiveLocalGpu = liveLocalGpu is { Available: true, VramTotalMb: > 0 };
+
+        if (!hasLeases && !hasLocalWorkerFields && !hasLiveLocalGpu)
+        {
+            if (snap.ContributingNodes is { Count: > 1 })
+                snap.ContributingNodes = ClusterTelemetryFormatter.DeduplicateContributingNodes(snap.ContributingNodes);
+            return;
+        }
 
         string localMachine = !string.IsNullOrWhiteSpace(cfg?.MachineName)
             ? cfg!.MachineName.Trim()
             : Environment.MachineName;
         string localHostNodeId = cfg != null ? BuildLocalHostNodeId(cfg) : "";
+        string localClusterIp = cfg != null ? ResolveBestLocalClusterIp(cfg) : "";
+        string localMachineCanonical = ClusterTelemetryFormatter.StripNodeIdentityPrefix(localMachine);
         bool isClusterHost = cfg != null && OfloConfigStore.IsClusterConsumerHost(cfg);
         bool hostContribute = (cfg?.Cluster ?? ClusterConfigDto.Default).ContributeHostHardware;
 
-        var existing = snap.ContributingNodes ?? new List<ContributingGpuNodeDto>();
-        var result = new List<ContributingGpuNodeDto>(Math.Max(existing.Count, leases.Count));
-        var leaseByNodeId = new Dictionary<string, ClusterLeaseRecordDto>(StringComparer.OrdinalIgnoreCase);
-        var leaseByHostName = new Dictionary<string, ClusterLeaseRecordDto>(StringComparer.OrdinalIgnoreCase);
+        var existing = ClusterTelemetryFormatter.DeduplicateContributingNodes(snap.ContributingNodes);
+        var leases = hasLeases ? status!.Leases : new List<ClusterLeaseRecordDto>();
 
+        // Project and deduplicate active/draining leases first so duplicate leases for one physical PC
+        // (e.g. node-desktop-* + host-desktop-*) never create duplicate cards or mis-match existing nodes.
+        var rawProjectedLeases = new List<ContributingGpuNodeDto>(leases.Count);
         foreach (var lease in leases)
         {
             if (lease == null) continue;
-            if (!string.IsNullOrWhiteSpace(lease.NodeId))
-                leaseByNodeId[lease.NodeId.Trim()] = lease;
-            string host = (lease.Capability?.HostName ?? "").Trim();
-            if (!string.IsNullOrWhiteSpace(host))
-                leaseByHostName[host] = lease;
+            if (lease.LeaseState is ClusterLeaseState.Expired or ClusterLeaseState.OptedOut) continue;
+            var cap = lease.Capability;
+            if (cap != null && !cap.Online) continue;
+
+            var dto = ClusterTelemetryFormatter.FromLease(lease, localMachine, localHostNodeId);
+            if (isClusterHost && !hostContribute && MatchesLocalHostNode(dto, localHostNodeId, localMachine, localClusterIp))
+                continue;
+            if (string.Equals(dto.Role, "host", StringComparison.OrdinalIgnoreCase) && cap != null && !cap.ContributeHardware)
+                continue;
+            rawProjectedLeases.Add(dto);
         }
 
-        var matchedLeaseIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var projectedLeases = ClusterTelemetryFormatter.DeduplicateContributingNodes(rawProjectedLeases);
+        var result = new List<ContributingGpuNodeDto>(Math.Max(existing.Count, projectedLeases.Count));
+        var leaseIdxByNodeId = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var leaseIdxByCanonicalKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var leaseIdxByIp = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < projectedLeases.Count; i++)
+        {
+            var p = projectedLeases[i];
+            if (!string.IsNullOrWhiteSpace(p.NodeId))
+                leaseIdxByNodeId[p.NodeId.Trim()] = i;
+            string pKey = ClusterTelemetryFormatter.GetCanonicalMachineKey(p);
+            if (!string.IsNullOrEmpty(pKey))
+                leaseIdxByCanonicalKey[pKey] = i;
+            string pIp = (p.PreferredIp ?? "").Trim();
+            if (!string.IsNullOrEmpty(pIp) && !string.Equals(pIp, "127.0.0.1", StringComparison.Ordinal))
+                leaseIdxByIp[pIp] = i;
+        }
+
+        var matchedLeaseIndices = new HashSet<int>();
         foreach (var node in existing)
         {
             if (node == null) continue;
-            ClusterLeaseRecordDto? matched = null;
-            if (!string.IsNullOrWhiteSpace(node.NodeId) && leaseByNodeId.TryGetValue(node.NodeId.Trim(), out var byId))
-                matched = byId;
-            else if (!string.IsNullOrWhiteSpace(node.MachineName) && leaseByHostName.TryGetValue(node.MachineName.Trim(), out var byHost))
-                matched = byHost;
-
-            if (matched != null)
+            int matchedIdx = -1;
+            if (!string.IsNullOrWhiteSpace(node.NodeId) && leaseIdxByNodeId.TryGetValue(node.NodeId.Trim(), out int byId))
+                matchedIdx = byId;
+            else
             {
-                if (!string.IsNullOrWhiteSpace(matched.NodeId))
-                    matchedLeaseIds.Add(matched.NodeId.Trim());
-                var projected = ClusterTelemetryFormatter.FromLease(matched, localMachine, localHostNodeId);
+                string nKey = ClusterTelemetryFormatter.GetCanonicalMachineKey(node);
+                if (!string.IsNullOrEmpty(nKey) && leaseIdxByCanonicalKey.TryGetValue(nKey, out int byCanon))
+                    matchedIdx = byCanon;
+                else
+                {
+                    string nIp = (node.PreferredIp ?? "").Trim();
+                    if (!string.IsNullOrEmpty(nIp)
+                        && !string.Equals(nIp, "127.0.0.1", StringComparison.Ordinal)
+                        && leaseIdxByIp.TryGetValue(nIp, out int byIp))
+                    {
+                        matchedIdx = byIp;
+                    }
+                }
+            }
+
+            if (matchedIdx >= 0)
+            {
+                matchedLeaseIndices.Add(matchedIdx);
+                var projected = projectedLeases[matchedIdx];
+                bool isLocal = node.IsLocalMachine
+                    || projected.IsLocalMachine
+                    || MatchesLocalHostNode(node, localHostNodeId, localMachine, localClusterIp);
                 result.Add(node with
                 {
-                    VramTotalMb = node.VramTotalMb > 0 ? node.VramTotalMb : projected.VramTotalMb,
-                    VramUsedMb = node.VramUsedMb > 0 ? node.VramUsedMb : projected.VramUsedMb,
-                    UtilPct = node.UtilPct > 0 ? node.UtilPct : projected.UtilPct,
-                    WorkerPhase = projected.WorkerPhase,
-                    WorkerError = projected.WorkerError,
-                    AssignedTrainingTier = projected.AssignedTrainingTier,
-                    AssignedInferenceRole = projected.AssignedInferenceRole,
-                    LinkClass = projected.LinkClass,
-                    ThroughputMetric = projected.ThroughputMetric,
-                    LeaseState = projected.LeaseState,
-                    PreferredIp = projected.PreferredIp,
-                    EstimatedBandwidthMbps = projected.EstimatedBandwidthMbps,
-                    FreeDiskGb = projected.FreeDiskGb
+                    IsLocalMachine = isLocal,
+                    VramTotalMb = node.VramTotalMb > 0 ? Math.Max(node.VramTotalMb, projected.VramTotalMb) : projected.VramTotalMb,
+                    VramUsedMb = isLocal && node.VramTotalMb > 0
+                        ? node.VramUsedMb
+                        : (projected.VramUsedMb > 0 ? projected.VramUsedMb : node.VramUsedMb),
+                    UtilPct = isLocal
+                        ? node.UtilPct
+                        : (projected.UtilPct > 0 || node.UtilPct == 0 ? projected.UtilPct : node.UtilPct),
+                    WorkerPhase = !string.IsNullOrWhiteSpace(projected.WorkerPhase) ? projected.WorkerPhase : node.WorkerPhase,
+                    WorkerError = projected.WorkerError ?? node.WorkerError,
+                    AssignedTrainingTier = !string.IsNullOrWhiteSpace(projected.AssignedTrainingTier) ? projected.AssignedTrainingTier : node.AssignedTrainingTier,
+                    AssignedInferenceRole = !string.IsNullOrWhiteSpace(projected.AssignedInferenceRole) ? projected.AssignedInferenceRole : node.AssignedInferenceRole,
+                    LinkClass = !string.IsNullOrWhiteSpace(projected.LinkClass) ? projected.LinkClass : node.LinkClass,
+                    ThroughputMetric = Math.Max(node.ThroughputMetric, projected.ThroughputMetric),
+                    LeaseState = !string.IsNullOrWhiteSpace(projected.LeaseState) ? projected.LeaseState : node.LeaseState,
+                    PreferredIp = !string.IsNullOrWhiteSpace(projected.PreferredIp) ? projected.PreferredIp : (node.PreferredIp ?? ""),
+                    EstimatedBandwidthMbps = Math.Max(node.EstimatedBandwidthMbps, projected.EstimatedBandwidthMbps),
+                    FreeDiskGb = Math.Max(node.FreeDiskGb, projected.FreeDiskGb)
                 });
             }
             else
@@ -371,33 +439,88 @@ public sealed class StatsPoller : IDisposable
             }
         }
 
-        foreach (var lease in leases)
+        for (int i = 0; i < projectedLeases.Count; i++)
         {
-            if (lease == null) continue;
-            string nid = (lease.NodeId ?? "").Trim();
-            if (!string.IsNullOrWhiteSpace(nid) && matchedLeaseIds.Contains(nid)) continue;
-            if (lease.LeaseState is ClusterLeaseState.Expired or ClusterLeaseState.OptedOut) continue;
-            var cap = lease.Capability;
-            if (cap != null && !cap.Online) continue;
+            if (matchedLeaseIndices.Contains(i)) continue;
+            result.Add(projectedLeases[i]);
+        }
 
-            var dto = ClusterTelemetryFormatter.FromLease(lease, localMachine, localHostNodeId);
-            if (isClusterHost && !hostContribute && MatchesLocalHostNode(dto, localHostNodeId, localMachine))
-                continue;
-            if (string.Equals(dto.Role, "host", StringComparison.OrdinalIgnoreCase) && cap != null && !cap.ContributeHardware)
-                continue;
+        // Deduplicate merged remote /stats + :11438 leases before overlaying live local GPU metrics
+        result = ClusterTelemetryFormatter.DeduplicateContributingNodes(result);
 
-            bool dup = false;
-            foreach (var item in result)
+        // Overlay authoritative local daemon worker phase/error/throughput and live local nvidia-smi GPU %
+        // onto the local machine node so Host mode never shows stale coordinator-cached phase or GPU %.
+        if ((hasLocalWorkerFields || hasLiveLocalGpu) && result.Count > 0)
+        {
+            string normLocalPhase = ClusterTelemetryFormatter.NormalizeWorkerPhaseKey(effectiveLocalStatus?.LocalWorkerPhase);
+            bool localPhaseAuthoritative = localStatus != null || effectiveLocalStatus?.IsCoordinator == false;
+            string? localErr = string.IsNullOrWhiteSpace(effectiveLocalStatus?.LocalWorkerError)
+                ? null
+                : effectiveLocalStatus!.LocalWorkerError!.Trim();
+            double? localTps = effectiveLocalStatus?.LocalWorkerThroughput is double lt && double.IsFinite(lt) && lt > 0
+                ? lt
+                : null;
+
+            bool updatedLocalGpu = false;
+            for (int i = 0; i < result.Count; i++)
             {
-                if ((!string.IsNullOrWhiteSpace(dto.NodeId) && string.Equals(item.NodeId, dto.NodeId, StringComparison.OrdinalIgnoreCase))
-                    || (!string.IsNullOrWhiteSpace(dto.MachineName) && string.Equals(item.MachineName, dto.MachineName, StringComparison.OrdinalIgnoreCase)))
+                var n = result[i];
+                string nCanon = ClusterTelemetryFormatter.GetCanonicalMachineKey(n);
+                bool isLocal = n.IsLocalMachine
+                    || MatchesLocalHostNode(n, localHostNodeId, localMachine, localClusterIp)
+                    || (!isClusterHost && !string.IsNullOrEmpty(localMachineCanonical)
+                        && string.Equals(nCanon, localMachineCanonical, StringComparison.OrdinalIgnoreCase));
+                if (!isLocal) continue;
+
+                bool applyLocalPhase = !string.IsNullOrWhiteSpace(normLocalPhase)
+                    && (localPhaseAuthoritative
+                        || !string.Equals(normLocalPhase, "idle", StringComparison.OrdinalIgnoreCase)
+                        || string.IsNullOrWhiteSpace(n.WorkerPhase));
+                string nextPhase = applyLocalPhase ? normLocalPhase : n.WorkerPhase;
+                string? nextErr = localErr != null
+                    ? localErr
+                    : (applyLocalPhase
+                       && !string.Equals(normLocalPhase, "error", StringComparison.OrdinalIgnoreCase)
+                        ? null
+                        : n.WorkerError);
+                double nextTps = localTps ?? n.ThroughputMetric;
+
+                long nextVramTotal = n.VramTotalMb;
+                long nextVramUsed = n.VramUsedMb;
+                int nextUtil = n.UtilPct;
+                if (hasLiveLocalGpu && (!isClusterHost || hostContribute))
                 {
-                    dup = true;
-                    break;
+                    nextVramTotal = Math.Max(0L, liveLocalGpu!.VramTotalMb);
+                    nextVramUsed = Math.Clamp(liveLocalGpu.VramUsedMb, 0L, nextVramTotal);
+                    nextUtil = Math.Clamp(liveLocalGpu.UtilizationPct, 0, 100);
+                    updatedLocalGpu = true;
                 }
+
+                result[i] = n with
+                {
+                    IsLocalMachine = true,
+                    WorkerPhase = nextPhase,
+                    WorkerError = nextErr,
+                    ThroughputMetric = nextTps,
+                    VramTotalMb = nextVramTotal,
+                    VramUsedMb = nextVramUsed,
+                    UtilPct = nextUtil,
+                    PreferredIp = string.IsNullOrWhiteSpace(n.PreferredIp) ? localClusterIp : n.PreferredIp
+                };
             }
-            if (!dup)
-                result.Add(dto);
+
+            result = ClusterTelemetryFormatter.DeduplicateContributingNodes(result);
+            if (isClusterHost && !hostContribute)
+                result.RemoveAll(n => MatchesLocalHostNode(n, localHostNodeId, localMachine, localClusterIp));
+
+            if (updatedLocalGpu && isClusterHost && hostContribute)
+            {
+                snap.Gpu = LanStatsServer.AggregatePooledGpu(result, liveLocalGpu!);
+            }
+        }
+        else if (isClusterHost && !hostContribute)
+        {
+            result.RemoveAll(n => MatchesLocalHostNode(n, localHostNodeId, localMachine, localClusterIp));
         }
 
         snap.ContributingNodes = result;
@@ -408,31 +531,54 @@ public sealed class StatsPoller : IDisposable
         bool clusterRelevant = cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true;
         if (!clusterRelevant) return;
 
+        bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
         var now = DateTime.UtcNow;
-        bool shouldFetch = LatestClusterStatus == null || (now - _lastClusterStatusFetchUtc).TotalSeconds >= 2.0;
+        bool shouldFetch = LatestClusterStatus == null
+            || (isClusterHost && LatestLocalClusterStatus == null)
+            || (now - _lastClusterStatusFetchUtc).TotalSeconds >= 2.0;
         if (shouldFetch)
         {
             _lastClusterStatusFetchUtc = now;
             try
             {
                 var daemon = ResolveClusterDaemon();
-                if (OfloConfigStore.IsClusterConsumerHost(cfg)
+                if (isClusterHost
                     && cfg.LanHost != null
                     && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
                 {
                     using var statusCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
                     statusCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
-                    var res = await _controlClient.GetClusterStatusAsync(
+                    var remoteTask = _controlClient.GetClusterStatusAsync(
                         hostIp: cfg.LanHost.Ip,
                         monitorPort: cfg.LanHost.MonitorPort,
                         bearerToken: ResolveFreshRemoteToken(),
-                        ct: statusCts.Token).ConfigureAwait(false);
+                        ct: statusCts.Token);
+
+                    Task<(ClusterStatusSnapshot? Status, string Error)>? localTask = null;
+                    if (daemon != null)
+                    {
+                        using var localCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                        localCts.CancelAfter(TimeSpan.FromMilliseconds(900));
+                        localTask = daemon.GetLocalStatusAsync(localCts.Token);
+                        try
+                        {
+                            var (localStatus, _) = await localTask.ConfigureAwait(false);
+                            if (localStatus != null)
+                                LatestLocalClusterStatus = localStatus;
+                        }
+                        catch { }
+                    }
+
+                    var res = await remoteTask.ConfigureAwait(false);
                     if (res.Ok && res.Data != null)
                     {
                         LatestClusterStatus = res.Data;
-                        LastClusterDaemonError = res.Data.ClusterErrors is { Count: > 0 }
-                            ? string.Join(" | ", res.Data.ClusterErrors)
-                            : "";
+                        var errs = new List<string>();
+                        if (res.Data.ClusterErrors is { Count: > 0 })
+                            errs.AddRange(res.Data.ClusterErrors);
+                        if (!string.IsNullOrWhiteSpace(LatestLocalClusterStatus?.LocalWorkerError))
+                            errs.Add(LatestLocalClusterStatus!.LocalWorkerError!.Trim());
+                        LastClusterDaemonError = errs.Count > 0 ? string.Join(" | ", errs) : "";
                     }
                     else if (!string.IsNullOrWhiteSpace(res.Error))
                     {
@@ -445,7 +591,10 @@ public sealed class StatsPoller : IDisposable
                     statusCts.CancelAfter(TimeSpan.FromMilliseconds(900));
                     var (status, err) = await daemon.GetLocalStatusAsync(statusCts.Token).ConfigureAwait(false);
                     if (status != null)
+                    {
                         LatestClusterStatus = status;
+                        LatestLocalClusterStatus = status;
+                    }
                     LastClusterDaemonError = err;
                 }
             }
@@ -455,9 +604,33 @@ public sealed class StatsPoller : IDisposable
             }
         }
 
-        if (LatestClusterStatus != null)
+        GpuInfo? liveLocalGpu = isClusterHost && (cfg.Cluster ?? ClusterConfigDto.Default).ContributeHostHardware
+            ? ProbeLocalGpuForContribution()
+            : null;
+
+        if (LatestClusterStatus != null || LatestLocalClusterStatus != null || liveLocalGpu != null)
         {
-            EnrichContributingNodesFromStatus(snap, LatestClusterStatus, cfg);
+            EnrichContributingNodesFromStatus(
+                snap,
+                LatestClusterStatus,
+                cfg,
+                localStatus: isClusterHost ? LatestLocalClusterStatus : null,
+                liveLocalGpu: liveLocalGpu);
+        }
+        else if (snap.ContributingNodes is { Count: > 1 })
+        {
+            snap.ContributingNodes = ClusterTelemetryFormatter.DeduplicateContributingNodes(snap.ContributingNodes);
+        }
+
+        if (LatestClusterStatus?.ConfiguredPendingNodes is { Count: > 0 } pending)
+        {
+            var marked = new List<ContributingGpuNodeDto>(pending.Count);
+            foreach (var n in pending)
+            {
+                if (n == null) continue;
+                marked.Add(n with { IsPendingLease = true, LeaseState = "pending" });
+            }
+            snap.ConfiguredPendingNodes = marked;
         }
     }
 
@@ -1425,6 +1598,8 @@ public sealed class StatsPoller : IDisposable
         }
         var pollCfg = _ofloStore.Load();
         await RefreshLiveClusterStatusForPollAsync(snap, pollCfg);
+        if (snap.ContributingNodes is { Count: > 1 })
+            snap.ContributingNodes = ClusterTelemetryFormatter.DeduplicateContributingNodes(snap.ContributingNodes);
         var routerSnap = await ProbeRouterStatusAsync(snap);
         _latestRouterStatus = routerSnap;
         snap.RouterStatus = routerSnap;
@@ -1484,17 +1659,45 @@ public sealed class StatsPoller : IDisposable
         return null;
     }
 
-    private static bool MatchesLocalHostNode(ContributingGpuNodeDto? node, string localHostNodeId, string localMachineName)
+    private static bool MatchesLocalHostNode(
+        ContributingGpuNodeDto? node,
+        string localHostNodeId,
+        string localMachineName,
+        string? localClusterIp = null)
     {
         if (node == null) return false;
+        if (string.Equals(node.Role, "server", StringComparison.OrdinalIgnoreCase))
+            return false;
+
         if (!string.IsNullOrWhiteSpace(node.NodeId)
-            && string.Equals(node.NodeId.Trim(), localHostNodeId, StringComparison.OrdinalIgnoreCase))
+            && !string.IsNullOrWhiteSpace(localHostNodeId)
+            && string.Equals(node.NodeId.Trim(), localHostNodeId.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
-        return string.Equals(node.Role, "host", StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(node.MachineName)
-            && string.Equals(node.MachineName.Trim(), localMachineName, StringComparison.OrdinalIgnoreCase);
+
+        string nodeKey = ClusterTelemetryFormatter.GetCanonicalMachineKey(node);
+        string localMachineKey = ClusterTelemetryFormatter.StripNodeIdentityPrefix(localMachineName);
+        string localIdKey = ClusterTelemetryFormatter.StripNodeIdentityPrefix(localHostNodeId);
+        if (!string.IsNullOrEmpty(nodeKey)
+            && ((!string.IsNullOrEmpty(localMachineKey) && string.Equals(nodeKey, localMachineKey, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(localIdKey) && string.Equals(nodeKey, localIdKey, StringComparison.OrdinalIgnoreCase))))
+        {
+            return true;
+        }
+
+        string cleanLocalIp = (localClusterIp ?? "").Trim();
+        if (!string.IsNullOrEmpty(cleanLocalIp)
+            && !string.Equals(cleanLocalIp, "127.0.0.1", StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(node.PreferredIp)
+            && string.Equals(node.PreferredIp.Trim(), cleanLocalIp, StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(node.Role, "host", StringComparison.OrdinalIgnoreCase)
+                || System.Net.IPAddress.TryParse(nodeKey, out _)))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private StatsSnapshot ApplyClusterHostContributionProjection(StatsSnapshot remote, OfloConfig cfg, bool contribute)
@@ -1503,8 +1706,9 @@ public sealed class StatsPoller : IDisposable
             ? cfg.MachineName.Trim()
             : Environment.MachineName;
         string localNodeId = BuildLocalHostNodeId(cfg);
+        string localIp = ResolveBestLocalClusterIp(cfg);
 
-        var existingNodes = remote.ContributingNodes ?? new List<ContributingGpuNodeDto>();
+        var existingNodes = ClusterTelemetryFormatter.DeduplicateContributingNodes(remote.ContributingNodes);
 
         if (!contribute)
         {
@@ -1513,7 +1717,7 @@ public sealed class StatsPoller : IDisposable
             var filtered = new List<ContributingGpuNodeDto>(existingNodes.Count);
             foreach (var n in existingNodes)
             {
-                if (MatchesLocalHostNode(n, localNodeId, localMachine))
+                if (MatchesLocalHostNode(n, localNodeId, localMachine, localIp))
                 {
                     hadLocalHost = true;
                     continue;
@@ -1521,6 +1725,7 @@ public sealed class StatsPoller : IDisposable
                 filtered.Add(n with { IsLocalMachine = false });
             }
 
+            filtered = ClusterTelemetryFormatter.DeduplicateContributingNodes(filtered);
             remote.ContributingNodes = filtered;
             if (hadLocalHost)
             {
@@ -1537,7 +1742,7 @@ public sealed class StatsPoller : IDisposable
         var normalized = new List<ContributingGpuNodeDto>(existingNodes.Count + 2);
         foreach (var n in existingNodes)
         {
-            bool isThisHost = MatchesLocalHostNode(n, localNodeId, localMachine);
+            bool isThisHost = MatchesLocalHostNode(n, localNodeId, localMachine, localIp);
             if (isThisHost)
             {
                 alreadyIncludesThisHost = true;
@@ -1546,9 +1751,11 @@ public sealed class StatsPoller : IDisposable
                     normalized.Add(n with
                     {
                         IsLocalMachine = true,
+                        GpuName = !string.IsNullOrWhiteSpace(freshLocalGpu.Name) ? freshLocalGpu.Name.Trim() : n.GpuName,
                         UtilPct = Math.Clamp(freshLocalGpu.UtilizationPct, 0, 100),
                         VramUsedMb = Math.Clamp(freshLocalGpu.VramUsedMb, 0, Math.Max(0, freshLocalGpu.VramTotalMb)),
-                        VramTotalMb = Math.Max(0L, freshLocalGpu.VramTotalMb)
+                        VramTotalMb = Math.Max(0L, freshLocalGpu.VramTotalMb),
+                        PreferredIp = string.IsNullOrWhiteSpace(n.PreferredIp) ? localIp : n.PreferredIp
                     });
                     continue;
                 }
@@ -1558,6 +1765,7 @@ public sealed class StatsPoller : IDisposable
 
         if (alreadyIncludesThisHost)
         {
+            normalized = ClusterTelemetryFormatter.DeduplicateContributingNodes(normalized);
             remote.ContributingNodes = normalized;
             remote.Gpu = LanStatsServer.AggregatePooledGpu(normalized, remote.Gpu);
             return remote;
@@ -1565,7 +1773,7 @@ public sealed class StatsPoller : IDisposable
 
         // First poll before Server ingested our heartbeat (or Server didn't return ContributingNodes):
         // merge local Host GPU capacity cleanly once with zero double-counting.
-        var localGpu = ProbeLocalGpuForContribution();
+        var localGpu = freshLocalGpu;
         if (localGpu.Available && localGpu.VramTotalMb > 0)
         {
             if (normalized.Count == 0 && remote.Gpu != null && remote.Gpu.Available && remote.Gpu.VramTotalMb > 0)
@@ -1584,7 +1792,8 @@ public sealed class StatsPoller : IDisposable
                     RamTotalMb = 0,
                     UtilPct = Math.Clamp(remote.Gpu.UtilizationPct, 0, 100),
                     Online = true,
-                    IsLocalMachine = false
+                    IsLocalMachine = false,
+                    PreferredIp = (cfg.LanHost?.Ip ?? "").Trim()
                 });
             }
 
@@ -1599,14 +1808,16 @@ public sealed class StatsPoller : IDisposable
                 RamTotalMb = ProbeLocalRamMb(),
                 UtilPct = Math.Clamp(localGpu.UtilizationPct, 0, 100),
                 Online = true,
-                IsLocalMachine = true
+                IsLocalMachine = true,
+                PreferredIp = localIp
             });
+            normalized = ClusterTelemetryFormatter.DeduplicateContributingNodes(normalized);
             remote.ContributingNodes = normalized;
             remote.Gpu = LanStatsServer.AggregatePooledGpu(normalized, localGpu);
         }
         else
         {
-            remote.ContributingNodes = normalized;
+            remote.ContributingNodes = ClusterTelemetryFormatter.DeduplicateContributingNodes(normalized);
         }
 
         return remote;
@@ -1646,7 +1857,23 @@ public sealed class StatsPoller : IDisposable
         using var resp = await _http.SendAsync(req, _cts.Token);
         if (!resp.IsSuccessStatusCode) return null;
         var json = await resp.Content.ReadAsStringAsync(_cts.Token);
-        return JsonSerializer.Deserialize<StatsSnapshot>(json);
+        var snap = JsonSerializer.Deserialize<StatsSnapshot>(json);
+        if (snap?.TrainingStatus != null)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("trainingStatus", out var tsEl)
+                    && tsEl.ValueKind == JsonValueKind.Object)
+                {
+                    var telemetry = ClusterTrainingTelemetryStore.TryParseFromJsonElement(tsEl);
+                    if (telemetry != null)
+                        ClusterTrainingTelemetryStore.Attach(snap.TrainingStatus, telemetry);
+                }
+            }
+            catch { }
+        }
+        return snap;
     }
 
     private async Task<StatsSnapshot> FetchFromHostOrFallbackAsync()

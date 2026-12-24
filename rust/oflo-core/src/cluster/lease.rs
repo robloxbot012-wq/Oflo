@@ -6,6 +6,7 @@ use crate::cluster::models::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,9 +15,105 @@ use tokio::sync::broadcast;
 /// Background lease reaper tick interval (250 ms guarantees sub-second expiry detection).
 pub const REAPER_INTERVAL_MS: u64 = 250;
 
+/// Grace window during which a momentarily expired training lease can reconnect and retain
+/// its in-flight `TrainShard`/`TrainPipelineStage`/`TrainEvalOffload` without killing its worker.
+pub const GRACE_RECONNECT_WINDOW_SEC: i64 = 10;
+
 /// Clamps requested lease TTL into `[MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC]` (`6..=15s`).
 pub fn clamp_lease_ttl_sec(raw: u64) -> u64 {
     raw.clamp(MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC)
+}
+
+fn is_non_loopback_ip(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .parse::<IpAddr>()
+            .ok()
+            .is_some_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+fn normalize_machine_name(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn canonical_machine_slug(node_id: &str, host_name: &str) -> String {
+    let raw = if !host_name.trim().is_empty() {
+        host_name.trim().to_ascii_lowercase()
+    } else {
+        let lower = node_id.trim().to_ascii_lowercase();
+        lower
+            .strip_prefix("node-")
+            .or_else(|| lower.strip_prefix("host-"))
+            .unwrap_or(&lower)
+            .to_string()
+    };
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
+fn is_same_physical_machine(
+    existing: &ClusterLeaseRecord,
+    incoming: &ClusterNodeCapability,
+    now: DateTime<Utc>,
+) -> bool {
+    let ex_id = existing.node_id.trim();
+    let in_id = incoming.node_id.trim();
+    if !ex_id.is_empty() && ex_id.eq_ignore_ascii_case(in_id) {
+        return true;
+    }
+
+    // Distinct GPU device slots on the same multi-PCIe host MUST coexist as separate leases.
+    let ex_slot = existing
+        .device_slot_id
+        .as_deref()
+        .unwrap_or(&existing.capability.device_slot_id)
+        .trim();
+    let in_slot = incoming.device_slot_id.trim();
+    let same_host_name = {
+        let ex_host = normalize_machine_name(&existing.capability.host_name);
+        let in_host = normalize_machine_name(&incoming.host_name);
+        !ex_host.is_empty() && !in_host.is_empty() && ex_host == in_host
+    };
+    if same_host_name && (!ex_slot.is_empty() || !in_slot.is_empty()) && ex_slot != in_slot {
+        return false;
+    }
+    if same_host_name
+        && existing.capability.gpu_device_index.is_some()
+        && incoming.gpu_device_index.is_some()
+        && existing.capability.gpu_device_index != incoming.gpu_device_index
+    {
+        return false;
+    }
+
+    let ex_host = normalize_machine_name(&existing.capability.host_name);
+    let in_host = normalize_machine_name(&incoming.host_name);
+    if !ex_host.is_empty() && !in_host.is_empty() && ex_host == in_host {
+        return true;
+    }
+
+    let ex_slug = canonical_machine_slug(ex_id, &existing.capability.host_name);
+    let in_slug = canonical_machine_slug(in_id, &incoming.host_name);
+    if !ex_slug.is_empty() && !in_slug.is_empty() && ex_slug == in_slug {
+        return true;
+    }
+
+    let ex_ip = existing.capability.preferred_ip.trim();
+    let in_ip = incoming.preferred_ip.trim();
+    let same_lan_ip = is_non_loopback_ip(ex_ip) && is_non_loopback_ip(in_ip) && ex_ip == in_ip;
+    if same_lan_ip
+        && (ex_host.is_empty()
+            || in_host.is_empty()
+            || existing.lease_state != LeaseState::Active
+            || existing.expires_utc <= now
+            || (existing.capability.role.eq_ignore_ascii_case(&incoming.role)
+                && existing.capability.vram_total_mb == incoming.vram_total_mb))
+    {
+        return true;
+    }
+
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +160,9 @@ pub enum TopologyChangedEvent {
 /// assigned `WorkUnitSpec`, and broadcasts `TopologyChangedEvent`s on every state transition.
 pub struct ClusterLeaseRegistry {
     leases: Mutex<BTreeMap<String, ClusterLeaseRecord>>,
+    grace_assignments: Mutex<
+        BTreeMap<String, (DateTime<Utc>, TrainingTier, InferenceRole, Option<String>, WorkUnitSpec)>,
+    >,
     cluster_epoch: AtomicU64,
     default_lease_ttl_sec: AtomicU64,
     events_tx: broadcast::Sender<TopologyChangedEvent>,
@@ -80,11 +180,19 @@ impl ClusterLeaseRegistry {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             leases: Mutex::new(BTreeMap::new()),
+            grace_assignments: Mutex::new(BTreeMap::new()),
             cluster_epoch: AtomicU64::new(1),
             default_lease_ttl_sec: AtomicU64::new(clamp_lease_ttl_sec(default_lease_ttl_sec)),
             events_tx,
             cluster_errors: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn clear_grace_assignments(&self) {
+        self.grace_assignments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn current_epoch(&self) -> u64 {
@@ -131,9 +239,23 @@ impl ClusterLeaseRegistry {
     pub fn upsert_heartbeat(
         &self,
         now: DateTime<Utc>,
+        cap: ClusterNodeCapability,
+        requested_epoch: Option<u64>,
+        requested_ttl_sec: Option<u64>,
+    ) -> Result<ClusterLeaseRecord, LeaseFenceError> {
+        self.upsert_heartbeat_with_route(now, cap, requested_epoch, requested_ttl_sec, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_heartbeat_with_route(
+        &self,
+        now: DateTime<Utc>,
         mut cap: ClusterNodeCapability,
         requested_epoch: Option<u64>,
         requested_ttl_sec: Option<u64>,
+        observed_peer_ip: Option<String>,
+        coordinator_route_ip: Option<String>,
+        last_rtt_ms: Option<f64>,
     ) -> Result<ClusterLeaseRecord, LeaseFenceError> {
         let cur_epoch = self.current_epoch();
         if let Some(req_ep) = requested_epoch {
@@ -149,6 +271,11 @@ impl ClusterLeaseRegistry {
             requested_ttl_sec.unwrap_or_else(|| self.default_lease_ttl_sec()),
         );
         cap.last_heartbeat_utc = now;
+        let device_slot_id = if !cap.device_slot_id.trim().is_empty() {
+            Some(cap.device_slot_id.trim().to_string())
+        } else {
+            cap.gpu_device_index.map(|i| format!("{}:gpu{i}", cap.node_id))
+        };
 
         if let Some(ref err_msg) = cap.worker_error {
             if !err_msg.trim().is_empty() {
@@ -158,11 +285,32 @@ impl ClusterLeaseRegistry {
             self.clear_node_errors(&cap.node_id);
         }
 
-        let (record, event_opt) = {
+        let (record, event_opt, pruned_ids) = {
             let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            let mut grace = self
+                .grace_assignments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            grace.retain(|_, (exp_at, _, _, _, _)| {
+                (now - *exp_at).num_seconds() <= GRACE_RECONNECT_WINDOW_SEC
+            });
+
+            let pruned_ids: Vec<String> = map
+                .iter()
+                .filter(|(k, rec)| {
+                    k.as_str() != cap.node_id.as_str()
+                        && is_same_physical_machine(rec, &cap, now)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for stale_id in &pruned_ids {
+                map.remove(stale_id);
+                grace.remove(stale_id);
+            }
             let prev = map.get(&cap.node_id).cloned();
 
             if !cap.contribute_hardware || !cap.online {
+                grace.remove(&cap.node_id);
                 let rec = ClusterLeaseRecord {
                     node_id: cap.node_id.clone(),
                     lease_state: LeaseState::OptedOut,
@@ -174,6 +322,10 @@ impl ClusterLeaseRegistry {
                     assigned_inference_role: InferenceRole::Offline,
                     active_work_unit_id: None,
                     assigned_work_unit: WorkUnitSpec::Standby,
+                    observed_peer_ip: observed_peer_ip.or_else(|| prev.as_ref().and_then(|p| p.observed_peer_ip.clone())),
+                    coordinator_route_ip: coordinator_route_ip.or_else(|| prev.as_ref().and_then(|p| p.coordinator_route_ip.clone())),
+                    last_rtt_ms: last_rtt_ms.or_else(|| prev.as_ref().and_then(|p| p.last_rtt_ms)),
+                    device_slot_id,
                     capability: cap.clone(),
                 };
                 map.insert(cap.node_id.clone(), rec.clone());
@@ -194,11 +346,17 @@ impl ClusterLeaseRegistry {
                 } else {
                     None
                 };
-                (rec, ev)
+                (rec, ev, pruned_ids)
             } else {
                 let was_active = prev
                     .as_ref()
                     .is_some_and(|p| p.lease_state == LeaseState::Active);
+                let grace_restore = if matches!(prev.as_ref().map(|p| p.lease_state), Some(LeaseState::Expired)) {
+                    grace.remove(&cap.node_id)
+                } else {
+                    grace.remove(&cap.node_id);
+                    None
+                };
                 let (tier, inf_role, work_id, work_unit) = match prev {
                     Some(ref p) if p.lease_state == LeaseState::Active => (
                         p.assigned_training_tier,
@@ -206,6 +364,10 @@ impl ClusterLeaseRegistry {
                         p.active_work_unit_id.clone(),
                         p.assigned_work_unit.clone(),
                     ),
+                    _ if grace_restore.is_some() => {
+                        let (_, gt, gi, gid, gw) = grace_restore.unwrap();
+                        (gt, gi, gid, gw)
+                    }
                     _ => (
                         TrainingTier::SoloExcluded,
                         if cap.role.eq_ignore_ascii_case("server") {
@@ -229,6 +391,10 @@ impl ClusterLeaseRegistry {
                     assigned_inference_role: inf_role,
                     active_work_unit_id: work_id,
                     assigned_work_unit: work_unit,
+                    observed_peer_ip: observed_peer_ip.or_else(|| prev.as_ref().and_then(|p| p.observed_peer_ip.clone())),
+                    coordinator_route_ip: coordinator_route_ip.or_else(|| prev.as_ref().and_then(|p| p.coordinator_route_ip.clone())),
+                    last_rtt_ms: last_rtt_ms.or_else(|| prev.as_ref().and_then(|p| p.last_rtt_ms)),
+                    device_slot_id,
                     capability: cap.clone(),
                 };
                 map.insert(cap.node_id.clone(), rec.clone());
@@ -243,9 +409,13 @@ impl ClusterLeaseRegistry {
                         cluster_epoch: cur_epoch,
                     })
                 };
-                (rec, ev)
+                (rec, ev, pruned_ids)
             }
         };
+
+        for stale_id in &pruned_ids {
+            self.clear_node_errors(stale_id);
+        }
 
         if let Some(ev) = event_opt {
             let _ = self.events_tx.send(ev);
@@ -273,6 +443,10 @@ impl ClusterLeaseRegistry {
 
         let updated = {
             let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            self.grace_assignments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(node_id);
             if let Some(rec) = map.get_mut(node_id) {
                 rec.lease_state = LeaseState::OptedOut;
                 rec.expires_utc = now;
@@ -353,10 +527,34 @@ impl ClusterLeaseRegistry {
         let mut expired_ids = Vec::new();
         {
             let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            let mut grace = self
+                .grace_assignments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            grace.retain(|_, (exp_at, _, _, _, _)| {
+                (now - *exp_at).num_seconds() <= GRACE_RECONNECT_WINDOW_SEC
+            });
             for (node_id, rec) in map.iter_mut() {
                 if matches!(rec.lease_state, LeaseState::Active | LeaseState::Draining)
                     && rec.expires_utc <= now
                 {
+                    if matches!(
+                        rec.assigned_work_unit,
+                        WorkUnitSpec::TrainShard { .. }
+                            | WorkUnitSpec::TrainPipelineStage { .. }
+                            | WorkUnitSpec::TrainEvalOffload { .. }
+                    ) {
+                        grace.insert(
+                            node_id.clone(),
+                            (
+                                now,
+                                rec.assigned_training_tier,
+                                rec.assigned_inference_role,
+                                rec.active_work_unit_id.clone(),
+                                rec.assigned_work_unit.clone(),
+                            ),
+                        );
+                    }
                     rec.lease_state = LeaseState::Expired;
                     rec.assigned_training_tier = TrainingTier::SoloExcluded;
                     rec.assigned_inference_role = InferenceRole::Offline;
@@ -415,6 +613,7 @@ impl ClusterLeaseRegistry {
         &self,
         rec: &ClusterLeaseRecord,
         training_bundle_version: Option<String>,
+        engine_bundle_version: Option<String>,
         desired_model_digest: Option<String>,
         desired_model_tag: Option<String>,
     ) -> HeartbeatDirective {
@@ -430,6 +629,7 @@ impl ClusterLeaseRegistry {
             work_unit_id: rec.active_work_unit_id.clone(),
             work_unit: rec.assigned_work_unit.clone(),
             training_bundle_version,
+            engine_bundle_version,
             desired_model_digest,
             desired_model_tag,
             message: format!(
@@ -478,7 +678,8 @@ pub fn spawn_lease_reaper(registry: Arc<ClusterLeaseRegistry>) -> tokio::task::J
     })
 }
 
-/// Best-effort async `<200ms` preemption hint (`POST /oflo/cluster/worker/wake`) to a worker's `:11438` endpoint.
+/// Best-effort async preemption hint (`POST /oflo/cluster/worker/wake`) to a worker's `:11438` endpoint.
+/// Uses a 2s client timeout so LAN peers wake within `<200ms` without spurious TCP connect timeouts.
 pub async fn send_worker_wake(
     worker_ip: &str,
     worker_port: u16,
@@ -488,7 +689,7 @@ pub async fn send_worker_wake(
 ) -> bool {
     let url = format!("http://{worker_ip}:{worker_port}/oflo/cluster/worker/wake");
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(200))
+        .timeout(Duration::from_secs(2))
         .build()
     {
         Ok(c) => c,
@@ -532,6 +733,7 @@ mod tests {
             training_venv_ready: true,
             unsloth_available: true,
             llama_cpp_ready: true,
+            rpc_server_ready: true,
             worker_phase: WorkerPhase::Ready,
             ..ClusterNodeCapability::default()
         }
@@ -647,5 +849,77 @@ mod tests {
             TopologyChangedEvent::NodeExpired { ref node_id, .. } if node_id == "fast-drop"
         ));
         reaper.abort();
+    }
+
+    #[test]
+    fn reconnect_same_machine_under_different_node_id_prunes_stale_duplicate_lease() {
+        let reg = ClusterLeaseRegistry::new(12);
+        let t0 = Utc::now();
+
+        // Initial connection under raw uppercase machine name
+        let mut c1 = make_cap("DESKTOP-UG77E1I", true);
+        c1.host_name = "DESKTOP-UG77E1I".to_string();
+        c1.preferred_ip = "192.168.1.99".to_string();
+        c1.worker_error = Some("transient_startup_warn".to_string());
+        reg.upsert_heartbeat(t0, c1, None, Some(12)).unwrap();
+        assert_eq!(reg.all_leases().len(), 1);
+        assert_eq!(reg.cluster_errors().len(), 1);
+
+        // Same physical PC reconnects under canonical `node-desktop-ug77e1i`
+        let mut c2 = make_cap("node-desktop-ug77e1i", true);
+        c2.host_name = "DESKTOP-UG77E1I".to_string();
+        c2.preferred_ip = "192.168.1.99".to_string();
+        let rec2 = reg
+            .upsert_heartbeat(t0 + ChronoDuration::seconds(2), c2, None, Some(12))
+            .unwrap();
+        assert_eq!(reg.all_leases().len(), 1);
+        assert_eq!(reg.active_leases(t0 + ChronoDuration::seconds(2)).len(), 1);
+        assert!(reg.get_lease("DESKTOP-UG77E1I").is_none());
+        assert!(reg.get_lease("node-desktop-ug77e1i").is_some());
+        assert!(
+            reg.cluster_errors().is_empty(),
+            "stale errors on pruned node_id must be cleared"
+        );
+
+        // Same physical PC switches NIC IP but keeps case-insensitive host_name
+        let mut c3 = make_cap("host-desktop-ug77e1i", true);
+        c3.host_name = "desktop-ug77e1i".to_string();
+        c3.preferred_ip = "169.254.10.2".to_string();
+        reg.upsert_heartbeat(t0 + ChronoDuration::seconds(4), c3, None, Some(12))
+            .unwrap();
+        assert_eq!(reg.all_leases().len(), 1);
+        assert!(reg.get_lease("node-desktop-ug77e1i").is_none());
+        assert!(reg.get_lease("host-desktop-ug77e1i").is_some());
+
+        // Same IP reconnect with blank host_name under renamed node_id still prunes stale entry
+        let mut c4 = make_cap("worker-renamed", true);
+        c4.host_name = String::new();
+        c4.preferred_ip = "169.254.10.2".to_string();
+        let rec4 = reg
+            .upsert_heartbeat(t0 + ChronoDuration::seconds(6), c4, None, Some(12))
+            .unwrap();
+        assert_eq!(reg.all_leases().len(), 1);
+        assert!(reg.get_lease("host-desktop-ug77e1i").is_none());
+        assert!(reg.get_lease("worker-renamed").is_some());
+
+        // Distinct second physical PC must NOT be pruned
+        let mut other = make_cap("node-other-rig", true);
+        other.host_name = "OTHER-RIG".to_string();
+        other.preferred_ip = "192.168.1.105".to_string();
+        reg.upsert_heartbeat(t0 + ChronoDuration::seconds(7), other, None, Some(12))
+            .unwrap();
+        assert_eq!(reg.all_leases().len(), 2);
+
+        // Verify build_directive forwards engine_bundle_version
+        let dir = reg.build_directive(
+            &rec4,
+            Some("train-sha".to_string()),
+            Some("engine-sha".to_string()),
+            Some("model-digest".to_string()),
+            Some("qwen:q4".to_string()),
+        );
+        assert_eq!(dir.training_bundle_version.as_deref(), Some("train-sha"));
+        assert_eq!(dir.engine_bundle_version.as_deref(), Some("engine-sha"));
+        assert_eq!(rec2.node_id, "node-desktop-ug77e1i");
     }
 }

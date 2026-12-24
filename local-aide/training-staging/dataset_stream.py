@@ -26,6 +26,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from dataset_cursor import (
+    CURSOR_SCHEMA_VERSION,
+    MAX_EVAL_LOCKOUT_HASHES,
+    MAX_FRESH_EVAL_HASHES,
+    MAX_RECENT_HASHES,
+    CursorState,
+    LockedCursorStore,
+    _append_bounded_unique,
+    atomic_write_text,
+)
+
 DEFAULT_CONFIG = Path(r"A:\qwen4-lora\config.json")
 LOCAL_BUFFER_MAX_ROWS = 4000
 HF_MAX_RETRIES = 2
@@ -407,11 +418,8 @@ def append_to_local_buffer(
             added += 1
         if added > 0:
             trimmed = existing[-cap:]
-            tmp = buf_path.with_suffix(".tmp")
-            with tmp.open("w", encoding="utf-8", newline="\n") as fh:
-                for item in trimmed:
-                    fh.write(json.dumps(item, ensure_ascii=False) + "\n")
-            os.replace(tmp, buf_path)
+            payload = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in trimmed)
+            atomic_write_text(buf_path, payload)
         return added
 
 
@@ -601,19 +609,19 @@ def _write_unified_test_hashes(cfg: Dict[str, Any], extra_hashes: Optional[Set[s
     if extra_hashes:
         all_hashes.update(extra_hashes)
     sorted_hashes = sorted(all_hashes)
-    tmp = th_path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(
-            {
-                "count": len(sorted_hashes),
-                "frozen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "hashes": sorted_hashes,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
+    payload = json.dumps(
+        {
+            "count": len(sorted_hashes),
+            "frozen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "hashes": sorted_hashes,
+        },
+        indent=2,
     )
-    os.replace(tmp, th_path)
+    atomic_write_text(th_path, payload)
+    # Also persist lockout hashes into LockedCursorStore when configured
+    cursor_path_val = cfg.get("stream_cursor_file")
+    if cursor_path_val and sorted_hashes:
+        _cursor_store(cfg).add_eval_lockout_hashes(sorted_hashes)
     return all_hashes
 
 
@@ -784,17 +792,20 @@ def build_frozen_eval_sets(
     _write_unified_test_hashes(cfg, extra_hashes=new_hashes)
 
     # Preserve existing training cursor offsets; initialize fresh_eval_offsets if missing
-    with _CURSOR_LOCK:
-        cursor = _load_cursor(cfg)
+    def _init_eval_offsets(state: CursorState) -> None:
         for src_id in anchor_quotas:
             band = _get_band(src_id)
-            cur_off = int(cursor["offsets"].get(src_id, band["train_start"]))
+            cur_off = int(state.offsets.get(src_id, band["train_start"]))
             if cur_off < band["train_start"]:
-                cursor["offsets"][src_id] = band["train_start"]
-            cursor.setdefault("fresh_eval_offsets", {})
-            if src_id not in cursor["fresh_eval_offsets"]:
-                cursor["fresh_eval_offsets"][src_id] = band["fresh_start"]
-        _save_cursor(cfg, cursor)
+                state.offsets[src_id] = band["train_start"]
+            if src_id not in state.fresh_eval_offsets:
+                state.fresh_eval_offsets[src_id] = band["fresh_start"]
+        if new_hashes:
+            state.eval_lockout_hashes, _ = _append_bounded_unique(
+                state.eval_lockout_hashes, new_hashes, MAX_EVAL_LOCKOUT_HASHES
+            )
+
+    _cursor_store(cfg).update(_init_eval_offsets)
 
     return test_path, len(anchor_rows), audit_path, len(audit_rows)
 
@@ -821,36 +832,48 @@ def build_frozen_test_set(cfg: Dict[str, Any], force: bool = False, tokenizer: A
     return test_path, count
 
 
-def _load_cursor(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _cursor_store(cfg: Dict[str, Any]) -> LockedCursorStore:
     cursor_path = Path(cfg.get("stream_cursor_file", r"A:\qwen4-lora\state\stream-cursor.json"))
-    if cursor_path.is_file():
-        try:
-            data = json.loads(cursor_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data.setdefault("offsets", {})
-                data.setdefault("fresh_eval_offsets", {})
-                data.setdefault("recent_hashes", [])
-                data.setdefault("fresh_eval_hashes", [])
-                return data
-        except Exception:
-            pass
-    return {
-        "offsets": {s["id"]: _get_band(s["id"])["train_start"] for s in cfg.get("streaming_sources", [])},
-        "fresh_eval_offsets": {s["id"]: _get_band(s["id"])["fresh_start"] for s in cfg.get("streaming_sources", [])},
-        "recent_hashes": [],
-        "fresh_eval_hashes": [],
-    }
+    return LockedCursorStore(cursor_path)
+
+
+def _load_cursor(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    state = _cursor_store(cfg).load()
+    data = state.to_dict()
+    for src in cfg.get("streaming_sources", []):
+        sid = str(src.get("id") or "")
+        if not sid:
+            continue
+        band = _get_band(sid)
+        data["offsets"].setdefault(sid, band["train_start"])
+        data["fresh_eval_offsets"].setdefault(sid, band["fresh_start"])
+    return data
 
 
 def _save_cursor(cfg: Dict[str, Any], cursor: Dict[str, Any]) -> None:
-    cursor_path = Path(cfg.get("stream_cursor_file", r"A:\qwen4-lora\state\stream-cursor.json"))
-    cursor_path.parent.mkdir(parents=True, exist_ok=True)
-    # Cap ring buffers so cursor JSON stays tiny (<350 KB)
-    cursor["recent_hashes"] = cursor.get("recent_hashes", [])[-4000:]
-    cursor["fresh_eval_hashes"] = cursor.get("fresh_eval_hashes", [])[-4000:]
-    tmp = cursor_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cursor, indent=2), encoding="utf-8")
-    os.replace(tmp, cursor_path)
+    store = _cursor_store(cfg)
+    incoming = CursorState.from_dict(cursor)
+
+    def _mut(state: CursorState) -> None:
+        state.schema_version = CURSOR_SCHEMA_VERSION
+        state.offsets.update(incoming.offsets)
+        state.local_offsets.update(incoming.local_offsets)
+        state.local_epochs.update(incoming.local_epochs)
+        state.pack_positions.update(incoming.pack_positions)
+        state.fresh_eval_offsets.update(incoming.fresh_eval_offsets)
+        state.recent_hashes, _ = _append_bounded_unique(
+            state.recent_hashes, incoming.recent_hashes, MAX_RECENT_HASHES
+        )
+        state.fresh_eval_hashes, _ = _append_bounded_unique(
+            state.fresh_eval_hashes, incoming.fresh_eval_hashes, MAX_FRESH_EVAL_HASHES
+        )
+        state.eval_lockout_hashes, _ = _append_bounded_unique(
+            state.eval_lockout_hashes, incoming.eval_lockout_hashes, MAX_EVAL_LOCKOUT_HASHES
+        )
+        # Preserve or clear extras (such as pending_inbox_trim popped by caller)
+        state.extras = dict(incoming.extras)
+
+    store.update(_mut)
 
 
 def fetch_fresh_eval_slice(
@@ -876,15 +899,15 @@ def fetch_fresh_eval_slice(
 
     test_hashes = load_test_hashes(cfg)
     probe_hashes = load_probe_hashes()
-    with _CURSOR_LOCK:
-        cursor = _load_cursor(cfg)
-        seen: Set[str] = (
-            set(test_hashes)
-            | set(probe_hashes)
-            | set(cursor.get("recent_hashes", []))
-            | set(cursor.get("fresh_eval_hashes", []))
-        )
-        fresh_offsets = dict(cursor.get("fresh_eval_offsets") or {})
+    cursor_state = _cursor_store(cfg).load()
+    seen: Set[str] = (
+        set(test_hashes)
+        | set(probe_hashes)
+        | set(cursor_state.recent_hashes)
+        | set(cursor_state.fresh_eval_hashes)
+        | set(cursor_state.eval_lockout_hashes)
+    )
+    fresh_offsets = dict(cursor_state.fresh_eval_offsets or {})
 
     # Balanced across the 4 streaming domains (coding 8, reasoning 8, science 8, general 8 when count=32)
     base_quotas = [
@@ -974,13 +997,21 @@ def fetch_fresh_eval_slice(
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     new_hashes = [r["prompt_hash"] for r in rows_out if r.get("prompt_hash")]
-    with _CURSOR_LOCK:
-        cursor = _load_cursor(cfg)
-        cursor.setdefault("fresh_eval_offsets", {}).update(updated_offsets)
-        cursor.setdefault("fresh_eval_hashes", []).extend(new_hashes)
+
+    def _commit_fresh_eval(state: CursorState) -> None:
+        state.fresh_eval_offsets.update(updated_offsets)
+        state.fresh_eval_hashes, _ = _append_bounded_unique(
+            state.fresh_eval_hashes, new_hashes, MAX_FRESH_EVAL_HASHES
+        )
+        state.eval_lockout_hashes, _ = _append_bounded_unique(
+            state.eval_lockout_hashes, new_hashes, MAX_EVAL_LOCKOUT_HASHES
+        )
         # Also append to recent_hashes so training never trains on any fresh eval item
-        cursor.setdefault("recent_hashes", []).extend(new_hashes)
-        _save_cursor(cfg, cursor)
+        state.recent_hashes, _ = _append_bounded_unique(
+            state.recent_hashes, new_hashes, MAX_RECENT_HASHES
+        )
+
+    _cursor_store(cfg).update(_commit_fresh_eval)
 
     log(f"Fetched fresh eval slice round {round_num}: {len(rows_out)} rows ({dict(breakdown)}) -> {out_path}")
     return out_path, len(rows_out), dict(breakdown)
@@ -1029,15 +1060,15 @@ def fetch_round_chunk(
     target_total = int(cfg.get("round_examples", 160))
     test_hashes = load_test_hashes(cfg)
     probe_hashes = load_probe_hashes()
-    with _CURSOR_LOCK:
-        cursor = _load_cursor(cfg)
-        seen: Set[str] = (
-            set(test_hashes)
-            | set(probe_hashes)
-            | set(cursor.get("recent_hashes", []))
-            | set(cursor.get("fresh_eval_hashes", []))
-        )
-        train_offsets = dict(cursor.get("offsets") or {})
+    cursor_state = _cursor_store(cfg).load()
+    seen: Set[str] = (
+        set(test_hashes)
+        | set(probe_hashes)
+        | set(cursor_state.recent_hashes)
+        | set(cursor_state.fresh_eval_hashes)
+        | set(cursor_state.eval_lockout_hashes)
+    )
+    train_offsets = dict(cursor_state.offsets or {})
 
     round_rows: List[Dict[str, Any]] = []
     source_counts: Counter = Counter()
@@ -1149,13 +1180,16 @@ def fetch_round_chunk(
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     new_hashes = [r["prompt_hash"] for r in round_rows if r.get("prompt_hash")]
-    with _CURSOR_LOCK:
-        cursor = _load_cursor(cfg)
-        cursor.setdefault("offsets", {}).update(updated_train_offsets)
-        cursor.setdefault("recent_hashes", []).extend(new_hashes)
+
+    def _commit_round(state: CursorState) -> None:
+        state.offsets.update(updated_train_offsets)
+        state.recent_hashes, _ = _append_bounded_unique(
+            state.recent_hashes, new_hashes, MAX_RECENT_HASHES
+        )
         if mark_inbox_consumed and inbox_lines_scanned > 0:
-            cursor["pending_inbox_trim"] = inbox_lines_scanned
-        _save_cursor(cfg, cursor)
+            state.extras["pending_inbox_trim"] = inbox_lines_scanned
+
+    _cursor_store(cfg).update(_commit_round)
 
     log(f"Fetched round {round_num} chunk: {len(round_rows)} rows ({dict(source_counts)}) -> {out_path}")
     return out_path, len(round_rows), dict(source_counts)
@@ -1182,26 +1216,24 @@ def cleanup_round_data(round_path: Optional[Path], cfg: Dict[str, Any]) -> int:
                     except Exception:
                         pass
 
-    # Trim consumed rows from training-inbox.jsonl once ingested
-    with _CURSOR_LOCK:
-        cursor = _load_cursor(cfg)
-        trim_n = int(cursor.pop("pending_inbox_trim", 0) or 0)
-        if trim_n > 0:
-            inbox_path = Path(cfg.get("inbox_dataset_path", r"~\\local-aide\state\training-inbox.jsonl"))
-            if inbox_path.is_file():
-                try:
-                    all_lines = [ln for ln in inbox_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-                    remaining = all_lines[trim_n:]
-                    tmp = inbox_path.with_suffix(".tmp")
-                    tmp.write_text(("\n".join(remaining) + ("\n" if remaining else "")), encoding="utf-8")
-                    before_sz = inbox_path.stat().st_size
-                    os.replace(tmp, inbox_path)
-                    after_sz = inbox_path.stat().st_size if inbox_path.is_file() else 0
-                    if before_sz > after_sz:
-                        freed_bytes += (before_sz - after_sz)
-                except Exception as exc:
-                    log(f"WARN: inbox trim skipped: {exc}")
-            _save_cursor(cfg, cursor)
+    # Trim consumed rows from training-inbox.jsonl once ingested (locked atomically via LockedCursorStore)
+    def _pop_inbox_trim(state: CursorState) -> int:
+        return int(state.extras.pop("pending_inbox_trim", 0) or 0)
+
+    trim_n = _cursor_store(cfg).update(_pop_inbox_trim)
+    if trim_n > 0:
+        inbox_path = Path(cfg.get("inbox_dataset_path", r"~\\local-aide\state\training-inbox.jsonl")).expanduser()
+        if inbox_path.is_file():
+            try:
+                all_lines = [ln for ln in inbox_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                remaining = all_lines[trim_n:]
+                before_sz = inbox_path.stat().st_size
+                atomic_write_text(inbox_path, "\n".join(remaining) + ("\n" if remaining else ""))
+                after_sz = inbox_path.stat().st_size if inbox_path.is_file() else 0
+                if before_sz > after_sz:
+                    freed_bytes += (before_sz - after_sz)
+            except Exception as exc:
+                log(f"WARN: inbox trim skipped: {exc}")
 
     # Clean HuggingFace cache temp locks & incomplete downloads if any
     hf_home = Path(cfg.get("hf_home", r"A:\qwen4-lora\hf-cache"))

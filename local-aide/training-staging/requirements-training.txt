@@ -28,5 +28,9 @@ numpy>=1.26.0
 psutil>=6.0.0
 scipy>=1.13.0
 
+# Direct-GGUF QLoRA + Tier-2 CPU offload acceleration stack (required on GPU cluster workers)
+unsloth>=2026.12.8
+unsloth_zoo>=2026.12.6
+
 # Windows Triton kernels for 4-bit QLoRA / bitsandbytes / torch.compile (optional on CPU-only PCs)
 triton-windows>=3.8.0; platform_system == "Windows"

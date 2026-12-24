@@ -11,6 +11,9 @@ dist-node/
 **/dist-node/
 dist-node-stage/
 **/dist-node-stage/
+release-dist/
+**/unsloth_compiled_cache/
+local-aide/training-staging/reports/
 rust/target/
 local-aide/monitor/rust-engine/target/
 **/target/

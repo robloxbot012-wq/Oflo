@@ -91,7 +91,7 @@
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <TextBlock Text="OFLO" Style="{DynamicResource TypeTitle2}"/>
                                 <TextBlock x:Name="BrandVersionText"
-                                           Text="[v2.5.1]"
+                                           Text="[v2.7.0]"
                                            Style="{DynamicResource TypeCaption}"
                                            Foreground="{DynamicResource TextTertiary}"
                                            FontSize="10.5"

@@ -125,7 +125,7 @@ def cleanup_non_live_qwen4_tags(ollama_url: str, live_tag: str, delete_base: boo
         if t.startswith("qwen4-35b-a3b:") and t != live_tag:
             if t == base_tag and not delete_base:
                 continue
-            run_ollama_rm(t)
+            run_ollama_rm(t, ollama_url=ollama_url)
     after = [t for t in list_ollama_tags(ollama_url) if t.startswith("qwen4-35b-a3b:")]
     return len(after)
 
@@ -141,10 +141,16 @@ def get_model_digest(ollama_url: str, model_tag: str) -> str:
     return ""
 
 
-def prune_adapters_and_sync_latest(adapters_dir: Path, promoted_version: Optional[str], keep_count: int = 2) -> float:
+def prune_adapters_and_sync_latest(
+    adapters_dir: Path,
+    promoted_version: Optional[str],
+    keep_count: int = 2,
+    state_dir: Optional[Path] = None,
+) -> float:
     freed = 0
     if not adapters_dir.is_dir():
         return 0.0
+    adapter_state.record_version_high_water(adapters_dir, promoted_version, state_dir=state_dir)
     if promoted_version:
         vdir = adapters_dir / promoted_version
         if vdir.is_dir():
@@ -162,8 +168,8 @@ def prune_adapters_and_sync_latest(adapters_dir: Path, promoted_version: Optiona
                     shutil.copy2(f, latest_dir / f.name)
 
     ver_dirs = sorted(
-        [d for d in adapters_dir.iterdir() if d.is_dir() and re.match(r"^v\d+$", d.name)],
-        key=lambda d: int(d.name[1:]),
+        [d for d in adapters_dir.iterdir() if d.is_dir() and adapter_state.parse_version_num(d.name) > 0],
+        key=lambda d: (adapter_state.parse_version_num(d.name), d.name),
         reverse=True,
     )
     kept = 0
@@ -596,10 +602,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         exit_code = 1
                     else:
                         try:
-                            has_prev, _ = run_ollama_cp(args.live_tag, prev_tag)
+                            has_prev, _ = run_ollama_cp(args.live_tag, prev_tag, ollama_url=args.ollama_url)
                         except Exception:
                             has_prev = False
-                        ok, msg = run_ollama_cp(args.candidate_tag, args.live_tag)
+                        ok, msg = run_ollama_cp(args.candidate_tag, args.live_tag, ollama_url=args.ollama_url)
                         new_digest_check = get_model_digest(args.ollama_url, args.live_tag) if ok else ""
                         if ok and new_digest_check:
                             report["promoted"] = True
@@ -607,7 +613,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             report["promote_output"] = msg
                         else:
                             if has_prev:
-                                run_ollama_cp(prev_tag, args.live_tag)
+                                run_ollama_cp(prev_tag, args.live_tag, ollama_url=args.ollama_url)
                             report["decision"] = f"promote_failed: {msg or 'empty_digest'}"
                             exit_code = 1
             else:
@@ -630,7 +636,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     report["decision"] = "rejected_not_better"
 
             if not args.dry_run:
-                run_ollama_rm(args.candidate_tag)
+                run_ollama_rm(args.candidate_tag, ollama_url=args.ollama_url)
 
     new_digest = get_model_digest(args.ollama_url, args.live_tag)
     reports_dir = Path(args.reports_dir)
@@ -669,12 +675,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 freed_gb_extra += adapter_state.promote_adapter_atomic(
                     adapters_dir, cand_ver, active_meta, targets, keep_promoted_count=keep_peft,
                     suite_hash=suite_hash_val, eval_report=str(report_path),
+                    state_dir=active_model_path.parent,
                 )
                 current_active_ver = cand_ver
                 consec_rejections = 0
             except Exception as exc:
                 if has_prev:
-                    run_ollama_cp(prev_tag, args.live_tag)
+                    run_ollama_cp(prev_tag, args.live_tag, ollama_url=args.ollama_url)
                 new_digest = get_model_digest(args.ollama_url, args.live_tag)
                 report["promoted"] = False
                 report["decision"] = f"promote_state_failed: {exc}"
@@ -727,7 +734,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "candidate_aa_score": report.get("candidate_aa_score"),
                 "report": str(report_path),
             }
-            q_dst, q_freed = adapter_state.quarantine_rejected_adapter(adapters_dir, args.version, q_meta, aa_diff=aa_diff, keep_rejected_count=keep_rejected, stamp=stamp)
+            q_dst, q_freed = adapter_state.quarantine_rejected_adapter(
+                adapters_dir, args.version, q_meta, aa_diff=aa_diff,
+                keep_rejected_count=keep_rejected, stamp=stamp,
+                state_dir=active_model_path.parent,
+            )
             report["quarantine_path"] = str(q_dst) if q_dst else None
             freed_gb_extra += q_freed
             consec_rejections += 1

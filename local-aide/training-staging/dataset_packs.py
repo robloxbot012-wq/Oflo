@@ -21,9 +21,23 @@ import random
 import re
 import socket
 import time
+import uuid
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from dataset_cursor import (
+    CURSOR_SCHEMA_VERSION,
+    MAX_EVAL_LOCKOUT_HASHES,
+    MAX_FRESH_EVAL_HASHES,
+    MAX_RECENT_HASHES,
+    CursorState,
+    LockedCursorStore,
+    _append_bounded_unique,
+    atomic_write_text,
+    derive_session_seed,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PACKS_PATH = SCRIPT_DIR / "training-packs.json"
@@ -846,6 +860,56 @@ def _read_local_jsonl(path: Path, limit: Optional[int] = None) -> List[Dict[str,
     return rows
 
 
+def _read_local_jsonl_slice(
+    path: Path,
+    offset: int = 0,
+    limit: Optional[int] = None,
+) -> Tuple[List[Dict[str, Any]], int, bool, int]:
+    """Read a monotonic slice of raw non-empty lines from a JSONL file.
+
+    Returns ``(parsed_rows, next_offset, wrapped, raw_scanned)`` where
+    ``next_offset`` advances by raw lines scanned (including invalid JSON)
+    and ``wrapped`` is True when reading wraps past EOF back to line 0.
+    """
+    if not path.is_file():
+        return [], 0, False, 0
+    raw_lines: List[str] = []
+    with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if s:
+                raw_lines.append(s)
+    total = len(raw_lines)
+    if total == 0:
+        return [], 0, False, 0
+
+    start = max(0, int(offset))
+    wrapped = False
+    if start >= total:
+        start = 0
+        wrapped = True
+
+    max_scan = total if limit is None else min(max(1, int(limit)), total)
+    rows: List[Dict[str, Any]] = []
+    raw_scanned = 0
+    idx = start
+    while raw_scanned < max_scan:
+        if idx >= total:
+            idx = 0
+            wrapped = True
+        s = raw_lines[idx]
+        idx += 1
+        raw_scanned += 1
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except json.JSONDecodeError:
+            continue
+
+    return rows, idx, wrapped, raw_scanned
+
+
 def _is_network_abort_error(exc: Exception) -> bool:
     if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror)):
         return True
@@ -950,11 +1014,8 @@ def append_to_local_buffer(
 
     if added > 0:
         trimmed = existing[-cap:]
-        tmp = buf_path.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
-            for item in trimmed:
-                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
-        os.replace(tmp, buf_path)
+        payload = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in trimmed)
+        atomic_write_text(buf_path, payload)
     return added
 
 
@@ -963,15 +1024,33 @@ def load_local_buffer(
     pack_id: str,
     exclude_hashes: Optional[Set[str]] = None,
     limit: Optional[int] = None,
-) -> List[Dict[str, Any]]:
+    *,
+    offset: int = 0,
+    return_cursor: bool = False,
+) -> Any:
     """Read valid curated rows from ``datasets/local_buffer/<pack_id>.jsonl``."""
     bdir = Path(buffer_dir)
     clean_pack = re.sub(r"[^a-z0-9_-]+", "_", (pack_id or "general").strip().lower()) or "general"
     buf_path = bdir / f"{clean_pack}.jsonl"
     if not buf_path.is_file():
-        return []
+        return ([], 0, False) if return_cursor else []
     excl = exclude_hashes or set()
     out: List[Dict[str, Any]] = []
+    if return_cursor:
+        scan_lim = max(limit * 4, 64) if limit is not None else None
+        raw_slice, next_off, wrapped, _raw_scanned = _read_local_jsonl_slice(buf_path, offset=offset, limit=scan_lim)
+        for obj in raw_slice:
+            if not filter_and_validate_row(obj):
+                continue
+            ch = content_hash_for_row(obj)
+            ph = prompt_hash_for_row(obj)
+            if ch in excl or ph in excl:
+                continue
+            out.append(obj)
+            if limit is not None and len(out) >= limit:
+                break
+        return out, next_off, wrapped
+
     for obj in _read_local_jsonl(buf_path):
         if not filter_and_validate_row(obj):
             continue
@@ -986,26 +1065,32 @@ def load_local_buffer(
 
 
 def load_pack_cursor(cursor_path: Path | str) -> Dict[str, Any]:
-    """Load deterministic cursor state for long multi-hour streaming across all packs & methods."""
-    p = Path(cursor_path)
-    if p.is_file():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(data, dict):
-                data.setdefault("offsets", {})
-                data.setdefault("pack_positions", {})
-                return data
-        except Exception:
-            pass
-    return {"offsets": {}, "pack_positions": {}}
+    """Load deterministic locked cursor state for long multi-hour streaming across all packs & methods."""
+    return LockedCursorStore(Path(cursor_path)).load().to_dict()
 
 
 def save_pack_cursor(cursor_path: Path | str, cursor: Dict[str, Any]) -> None:
-    p = Path(cursor_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cursor, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    """Atomically persist cursor state through LockedCursorStore (schema v2, bounded rings)."""
+    incoming = CursorState.from_dict(cursor)
+
+    def _mut(state: CursorState) -> None:
+        state.schema_version = CURSOR_SCHEMA_VERSION
+        state.offsets.update(incoming.offsets)
+        state.local_offsets.update(incoming.local_offsets)
+        state.local_epochs.update(incoming.local_epochs)
+        state.pack_positions.update(incoming.pack_positions)
+        state.fresh_eval_offsets.update(incoming.fresh_eval_offsets)
+        state.recent_hashes, _ = _append_bounded_unique(state.recent_hashes, incoming.recent_hashes, MAX_RECENT_HASHES)
+        state.fresh_eval_hashes, _ = _append_bounded_unique(
+            state.fresh_eval_hashes, incoming.fresh_eval_hashes, MAX_FRESH_EVAL_HASHES
+        )
+        state.eval_lockout_hashes, _ = _append_bounded_unique(
+            state.eval_lockout_hashes, incoming.eval_lockout_hashes, MAX_EVAL_LOCKOUT_HASHES
+        )
+        if incoming.extras:
+            state.extras.update(incoming.extras)
+
+    LockedCursorStore(Path(cursor_path)).update(_mut)
 
 
 def stream_tokenize_chunks(
@@ -1130,35 +1215,92 @@ def _load_source_rows(
     inbox_path: Optional[Path] = None,
     gold_path: Optional[Path] = None,
     buffer_dir: Optional[Path] = None,
-    cached_eval_paths: Optional[Sequence[Path]] = None,
     cursor_offset: Optional[int] = None,
+    local_offset: int = 0,
+    gold_offset: int = 0,
+    buffer_offset: int = 0,
+    use_local_slice: bool = False,
+    local_meta_out: Optional[Dict[str, Any]] = None,
     allow_hf_stream: bool = True,
     hf_online: Optional[bool] = None,
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Load and normalize rows for a single pack source.
+
+    Returns ``(normalized_rows, raw_scanned_count)`` where ``raw_scanned_count``
+    counts raw records scanned (pre-filter) so HF and local cursors never rewind
+    or re-fetch overlapping slices when rows are dropped during normalization.
+    """
     src_id = str(src.get("id") or pack_id)
     repo = str(src.get("repo") or "")
     category = str(src.get("category") or pack_id)
     overrides = local_source_overrides or {}
 
     raw_rows: List[Dict[str, Any]] = []
+    raw_scanned_count = 0
     fetched_from_hf = False
     offline_fallback = False
+    meta: Dict[str, Any] = local_meta_out if local_meta_out is not None else {}
+    meta.setdefault("hf_scanned", 0)
+    local_scan_limit = max(need_count * 4, 32) if use_local_slice else None
 
     # 1. Explicit local fixture override (offline unit tests or air-gapped datasets)
     if src_id in overrides and Path(overrides[src_id]).is_file():
-        raw_rows = _read_local_jsonl(Path(overrides[src_id]))
+        p_ov = Path(overrides[src_id])
+        if use_local_slice:
+            raw_rows, next_off, wrapped, raw_scanned_count = _read_local_jsonl_slice(p_ov, offset=local_offset, limit=local_scan_limit)
+            meta["override_next_offset"] = next_off
+            meta["override_wrapped"] = wrapped
+        else:
+            raw_rows = _read_local_jsonl(p_ov)
+            raw_scanned_count = len(raw_rows)
     elif pack_id in overrides and Path(overrides[pack_id]).is_file():
-        raw_rows = _read_local_jsonl(Path(overrides[pack_id]))
+        p_ov = Path(overrides[pack_id])
+        if use_local_slice:
+            raw_rows, next_off, wrapped, raw_scanned_count = _read_local_jsonl_slice(p_ov, offset=local_offset, limit=local_scan_limit)
+            meta["override_next_offset"] = next_off
+            meta["override_wrapped"] = wrapped
+        else:
+            raw_rows = _read_local_jsonl(p_ov)
+            raw_scanned_count = len(raw_rows)
     # 2. Local inbox source (general pack)
     elif repo.startswith("local://") or src_id == "local_inbox":
         resolved_inbox = inbox_path or (Path.home() / "local-aide" / "state" / "training-inbox.jsonl")
         if resolved_inbox.is_file():
-            raw_rows.extend(_read_local_jsonl(resolved_inbox))
+            if use_local_slice:
+                inbox_rows, next_off, wrapped, ib_scanned = _read_local_jsonl_slice(
+                    resolved_inbox, offset=local_offset, limit=local_scan_limit
+                )
+                raw_rows.extend(inbox_rows)
+                raw_scanned_count += ib_scanned
+                meta["inbox_next_offset"] = next_off
+                meta["inbox_wrapped"] = wrapped
+            else:
+                inbox_rows = _read_local_jsonl(resolved_inbox)
+                raw_rows.extend(inbox_rows)
+                raw_scanned_count += len(inbox_rows)
         if gold_path is not None and gold_path.is_file() and len(raw_rows) < need_count:
-            raw_rows.extend(_read_local_jsonl(gold_path))
+            if use_local_slice:
+                gold_rows, g_next_off, g_wrapped, g_scanned = _read_local_jsonl_slice(
+                    gold_path, offset=gold_offset, limit=local_scan_limit
+                )
+                raw_rows.extend(gold_rows)
+                raw_scanned_count += g_scanned
+                meta["gold_next_offset"] = g_next_off
+                meta["gold_wrapped"] = g_wrapped
+            else:
+                gold_rows = _read_local_jsonl(gold_path)
+                raw_rows.extend(gold_rows)
+                raw_scanned_count += len(gold_rows)
     # 3. Direct local file path
     elif repo and Path(repo).is_file():
-        raw_rows = _read_local_jsonl(Path(repo))
+        p_repo = Path(repo)
+        if use_local_slice:
+            raw_rows, next_off, wrapped, raw_scanned_count = _read_local_jsonl_slice(p_repo, offset=local_offset, limit=local_scan_limit)
+            meta["local_file_next_offset"] = next_off
+            meta["local_file_wrapped"] = wrapped
+        else:
+            raw_rows = _read_local_jsonl(p_repo)
+            raw_scanned_count = len(raw_rows)
     # 4. Online HuggingFace stream using disjoint SOURCE_BANDS (capped retries, fail-fast on DNS/net drop)
     elif repo and allow_hf_stream and (hf_online if hf_online is not None else _hf_reachable()):
         band = SOURCE_BANDS.get(src_id, DEFAULT_BAND)
@@ -1172,12 +1314,15 @@ def _load_source_rows(
                 max_rows=max(need_count * 4, 32),
                 max_retries=HF_MAX_RETRIES,
             )
+            raw_scanned_count = len(raw_rows)
+            meta["hf_scanned"] = raw_scanned_count
             fetched_from_hf = bool(raw_rows)
         except Exception as exc:
             if _is_network_abort_error(exc):
                 print(f"[dataset_packs] [offline-fallback] HF stream failed for {src_id} ({exc}); falling back to local buffer.", flush=True)
                 offline_fallback = True
             raw_rows = []
+            raw_scanned_count = 0
     elif repo and allow_hf_stream:
         offline_fallback = True
 
@@ -1187,33 +1332,86 @@ def _load_source_rows(
         if norm is not None and filter_and_validate_row(norm):
             normalized.append(norm)
 
-    # Opportunistically populate persistent local buffer when HF Hub is reachable
-    if fetched_from_hf and normalized and buffer_dir is not None:
+    # Opportunistically populate persistent local buffer when HF Hub is reachable (never pollute with eval slices)
+    if fetched_from_hf and normalized and buffer_dir is not None and band_slice != "eval":
         append_to_local_buffer(buffer_dir, pack_id, normalized, max_rows=LOCAL_BUFFER_MAX_ROWS)
 
-    # Offline fallback: local_buffer/<pack_id>.jsonl + local inbox + cached eval sets
-    if offline_fallback or (not normalized and allow_hf_stream and repo):
+    # Offline fallback: local_buffer/<pack_id>.jsonl + local inbox ONLY (eval files are strictly forbidden)
+    if (offline_fallback or (not normalized and allow_hf_stream and repo)) and band_slice != "eval":
         if offline_fallback:
             print(f"[dataset_packs] [offline-fallback] loading local fallback sources for pack='{pack_id}' (source='{src_id}').", flush=True)
         if buffer_dir is not None:
-            buf_rows = load_local_buffer(buffer_dir, pack_id, limit=max(need_count * 2, 64))
+            buf_rows, b_next_off, b_wrapped = load_local_buffer(
+                buffer_dir,
+                pack_id,
+                limit=max(need_count * 2, 64),
+                offset=buffer_offset,
+                return_cursor=True,
+            )
+            meta["buffer_next_offset"] = b_next_off
+            meta["buffer_wrapped"] = b_wrapped
             for br in buf_rows:
                 norm_b = normalize_row(br, pack_id=pack_id, source_id=f"{src_id}_buffer", category=category, target_method=method) if br.get("schema") is None else br
                 if norm_b is not None and filter_and_validate_row(norm_b):
                     normalized.append(norm_b)
         if len(normalized) < need_count and inbox_path is not None and inbox_path.is_file():
-            for raw in _read_local_jsonl(inbox_path, limit=max(need_count * 2, 64)):
+            if use_local_slice:
+                ib_rows, ib_next_off, ib_wrapped, _ib_scan = _read_local_jsonl_slice(
+                    inbox_path, offset=local_offset, limit=max(need_count * 2, 64)
+                )
+                meta["inbox_next_offset"] = ib_next_off
+                meta["inbox_wrapped"] = ib_wrapped
+            else:
+                ib_rows = _read_local_jsonl(inbox_path, limit=max(need_count * 2, 64))
+            for raw in ib_rows:
                 nr = normalize_row(raw, pack_id=pack_id, source_id="local_inbox", category=category, target_method=method)
                 if nr is not None and filter_and_validate_row(nr):
                     normalized.append(nr)
-        if len(normalized) < need_count and cached_eval_paths:
-            for ep in cached_eval_paths:
-                if ep.is_file():
-                    for raw in _read_local_jsonl(ep, limit=max(need_count, 32)):
-                        nr = normalize_row(raw, pack_id=pack_id, source_id="cached_eval", category=category, target_method=method)
-                        if nr is not None and filter_and_validate_row(nr):
-                            normalized.append(nr)
-    return normalized
+    return normalized, raw_scanned_count
+
+
+def _collect_jsonl_lockout_hashes(path: Path) -> Set[str]:
+    hashes: Set[str] = set()
+    if not path.is_file():
+        return hashes
+    for obj in _read_local_jsonl(path):
+        ph = prompt_hash_for_row(obj)
+        ch = content_hash_for_row(obj)
+        if ph:
+            hashes.add(ph)
+        if ch:
+            hashes.add(ch)
+    return hashes
+
+
+def _collect_eval_lockout_hashes(cfg: Dict[str, Any]) -> Set[str]:
+    locked: Set[str] = set()
+    th_path_val = cfg.get("test_hashes_path")
+    if th_path_val:
+        th_path = Path(str(th_path_val))
+        if th_path.is_file():
+            try:
+                data = json.loads(th_path.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    for h in data.get("hashes", []):
+                        if h:
+                            locked.add(str(h).strip())
+            except Exception:
+                pass
+    for key in ("dataset_test_path", "dataset_audit_test_path"):
+        p_val = cfg.get(key)
+        if p_val:
+            locked.update(_collect_jsonl_lockout_hashes(Path(str(p_val))))
+    return locked
+
+
+def _advance_band_offset(current: int, scanned: int, start: int, end: int) -> Tuple[int, bool]:
+    if end <= start:
+        return start, False
+    nxt = int(current) + max(0, int(scanned))
+    if nxt >= end:
+        return start, True
+    return nxt, False
 
 
 def build_pack_datasets(
@@ -1227,11 +1425,14 @@ def build_pack_datasets(
     inbox_path: Optional[Path | str] = None,
     gold_path: Optional[Path | str] = None,
     buffer_dir: Optional[Path | str] = None,
-    cached_eval_paths: Optional[Sequence[Path | str]] = None,
     cursor_path: Optional[Path | str] = None,
     packs_cfg: Optional[Dict[str, Any]] = None,
     allow_hf_stream: bool = True,
-    seed: int = 3407,
+    seed: Optional[int] = None,
+    session_id: str = "",
+    started_utc: str = "",
+    round_num: int = 0,
+    cursor_epoch: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build weighted, secret-redacted, content-hash-disjoint train & eval datasets across packs."""
     catalog = packs_cfg if isinstance(packs_cfg, dict) else load_packs_catalog()
@@ -1246,9 +1447,23 @@ def build_pack_datasets(
     inbox_p = Path(inbox_path) if inbox_path is not None else None
     gold_p = Path(gold_path) if gold_path is not None else None
     buf_dir = Path(buffer_dir) if buffer_dir is not None else None
-    eval_cache_p = [Path(p) for p in (cached_eval_paths or ())]
     cursor_p = Path(cursor_path) if cursor_path is not None else None
-    cursor_state = load_pack_cursor(cursor_p) if cursor_p is not None else {"offsets": {}, "pack_positions": {}}
+    cursor_store = LockedCursorStore(cursor_p) if cursor_p is not None else None
+    cursor_snap = cursor_store.load() if cursor_store is not None else CursorState()
+
+    eff_epoch = int(cursor_epoch) if cursor_epoch is not None else cursor_snap.total_local_epoch()
+    if seed is not None:
+        resolved_seed = int(seed)
+    else:
+        eff_session_id = str(session_id or os.environ.get("OFLO_TRAINING_SESSION_ID") or uuid.uuid4().hex[:12])
+        eff_started_utc = str(started_utc or os.environ.get("OFLO_SESSION_STARTED_UTC") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        resolved_seed = derive_session_seed(
+            eff_session_id,
+            eff_started_utc,
+            int(round_num),
+            eff_epoch,
+            salt=f"pack:{clean_method}",
+        )
 
     # Check HF connectivity at most once if streaming is allowed and needed
     hf_online_cache: Optional[bool] = None
@@ -1265,8 +1480,20 @@ def build_pack_datasets(
     pack_train_quotas = _allocate_weighted_quotas(pack_weights, max(0, int(target_train_count)))
     pack_eval_quotas = _allocate_weighted_quotas(pack_weights, max(0, int(target_eval_count)))
 
-    rng = random.Random(int(seed))
+    rng = random.Random(resolved_seed)
     global_excluded: Set[str] = set(str(h) for h in (exclude_hashes or set()) if h)
+    if cursor_store is not None:
+        global_excluded.update(cursor_snap.recent_hashes)
+        global_excluded.update(cursor_snap.fresh_eval_hashes)
+        global_excluded.update(cursor_snap.eval_lockout_hashes)
+
+    # Accumulate atomic delta updates to commit via LockedCursorStore.update()
+    offset_updates: Dict[str, int] = {}
+    fresh_offset_updates: Dict[str, int] = {}
+    local_offset_updates: Dict[str, int] = {}
+    local_epoch_increments: Dict[str, int] = {}
+    pack_pos_updates: Dict[str, int] = {}
+
     eval_rows: List[Dict[str, Any]] = []
     train_rows: List[Dict[str, Any]] = []
     eval_hashes: Set[str] = set()
@@ -1276,12 +1503,21 @@ def build_pack_datasets(
     detected_schemas: Dict[str, Dict[str, Any]] = {}
 
     # Collect pools per pack and per source while respecting weights
-    pack_pools: List[Tuple[Dict[str, Any], int, int, List[Tuple[str, float, List[Dict[str, Any]]]]]] = []
+    pack_pools: List[
+        Tuple[
+            Dict[str, Any],
+            int,
+            int,
+            List[Tuple[str, float, List[Dict[str, Any]]]],
+            List[Tuple[str, float, List[Dict[str, Any]]]],
+        ]
+    ] = []
 
     for sel, t_quota, e_quota in zip(norm_selections, pack_train_quotas, pack_eval_quotas):
         pid = sel["packId"]
         need_total = t_quota + e_quota
         source_entries: List[Tuple[str, float, List[Dict[str, Any]]]] = []
+        eval_source_entries: List[Tuple[str, float, List[Dict[str, Any]]]] = []
 
         if pid == "custom":
             cpath = sel.get("customPath") or sel.get("custom_path")
@@ -1290,14 +1526,42 @@ def build_pack_datasets(
             if cpath and Path(str(cpath)).is_file():
                 p_obj = Path(str(cpath))
                 detected_schemas["custom"] = detect_jsonl_schema(p_obj)
-                raw_custom = _read_local_jsonl(p_obj)
+                if cursor_store is not None:
+                    ck = f"{clean_method}:custom:{hashlib.sha256(str(p_obj.resolve()).lower().encode('utf-8')).hexdigest()[:10]}"
+                    c_off = int(cursor_snap.local_offsets.get(ck, 0))
+                    raw_custom, next_off, wrapped, _raw_scan = _read_local_jsonl_slice(
+                        p_obj, offset=c_off, limit=max(need_total * 4, 64)
+                    )
+                    local_offset_updates[ck] = next_off
+                    if wrapped:
+                        local_epoch_increments[ck] = local_epoch_increments.get(ck, 0) + 1
+                    pack_pos_updates[f"{clean_method}:custom"] = next_off
+                else:
+                    raw_custom = _read_local_jsonl(p_obj)
             elif "custom" in overrides and overrides["custom"].is_file():
-                detected_schemas["custom"] = detect_jsonl_schema(overrides["custom"])
-                raw_custom = _read_local_jsonl(overrides["custom"])
+                p_obj = overrides["custom"]
+                detected_schemas["custom"] = detect_jsonl_schema(p_obj)
+                if cursor_store is not None:
+                    ck = f"{clean_method}:custom:override"
+                    c_off = int(cursor_snap.local_offsets.get(ck, 0))
+                    raw_custom, next_off, wrapped, _raw_scan = _read_local_jsonl_slice(
+                        p_obj, offset=c_off, limit=max(need_total * 4, 64)
+                    )
+                    local_offset_updates[ck] = next_off
+                    if wrapped:
+                        local_epoch_increments[ck] = local_epoch_increments.get(ck, 0) + 1
+                    pack_pos_updates[f"{clean_method}:custom"] = next_off
+                else:
+                    raw_custom = _read_local_jsonl(p_obj)
             elif chf and _is_hf_online():
+                ck = f"{clean_method}:custom:{chf}"
+                c_off = int(cursor_snap.offsets.get(ck, 0)) if cursor_store is not None else 0
                 try:
-                    raw_custom = _stream_hf_rows(str(chf), split="train", config_name=None, offset=0, max_rows=max(need_total * 4, 64))
+                    raw_custom = _stream_hf_rows(str(chf), split="train", config_name=None, offset=c_off, max_rows=max(need_total * 4, 64))
                     detected_schemas["custom"] = detect_jsonl_schema(raw_custom)
+                    if cursor_store is not None:
+                        offset_updates[ck] = c_off + len(raw_custom)
+                        pack_pos_updates[f"{clean_method}:custom"] = c_off + len(raw_custom)
                 except Exception:
                     raw_custom = []
 
@@ -1328,8 +1592,25 @@ def build_pack_datasets(
                 need_src = max(4, int(round(need_total * src_w)) + 2)
                 cur_key = f"{clean_method}:{pid}:{src_id}"
                 band = SOURCE_BANDS.get(src_id, DEFAULT_BAND)
-                cur_off = int(cursor_state.get("offsets", {}).get(cur_key, band["train_start"])) if cursor_p is not None else None
-                rows_for_src = _load_source_rows(
+                cur_off = int(cursor_snap.offsets.get(cur_key, band["train_start"])) if cursor_store is not None else None
+                inbox_key = f"{clean_method}:{pid}:local_inbox"
+                gold_key = f"{clean_method}:{pid}:gold"
+                buf_key = f"{clean_method}:{pid}:{src_id}:buffer"
+                ov_key = f"{clean_method}:{pid}:{src_id}:local"
+
+                # Pick starting local offset appropriate for override/inbox/local_file sources
+                if src_id in overrides or pid in overrides:
+                    eff_local_off = int(local_offset_updates.get(ov_key, cursor_snap.local_offsets.get(ov_key, 0)))
+                elif str(src.get("repo") or "").startswith("local://") or src_id == "local_inbox":
+                    eff_local_off = int(local_offset_updates.get(inbox_key, cursor_snap.local_offsets.get(inbox_key, 0)))
+                else:
+                    eff_local_off = int(local_offset_updates.get(inbox_key, cursor_snap.local_offsets.get(inbox_key, 0)))
+                eff_gold_off = int(local_offset_updates.get(gold_key, cursor_snap.local_offsets.get(gold_key, 0)))
+                eff_buf_off = int(local_offset_updates.get(buf_key, cursor_snap.local_offsets.get(buf_key, 0)))
+
+                meta: Dict[str, Any] = {}
+                hf_online_now = _is_hf_online() if allow_hf_stream else False
+                rows_for_src, raw_scanned = _load_source_rows(
                     src,
                     pack_id=pid,
                     method=clean_method,
@@ -1339,52 +1620,113 @@ def build_pack_datasets(
                     inbox_path=inbox_p,
                     gold_path=gold_p,
                     buffer_dir=buf_dir,
-                    cached_eval_paths=eval_cache_p,
                     cursor_offset=cur_off,
+                    local_offset=eff_local_off,
+                    gold_offset=eff_gold_off,
+                    buffer_offset=eff_buf_off,
+                    use_local_slice=(cursor_store is not None),
+                    local_meta_out=meta,
                     allow_hf_stream=allow_hf_stream,
-                    hf_online=_is_hf_online() if allow_hf_stream else False,
+                    hf_online=hf_online_now,
                 )
-                if cursor_p is not None and rows_for_src:
-                    next_off = (cur_off or band["train_start"]) + len(rows_for_src)
-                    if next_off >= band["train_end"]:
-                        next_off = band["train_start"]
-                    cursor_state.setdefault("offsets", {})[cur_key] = next_off
-                    cursor_state.setdefault("pack_positions", {})[f"{clean_method}:{pid}"] = next_off
+
+                if cursor_store is not None:
+                    hf_scanned = int(meta.get("hf_scanned", 0))
+                    if hf_scanned > 0:
+                        next_off, _hf_wrapped = _advance_band_offset(
+                            cur_off if cur_off is not None else band["train_start"],
+                            hf_scanned,
+                            band["train_start"],
+                            band["train_end"],
+                        )
+                        offset_updates[cur_key] = next_off
+                        pack_pos_updates[f"{clean_method}:{pid}"] = next_off
+                    elif cur_key not in offset_updates:
+                        # Ensure source key is initialized cleanly without corrupting HF offset with buffer rows
+                        offset_updates[cur_key] = cur_off if cur_off is not None else band["train_start"]
+
+                    if "override_next_offset" in meta:
+                        local_offset_updates[ov_key] = int(meta["override_next_offset"])
+                        if meta.get("override_wrapped"):
+                            local_epoch_increments[ov_key] = local_epoch_increments.get(ov_key, 0) + 1
+                        pack_pos_updates[f"{clean_method}:{pid}"] = int(meta["override_next_offset"])
+                    if "local_file_next_offset" in meta:
+                        local_offset_updates[ov_key] = int(meta["local_file_next_offset"])
+                        if meta.get("local_file_wrapped"):
+                            local_epoch_increments[ov_key] = local_epoch_increments.get(ov_key, 0) + 1
+                        pack_pos_updates[f"{clean_method}:{pid}"] = int(meta["local_file_next_offset"])
+                    if "inbox_next_offset" in meta:
+                        local_offset_updates[inbox_key] = int(meta["inbox_next_offset"])
+                        if meta.get("inbox_wrapped"):
+                            local_epoch_increments[inbox_key] = local_epoch_increments.get(inbox_key, 0) + 1
+                        pack_pos_updates[f"{clean_method}:{pid}"] = int(meta["inbox_next_offset"])
+                    if "gold_next_offset" in meta:
+                        local_offset_updates[gold_key] = int(meta["gold_next_offset"])
+                        if meta.get("gold_wrapped"):
+                            local_epoch_increments[gold_key] = local_epoch_increments.get(gold_key, 0) + 1
+                    if "buffer_next_offset" in meta:
+                        local_offset_updates[buf_key] = int(meta["buffer_next_offset"])
+                        if meta.get("buffer_wrapped"):
+                            local_epoch_increments[buf_key] = local_epoch_increments.get(buf_key, 0) + 1
+                        pack_pos_updates[f"{clean_method}:{pid}"] = int(meta["buffer_next_offset"])
+
+                # When online with HF streaming and eval rows requested, draw fresh eval from band_slice="eval" (fresh_start)
+                if e_quota > 0 and hf_online_now and str(src.get("repo") or "") and not str(src.get("repo") or "").startswith("local://") and src_id not in overrides and pid not in overrides:
+                    need_eval_src = max(2, int(round(e_quota * src_w)) + 1)
+                    fresh_off = int(cursor_snap.fresh_eval_offsets.get(cur_key, band["fresh_start"])) if cursor_store is not None else band["fresh_start"]
+                    if fresh_off < band["fresh_start"] or fresh_off >= band["fresh_end"]:
+                        fresh_off = band["fresh_start"]
+                    eval_meta: Dict[str, Any] = {}
+                    eval_rows_src, _eval_raw_scan = _load_source_rows(
+                        src,
+                        pack_id=pid,
+                        method=clean_method,
+                        need_count=need_eval_src,
+                        band_slice="eval",
+                        local_source_overrides=overrides,
+                        inbox_path=inbox_p,
+                        gold_path=gold_p,
+                        buffer_dir=buf_dir,
+                        cursor_offset=fresh_off,
+                        use_local_slice=False,
+                        local_meta_out=eval_meta,
+                        allow_hf_stream=True,
+                        hf_online=True,
+                    )
+                    if cursor_store is not None and int(eval_meta.get("hf_scanned", 0)) > 0:
+                        next_fresh_off, _fw = _advance_band_offset(
+                            fresh_off,
+                            int(eval_meta["hf_scanned"]),
+                            band["fresh_start"],
+                            band["fresh_end"],
+                        )
+                        fresh_offset_updates[cur_key] = next_fresh_off
+                    if eval_rows_src:
+                        eval_source_entries.append((src_id, src_w, eval_rows_src))
+
                 source_entries.append((src_id, src_w, rows_for_src))
 
-        pack_pools.append((sel, t_quota, e_quota, source_entries))
+        pack_pools.append((sel, t_quota, e_quota, source_entries, eval_source_entries))
 
-    # Pass 1: Allocate EVAL rows first so their exact content & prompt hashes are permanently locked out of TRAIN
-    for sel, _t_quota, e_quota, source_entries in pack_pools:
+    # Pass 1: Allocate EVAL rows first (preferring dedicated fresh_start eval_source_entries) so their hashes are permanently locked out of TRAIN
+    for sel, _t_quota, e_quota, source_entries, eval_source_entries in pack_pools:
         if e_quota <= 0:
             continue
-        pid = sel["packId"]
-        src_weights = [w for _, w, _ in source_entries]
-        src_eval_quotas = _allocate_weighted_quotas(src_weights, e_quota)
+        candidate_groups = [eval_source_entries, source_entries] if eval_source_entries else [source_entries]
         pack_eval_added = 0
 
-        for (src_id, _w, pool), sq in zip(source_entries, src_eval_quotas):
-            shuffled = list(pool)
-            rng.shuffle(shuffled)
-            taken = 0
-            for row in shuffled:
-                if taken >= sq:
-                    break
-                ch = content_hash_for_row(row)
-                ph = prompt_hash_for_row(row)
-                if ch in global_excluded or ph in global_excluded or ch in eval_hashes or ph in eval_hashes:
-                    continue
-                eval_hashes.add(ch)
-                eval_hashes.add(ph)
-                eval_rows.append(row)
-                taken += 1
-                pack_eval_added += 1
+        for entries in candidate_groups:
+            if pack_eval_added >= e_quota:
+                break
+            src_weights = [w for _, w, _ in entries]
+            src_eval_quotas = _allocate_weighted_quotas(src_weights, e_quota - pack_eval_added)
 
-        # Top up from remaining pack sources if one source was short
-        if pack_eval_added < e_quota:
-            for src_id, _w, pool in source_entries:
-                for row in pool:
-                    if pack_eval_added >= e_quota:
+            for (src_id, _w, pool), sq in zip(entries, src_eval_quotas):
+                shuffled = list(pool)
+                rng.shuffle(shuffled)
+                taken = 0
+                for row in shuffled:
+                    if taken >= sq:
                         break
                     ch = content_hash_for_row(row)
                     ph = prompt_hash_for_row(row)
@@ -1393,11 +1735,27 @@ def build_pack_datasets(
                     eval_hashes.add(ch)
                     eval_hashes.add(ph)
                     eval_rows.append(row)
+                    taken += 1
                     pack_eval_added += 1
+
+            # Top up from remaining pack sources if one source was short
+            if pack_eval_added < e_quota:
+                for src_id, _w, pool in entries:
+                    for row in pool:
+                        if pack_eval_added >= e_quota:
+                            break
+                        ch = content_hash_for_row(row)
+                        ph = prompt_hash_for_row(row)
+                        if ch in global_excluded or ph in global_excluded or ch in eval_hashes or ph in eval_hashes:
+                            continue
+                        eval_hashes.add(ch)
+                        eval_hashes.add(ph)
+                        eval_rows.append(row)
+                        pack_eval_added += 1
 
     # Pass 2: Allocate TRAIN rows strictly excluding ALL eval_hashes + global_excluded + duplicates
     blocked_for_train = global_excluded | eval_hashes
-    for sel, t_quota, _e_quota, source_entries in pack_pools:
+    for sel, t_quota, _e_quota, source_entries, _eval_source_entries in pack_pools:
         if t_quota <= 0:
             continue
         pid = sel["packId"]
@@ -1441,16 +1799,45 @@ def build_pack_datasets(
                     source_counts[src_id] += 1
                     pack_train_added += 1
 
-    if cursor_p is not None:
-        save_pack_cursor(cursor_p, cursor_state)
+    train_content_hashes = sorted({content_hash_for_row(r) for r in train_rows})
+    eval_content_hashes = sorted({content_hash_for_row(r) for r in eval_rows})
+    train_prompt_hashes = sorted({prompt_hash_for_row(r) for r in train_rows})
+    eval_prompt_hashes = sorted({prompt_hash_for_row(r) for r in eval_rows})
+
+    if cursor_store is not None:
+        def _commit(state: CursorState) -> None:
+            state.offsets.update(offset_updates)
+            state.fresh_eval_offsets.update(fresh_offset_updates)
+            state.local_offsets.update(local_offset_updates)
+            for k, inc in local_epoch_increments.items():
+                state.local_epochs[k] = int(state.local_epochs.get(k, 0)) + int(inc)
+            state.pack_positions.update(pack_pos_updates)
+            state.recent_hashes, _ = _append_bounded_unique(
+                state.recent_hashes,
+                train_content_hashes + train_prompt_hashes,
+                MAX_RECENT_HASHES,
+            )
+            state.fresh_eval_hashes, _ = _append_bounded_unique(
+                state.fresh_eval_hashes,
+                eval_content_hashes + eval_prompt_hashes,
+                MAX_FRESH_EVAL_HASHES,
+            )
+            state.eval_lockout_hashes, _ = _append_bounded_unique(
+                state.eval_lockout_hashes,
+                eval_content_hashes + eval_prompt_hashes,
+                MAX_EVAL_LOCKOUT_HASHES,
+            )
+
+        cursor_store.update(_commit)
 
     rng.shuffle(train_rows)
     return {
         "method": clean_method,
+        "seed": resolved_seed,
         "train": train_rows,
         "eval": eval_rows,
-        "trainHashes": sorted({content_hash_for_row(r) for r in train_rows}),
-        "evalHashes": sorted({content_hash_for_row(r) for r in eval_rows}),
+        "trainHashes": train_content_hashes,
+        "evalHashes": eval_content_hashes,
         "packBreakdown": dict(pack_counts),
         "sourceBreakdown": dict(source_counts),
         "detectedSchemas": detected_schemas,
@@ -1474,6 +1861,9 @@ def fetch_pack_round_files(
     exclude_hashes: Optional[Set[str]] = None,
     local_source_overrides: Optional[Dict[str, Path | str]] = None,
     allow_hf_stream: bool = True,
+    session_id: Optional[str] = None,
+    started_utc: Optional[str] = None,
+    seed: Optional[int] = None,
 ) -> Tuple[Path, int, Dict[str, int], Optional[Path], int]:
     """Write a temporary pack-mixed train JSONL and optional fresh eval JSONL for a round."""
     training_root = Path(cfg.get("round_tmp_dir") or (Path.home() / "oflo" / "training" / "state" / "round_tmp"))
@@ -1485,25 +1875,45 @@ def fetch_pack_round_files(
     inbox_path = Path(cfg["inbox_dataset_path"]) if cfg.get("inbox_dataset_path") else None
     gold_path = Path(cfg["gold_dataset_path"]) if cfg.get("gold_dataset_path") else None
     buffer_dir = resolve_local_buffer_dir(cfg)
-    cached_evals = [
-        Path(p) for p in (cfg.get("dataset_test_path"), cfg.get("dataset_audit_test_path")) if p
-    ]
     cursor_path = Path(cfg["stream_cursor_file"]) if cfg.get("stream_cursor_file") else None
+
+    # Strictly lock out eval files (test_v2.jsonl, audit_test.jsonl, test_hashes.json); NEVER train on them.
+    locked_eval_hashes = _collect_eval_lockout_hashes(cfg)
+    merged_exclude: Set[str] = set(str(h) for h in (exclude_hashes or set()) if h) | locked_eval_hashes
+    if cursor_path is not None and locked_eval_hashes:
+        LockedCursorStore(cursor_path).add_eval_lockout_hashes(locked_eval_hashes)
+
+    eff_session_id = str(
+        session_id
+        or cfg.get("training_session_id")
+        or cfg.get("session_id")
+        or os.environ.get("OFLO_TRAINING_SESSION_ID")
+        or uuid.uuid4().hex[:12]
+    )
+    eff_started_utc = str(
+        started_utc
+        or cfg.get("started_utc")
+        or cfg.get("session_started_utc")
+        or os.environ.get("OFLO_SESSION_STARTED_UTC")
+        or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
 
     built = build_pack_datasets(
         selections,
         method=clean_method,
         target_train_count=target_train,
         target_eval_count=target_eval,
-        exclude_hashes=exclude_hashes,
+        exclude_hashes=merged_exclude,
         local_source_overrides=local_source_overrides,
         inbox_path=inbox_path,
         gold_path=gold_path,
         buffer_dir=buffer_dir,
-        cached_eval_paths=cached_evals,
         cursor_path=cursor_path,
         allow_hf_stream=allow_hf_stream,
-        seed=3407 + int(round_num),
+        seed=seed,
+        session_id=eff_session_id,
+        started_utc=eff_started_utc,
+        round_num=int(round_num),
     )
     ts = int(time.time())
     train_path = write_jsonl(training_root / f"round_{clean_method}_{round_num}_{ts}.jsonl", built["train"])

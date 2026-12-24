@@ -1691,6 +1691,14 @@ mod tests {
             offload_embedding: true,
             sync_every_steps: 20,
             shard_url: "http://192.168.137.1:11438/oflo/cluster/train/rounds/2/shard/host-1".into(),
+            recipe: None,
+            base_checkpoint_round: None,
+            base_checkpoint_sha256: None,
+            assigned_steps: None,
+            allow_disk_offload: false,
+            gpu_device_index: None,
+            max_seq_len_cap: None,
+            weight_source: None,
         };
         let shard_json = serde_json::to_string(&shard).unwrap();
         assert!(shard_json.contains("\"kind\":\"trainShard\""));
@@ -1725,6 +1733,59 @@ mod tests {
         assert!(rp_json.contains("\"poolMode\":\"parallel_slots\""));
         assert!(rp_json.contains("\"rpcReconfiguring\":false"));
         assert!(rp_json.contains("\"linkClass\":\"ethernetDirect\""));
+    }
+
+    #[test]
+    fn capability_rpc_server_ready_and_directive_engine_bundle_version_round_trip() {
+        let default_cap = ClusterNodeCapability::default();
+        assert!(!default_cap.rpc_server_ready);
+        assert!(!default_cap.llama_cpp_ready);
+
+        // Missing rpcServerReady in older JSON defaults to false
+        let minimal_cap: ClusterNodeCapability =
+            serde_json::from_str(r#"{"nodeId":"host-1"}"#).unwrap();
+        assert!(!minimal_cap.rpc_server_ready);
+
+        let mut ready_cap = ClusterNodeCapability::default();
+        ready_cap.node_id = "host-1".into();
+        ready_cap.rpc_server_ready = true;
+        ready_cap.llama_cpp_ready = true;
+        let cap_json = serde_json::to_string(&ready_cap).unwrap();
+        assert!(cap_json.contains("\"rpcServerReady\":true"));
+        assert!(cap_json.contains("\"llamaCppReady\":true"));
+        assert_eq!(
+            serde_json::from_str::<ClusterNodeCapability>(&cap_json).unwrap(),
+            ready_cap
+        );
+
+        let dir = HeartbeatDirective {
+            ok: true,
+            cluster_epoch: 3,
+            lease_state: LeaseState::Active,
+            lease_ttl_sec: 12,
+            expires_utc: Utc::now(),
+            next_heartbeat_sec: 3,
+            assigned_training_tier: TrainingTier::SoloExcluded,
+            assigned_inference_role: InferenceRole::Offline,
+            work_unit_id: None,
+            work_unit: WorkUnitSpec::Standby,
+            training_bundle_version: Some("train-v1".into()),
+            engine_bundle_version: Some("engine-v1".into()),
+            desired_model_digest: None,
+            desired_model_tag: None,
+            message: "ok".into(),
+        };
+        let dir_json = serde_json::to_string(&dir).unwrap();
+        assert!(dir_json.contains("\"engineBundleVersion\":\"engine-v1\""));
+        assert_eq!(
+            serde_json::from_str::<HeartbeatDirective>(&dir_json).unwrap(),
+            dir
+        );
+
+        // Missing engineBundleVersion defaults to None
+        let without_engine = dir_json.replace(",\"engineBundleVersion\":\"engine-v1\"", "");
+        let parsed_without: HeartbeatDirective = serde_json::from_str(&without_engine).unwrap();
+        assert_eq!(parsed_without.engine_bundle_version, None);
     }
 }
 
@@ -1817,6 +1878,146 @@ pub enum InferencePoolMode {
     Hybrid,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainMethod {
+    #[default]
+    #[serde(alias = "Sft", alias = "SFT")]
+    Sft,
+    #[serde(alias = "Grpo", alias = "GRPO")]
+    Grpo,
+    #[serde(alias = "Dpo", alias = "DPO")]
+    Dpo,
+}
+
+impl TrainMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrainMethod::Sft => "sft",
+            TrainMethod::Grpo => "grpo",
+            TrainMethod::Dpo => "dpo",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "grpo" | "rl" => TrainMethod::Grpo,
+            "dpo" | "preference" | "preference_rl" => TrainMethod::Dpo,
+            _ => TrainMethod::Sft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ParallelismMode {
+    #[default]
+    #[serde(alias = "Auto", alias = "AUTO")]
+    Auto,
+    #[serde(alias = "DataParallel", alias = "dataParallel", alias = "dp", alias = "DP", alias = "diloco")]
+    DataParallel,
+    #[serde(
+        alias = "PipelineModelParallel",
+        alias = "pipelineModelParallel",
+        alias = "pipeline",
+        alias = "model_parallel",
+        alias = "pp",
+        alias = "PP"
+    )]
+    PipelineModelParallel,
+    #[serde(alias = "Hybrid", alias = "HYBRID")]
+    Hybrid,
+}
+
+impl ParallelismMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParallelismMode::Auto => "auto",
+            ParallelismMode::DataParallel => "data_parallel",
+            ParallelismMode::PipelineModelParallel => "pipeline_model_parallel",
+            ParallelismMode::Hybrid => "hybrid",
+        }
+    }
+
+    pub fn parse_loose(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "data_parallel" | "dataparallel" | "dp" | "diloco" => ParallelismMode::DataParallel,
+            "pipeline_model_parallel" | "pipelinemodelparallel" | "pipeline" | "model_parallel" | "pp" => {
+                ParallelismMode::PipelineModelParallel
+            }
+            "hybrid" => ParallelismMode::Hybrid,
+            _ => ParallelismMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoundTrainingRecipe {
+    #[serde(default)]
+    pub train_method: TrainMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_rate_end: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_decay: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_grad_norm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_on_responses_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpo_beta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpo_beta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_step_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_steps_remaining: Option<u64>,
+    #[serde(default)]
+    pub require_cluster: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineStagePlan {
+    pub node_id: String,
+    pub stage_index: usize,
+    pub total_stages: usize,
+    pub layer_start: u32,
+    pub layer_end: u32,
+    pub master_addr: String,
+    pub master_port: u16,
+    pub peer_rank: usize,
+    pub world_size: usize,
+    #[serde(default = "default_pipeline_schedule")]
+    pub schedule: String,
+    #[serde(default = "default_pipeline_transport")]
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_device_index: Option<u32>,
+    #[serde(default)]
+    pub has_embed: bool,
+    #[serde(default)]
+    pub has_lm_head: bool,
+    #[serde(default)]
+    pub vram_budget_mb: u64,
+    #[serde(default)]
+    pub replica_group: usize,
+}
+
+fn default_pipeline_schedule() -> String {
+    "1f1b".to_string()
+}
+
+fn default_pipeline_transport() -> String {
+    "gloo".to_string()
+}
+
 /// Single-tenant tagged GPU workload assignment.
 /// Dual-workload VRAM collisions are unrepresentable in the type system.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -1856,6 +2057,43 @@ pub enum WorkUnitSpec {
         offload_embedding: bool,
         sync_every_steps: u32,
         shard_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipe: Option<RoundTrainingRecipe>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_checkpoint_round: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_checkpoint_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assigned_steps: Option<u32>,
+        #[serde(default)]
+        allow_disk_offload: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_device_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_seq_len_cap: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight_source: Option<String>,
+    },
+    TrainPipelineStage {
+        session_id: String,
+        round: u32,
+        base_model_tag: String,
+        base_model_digest: String,
+        lora_r: u32,
+        lora_alpha: u32,
+        target_modules: Vec<String>,
+        batch_size: u32,
+        grad_accum_steps: u32,
+        max_seq_len: u32,
+        stage_plan: PipelineStagePlan,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipe: Option<RoundTrainingRecipe>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_checkpoint_round: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_checkpoint_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shard_url: Option<String>,
     },
     TrainEvalOffload {
         session_id: String,
@@ -1863,6 +2101,12 @@ pub enum WorkUnitSpec {
         base_model_tag: String,
         base_model_digest: String,
         task_kinds: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_round: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_device_index: Option<u32>,
     },
 }
 
@@ -1910,6 +2154,8 @@ pub struct ClusterNodeCapability {
     pub unsloth_available: bool,
     #[serde(default)]
     pub llama_cpp_ready: bool,
+    #[serde(default)]
+    pub rpc_server_ready: bool,
     #[serde(default = "default_rpc_guard_port")]
     pub rpc_server_port: u16,
     #[serde(default = "default_slot_guard_port")]
@@ -1924,6 +2170,18 @@ pub struct ClusterNodeCapability {
     pub observed_steps_per_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_bw_gbps: Option<f64>,
+    #[serde(default)]
+    pub all_cluster_ips: Vec<String>,
+    #[serde(default)]
+    pub disk_offload_allowed: bool,
+    #[serde(default)]
+    pub eval_lora_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_device_index: Option<u32>,
+    #[serde(default)]
+    pub gpus: Vec<GpuDeviceSpec>,
+    #[serde(default)]
+    pub device_slot_id: String,
     #[serde(default = "Utc::now")]
     pub last_heartbeat_utc: DateTime<Utc>,
 }
@@ -1952,6 +2210,7 @@ impl Default for ClusterNodeCapability {
             training_venv_ready: false,
             unsloth_available: false,
             llama_cpp_ready: false,
+            rpc_server_ready: false,
             rpc_server_port: DEFAULT_RPC_GUARD_PORT,
             local_inference_port: DEFAULT_SLOT_GUARD_PORT,
             worker_phase: WorkerPhase::Idle,
@@ -1959,6 +2218,12 @@ impl Default for ClusterNodeCapability {
             sync_progress_pct: None,
             observed_steps_per_sec: None,
             gpu_bw_gbps: None,
+            all_cluster_ips: Vec::new(),
+            disk_offload_allowed: false,
+            eval_lora_capable: false,
+            gpu_device_index: None,
+            gpus: Vec::new(),
+            device_slot_id: String::new(),
             last_heartbeat_utc: Utc::now(),
         }
     }
@@ -1979,6 +2244,14 @@ pub struct ClusterLeaseRecord {
     pub active_work_unit_id: Option<String>,
     #[serde(default)]
     pub assigned_work_unit: WorkUnitSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_peer_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_route_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_slot_id: Option<String>,
     pub capability: ClusterNodeCapability,
 }
 
@@ -1998,6 +2271,8 @@ pub struct HeartbeatRequest {
     pub cluster_epoch: Option<u64>,
     #[serde(default)]
     pub lease_ttl_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rtt_ms: Option<f64>,
     #[serde(default)]
     pub capability: Option<ClusterNodeCapability>,
     #[serde(flatten)]
@@ -2026,6 +2301,8 @@ pub struct HeartbeatDirective {
     pub work_unit: WorkUnitSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub training_bundle_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_bundle_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_model_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

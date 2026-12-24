@@ -17,7 +17,13 @@ param(
     [string]$SyncStrategy = "",
     [int]$SyncEverySteps = 0,
     [ValidateSet("Lan", "Ethernet", "")]
-    [string]$ClusterNetworkMode = ""
+    [string]$ClusterNetworkMode = "",
+    [switch]$FreshSession,
+    [Alias("SessionId")]
+    [string]$TrainingSessionId = "",
+    [ValidateSet("auto", "data_parallel", "pipeline_model_parallel", "hybrid", "")]
+    [string]$ParallelismMode = "",
+    [switch]$RequireCluster
 )
 
 $ErrorActionPreference = "Stop"
@@ -263,10 +269,14 @@ if (Test-Path $ConfigPath) {
             if ($clusterTrainObj.PSObject.Properties['enabled'] -and $null -ne $clusterTrainObj.enabled) {
                 $ClusterTrainingEnabled = [bool]$clusterTrainObj.enabled
             }
-            if ($clusterTrainObj.PSObject.Properties['role'] -and $clusterTrainObj.role) {
-                $EffectiveClusterRole = ([string]$clusterTrainObj.role).Trim()
-            } elseif ($clusterTrainObj.PSObject.Properties['nodeMode'] -and $clusterTrainObj.nodeMode) {
-                $EffectiveClusterRole = ([string]$clusterTrainObj.nodeMode).Trim()
+            # Respect Rust-projected top-level clusterNodeMode / clusterNetworkLinkMode over stale nested keys
+            $hasTopLevelRole = ($cfg.PSObject.Properties['clusterNodeMode'] -and $cfg.clusterNodeMode) -or ($cfg.PSObject.Properties['cluster_node_mode'] -and $cfg.cluster_node_mode)
+            if (-not $hasTopLevelRole) {
+                if ($clusterTrainObj.PSObject.Properties['role'] -and $clusterTrainObj.role) {
+                    $EffectiveClusterRole = ([string]$clusterTrainObj.role).Trim()
+                } elseif ($clusterTrainObj.PSObject.Properties['nodeMode'] -and $clusterTrainObj.nodeMode) {
+                    $EffectiveClusterRole = ([string]$clusterTrainObj.nodeMode).Trim()
+                }
             }
             if ($clusterTrainObj.PSObject.Properties['syncStrategy'] -and $clusterTrainObj.syncStrategy) {
                 $EffectiveSyncStrategy = ([string]$clusterTrainObj.syncStrategy).Trim()
@@ -280,10 +290,13 @@ if (Test-Path $ConfigPath) {
                 $sSteps = [int]$clusterTrainObj.sync_every_steps
                 if ($sSteps -gt 0) { $EffectiveSyncEverySteps = $sSteps }
             }
-            if ($clusterTrainObj.PSObject.Properties['networkLinkMode'] -and $clusterTrainObj.networkLinkMode) {
-                $EffectiveClusterNetMode = ([string]$clusterTrainObj.networkLinkMode).Trim()
-            } elseif ($clusterTrainObj.PSObject.Properties['network_link_mode'] -and $clusterTrainObj.network_link_mode) {
-                $EffectiveClusterNetMode = ([string]$clusterTrainObj.network_link_mode).Trim()
+            $hasTopLevelNet = ($cfg.PSObject.Properties['clusterNetworkLinkMode'] -and $cfg.clusterNetworkLinkMode) -or ($cfg.PSObject.Properties['cluster_network_link_mode'] -and $cfg.cluster_network_link_mode)
+            if (-not $hasTopLevelNet) {
+                if ($clusterTrainObj.PSObject.Properties['networkLinkMode'] -and $clusterTrainObj.networkLinkMode) {
+                    $EffectiveClusterNetMode = ([string]$clusterTrainObj.networkLinkMode).Trim()
+                } elseif ($clusterTrainObj.PSObject.Properties['network_link_mode'] -and $clusterTrainObj.network_link_mode) {
+                    $EffectiveClusterNetMode = ([string]$clusterTrainObj.network_link_mode).Trim()
+                }
             }
             if ($clusterTrainObj.PSObject.Properties['coordinatorUrl'] -and $clusterTrainObj.coordinatorUrl) {
                 $EffectiveCoordinatorUrl = ([string]$clusterTrainObj.coordinatorUrl).Trim()
@@ -1513,33 +1526,59 @@ try {
             if ([string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl)) {
                 $EffectiveCoordinatorUrl = "http://127.0.0.1:11438"
             }
-            $clusterArgs = @(
-                $ClusterTrainerScript,
-                "--config", $ConfigPath,
-                "--role", $clusterCliRole,
-                "--sync-strategy", $clusterSyncCanonical,
-                "--sync-every-steps", "$EffectiveSyncEverySteps",
-                "--network-mode", $clusterNetCanonical,
-                "--bind-host", $bindHostEnv,
-                "--bind-port", $bindPortEnv,
-                "--status-file", $StatusPath
-            )
-            if ($MaxSteps -gt 0) { $clusterArgs += @("--max-steps", "$MaxSteps") }
-            if ($MaxRounds -gt 0) { $clusterArgs += @("--rounds", "$MaxRounds") }
-            if (-not [string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl)) {
-                $clusterArgs += @("--coordinator-url", $EffectiveCoordinatorUrl)
-            }
-            if (-not [string]::IsNullOrWhiteSpace($EffectiveClusterNodes)) {
-                $trimmedNodes = $EffectiveClusterNodes.Trim()
-                if ($trimmedNodes.StartsWith("@") -or (Test-Path -LiteralPath $trimmedNodes)) {
-                    $clusterArgs += @("--nodes-json", $trimmedNodes)
-                } else {
-                    $tmpNodesFile = Join-Path $StateDir ("cluster-nodes.$PID." + [Guid]::NewGuid().ToString("N") + ".json")
-                    [System.IO.File]::WriteAllText($tmpNodesFile, $trimmedNodes, [System.Text.UTF8Encoding]::new($false))
-                    $clusterArgs += @("--nodes-json", "@$tmpNodesFile")
+            if (-not $DryRun -and $clusterCliRole -eq "worker") {
+                # Canonical v2.5 worker launcher (never routes to deleted legacy cluster_trainer HTTP server)
+                $WorkerScriptName = if ($ParallelismMode -ieq "pipeline_model_parallel") { "pipeline_parallel_runner.py" } else { "cluster_worker_runner.py" }
+                $WorkerRunnerScript = Join-Path $ScriptsDir $WorkerScriptName
+                if (-not (Test-Path -LiteralPath $WorkerRunnerScript)) {
+                    $altBaseWorker = Join-Path $BaseDir $WorkerScriptName
+                    if (Test-Path -LiteralPath $altBaseWorker) {
+                        $WorkerRunnerScript = $altBaseWorker
+                    } elseif ($PSScriptRoot) {
+                        $altPssWorker = Join-Path $PSScriptRoot $WorkerScriptName
+                        if (Test-Path -LiteralPath $altPssWorker) { $WorkerRunnerScript = $altPssWorker }
+                    }
                 }
+                if (-not (Test-Path -LiteralPath $WorkerRunnerScript)) {
+                    throw "$WorkerScriptName not found in $ScriptsDir or $BaseDir"
+                }
+                $clusterArgs = @(
+                    $WorkerRunnerScript,
+                    "--config", $ConfigPath,
+                    "--coordinator-url", $EffectiveCoordinatorUrl,
+                    "--sync-every-steps", "$EffectiveSyncEverySteps"
+                )
+                if ($MaxRounds -gt 0) { $clusterArgs += @("--max-rounds", "$MaxRounds") }
+                if (-not [string]::IsNullOrWhiteSpace($TrainingSessionId)) { $clusterArgs += @("--session-id", $TrainingSessionId) }
+            } else {
+                $clusterArgs = @(
+                    $ClusterTrainerScript,
+                    "--config", $ConfigPath,
+                    "--role", $clusterCliRole,
+                    "--sync-strategy", $clusterSyncCanonical,
+                    "--sync-every-steps", "$EffectiveSyncEverySteps",
+                    "--network-mode", $clusterNetCanonical,
+                    "--bind-host", $bindHostEnv,
+                    "--bind-port", $bindPortEnv,
+                    "--status-file", $StatusPath
+                )
+                if ($MaxSteps -gt 0) { $clusterArgs += @("--max-steps", "$MaxSteps") }
+                if ($MaxRounds -gt 0) { $clusterArgs += @("--rounds", "$MaxRounds") }
+                if (-not [string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl)) {
+                    $clusterArgs += @("--coordinator-url", $EffectiveCoordinatorUrl)
+                }
+                if (-not [string]::IsNullOrWhiteSpace($EffectiveClusterNodes)) {
+                    $trimmedNodes = $EffectiveClusterNodes.Trim()
+                    if ($trimmedNodes.StartsWith("@") -or (Test-Path -LiteralPath $trimmedNodes)) {
+                        $clusterArgs += @("--nodes-json", $trimmedNodes)
+                    } else {
+                        $tmpNodesFile = Join-Path $StateDir ("cluster-nodes.$PID." + [Guid]::NewGuid().ToString("N") + ".json")
+                        [System.IO.File]::WriteAllText($tmpNodesFile, $trimmedNodes, [System.Text.UTF8Encoding]::new($false))
+                        $clusterArgs += @("--nodes-json", "@$tmpNodesFile")
+                    }
+                }
+                if ($DryRun) { $clusterArgs += "--dry-run" }
             }
-            if ($DryRun) { $clusterArgs += "--dry-run" }
 
             $clusterPyEnv = @{
                 "OFLO_TRAINING_DIR"               = $BaseDir
@@ -1559,8 +1598,30 @@ try {
                 "PYTHONUTF8"                      = "1"
                 "PYTHONIOENCODING"                = "utf-8"
             }
+            $resolvedClusterTok = ""
             if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_TOKEN)) {
-                $clusterPyEnv["OFLO_CLUSTER_TOKEN"] = $env:OFLO_CLUSTER_TOKEN.Trim()
+                $resolvedClusterTok = $env:OFLO_CLUSTER_TOKEN.Trim()
+            } else {
+                $userHome = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
+                $tokCandidates = @(
+                    (Join-Path $StateDir "cluster-token.txt"),
+                    (Join-Path $userHome "local-aide\state\cluster\gateway-token.txt"),
+                    (Join-Path $userHome "local-aide\state\gateway-token.txt")
+                )
+                foreach ($candTok in $tokCandidates) {
+                    if ($candTok -and (Test-Path -LiteralPath $candTok)) {
+                        try {
+                            $tokText = (Get-Content -LiteralPath $candTok -Raw -Encoding UTF8 -ErrorAction Stop).Trim()
+                            if (-not [string]::IsNullOrWhiteSpace($tokText)) {
+                                $resolvedClusterTok = $tokText
+                                break
+                            }
+                        } catch { }
+                    }
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($resolvedClusterTok)) {
+                $clusterPyEnv["OFLO_CLUSTER_TOKEN"] = $resolvedClusterTok
             }
 
             Invoke-ProcessClean -Tag "cluster_trainer" -FilePath $PythonExe -ArgumentList $clusterArgs -ExtraEnv $clusterPyEnv -TimeoutSec 28800 -IgnoreExitCode -UpdateChildPid
@@ -1630,6 +1691,15 @@ try {
             $crashRetries = 0
             $continuousProfileIdx = 0
             $maxProfileIdx = if ($cfg -and $cfg.gpu_saturation_profiles) { [Math]::Max(0, $cfg.gpu_saturation_profiles.Count - 1) } else { 4 }
+            $effectiveSessionId = if (-not [string]::IsNullOrWhiteSpace($TrainingSessionId)) {
+                $TrainingSessionId.Trim()
+            } elseif ($FreshSession) {
+                [guid]::NewGuid().ToString()
+            } else {
+                ""
+            }
+            $runFreshSession = [bool]$FreshSession
+            $continuousPrewarmSent = $false
             $finalState = "stopped"
             $finalMsg = "Stopped by user"
 
@@ -1678,21 +1748,50 @@ try {
                 if ($MaxRounds -gt 0) { $pyArgs += @("--max-rounds", "$MaxRounds") }
                 if ($StageOnExit) { $pyArgs += "--stage-on-exit" }
                 if ($winEndEpoch -gt 0) { $pyArgs += @("--window-end-epoch", "$winEndEpoch") }
+                if ($runFreshSession) { $pyArgs += "--fresh-session" }
+                if (-not [string]::IsNullOrWhiteSpace($effectiveSessionId)) { $pyArgs += @("--session-id", $effectiveSessionId) }
+                if ($continuousPrewarmSent -or $continuousProfileIdx -gt 0) { $pyArgs += "--skip-prewarm" }
+                if (-not [string]::IsNullOrWhiteSpace($ParallelismMode)) { $pyArgs += @("--parallelism-mode", $ParallelismMode) }
+                if ($RequireCluster) { $pyArgs += "--require-cluster" }
 
                 $contCoordUrl = ""
-                if (-not [string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl)) {
-                    $contCoordUrl = $EffectiveCoordinatorUrl.Trim()
-                } elseif (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_COORDINATOR_URL)) {
-                    $contCoordUrl = $env:OFLO_CLUSTER_COORDINATOR_URL.Trim()
-                } elseif ($IsClusterTraining) {
-                    $contCoordUrl = "http://127.0.0.1:11438"
-                }
-                if (-not [string]::IsNullOrWhiteSpace($contCoordUrl)) {
+                if ($IsClusterTraining) {
+                    if (-not [string]::IsNullOrWhiteSpace($EffectiveCoordinatorUrl)) {
+                        $contCoordUrl = $EffectiveCoordinatorUrl.Trim()
+                    } elseif (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_COORDINATOR_URL)) {
+                        $contCoordUrl = $env:OFLO_CLUSTER_COORDINATOR_URL.Trim()
+                    } else {
+                        $contCoordUrl = "http://127.0.0.1:11438"
+                    }
                     $pyArgs += @("--coordinator-url", $contCoordUrl)
+                }
+
+                $contClusterTok = ""
+                if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_TOKEN)) {
+                    $contClusterTok = $env:OFLO_CLUSTER_TOKEN.Trim()
+                } else {
+                    $contUserHome = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
+                    $contTokCandidates = @(
+                        (Join-Path $StateDir "cluster-token.txt"),
+                        (Join-Path $contUserHome "local-aide\state\cluster\gateway-token.txt"),
+                        (Join-Path $contUserHome "local-aide\state\gateway-token.txt")
+                    )
+                    foreach ($candTok in $contTokCandidates) {
+                        if ($candTok -and (Test-Path -LiteralPath $candTok)) {
+                            try {
+                                $tokText = (Get-Content -LiteralPath $candTok -Raw -Encoding UTF8 -ErrorAction Stop).Trim()
+                                if (-not [string]::IsNullOrWhiteSpace($tokText)) {
+                                    $contClusterTok = $tokText
+                                    break
+                                }
+                            } catch { }
+                        }
+                    }
                 }
 
                 $pyEnv = @{
                     "OFLO_TRAINING_DIR"               = $BaseDir
+                    "OFLO_CLUSTER_COORDINATOR_URL"    = $contCoordUrl
                     "HF_HOME"                         = $HfHome
                     "HUGGINGFACE_HUB_CACHE"           = (Join-Path $HfHome "hub")
                     "HF_DATASETS_CACHE"               = (Join-Path $HfHome "datasets")
@@ -1708,12 +1807,10 @@ try {
                     "PYTHONUTF8"                      = "1"
                     "PYTHONIOENCODING"                = "utf-8"
                 }
-                if (-not [string]::IsNullOrWhiteSpace($contCoordUrl)) {
-                    $pyEnv["OFLO_CLUSTER_COORDINATOR_URL"] = $contCoordUrl
+                if (-not [string]::IsNullOrWhiteSpace($contClusterTok)) {
+                    $pyEnv["OFLO_CLUSTER_TOKEN"] = $contClusterTok
                 }
-                if (-not [string]::IsNullOrWhiteSpace($env:OFLO_CLUSTER_TOKEN)) {
-                    $pyEnv["OFLO_CLUSTER_TOKEN"] = $env:OFLO_CLUSTER_TOKEN.Trim()
-                }
+                $continuousPrewarmSent = $true
                 Invoke-ProcessClean -Tag "continuous_trainer" -FilePath $PythonExe -ArgumentList $pyArgs -ExtraEnv $pyEnv -TimeoutSec 28800 -IgnoreExitCode -UpdateChildPid
                 $rc = [int]$script:LastChildExitCode
                 Write-Log "continuous_trainer.py exited with code $rc"
@@ -1813,6 +1910,7 @@ try {
                         if (-not $wasPromoted) { $finalState = "done" }
                         break
                     }
+                    $runFreshSession = $false
                     continue
                 }
 
@@ -1860,6 +1958,7 @@ try {
                         break
                     }
                     Write-Log "continuous_trainer completed a cycle cleanly (exit 0); starting next continuous cycle with fresh dataset..."
+                    $runFreshSession = $false
                     Start-Sleep -Seconds 2
                     continue
                 }

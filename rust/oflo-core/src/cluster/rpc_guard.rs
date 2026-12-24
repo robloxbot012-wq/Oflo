@@ -5,15 +5,26 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::copy_bidirectional;
+use tokio::io::copy_bidirectional_with_sizes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+
+/// 64 KiB bidirectional copy buffers eliminate syscall churn on 2.5 Gbps Ethernet
+/// tensor streaming while still flushing every small RPC frame immediately.
+const RPC_COPY_BUF_BYTES: usize = 64 * 1024;
+
+/// Enables `TCP_NODELAY` on an RPC socket so small ggml-rpc control/tensor frames
+/// are transmitted immediately without Nagle + delayed-ACK stalls.
+pub(crate) fn configure_rpc_tcp_nodelay(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcGuardConfig {
     pub listen_addr: SocketAddr,
     pub backend_addr: SocketAddr,
     pub coordinator_ip: IpAddr,
+    pub coordinator_ips: Vec<IpAddr>,
     pub bind_link_class: LinkClass,
     pub lease_ttl: Duration,
     pub cluster_epoch: u64,
@@ -26,14 +37,29 @@ impl RpcGuardConfig {
         coordinator_ip: IpAddr,
         bind_link_class: LinkClass,
     ) -> Self {
+        let norm = lan_policy::normalize_ip(coordinator_ip);
         Self {
             listen_addr,
             backend_addr,
-            coordinator_ip: lan_policy::normalize_ip(coordinator_ip),
+            coordinator_ip: norm,
+            coordinator_ips: vec![norm],
             bind_link_class,
             lease_ttl: Duration::from_millis(DEFAULT_CLUSTER_LEASE_TTL_MS),
             cluster_epoch: 1,
         }
+    }
+
+    pub fn effective_coordinator_ips(&self) -> Vec<IpAddr> {
+        let mut out = Vec::new();
+        let primary = lan_policy::normalize_ip(self.coordinator_ip);
+        out.push(primary);
+        for &ip in &self.coordinator_ips {
+            let norm = lan_policy::normalize_ip(ip);
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+        out
     }
 }
 
@@ -48,7 +74,7 @@ pub struct RpcGuardStatsSnapshot {
 
 #[derive(Debug, Clone)]
 struct GuardPolicyState {
-    coordinator_ip: IpAddr,
+    coordinator_ips: Vec<IpAddr>,
     cluster_epoch: u64,
     lease_expires_at: Instant,
     shutdown: bool,
@@ -75,14 +101,26 @@ impl RpcGuardHandle {
     }
 
     pub fn renew_lease(&self, ttl: Duration) -> Result<(), String> {
-        let mut next = self.policy_tx.borrow().clone();
-        if next.shutdown {
+        if self.is_deadman_triggered() {
+            return Err("rpc_guard deadman lease already expired".to_string());
+        }
+        if self.policy_tx.is_closed() {
+            return Err("rpc_guard policy channel closed".to_string());
+        }
+        let mut already_shutdown = false;
+        let new_deadline = Instant::now() + ttl;
+        self.policy_tx.send_if_modified(|state| {
+            if state.shutdown {
+                already_shutdown = true;
+                return false;
+            }
+            state.lease_expires_at = new_deadline;
+            true
+        });
+        if already_shutdown {
             return Err("rpc_guard has already shut down".to_string());
         }
-        next.lease_expires_at = Instant::now() + ttl;
-        self.policy_tx
-            .send(next)
-            .map_err(|_| "rpc_guard policy channel closed".to_string())
+        Ok(())
     }
 
     pub fn update_coordinator(
@@ -98,19 +136,35 @@ impl RpcGuardHandle {
                 "Refusing to pin untrusted Coordinator IP '{norm}' on link class {bind_link_class:?}"
             ));
         }
-        let mut next = self.policy_tx.borrow().clone();
-        if cluster_epoch < next.cluster_epoch {
-            return Err(format!(
-                "Stale cluster_epoch {cluster_epoch} < current {}",
-                next.cluster_epoch
-            ));
+        if self.is_deadman_triggered() {
+            return Err("rpc_guard deadman lease already expired".to_string());
         }
-        next.coordinator_ip = norm;
-        next.cluster_epoch = cluster_epoch;
-        next.lease_expires_at = Instant::now() + ttl;
-        self.policy_tx
-            .send(next)
-            .map_err(|_| "rpc_guard policy channel closed".to_string())
+        if self.policy_tx.is_closed() {
+            return Err("rpc_guard policy channel closed".to_string());
+        }
+        let mut err: Option<String> = None;
+        let new_deadline = Instant::now() + ttl;
+        self.policy_tx.send_if_modified(|state| {
+            if state.shutdown {
+                err = Some("rpc_guard has already shut down".to_string());
+                return false;
+            }
+            if cluster_epoch < state.cluster_epoch {
+                err = Some(format!(
+                    "Stale cluster_epoch {cluster_epoch} < current {}",
+                    state.cluster_epoch
+                ));
+                return false;
+            }
+            state.coordinator_ips = vec![norm];
+            state.cluster_epoch = cluster_epoch;
+            state.lease_expires_at = new_deadline;
+            true
+        });
+        if let Some(msg) = err {
+            return Err(msg);
+        }
+        Ok(())
     }
 
     pub fn is_deadman_triggered(&self) -> bool {
@@ -144,10 +198,21 @@ impl RpcGuardHandle {
 }
 
 /// Validates whether `peer_ip` is permitted to connect to `rpc_guard` given the pinned
-/// Coordinator IP, link class, and active lease expiry.
+/// Coordinator IP allowlist, link class, and active lease expiry.
 pub fn is_peer_allowed(
     peer_ip: IpAddr,
     pinned_coordinator_ip: IpAddr,
+    bind_link_class: LinkClass,
+    lease_expires_at: Instant,
+    now: Instant,
+) -> Result<(), &'static str> {
+    is_peer_allowed_any(peer_ip, &[pinned_coordinator_ip], bind_link_class, lease_expires_at, now)
+}
+
+/// Multi-NIC allowlist check for dual-homed Coordinators (e.g. direct Ethernet + Wi-Fi LAN).
+pub fn is_peer_allowed_any(
+    peer_ip: IpAddr,
+    allowed_coordinator_ips: &[IpAddr],
     bind_link_class: LinkClass,
     lease_expires_at: Instant,
     now: Instant,
@@ -156,11 +221,13 @@ pub fn is_peer_allowed(
         return Err("lease_expired");
     }
     let norm_peer = lan_policy::normalize_ip(peer_ip);
-    let norm_coord = lan_policy::normalize_ip(pinned_coordinator_ip);
     if !lan_policy::is_trusted_cluster_lan_ip(norm_peer, bind_link_class) {
         return Err("untrusted_ip");
     }
-    if norm_peer != norm_coord {
+    if !allowed_coordinator_ips
+        .iter()
+        .any(|ip| lan_policy::normalize_ip(*ip) == norm_peer)
+    {
         return Err("non_coordinator_ip");
     }
     Ok(())
@@ -170,15 +237,17 @@ pub fn is_peer_allowed(
 /// with a strict deadman lease timer (default 15s) that drops active & incoming streams
 /// automatically if Coordinator heartbeats stop.
 pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> {
-    let coord_ip = lan_policy::normalize_ip(cfg.coordinator_ip);
-    if !lan_policy::is_trusted_cluster_lan_ip(coord_ip, cfg.bind_link_class) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Coordinator IP {coord_ip} is not a trusted cluster LAN address for {:?}",
-                cfg.bind_link_class
-            ),
-        ));
+    let coordinator_ips = cfg.effective_coordinator_ips();
+    for &coord_ip in &coordinator_ips {
+        if !lan_policy::is_trusted_cluster_lan_ip(coord_ip, cfg.bind_link_class) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Coordinator IP {coord_ip} is not a trusted cluster LAN address for {:?}",
+                    cfg.bind_link_class
+                ),
+            ));
+        }
     }
     if !lan_policy::is_loopback(cfg.backend_addr.ip()) {
         return Err(io::Error::new(
@@ -190,7 +259,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
     let listener = TcpListener::bind(cfg.listen_addr).await?;
     let local_addr = listener.local_addr()?;
     let (policy_tx, mut policy_rx) = watch::channel(GuardPolicyState {
-        coordinator_ip: coord_ip,
+        coordinator_ips,
         cluster_epoch: cfg.cluster_epoch,
         lease_expires_at: Instant::now() + cfg.lease_ttl,
         shutdown: false,
@@ -209,7 +278,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
 
     let task = tokio::spawn(async move {
         loop {
-            let state = policy_rx.borrow().clone();
+            let state = policy_rx.borrow_and_update().clone();
             if state.shutdown {
                 break;
             }
@@ -235,21 +304,32 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                 accepted = listener.accept() => {
                     let Ok((mut inbound, peer)) = accepted else { break; };
                     let cur = policy_rx.borrow().clone();
-                    match is_peer_allowed(peer.ip(), cur.coordinator_ip, bind_link_class, cur.lease_expires_at, Instant::now()) {
+                    match is_peer_allowed_any(peer.ip(), &cur.coordinator_ips, bind_link_class, cur.lease_expires_at, Instant::now()) {
                         Ok(()) => {
+                            let _ = configure_rpc_tcp_nodelay(&inbound);
                             metrics_loop.accepted_streams.fetch_add(1, Ordering::Relaxed);
                             let m = Arc::clone(&metrics_loop);
                             let mut cancel_policy = policy_rx.clone();
                             let mut cancel_deadman = deadman_tx.subscribe();
                             tokio::spawn(async move {
                                 m.active_streams.fetch_add(1, Ordering::Relaxed);
-                                if let Ok(mut outbound) = TcpStream::connect(backend_addr).await {
-                                    let _ = inbound.set_nodelay(true);
-                                    let _ = outbound.set_nodelay(true);
+                                let outbound_res = tokio::select! {
+                                    res = TcpStream::connect(backend_addr) => Some(res),
+                                    _ = cancel_deadman.wait_for(|&dead| dead) => None,
+                                    _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips) => None,
+                                };
+                                if let Some(Ok(mut outbound)) = outbound_res {
+                                    let _ = configure_rpc_tcp_nodelay(&inbound);
+                                    let _ = configure_rpc_tcp_nodelay(&outbound);
                                     tokio::select! {
-                                        _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
+                                        _ = copy_bidirectional_with_sizes(
+                                            &mut inbound,
+                                            &mut outbound,
+                                            RPC_COPY_BUF_BYTES,
+                                            RPC_COPY_BUF_BYTES,
+                                        ) => {}
                                         _ = cancel_deadman.wait_for(|&dead| dead) => {}
-                                        _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ip != cur.coordinator_ip) => {}
+                                        _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips) => {}
                                     }
                                 }
                                 m.active_streams.fetch_sub(1, Ordering::Relaxed);
@@ -423,6 +503,138 @@ mod tests {
             "Active stream must be torn down when deadman expires, got {closed_res:?}"
         );
         assert_eq!(guard.stats().accepted_streams, 1);
+
+        guard.shutdown().await;
+        backend_task.abort();
+    }
+
+    #[test]
+    fn rpc_guard_ipv4_mapped_ipv6_coordinator_match_and_rejects_spoofed_mapped() {
+        let now = Instant::now();
+        let valid_exp = now + Duration::from_secs(15);
+
+        let coord_v4: IpAddr = "192.168.137.1".parse().unwrap();
+        let coord_v6_mapped: IpAddr = "::ffff:192.168.137.1".parse().unwrap();
+
+        // Dual-stack Windows socket peer ::ffff:192.168.137.1 matches pinned IPv4 192.168.137.1
+        assert!(
+            is_peer_allowed(coord_v6_mapped, coord_v4, LinkClass::WiredEthernet, valid_exp, now)
+                .is_ok()
+        );
+        // Symmetric: pinned IPv4-mapped IPv6 coordinator matches IPv4 peer
+        assert!(
+            is_peer_allowed(coord_v4, coord_v6_mapped, LinkClass::WiredEthernet, valid_exp, now)
+                .is_ok()
+        );
+        // Direct-cable APIPA IPv4-mapped IPv6 allowed ONLY on WiredEthernet
+        let ll_v4: IpAddr = "169.254.10.1".parse().unwrap();
+        let ll_v6_mapped: IpAddr = "::ffff:169.254.10.1".parse().unwrap();
+        assert!(
+            is_peer_allowed(ll_v6_mapped, ll_v4, LinkClass::WiredEthernet, valid_exp, now).is_ok()
+        );
+        assert_eq!(
+            is_peer_allowed(ll_v6_mapped, ll_v4, LinkClass::Wifi, valid_exp, now),
+            Err("untrusted_ip")
+        );
+        // Wrong IPv4-mapped LAN peer and Tailscale IPv4-mapped CGNAT remain rejected
+        let other_mapped: IpAddr = "::ffff:192.168.137.99".parse().unwrap();
+        let ts_mapped: IpAddr = "::ffff:100.64.0.1".parse().unwrap();
+        assert_eq!(
+            is_peer_allowed(other_mapped, coord_v4, LinkClass::WiredEthernet, valid_exp, now),
+            Err("non_coordinator_ip")
+        );
+        assert_eq!(
+            is_peer_allowed(ts_mapped, coord_v4, LinkClass::WiredEthernet, valid_exp, now),
+            Err("untrusted_ip")
+        );
+
+        // RpcGuardConfig::new normalizes IPv4-mapped coordinator IP to canonical IPv4
+        let cfg = RpcGuardConfig::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50053),
+            coord_v6_mapped,
+            LinkClass::WiredEthernet,
+        );
+        assert_eq!(cfg.coordinator_ip, coord_v4);
+    }
+
+    #[tokio::test]
+    async fn rpc_guard_sets_tcp_nodelay_and_preserves_active_stream_across_lease_renewals() {
+        // 1. Prove configure_rpc_tcp_nodelay enables TCP_NODELAY on BOTH inbound and outbound TCP sockets
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe_listener.local_addr().unwrap();
+        let (outbound_res, inbound_res) =
+            tokio::join!(TcpStream::connect(probe_addr), probe_listener.accept());
+        let outbound = outbound_res.unwrap();
+        let (inbound, _) = inbound_res.unwrap();
+        configure_rpc_tcp_nodelay(&inbound).unwrap();
+        configure_rpc_tcp_nodelay(&outbound).unwrap();
+        assert!(inbound.nodelay().unwrap(), "inbound RPC socket must have TCP_NODELAY=true");
+        assert!(outbound.nodelay().unwrap(), "outbound RPC socket must have TCP_NODELAY=true");
+        drop(inbound);
+        drop(outbound);
+        drop(probe_listener);
+
+        // 2. Live echo backend + rpc_guard initialized with IPv4-mapped IPv6 coordinator (::ffff:127.0.0.1)
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = backend_listener.accept().await {
+                let _ = sock.set_nodelay(true);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = RpcGuardConfig {
+            listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            backend_addr,
+            coordinator_ip: "::ffff:127.0.0.1".parse().unwrap(),
+            coordinator_ips: vec!["::ffff:127.0.0.1".parse().unwrap()],
+            bind_link_class: LinkClass::Loopback,
+            lease_ttl: Duration::from_millis(160),
+            cluster_epoch: 1,
+        };
+        cfg.cluster_epoch = 2;
+        let mut guard = start_rpc_guard(cfg).await.unwrap();
+
+        let mut client = TcpStream::connect(guard.local_addr()).await.unwrap();
+        client.set_nodelay(true).unwrap();
+
+        // Repeated heartbeat lease renewals across > 3x initial TTL must NEVER drop the active stream
+        for round in 0u8..5 {
+            let payload = [round.wrapping_add(0x41); 256];
+            client.write_all(&payload).await.unwrap();
+            let mut echo = [0u8; 256];
+            client.read_exact(&mut echo).await.unwrap();
+            assert_eq!(echo, payload);
+            assert_eq!(guard.stats().active_streams, 1);
+
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            guard
+                .renew_lease(Duration::from_millis(180))
+                .expect("lease renewal while active must succeed");
+            assert!(!guard.is_deadman_triggered());
+        }
+        assert_eq!(guard.stats().accepted_streams, 1);
+        assert_eq!(guard.stats().active_streams, 1);
+
+        // Once heartbeats stop, deadman fires and further renew_lease() fails cleanly
+        tokio::time::timeout(Duration::from_secs(2), guard.wait_deadman())
+            .await
+            .expect("deadman must fire when heartbeat stops");
+        assert!(guard.renew_lease(Duration::from_secs(5)).is_err());
 
         guard.shutdown().await;
         backend_task.abort();

@@ -386,6 +386,261 @@ class BackfillLossHistoryHardeningTests(unittest.TestCase):
             self.assertTrue(dataset_stream._is_network_abort_error(RuntimeError("Could not resolve host")))
             self.assertFalse(dataset_stream._is_network_abort_error(RuntimeError("Dataset column missing")))
 
+    def test_fast_parallel_binary_splice_matches_gguf_writer_and_sha256(self) -> None:
+        import hashlib
+        import numpy as np
+        from gguf import GGMLQuantizationType, GGUFReader, GGUFWriter
+        from gguf.quants import dequantize, quantize
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = root / "base-00001-of-00002.gguf"
+            lora_path = root / "adapter.gguf"
+            out_path = root / "merged-00001-of-00002.gguf"
+
+            rng = np.random.default_rng(7)
+            w0 = (rng.standard_normal((64, 64)).astype(np.float32) * 0.05)
+            w1 = (rng.standard_normal((64, 64)).astype(np.float32) * 0.05)
+            untouched = rng.standard_normal((32, 32)).astype(np.float32)
+            a0 = (rng.standard_normal((64, 8)).astype(np.float32) * 0.02)
+            b0 = (rng.standard_normal((8, 64)).astype(np.float32) * 0.02)
+            a1 = (rng.standard_normal((64, 8)).astype(np.float32) * 0.02)
+            b1 = (rng.standard_normal((8, 64)).astype(np.float32) * 0.02)
+            scale = 2.0
+
+            wb = GGUFWriter(str(base_path), "llama")
+            wb.add_string("general.name", "synthetic-test")
+            wb.add_uint32("llama.block_count", 2)
+            wb.add_tensor("blk.0.attn_q.weight", quantize(w0, GGMLQuantizationType.Q8_0), raw_dtype=GGMLQuantizationType.Q8_0)
+            wb.add_tensor("blk.0.unchanged.weight", untouched, raw_dtype=GGMLQuantizationType.F32)
+            wb.add_tensor("blk.1.attn_q.weight", quantize(w1, GGMLQuantizationType.Q8_0), raw_dtype=GGMLQuantizationType.Q8_0)
+            wb.write_header_to_file()
+            wb.write_kv_data_to_file()
+            wb.write_tensors_to_file(progress=False)
+            wb.close()
+
+            wl = GGUFWriter(str(lora_path), "llama")
+            wl.add_tensor("blk.0.attn_q.weight.lora_a", a0, raw_dtype=GGMLQuantizationType.F32)
+            wl.add_tensor("blk.0.attn_q.weight.lora_b", b0, raw_dtype=GGMLQuantizationType.F32)
+            wl.add_tensor("blk.1.attn_q.weight.lora_a", a1, raw_dtype=GGMLQuantizationType.F32)
+            wl.add_tensor("blk.1.attn_q.weight.lora_b", b1, raw_dtype=GGMLQuantizationType.F32)
+            wl.write_header_to_file()
+            wl.write_kv_data_to_file()
+            wl.write_tensors_to_file(progress=False)
+            wl.close()
+
+            merged_cnt, got_sha = export_adapter.merge_lora_into_gguf_with_sha256(base_path, lora_path, out_path, scale=scale)
+            self.assertEqual(merged_cnt, 2)
+            self.assertEqual(got_sha, hashlib.sha256(out_path.read_bytes()).hexdigest())
+
+            # Compare every tensor against exact dequant -> add -> quantize reference.
+            base_r = GGUFReader(str(base_path))
+            out_r = GGUFReader(str(out_path))
+            base_t = {t.name: t for t in base_r.tensors}
+            out_t = {t.name: t for t in out_r.tensors}
+            self.assertEqual(set(out_t.keys()), set(base_t.keys()))
+            self.assertEqual(out_t["blk.0.unchanged.weight"].data.tobytes(), base_t["blk.0.unchanged.weight"].data.tobytes())
+            for name, a, b in (("blk.0.attn_q.weight", a0, b0), ("blk.1.attn_q.weight", a1, b1)):
+                bt = base_t[name]
+                np_shape = tuple(reversed(tuple(int(x) for x in bt.shape)))
+                raw = np.frombuffer(np.ascontiguousarray(np.asarray(bt.data)), dtype=np.uint8)
+                expected_w = np.asarray(dequantize(raw, bt.tensor_type), dtype=np.float32).reshape(np_shape)
+                delta = a @ b
+                expected_w = expected_w + scale * (delta if delta.shape == expected_w.shape else delta.T)
+                expected_q = np.ascontiguousarray(quantize(np.ascontiguousarray(expected_w), bt.tensor_type)).view(np.uint8).tobytes()
+                self.assertEqual(out_t[name].data.tobytes(), expected_q)
+            self.assertEqual(str(out_r.fields["general.name"].contents()), "synthetic-test")
+            export_adapter._close_gguf_reader(out_r)
+            export_adapter._close_gguf_reader(base_r)
+            base_t.clear()
+            out_t.clear()
+            del bt, base_t, out_t, out_r, base_r
+            import gc
+            gc.collect()
+
+    def test_direct_blob_api_create_overwrites_candidate_and_gcs_orphan_blob(self) -> None:
+        import hashlib
+        import http.server
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_root = root / "ollama_models"
+            blobs_dir = models_root / "blobs"
+            live_manifest = models_root / "manifests" / "registry.ollama.ai" / "library" / "mymodel" / "live"
+            cand_manifest = models_root / "manifests" / "registry.ollama.ai" / "library" / "mymodel" / "cand"
+            blobs_dir.mkdir(parents=True)
+            live_manifest.parent.mkdir(parents=True)
+
+            old_unique_bytes = b"old-candidate-only-blob"
+            shared_bytes = b"shared-shard2-bytes"
+            new_s1_bytes = b"new-merged-shard1-bytes"
+            old_unique_sha = hashlib.sha256(old_unique_bytes).hexdigest()
+            shared_sha = hashlib.sha256(shared_bytes).hexdigest()
+            new_s1_sha = hashlib.sha256(new_s1_bytes).hexdigest()
+
+            (blobs_dir / f"sha256-{old_unique_sha}").write_bytes(old_unique_bytes)
+            (blobs_dir / f"sha256-{shared_sha}").write_bytes(shared_bytes)
+
+            live_manifest.write_text(json.dumps({
+                "config": {"digest": f"sha256:{shared_sha}"},
+                "layers": [{"digest": f"sha256:{shared_sha}"}],
+            }), encoding="utf-8")
+            cand_manifest.write_text(json.dumps({
+                "config": {"digest": f"sha256:{old_unique_sha}"},
+                "layers": [
+                    {"digest": f"sha256:{old_unique_sha}"},
+                    {"digest": f"sha256:{shared_sha}"},
+                ],
+            }), encoding="utf-8")
+
+            merged_tmp = blobs_dir / ".oflo-merge-test.tmp"
+            merged_tmp.write_bytes(new_s1_bytes)
+            extra_shard = root / "model-00002-of-00002.gguf"
+            extra_shard.write_bytes(shared_bytes)
+
+            captured: dict[str, Any] = {}
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_HEAD(self) -> None:
+                    if self.path.startswith("/api/blobs/sha256:"):
+                        dg = self.path.split("sha256:", 1)[1]
+                        self.send_response(200 if (blobs_dir / f"sha256-{dg}").is_file() else 404)
+                        self.end_headers()
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    if self.path == "/api/create":
+                        length = int(self.headers.get("Content-Length", "0"))
+                        body = json.loads(self.rfile.read(length).decode("utf-8"))
+                        captured["payload"] = body
+                        # Simulate Ollama overwriting candidate manifest in place.
+                        cand_manifest.write_text(json.dumps({
+                            "config": {"digest": f"sha256:{new_s1_sha}"},
+                            "layers": [
+                                {"digest": f"sha256:{new_s1_sha}"},
+                                {"digest": f"sha256:{shared_sha}"},
+                            ],
+                        }), encoding="utf-8")
+                        resp = b'{"status":"success"}\n'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp)))
+                        self.end_headers()
+                        self.wfile.write(resp)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                url = f"http://127.0.0.1:{srv.server_address[1]}"
+                with mock.patch.dict(os.environ, {"OLLAMA_MODELS": str(models_root)}):
+                    export_adapter.create_ollama_via_merge(
+                        merged_shard1=merged_tmp,
+                        extra_shards=[extra_shard],
+                        candidate_tag="mymodel:cand",
+                        modelfile_path=root / "Modelfile",
+                        params={"num_ctx": 4096, "temperature": 0},
+                        ollama_url=url,
+                        shard1_filename="model-00001-of-00002.gguf",
+                        merged_sha256=new_s1_sha,
+                        state_dir=root / "state",
+                    )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            self.assertEqual(
+                captured["payload"]["files"],
+                {
+                    "model-00001-of-00002.gguf": f"sha256:{new_s1_sha}",
+                    "model-00002-of-00002.gguf": f"sha256:{shared_sha}",
+                },
+            )
+            self.assertEqual(captured["payload"]["parameters"], {"num_ctx": 4096, "temperature": 0})
+            self.assertFalse(merged_tmp.exists(), "temp merged file should be atomically renamed into blob")
+            self.assertTrue((blobs_dir / f"sha256-{new_s1_sha}").is_file())
+            self.assertFalse((blobs_dir / f"sha256-{old_unique_sha}").exists(), "unreferenced old candidate blob must be GC'd")
+            self.assertTrue((blobs_dir / f"sha256-{shared_sha}").is_file(), "shared blob referenced by live tag must be preserved")
+
+    def test_direct_blob_api_create_falls_back_to_cli_on_head_404(self) -> None:
+        import http.server
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_root = root / "ollama_models"
+            (models_root / "blobs").mkdir(parents=True)
+            merged_path = root / "model-00001-of-00002.gguf"
+            merged_path.write_bytes(b"merged-data")
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_HEAD(self) -> None:
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kw: Any) -> mock.MagicMock:
+                calls.append(cmd)
+                m = mock.MagicMock()
+                m.returncode = 0
+                m.stdout = ""
+                m.stderr = ""
+                return m
+
+            try:
+                url = f"http://127.0.0.1:{srv.server_address[1]}"
+                with (
+                    mock.patch.dict(os.environ, {"OLLAMA_MODELS": str(models_root)}),
+                    mock.patch.object(export_adapter.subprocess, "run", side_effect=fake_run),
+                ):
+                    export_adapter.create_ollama_via_merge(
+                        merged_shard1=merged_path,
+                        extra_shards=[],
+                        candidate_tag="mymodel:cand",
+                        modelfile_path=root / "Modelfile",
+                        params={"temperature": 0},
+                        ollama_url=url,
+                    )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            self.assertTrue(any("rm" in c for c in calls))
+            self.assertTrue(any("create" in c for c in calls))
+            self.assertTrue((root / "Modelfile").is_file())
+
+    def test_extra_shard_sha256_cache_avoids_rehash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard = root / "extra-00002-of-00002.gguf"
+            shard.write_bytes(b"first-content")
+            state_dir = root / "state"
+
+            d1 = export_adapter._get_cached_file_sha256(shard, state_dir=state_dir)
+            with mock.patch.object(export_adapter, "_compute_file_sha256", side_effect=AssertionError("should use cache")):
+                d2 = export_adapter._get_cached_file_sha256(shard, state_dir=state_dir)
+            self.assertEqual(d1, d2)
+
+            shard.write_bytes(b"second-content-different-size")
+            d3 = export_adapter._get_cached_file_sha256(shard, state_dir=state_dir)
+            self.assertNotEqual(d3, d1)
+
 
 if __name__ == "__main__":
     unittest.main()
