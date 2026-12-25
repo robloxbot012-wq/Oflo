@@ -398,7 +398,7 @@ public sealed class NodeApplianceTests
             ""nodeId"": ""node-wifi-laptop"",
             ""machineName"": ""WIFI-LAPTOP"",
             ""daemonOnline"": true,
-            ""daemonVersion"": ""2.8.0"",
+            ""daemonVersion"": ""3.0.0"",
             ""operatingState"": ""ElasticHelper"",
             ""workerPhase"": ""training"",
             ""assignedTrainingTier"": ""full_gpu"",
@@ -489,9 +489,9 @@ public sealed class NodeApplianceTests
         Assert.DoesNotContain("zstd", wiredLine);
         Assert.Contains("TRAINING · TRAIN:FULL GPU · GPU 95% · 3.2/s · 0.5 ms", wiredLine);
 
-        // Version 2.8.0 metadata check
+        // Version 3.0.0 metadata check
         var report = NodeSelfTestRunner.Run(includeWindowSmoke: false);
-        Assert.Equal("2.8.0", report.Version);
-        Assert.Equal("2.8.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
+        Assert.Equal("3.0.0", report.Version);
+        Assert.Equal("3.0.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
     }
 }

@@ -40,7 +40,7 @@ public static class NodeSelfTestRunner
         {
             Ok = dtoOk && uiOk,
             App = "OfloNode",
-            Version = "2.8.0",
+            Version = "3.0.0",
             ServerModeDefault = defaultStatus.ServerMode.Level,
             ClusterApplianceDefault = defaultStatus.ServerMode.ClusterAppliance,
             TransportDefault = defaultStatus.Network.TransportMode.ToString(),

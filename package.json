@@ -1,6 +1,6 @@
 {
   "name": "offload-ai",
-  "version": "2.8.0",
+  "version": "3.0.0",
   "description": "Offload paid cloud LLM coding work to your local GPU across 14 AI harnesses (Claude Code, Codex, Cursor, Antigravity, VS Code, Zed & more)",
   "license": "MIT",
   "type": "module",

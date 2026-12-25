@@ -587,7 +587,7 @@ public sealed class HybridMixedLinkTests
                 "training-packs.json"
             };
             foreach (string f in stageableFiles)
-                File.WriteAllText(IOPath.Combine(srcStaging, f), $"# {f} v2.8.0\n");
+                File.WriteAllText(IOPath.Combine(srcStaging, f), $"# {f} v3.0.0\n");
 
             File.WriteAllText(IOPath.Combine(srcStaging, "config.json"), "{\"source\":true}");
             File.WriteAllText(IOPath.Combine(dstWorkDir, "config.json"), "{\"userLocal\":true}");
@@ -640,28 +640,28 @@ public sealed class HybridMixedLinkTests
         string repoRoot = FindRepoRoot();
 
         string pkgJson = File.ReadAllText(IOPath.Combine(repoRoot, "package.json"));
-        Assert.Contains("\"version\": \"2.8.0\"", pkgJson);
+        Assert.Contains("\"version\": \"3.0.0\"", pkgJson);
 
         string ofloCsproj = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Oflo.csproj"));
-        Assert.Contains("<Version>2.8.0</Version>", ofloCsproj);
-        Assert.Contains("<InformationalVersion>2.8.0</InformationalVersion>", ofloCsproj);
+        Assert.Contains("<Version>3.0.0</Version>", ofloCsproj);
+        Assert.Contains("<InformationalVersion>3.0.0</InformationalVersion>", ofloCsproj);
 
         string mainXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "MainWindow.xaml"));
-        Assert.Contains("[v2.8.0]", mainXaml);
+        Assert.Contains("[v3.0.0]", mainXaml);
 
         string settingsXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml"));
-        Assert.Contains("v2.8.0", settingsXaml);
+        Assert.Contains("v3.0.0", settingsXaml);
 
         string nodeCsproj = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "OfloNode.csproj"));
-        Assert.Contains("<Version>2.8.0</Version>", nodeCsproj);
-        Assert.Contains("<InformationalVersion>2.8.0</InformationalVersion>", nodeCsproj);
+        Assert.Contains("<Version>3.0.0</Version>", nodeCsproj);
+        Assert.Contains("<InformationalVersion>3.0.0</InformationalVersion>", nodeCsproj);
 
         string nodeAppCs = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "App.xaml.cs"));
-        Assert.Contains("\"2.8.0\"", nodeAppCs);
+        Assert.Contains("\"3.0.0\"", nodeAppCs);
 
         string nodeMainXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "oflo-node-ui", "NodeMainWindow.xaml"));
-        Assert.Contains("[v2.8.0]", nodeMainXaml);
-        Assert.Contains("OfloNode v2.8.0", nodeMainXaml);
+        Assert.Contains("[v3.0.0]", nodeMainXaml);
+        Assert.Contains("OfloNode v3.0.0", nodeMainXaml);
 
         // Rust lease.rs parity: legacy <= 12s Wi-Fi TTL requests auto-upgrade to 25s
         Assert.Equal(25, ClusterConfigDto.ResolveLeaseTtlForLink("lanWifi", 12));
