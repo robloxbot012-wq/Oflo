@@ -1068,25 +1068,61 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
     if raw_shards.is_empty() {
         return None;
     }
-    if raw_shards.len() == 1 {
-        return Some(raw_shards[0].0.clone());
+
+    // Separate true split-GGUF shards (split.count > 1) from standalone files (single-file models
+    // or auxiliary multimodal mmproj blobs) so multimodal MoE models NEVER link mmproj as a shard!
+    let mut split_shards: Vec<RawShard> = raw_shards
+        .iter()
+        .filter(|(_, _, sp)| sp.is_some_and(|(_, cnt)| cnt > 1))
+        .cloned()
+        .collect();
+
+    if split_shards.is_empty() {
+        // Standalone GGUF(s): ignore auxiliary mmproj blobs and pick the largest model file.
+        let mut candidates: Vec<RawShard> = raw_shards
+            .into_iter()
+            .filter(|(p, _, _)| {
+                let n = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                !n.contains("mmproj")
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return Some(candidates[0].0.clone());
     }
 
-    // Multi-shard GGUF blobs without -00001-of-NNNNN.gguf names: stage zero-copy hardlinks.
-    raw_shards.sort_by(|a, b| match (a.2, b.2) {
+    // Multi-shard GGUF blobs without -00001-of-NNNNN.gguf names: stage zero-copy hardlinks
+    // ordered strictly by GGUF `split.no`.
+    split_shards.sort_by(|a, b| match (a.2, b.2) {
         (Some((no_a, _)), Some((no_b, _))) => no_a.cmp(&no_b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+        _ => b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
     });
 
     let staged_dir = dir.join("staged-shards");
     if fs::create_dir_all(&staged_dir).is_err() {
-        return Some(raw_shards[0].0.clone());
+        return Some(split_shards[0].0.clone());
     }
-    let total = raw_shards.len();
+    let total = split_shards.len();
+    let expected_names: HashSet<String> = (1..=total)
+        .map(|i| format!("model-{i:05}-of-{total:05}.gguf"))
+        .collect();
+    if let Ok(rd) = fs::read_dir(&staged_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_file() && !expected_names.contains(&name) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
     let mut first_path: Option<PathBuf> = None;
-    for (idx, (src, _, _)) in raw_shards.iter().enumerate() {
+    for (idx, (src, _, _)) in split_shards.iter().enumerate() {
         let dst = staged_dir.join(format!("model-{:05}-of-{:05}.gguf", idx + 1, total));
         let needs_link = fs::metadata(&dst)
             .ok()
@@ -1095,7 +1131,7 @@ pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
         if needs_link {
             let _ = fs::remove_file(&dst);
             if fs::hard_link(src, &dst).is_err() && fs::copy(src, &dst).is_err() {
-                return Some(raw_shards[0].0.clone());
+                return Some(split_shards[0].0.clone());
             }
         }
         if idx == 0 {
@@ -4638,5 +4674,56 @@ mod tests {
         assert_eq!(staged_len, gguf_bytes.len() as u64);
 
         srv.abort();
+    }
+
+    #[test]
+    fn stage_gguf_shards_for_worker_orders_split_shards_and_ignores_mmproj() {
+        fn build_minimal_gguf(split: Option<(u16, u16)>, pad: usize) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+            buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+            let kv_cnt: u64 = if split.is_some() { 2 } else { 0 };
+            buf.extend_from_slice(&kv_cnt.to_le_bytes());
+            if let Some((no, cnt)) = split {
+                for (k, v) in [("split.no", no), ("split.count", cnt)] {
+                    buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(k.as_bytes());
+                    buf.extend_from_slice(&2u32.to_le_bytes()); // TYPE_UINT16
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            buf.resize(buf.len() + pad, 0u8);
+            buf
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Write shard 1 (split.no=1, smaller), shard 0 (split.no=0, larger), and an auxiliary mmproj blob
+        fs::write(dir.join("sha256-bbbb"), build_minimal_gguf(Some((1, 2)), 100)).unwrap();
+        fs::write(dir.join("sha256-aaaa"), build_minimal_gguf(Some((0, 2)), 200)).unwrap();
+        fs::write(dir.join("mmproj-f16.gguf"), build_minimal_gguf(None, 50)).unwrap();
+
+        let primary = stage_gguf_shards_for_worker(dir).expect("should stage split shards");
+        assert!(
+            primary.ends_with("model-00001-of-00002.gguf"),
+            "got {}",
+            primary.display()
+        );
+        let staged_dir = dir.join("staged-shards");
+        let s1 = staged_dir.join("model-00001-of-00002.gguf");
+        let s2 = staged_dir.join("model-00002-of-00002.gguf");
+        assert!(s1.is_file() && s2.is_file());
+        assert_eq!(fs::metadata(&s1).unwrap().len(), fs::metadata(dir.join("sha256-aaaa")).unwrap().len());
+        assert_eq!(fs::metadata(&s2).unwrap().len(), fs::metadata(dir.join("sha256-bbbb")).unwrap().len());
+        assert!(!staged_dir.join("model-00003-of-00003.gguf").exists());
+
+        // Standalone model + mmproj must pick the standalone model directly without linking mmproj
+        let tmp2 = tempfile::tempdir().unwrap();
+        let d2 = tmp2.path();
+        fs::write(d2.join("sha256-main"), build_minimal_gguf(None, 400)).unwrap();
+        fs::write(d2.join("mmproj-vision.gguf"), build_minimal_gguf(None, 800)).unwrap();
+        let single = stage_gguf_shards_for_worker(d2).expect("should pick standalone model");
+        assert_eq!(single, d2.join("sha256-main"));
     }
 }

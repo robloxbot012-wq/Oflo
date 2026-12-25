@@ -216,10 +216,16 @@ impl ModelArchitectureSpec {
         }
     }
 
+    pub fn is_moe(&self) -> bool {
+        self.num_experts > 1
+    }
+
     /// Infers a reasonable hardware-agnostic architecture spec from model tag + optional byte size
     /// when a caller omits the full `model` object (e.g. Python `begin_round` with `baseModelTag`).
+    /// Supports all MoE naming conventions (`<Total>b-a<Active>b` like Qwen3/Qwen4/DeepSeek/GLM/GPT-OSS
+    /// and `<E>x<P>b` like Mixtral-8x7B / Llama-4-Scout 16x17B).
     /// Caps inflated multi-blob Ollama manifest sizes against realistic quantization weight footprints
-    /// so auxiliary blobs do not falsely bloat `base_weights_mb` or `gguf_size_mb`.
+    /// so auxiliary blobs (unused MTP heads / mmproj) do not falsely force RPC on solo-fit GPUs.
     pub fn infer_from_tag_and_bytes(tag: &str, digest: &str, size_bytes: u64) -> Self {
         let low = tag.to_ascii_lowercase();
         let mut param_count_b: f64 = 0.0;
@@ -228,12 +234,30 @@ impl ModelArchitectureSpec {
         let mut active_experts: u32 = 1;
 
         for tok in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+            // Mixtral / Llama-4 style MoE: e.g. "8x7b", "8x22b", "16x17b", "128x17b"
+            if let Some((e_str, rest_b)) = tok.split_once('x') {
+                if let Some(p_str) = rest_b.strip_suffix('b') {
+                    if let (Ok(e_cnt), Ok(p_b)) = (e_str.parse::<u32>(), p_str.parse::<f64>()) {
+                        if (2..=512).contains(&e_cnt) && (0.2..=200.0).contains(&p_b) {
+                            num_experts = e_cnt;
+                            active_experts = if e_cnt <= 16 { 2 } else { 4 };
+                            // Shared attention/embeddings reduce raw E*P by ~16% (e.g. 8x7B ~= 47B, 8x22B ~= 141B).
+                            param_count_b = (e_cnt as f64 * p_b * 0.84).clamp(1.0, 1000.0);
+                            active_param_count_b =
+                                (active_experts as f64 * p_b * 0.92).min(param_count_b);
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(rest) = tok.strip_prefix('a').and_then(|s| s.strip_suffix('b')) {
                 if let Ok(v) = rest.parse::<f64>() {
                     if v > 0.0 && v <= 200.0 {
                         active_param_count_b = v;
-                        num_experts = 128;
-                        active_experts = 8;
+                        if num_experts <= 1 {
+                            num_experts = 128;
+                            active_experts = 8;
+                        }
                     }
                 }
             } else if let Some(num_s) = tok.strip_suffix('b') {
@@ -244,15 +268,37 @@ impl ModelArchitectureSpec {
                 }
             }
         }
+        // Recognize well-known MoE families even when the tag omits "a<N>b" or "<E>x<P>b".
+        if num_experts <= 1
+            && (low.contains("moe")
+                || low.contains("mixtral")
+                || low.contains("deepseek-v2")
+                || low.contains("deepseek-v3")
+                || low.contains("deepseek-r1")
+                || low.contains("gpt-oss")
+                || low.contains("llama4")
+                || low.contains("llama-4"))
+        {
+            num_experts = 64;
+            active_experts = 8;
+        }
 
         let (quant_bits, quant_explicit): (f64, bool) = if low.contains("iq4_xs") || low.contains("iq4xs") {
             (4.05, true)
+        } else if low.contains("iq4_nl") || low.contains("iq4nl") || low.contains("mxfp4") {
+            (4.25, true)
         } else if low.contains("q4_0") || low.contains("q40") {
             (4.15, true)
         } else if low.contains("q4_k") || low.contains("q4km") || low.contains("q4ks") || low.contains("q4_") {
             (4.5, true)
+        } else if low.contains("iq3_xxs") {
+            (3.1, true)
+        } else if low.contains("iq3_xs") {
+            (3.3, true)
         } else if low.contains("q3_k") || low.contains("q3km") || low.contains("iq3") {
             (3.5, true)
+        } else if low.contains("iq2_xxs") {
+            (2.1, true)
         } else if low.contains("q2_k") || low.contains("iq2") {
             (2.6, true)
         } else if low.contains("q5_k") || low.contains("q5km") || low.contains("q5_0") {
@@ -2704,6 +2750,9 @@ pub struct InferencePoolOptions {
     pub draft_demoted: bool,
     /// Total transformer decoder layers for contiguous pipeline stage display (defaults to 48).
     pub model_layers: Option<u32>,
+    /// True when the active model is a Mixture-of-Experts architecture (detected from GGUF
+    /// `expert_count > 1` or tag heuristics), enabling MoE-aware partial expert offload on SlotWorkers.
+    pub is_moe: bool,
 }
 
 /// Result of `plan_inference_pool` driving `WorkUnitSpec` dispatch, `llama-server` RPC flags,
@@ -2766,16 +2815,44 @@ fn find_compatible_draft_model<'a>(
         .next()
         .unwrap_or("")
         .to_string();
+    let normalize_family = |s: &str| -> &'static str {
+        if s.contains("qwen4") || s.contains("qwen3.5") || s.contains("qwen35") {
+            "qwen4"
+        } else if s.contains("qwen3") {
+            "qwen3"
+        } else if s.contains("qwen2") {
+            "qwen2"
+        } else if s.contains("deepseek") {
+            "deepseek"
+        } else if s.contains("mixtral") || s.contains("mistral") {
+            "mistral"
+        } else if s.contains("llama4") || s.contains("llama-4") {
+            "llama4"
+        } else if s.contains("llama") {
+            "llama"
+        } else if s.contains("glm") {
+            "glm"
+        } else if s.contains("gemma") {
+            "gemma"
+        } else if s.contains("gpt-oss") || s.contains("gptoss") {
+            "gptoss"
+        } else {
+            ""
+        }
+    };
+    let target_norm = normalize_family(&target_lower);
     worker
         .available_draft_models
         .iter()
         .find(|d| {
             let fam = d.family.to_ascii_lowercase();
             let tag = d.tag.to_ascii_lowercase();
-            (!target_family.is_empty()
-                && (fam == target_family
-                    || tag.contains(&target_family)
-                    || (target_lower.contains("glimmer") && tag.contains("dflash"))))
+            let draft_norm = normalize_family(&format!("{fam} {tag}"));
+            (!target_norm.is_empty() && draft_norm == target_norm)
+                || (!target_family.is_empty()
+                    && (fam == target_family
+                        || tag.contains(&target_family)
+                        || (target_lower.contains("glimmer") && tag.contains("dflash"))))
                 || (fam == "universal_draft" && !d.path.is_empty())
         })
 }
@@ -3109,7 +3186,9 @@ pub fn plan_inference_pool_with_options(
                         total_stages: None,
                     },
                 );
-            } else if w.llama_cpp_ready && w_usable >= (model_gguf_mb as f64 * 0.65) {
+            } else if w.llama_cpp_ready
+                && w_usable >= (model_gguf_mb as f64 * if opts.is_moe { 0.50 } else { 0.65 })
+            {
                 let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
                 let slot_port = if w.local_inference_port > 0 {
                     w.local_inference_port
@@ -5380,5 +5459,55 @@ mod tests {
             assert!(inf_plan.node_activities[0].precise_activity.contains("Pipeline Stage 1/2"));
             assert!(inf_plan.node_activities[1].precise_activity.contains("Pipeline Stage 2/2"));
         }
+    }
+
+    #[test]
+    fn generalized_moe_architectures_size_stage_and_match_drafts_across_all_families() {
+        let cases = [
+            ("qwen4-35b-a3b:iq4xs", 32_034_705_728u64, 18_000u64, 21_500u64, true),
+            ("mixtral:8x7b-q4_k_m", 26_000_000_000u64, 23_000u64, 29_000u64, true),
+            ("mixtral:8x22b-iq3_xs", 60_000_000_000u64, 52_000u64, 65_000u64, true),
+            ("llama-4-scout-16x17b:q4_k_m", 65_000_000_000u64, 55_000u64, 72_000u64, true),
+            ("qwen3-coder-next-80b-a3b:iq4_xs", 46_000_000_000u64, 42_000u64, 48_000u64, true),
+            ("glm-4.5-air-106b-a12b:mxfp4", 60_000_000_000u64, 55_000u64, 66_000u64, true),
+            ("deepseek-v2-lite-16b-a2.4b:q4_k_m", 10_000_000_000u64, 8_500u64, 11_000u64, true),
+            ("gpt-oss-20b:mxfp4", 12_000_000_000u64, 10_500u64, 13_000u64, true),
+        ];
+        for (tag, bytes, min_mb, max_mb, expect_moe) in cases {
+            let spec = ModelArchitectureSpec::infer_from_tag_and_bytes(tag, "sha256:gen", bytes);
+            assert_eq!(spec.is_moe(), expect_moe, "is_moe mismatch for {tag}");
+            let mb = spec.effective_gguf_size_mb();
+            assert!(
+                (min_mb..=max_mb).contains(&mb),
+                "{tag} expected gguf_mb in [{min_mb}, {max_mb}], got {mb}"
+            );
+        }
+
+        // Cross-family draft matching works for Mixtral -> Mistral draft & Qwen4 -> Qwen3.5 draft
+        let worker = ClusterNodeCapability {
+            available_draft_models: vec![
+                DraftModelDescriptor {
+                    tag: "mistral-0.5b:q4_k_m".into(),
+                    family: "mistral".into(),
+                    path: "C:\\drafts\\mistral-0.5b.gguf".into(),
+                    size_mb: 512,
+                    digest: "sha256:mistral-draft".into(),
+                },
+                DraftModelDescriptor {
+                    tag: "qwen3.5-0.8b:q4_k_m".into(),
+                    family: "qwen3.5".into(),
+                    path: "C:\\drafts\\qwen35-0.8b.gguf".into(),
+                    size_mb: 700,
+                    digest: "sha256:qwen35-draft".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let m_draft = find_compatible_draft_model(&worker, "mixtral:8x7b-q4_k_m", None)
+            .expect("Mixtral must match Mistral draft");
+        assert_eq!(m_draft.tag, "mistral-0.5b:q4_k_m");
+        let q_draft = find_compatible_draft_model(&worker, "qwen4-35b-a3b:iq4xs", None)
+            .expect("Qwen4 must match Qwen3.5 draft");
+        assert_eq!(q_draft.tag, "qwen3.5-0.8b:q4_k_m");
     }
 }

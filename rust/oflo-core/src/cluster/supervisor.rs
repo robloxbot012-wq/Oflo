@@ -2847,6 +2847,53 @@ impl ClusterSupervisorState {
         cap
     }
 
+    /// Resolves generalized active model sizing `(model_gguf_mb, model_layers, is_moe)` from
+    /// real GGUF header metadata (when present in config or on disk) plus tag/size heuristics
+    /// so ANY Mixture-of-Experts or dense model works without hardcoding model names.
+    fn resolve_active_model_sizing(
+        cfg: &crate::models::OfloConfig,
+        model_tag: &str,
+        model_digest: &str,
+    ) -> (u64, Option<u32>, bool) {
+        let arch_spec = ModelArchitectureSpec::infer_from_tag_and_bytes(
+            model_tag,
+            model_digest,
+            cfg.active_model.size_bytes.max(0) as u64,
+        );
+        let gguf_hdr = cfg.active_model.gguf.clone().or_else(|| {
+            cfg.active_model
+                .gguf_paths
+                .first()
+                .and_then(|p| crate::gguf::read_gguf_header_from_path(std::path::Path::new(p)))
+        });
+        let model_layers = gguf_hdr
+            .as_ref()
+            .filter(|h| h.block_count > 0)
+            .map(|h| h.block_count as u32);
+        let is_moe = gguf_hdr
+            .as_ref()
+            .is_some_and(|h| h.expert_count > 1)
+            || arch_spec.is_moe();
+        // When single-shard GGUF tensor totals are known directly from the header, prefer exact
+        // active tensor bytes (automatically excluding unused MTP/mmproj tensors).
+        let model_gguf_mb = if cfg.active_model.gguf_paths.len() <= 1 {
+            if let Some(ref h) = gguf_hdr {
+                let active_bytes = h.routed_expert_bytes.saturating_add(h.non_expert_bytes);
+                let active_mb = active_bytes / (1024 * 1024);
+                if active_mb >= 512 {
+                    active_mb
+                } else {
+                    arch_spec.effective_gguf_size_mb().max(512)
+                }
+            } else {
+                arch_spec.effective_gguf_size_mb().max(512)
+            }
+        } else {
+            arch_spec.effective_gguf_size_mb().max(512)
+        };
+        (model_gguf_mb, model_layers, is_moe)
+    }
+
     pub fn recompute_inference_pool_payload(&self, now: DateTime<Utc>) -> RouterBackendsPushPayload {
         let cfg = self.config_store.load();
         let primary_cap = self.local_coordinator_capability();
@@ -2870,13 +2917,8 @@ impl ClusterSupervisorState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| cfg.active_model.digest.clone());
-        let model_gguf_mb = ModelArchitectureSpec::infer_from_tag_and_bytes(
-            &model_tag,
-            &model_digest,
-            cfg.active_model.size_bytes.max(0) as u64,
-        )
-        .effective_gguf_size_mb()
-        .max(512);
+        let (model_gguf_mb, model_layers, is_moe) =
+            Self::resolve_active_model_sizing(&cfg, &model_tag, &model_digest);
         let max_slots = cfg.slots.resolved_count.max(1) as u32;
         let ctx_size = cfg.slots.kv_per_slot_tokens.max(4096) as u32;
         let token = self
@@ -2892,7 +2934,8 @@ impl ClusterSupervisorState {
                 .clone()
                 .or_else(|| cfg.cluster.draft_model_tag.clone()),
             draft_demoted: false,
-            model_layers: None,
+            model_layers,
+            is_moe,
         };
         let plan = plan_inference_pool_with_options(
             self.lease_registry.current_epoch(),
@@ -3014,13 +3057,8 @@ impl ClusterSupervisorState {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| cfg.active_model.digest.clone());
-                let model_gguf_mb = ModelArchitectureSpec::infer_from_tag_and_bytes(
-                    &model_tag,
-                    &model_digest,
-                    cfg.active_model.size_bytes.max(0) as u64,
-                )
-                .effective_gguf_size_mb()
-                .max(512);
+                let (model_gguf_mb, model_layers, is_moe) =
+                    Self::resolve_active_model_sizing(&cfg, &model_tag, &model_digest);
                 let router_url = st_collect
                     .router_push_url
                     .lock()
@@ -3052,7 +3090,8 @@ impl ClusterSupervisorState {
                             .clone()
                             .or_else(|| cfg.cluster.draft_model_tag.clone()),
                         draft_demoted: false,
-                        model_layers: None,
+                        model_layers,
+                        is_moe,
                     },
                     training_active: st_collect.is_cluster_training_active(),
                     router_base_url,
