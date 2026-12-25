@@ -3020,6 +3020,62 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal(70.0, cards[1].ExpectedComputeLoadPct);
     }
 
+    [Fact]
+    public void LocalAiTestSettingsPanel_ResolvesTargetsAcrossRoles_AndParsesStreamingDeltas()
+    {
+        var standalone = OfloConfig.Default with
+        {
+            Role = OfloRole.Standalone,
+            ActiveModel = ActiveModelSelection.Empty with { Tag = "qwen3:8b" }
+        };
+        var localTarget = LocalAiTestSettingsPanel.ResolveInferenceTarget(standalone);
+        Assert.Equal("http://127.0.0.1:11434/v1/chat/completions", localTarget.ChatCompletionsUrl);
+        Assert.False(localTarget.IsRemoteHost);
+        Assert.Equal("qwen3:8b", localTarget.ConfiguredModelTag);
+
+        var clusterHost = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host, ContributeHostHardware = true },
+            LanHost = new LanHostBinding(Ip: "192.168.137.1", HostName: "ServerPC", RouterPort: 11434, MonitorPort: 11435, PairedAtUtc: DateTimeOffset.UtcNow),
+            ActiveModel = ActiveModelSelection.Empty with { Tag = "qwen4-35b-a3b:iq4xs" }
+        };
+        var remoteTarget = LocalAiTestSettingsPanel.ResolveInferenceTarget(clusterHost);
+        Assert.Equal("http://192.168.137.1:11434/v1/chat/completions", remoteTarget.ChatCompletionsUrl);
+        Assert.True(remoteTarget.IsRemoteHost);
+        Assert.Contains("ServerPC", remoteTarget.HostLabel);
+
+        var delta = LocalAiTestSettingsPanel.TryExtractStreamDelta(
+            @"data: {""model"":""qwen4-35b-a3b:iq4xs"",""choices"":[{""delta"":{""content"":""Hello""}}],""usage"":{""completion_tokens"":4},""timings"":{""predicted_per_second"":48.2}}");
+        Assert.False(delta.IsDone);
+        Assert.Equal("Hello", delta.ContentDelta);
+        Assert.Equal("qwen4-35b-a3b:iq4xs", delta.ModelName);
+        Assert.Equal(4, delta.CompletionTokens);
+        Assert.Equal(48.2, delta.ReportedTokPerSec);
+
+        var done = LocalAiTestSettingsPanel.TryExtractStreamDelta("data: [DONE]");
+        Assert.True(done.IsDone);
+
+        string summary = LocalAiTestSettingsPanel.FormatMetricsSummary("DONE", "qwen4-35b-a3b:iq4xs", 240.4, 32, 48.2, 0.91);
+        Assert.Contains("DONE", summary);
+        Assert.Contains("240 ms", summary);
+        Assert.Contains("48.2 tok/s", summary);
+    }
+
+    [Fact]
+    public void SettingsSheet_TestTab_PositionedBetweenClusterAndGeneralInXamlAndCodeBehind()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
+        string sheetCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml.cs"));
+        int clusterIdx = sheetCs.IndexOf("new TabSpec(\"cluster\", \"CLUSTER\")", StringComparison.Ordinal);
+        int testIdx = sheetCs.IndexOf("new TabSpec(\"test\", \"TEST\")", StringComparison.Ordinal);
+        int generalIdx = sheetCs.IndexOf("new TabSpec(\"general\", \"GENERAL\")", StringComparison.Ordinal);
+
+        Assert.True(clusterIdx > 0, "Expected CLUSTER tab in SettingsSheet.xaml.cs");
+        Assert.True(testIdx > clusterIdx, "Expected TEST tab right after CLUSTER");
+        Assert.True(generalIdx > testIdx, "Expected TEST tab right before GENERAL");
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

@@ -147,7 +147,10 @@
                         <!-- Tab 5: CLUSTER (visible when LAN Cluster mode is active) -->
                         <settings:ClusterSettingsPanel x:Name="ClusterTabPanel" Visibility="Collapsed"/>
 
-                        <!-- Tab 6: GENERAL -->
+                        <!-- Tab 6: TEST (local / cluster AI prompt tester, between CLUSTER and GENERAL) -->
+                        <settings:LocalAiTestSettingsPanel x:Name="TestTabPanel" Visibility="Collapsed"/>
+
+                        <!-- Tab 7: GENERAL -->
                         <StackPanel x:Name="GeneralTabPanel" Visibility="Collapsed">
                             <!-- Automatic Taskbar App Updates -->
                             <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">

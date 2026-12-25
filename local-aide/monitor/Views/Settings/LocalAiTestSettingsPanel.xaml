@@ -1,0 +1,232 @@
+<UserControl x:Class="LocalAideMonitor.Views.Settings.LocalAiTestSettingsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <StackPanel>
+        <!-- Header & Live Target Status Card -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,6">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="StatusPillBorder"
+                                Background="{DynamicResource TintLocalBg}"
+                                BorderBrush="{DynamicResource SignalLocal}"
+                                BorderThickness="1"
+                                CornerRadius="0"
+                                Padding="7,2"
+                                Margin="0,0,6,0"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="StatusPillText"
+                                       Text="CHECKING..."
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource SignalLocal}"/>
+                        </Border>
+                        <Button x:Name="RefreshTargetBtn"
+                                Content="[ REFRESH ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="9,3"
+                                MinHeight="24"
+                                FontSize="10"
+                                ToolTip="Re-probe local / cluster AI endpoint, active model, and GPU pool status"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="RefreshTarget_Click"/>
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock Text="[ LOCAL AI PROMPT TEST ]" Style="{DynamicResource TypeCaption}"/>
+                        <TextBlock Text="Send a live prompt directly to your local or clustered AI to verify responses, latency, and speed."
+                                   Style="{DynamicResource TypeCallout}"
+                                   FontSize="11"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <Grid Margin="0,4,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock x:Name="TargetEndpointText"
+                                   Text="Endpoint: http://127.0.0.1:11434/v1/chat/completions"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   FontSize="10.5"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TargetClusterInfoText"
+                                   Text="Model: detecting... · Pool: detecting..."
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextTertiary}"
+                                   FontSize="10"
+                                   Margin="0,2,0,0"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- Prompt Input Card -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="PRESETS:"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextTertiary}"
+                                   FontSize="9.5"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,6,0"/>
+                        <Button Content="[ PING ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="7,2"
+                                MinHeight="22"
+                                FontSize="9.5"
+                                Margin="0,0,4,0"
+                                Tag="Say hello in one short sentence and confirm you are running locally."
+                                Click="PresetPrompt_Click"/>
+                        <Button Content="[ CODE ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="7,2"
+                                MinHeight="22"
+                                FontSize="9.5"
+                                Margin="0,0,4,0"
+                                Tag="Write a concise 5-line Python function to reverse a string without using slicing."
+                                Click="PresetPrompt_Click"/>
+                        <Button Content="[ LOGIC ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="7,2"
+                                MinHeight="22"
+                                FontSize="9.5"
+                                Tag="If a server has 24 GB VRAM and a second GPU adds 16 GB VRAM, what is the combined VRAM and 62/38 split in GB? Answer briefly."
+                                Click="PresetPrompt_Click"/>
+                    </StackPanel>
+                    <TextBlock Text="[ PROMPT ]  (Ctrl+Enter to send)"
+                               Style="{DynamicResource TypeCaption}"
+                               VerticalAlignment="Center"/>
+                </DockPanel>
+
+                <TextBox x:Name="PromptInputBox"
+                         Text="Say hello in one short sentence and confirm you are running locally."
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         MinHeight="72"
+                         MaxHeight="140"
+                         VerticalScrollBarVisibility="Auto"
+                         Padding="9,7"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="11.5"
+                         Background="{DynamicResource SurfaceWindow}"
+                         Foreground="{DynamicResource TextPrimary}"
+                         CaretBrush="{DynamicResource SignalLocal}"
+                         BorderBrush="{DynamicResource BorderStrong}"
+                         BorderThickness="1"
+                         PreviewKeyDown="PromptInputBox_PreviewKeyDown"/>
+
+                <DockPanel Margin="0,8,0,0">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button x:Name="ClearOutputBtn"
+                                Content="[ CLEAR ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="10,4"
+                                MinHeight="28"
+                                FontSize="10.5"
+                                Margin="0,0,6,0"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="ClearOutput_Click"/>
+                        <Button x:Name="StopPromptBtn"
+                                Content="[ STOP ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="10,4"
+                                MinHeight="28"
+                                FontSize="10.5"
+                                Margin="0,0,6,0"
+                                IsEnabled="False"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="StopPrompt_Click"/>
+                        <Button x:Name="SendPromptBtn"
+                                Content="[ SEND PROMPT ]"
+                                Style="{DynamicResource ApplePrimaryButton}"
+                                Padding="14,4"
+                                MinHeight="28"
+                                FontSize="10.5"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="SendPrompt_Click"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="MAX TOKENS"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   FontSize="10"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,6,0"/>
+                        <ComboBox x:Name="MaxTokensCombo"
+                                  Width="78"
+                                  Height="26"
+                                  FontFamily="{StaticResource MonoFontFamily}"
+                                  FontSize="11"
+                                  SelectedIndex="1"
+                                  VerticalContentAlignment="Center">
+                            <ComboBoxItem Content="128"/>
+                            <ComboBoxItem Content="256"/>
+                            <ComboBoxItem Content="512"/>
+                            <ComboBoxItem Content="1024"/>
+                        </ComboBox>
+                    </StackPanel>
+                </DockPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Live Output & Telemetry Card -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,6">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,6">
+                    <Button x:Name="CopyOutputBtn"
+                            DockPanel.Dock="Right"
+                            Content="[ COPY OUTPUT ]"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            Padding="9,2"
+                            MinHeight="22"
+                            FontSize="9.5"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="CopyOutput_Click"/>
+                    <TextBlock Text="[ LOCAL AI OUTPUT ]"
+                               Style="{DynamicResource TypeCaption}"
+                               VerticalAlignment="Center"/>
+                </DockPanel>
+
+                <!-- Measured Run Telemetry Strip -->
+                <Border Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        Padding="8,5"
+                        Margin="0,0,0,8">
+                    <TextBlock x:Name="MetricsSummaryText"
+                               Text="READY · Send a prompt above to measure first-token latency, output tokens, and tok/s."
+                               Style="{DynamicResource TypeCaption}"
+                               Foreground="{DynamicResource TextSecondary}"
+                               FontSize="10"
+                               TextWrapping="Wrap"/>
+                </Border>
+
+                <TextBox x:Name="OutputBox"
+                         IsReadOnly="True"
+                         TextWrapping="Wrap"
+                         MinHeight="170"
+                         MaxHeight="300"
+                         VerticalScrollBarVisibility="Auto"
+                         Padding="10,8"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="11.5"
+                         Background="{DynamicResource SurfaceWindow}"
+                         Foreground="{DynamicResource TextPrimary}"
+                         BorderBrush="{DynamicResource BorderStrong}"
+                         BorderThickness="1"
+                         Text="Output from your local AI will stream here..."/>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</UserControl>

@@ -70,6 +70,7 @@ public partial class SettingsSheet : UserControl
     public TrainingSettingsPanel TrainingPanel => TrainingTabPanel;
     public ServerSettingsPanel ServerPanel => ServerTabPanel;
     public ClusterSettingsPanel ClusterPanel => ClusterTabPanel;
+    public LocalAiTestSettingsPanel TestPanel => TestTabPanel;
 
     public string ActiveTabName => _tabs.FirstOrDefault(t => string.Equals(t.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase))?.Label ?? "CONNECT";
 
@@ -270,6 +271,7 @@ public partial class SettingsSheet : UserControl
             _tabs.Add(new TabSpec("server", "SERVER"));
         if (showCluster)
             _tabs.Add(new TabSpec("cluster", "CLUSTER"));
+        _tabs.Add(new TabSpec("test", "TEST"));
         _tabs.Add(new TabSpec("general", "GENERAL"));
 
         _tabButtons.Clear();
@@ -328,6 +330,7 @@ public partial class SettingsSheet : UserControl
                 TrainingTabPanel.Visibility = Visibility.Collapsed;
                 ServerTabPanel.Visibility = Visibility.Collapsed;
                 ClusterTabPanel.Visibility = Visibility.Collapsed;
+                TestTabPanel.Visibility = Visibility.Collapsed;
                 GeneralTabPanel.Visibility = Visibility.Collapsed;
             }
         }
@@ -593,6 +596,10 @@ public partial class SettingsSheet : UserControl
             daemonService: _clusterDaemonService,
             discoveryService: _discoveryService,
             pairingManager: _pairingManager);
+        TestTabPanel.Configure(
+            configStore: _ofloConfigStore,
+            controlClient: _controlClient,
+            clusterDaemonService: _clusterDaemonService);
         RebuildTabStrip(_ofloConfigStore.Load(), force: true);
         _ofloPanelsWired = true;
     }
@@ -620,6 +627,7 @@ public partial class SettingsSheet : UserControl
             "training" or "schedule" or "train" or "window" or "3" => "training",
             "server" or "server-mode" or "server_mode" or "server mode" => _serverTabVisible ? "server" : "connect",
             "cluster" or "lan-cluster" or "lan_cluster" or "mesh" => _clusterTabVisible ? "cluster" : "connect",
+            "test" or "prompt" or "prompt-test" or "ai-test" or "playground" => "test",
             "general" or "preferences" or "4" or "5" or "6" => "general",
             _ => "connect"
         };
@@ -719,6 +727,7 @@ public partial class SettingsSheet : UserControl
         TrainingTabPanel.Visibility = string.Equals(key, "training", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
         ServerTabPanel.Visibility = string.Equals(key, "server", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
         ClusterTabPanel.Visibility = string.Equals(key, "cluster", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        TestTabPanel.Visibility = string.Equals(key, "test", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
         GeneralTabPanel.Visibility = string.Equals(key, "general", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
 
         UpdateTabButtonStyles();
@@ -733,6 +742,7 @@ public partial class SettingsSheet : UserControl
             else if (string.Equals(key, "training", StringComparison.OrdinalIgnoreCase)) TrainingTabPanel.RefreshFromConfig();
             else if (string.Equals(key, "server", StringComparison.OrdinalIgnoreCase)) ServerTabPanel.RefreshView();
             else if (string.Equals(key, "cluster", StringComparison.OrdinalIgnoreCase)) ClusterTabPanel.RefreshView();
+            else if (string.Equals(key, "test", StringComparison.OrdinalIgnoreCase)) TestTabPanel.RefreshStatus();
             else if (string.Equals(key, "general", StringComparison.OrdinalIgnoreCase))
             {
                 RefreshEnvironmentDiscovery();
