@@ -1487,6 +1487,196 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
     Err("engine-config.json missing valid modelPath / active-shards.manifest.json / fallbackModelPath".to_string())
 }
 
+/// Checks whether `engine_dir` already contains a complete, ABI-matched `b13642` CUDA+RPC
+/// `llama.cpp` runtime (`llama-server.exe`, `ggml-rpc.dll`, `ggml-cpu*.dll`, `libomp.dll`,
+/// and the `b13642` `ggml-cuda.dll`).
+#[cfg(windows)]
+fn is_matched_b13642_rpc_engine_present(engine_dir: &Path) -> bool {
+    let has_core = engine_dir.join("llama-server.exe").is_file()
+        && engine_dir.join("ggml-rpc.dll").is_file()
+        && engine_dir.join("libomp.dll").is_file()
+        && engine_dir.join("ggml-cuda.dll").is_file();
+    if !has_core {
+        return false;
+    }
+    let has_cpu_dll = fs::read_dir(engine_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("ggml-cpu") && name.ends_with(".dll")
+        });
+    if !has_cpu_dll {
+        return false;
+    }
+    if engine_dir.join("llama-b13642-matched.stamp").is_file() {
+        return true;
+    }
+    // b13642 CUDA 12.4 ggml-cuda.dll is ~798 MB; reject smaller foreign/Ollama ggml-cuda.dll builds.
+    let cuda_len = fs::metadata(engine_dir.join("ggml-cuda.dll"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    cuda_len >= 500 * 1024 * 1024
+}
+
+#[cfg(windows)]
+async fn download_and_verify_zip(
+    client: &reqwest::Client,
+    url: &str,
+    expected_sha256: &str,
+    dst_path: &Path,
+) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed downloading {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download {url} returned HTTP {}", resp.status()));
+    }
+    let mut file = fs::File::create(dst_path)
+        .map_err(|e| format!("Failed creating {}: {e}", dst_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Stream read error on {url}: {e}"))?;
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .map_err(|e| format!("Write error on {}: {e}", dst_path.display()))?;
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    let got_sha = hex::encode(hasher.finalize());
+    if !got_sha.eq_ignore_ascii_case(expected_sha256.trim()) {
+        let _ = fs::remove_file(dst_path);
+        return Err(format!(
+            "SHA-256 mismatch for {url}: expected {expected_sha256}, got {got_sha}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn extract_zip_into_dir(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
+    let mut tar_cmd = Command::new("tar");
+    tar_cmd
+        .args([
+            "-xf",
+            &zip_path.to_string_lossy(),
+            "-C",
+            &dst_dir.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_window(&mut tar_cmd);
+    if let Ok(out) = tar_cmd.output() {
+        if out.status.success() {
+            return Ok(());
+        }
+    }
+    let mut ps_cmd = Command::new("powershell");
+    ps_cmd
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                zip_path.to_string_lossy().replace('\'', "''"),
+                dst_dir.to_string_lossy().replace('\'', "''")
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_window(&mut ps_cmd);
+    let out = ps_cmd
+        .output()
+        .map_err(|e| format!("Failed extracting {}: {e}", zip_path.display()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed extracting {}: {}",
+            zip_path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Automatically installs the official SHA-256-verified `ggml-org/llama.cpp` `b13642` Win-CUDA-12.4
+/// and `cudart` bundles into `engine_dir` whenever an RPC pool reload detects missing or mismatched
+/// DLLs (e.g. Ollama's `ggml-cuda.dll` or missing `libomp.dll` / `ggml-cpu*.dll`).
+async fn ensure_matched_b13642_rpc_engine_if_needed(
+    state_dir: &Path,
+    engine_dir: &Path,
+    has_rpc: bool,
+) -> Result<(), String> {
+    if !has_rpc || cfg!(test) || env::var("OFLO_SKIP_ENGINE_AUTO_DOWNLOAD").is_ok() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        if is_matched_b13642_rpc_engine_present(engine_dir) {
+            let stamp = engine_dir.join("llama-b13642-matched.stamp");
+            if !stamp.is_file() {
+                let _ = fs::write(&stamp, "b13642\n");
+            }
+            return Ok(());
+        }
+
+        let tmp_dir = state_dir.join(format!("b13642-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+        let llama_zip = tmp_dir.join(crate::cluster::staging::PINNED_LLAMA_WIN_CUDA12_ASSET);
+        let cudart_zip = tmp_dir.join(crate::cluster::staging::PINNED_CUDART_WIN_CUDA12_ASSET);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|e| format!("HTTP client init failed: {e}"))?;
+
+        let dl_res = async {
+            download_and_verify_zip(
+                &client,
+                crate::cluster::staging::PINNED_LLAMA_WIN_CUDA12_URL,
+                crate::cluster::staging::PINNED_LLAMA_WIN_CUDA12_SHA256,
+                &llama_zip,
+            )
+            .await?;
+            download_and_verify_zip(
+                &client,
+                crate::cluster::staging::PINNED_CUDART_WIN_CUDA12_URL,
+                crate::cluster::staging::PINNED_CUDART_WIN_CUDA12_SHA256,
+                &cudart_zip,
+            )
+            .await?;
+            let _ = stop_llama_server_only(state_dir);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            extract_zip_into_dir(&llama_zip, engine_dir)?;
+            extract_zip_into_dir(&cudart_zip, engine_dir)?;
+            let _ = fs::write(engine_dir.join("llama-b13642-matched.stamp"), "b13642\n");
+            Ok::<(), String>(())
+        }
+        .await;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        dl_res
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state_dir, engine_dir);
+        Ok(())
+    }
+}
+
 /// Preflight check ensuring `llama-server` has its companion RPC, CPU, and OpenMP backend DLLs
 /// co-located before attempting an RPC pool reload (preventing silent crashes or Windows DLL popups).
 fn verify_rpc_engine_completeness(llama_exe: &Path, has_rpc: bool) -> Result<(), String> {
@@ -1667,10 +1857,6 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
             let cfg_file = config_path_for_restart.clone();
             async move {
                 let model_path = resolve_reconfigure_model_path(&ed, &cfg_val)?;
-                let llama_exe = resolve_llama_server_exe(&ed);
-                if !llama_exe.is_file() {
-                    return Err(format!("llama-server not found at {}", llama_exe.display()));
-                }
                 let router_port = cfg_val
                     .get("routerPort")
                     .and_then(Value::as_u64)
@@ -1680,6 +1866,11 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     .get("rpcEndpoints")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty());
+                ensure_matched_b13642_rpc_engine_if_needed(&sd, &ed, has_rpc).await?;
+                let llama_exe = resolve_llama_server_exe(&ed);
+                if !llama_exe.is_file() {
+                    return Err(format!("llama-server not found at {}", llama_exe.display()));
+                }
                 verify_rpc_engine_completeness(&llama_exe, has_rpc)?;
                 if has_rpc && !is_jstack_router_healthy(router_port).await {
                     // Release VRAM and :11434 if Ollama grabbed the port after an earlier solo fallback.
