@@ -620,24 +620,8 @@ pub fn build_llama_server_args(
         a.push(format!("{lora}:{scale}"));
     }
 
-    // LAN Cluster pooling & speculative draft extensions (--device, --rpc, --split-mode, --tensor-split, -ot, --model-draft)
-    if let Some(dev_val) = cfg.get("deviceOrder") {
-        let joined = match dev_val {
-            Value::String(s) => s.trim().to_string(),
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(","),
-            _ => String::new(),
-        };
-        if !joined.is_empty() {
-            a.push("--device".into());
-            a.push(joined);
-        }
-    }
+    // LAN Cluster pooling & speculative draft extensions (--rpc MUST precede --device so
+    // llama.cpp registers RPC0..RPCn backends before validating --device names!)
     if let Some(rpc_val) = cfg.get("rpcEndpoints") {
         let joined = match rpc_val {
             Value::String(s) => s.trim().to_string(),
@@ -652,6 +636,23 @@ pub fn build_llama_server_args(
         };
         if !joined.is_empty() {
             a.push("--rpc".into());
+            a.push(joined);
+        }
+    }
+    if let Some(dev_val) = cfg.get("deviceOrder") {
+        let joined = match dev_val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        };
+        if !joined.is_empty() {
+            a.push("--device".into());
             a.push(joined);
         }
     }
@@ -2544,6 +2545,12 @@ mod cluster_engine_tests {
         let args = build_llama_server_args(&cfg, "127.0.0.1", 11436, "C:\\models\\test.gguf");
         assert!(args.windows(2).any(|w| w[0] == "--device" && w[1] == "CUDA0,RPC0"));
         assert!(args.windows(2).any(|w| w[0] == "--rpc" && w[1] == "192.168.1.20:50052"));
+        let rpc_idx = args.iter().position(|a| a == "--rpc").unwrap();
+        let dev_idx = args.iter().position(|a| a == "--device").unwrap();
+        assert!(
+            rpc_idx < dev_idx,
+            "--rpc MUST precede --device so llama.cpp registers RPC0 before validating --device"
+        );
 
         let eth_timeout = compute_rpc_load_timeout(12 * 1024 * 1024 * 1024, 250 * 1024 * 1024);
         let wifi_timeout = compute_rpc_load_timeout(12 * 1024 * 1024 * 1024, 35 * 1024 * 1024);
