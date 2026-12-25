@@ -5,25 +5,7 @@
              SnapsToDevicePixels="True"
              UseLayoutRounding="True">
     <Grid>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-        </Grid.RowDefinitions>
-
-        <!-- Dynamic Multi-Harness Per-Chat Tab Bar (All 14 Supported Harnesses) -->
-        <Border Grid.Row="0" Background="{DynamicResource SurfaceSidebar}" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1" Padding="6,5" Margin="0,0,0,8">
-            <DockPanel>
-                <Button x:Name="PopOutBtn" DockPanel.Dock="Right" Content="[ POP OUT ↗ ]"
-                        Style="{DynamicResource AppleSecondaryButton}" Padding="8,2" MinHeight="24" FontSize="10.5"
-                        ToolTip="Open selected chat in its own independent visualizer window"
-                        Margin="8,0,0,0" Click="PopOut_Click"/>
-                <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
-                    <StackPanel x:Name="ChatTabsPanel" Orientation="Horizontal"/>
-                </ScrollViewer>
-            </DockPanel>
-        </Border>
-
-        <!-- Shared Per-Chat Workflow + Graphify Body -->
-        <views:WorkflowChatBody x:Name="ChatBody" Grid.Row="1"/>
+        <!-- Single Clean Fleet Workflow Body -->
+        <views:WorkflowChatBody x:Name="ChatBody"/>
     </Grid>
 </UserControl>

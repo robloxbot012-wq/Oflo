@@ -982,7 +982,7 @@ public sealed class DeclarativeHarnessUsageCollector : IUsageCollector
             using var doc = JsonDocument.Parse(File.ReadAllText(wsJson, Encoding.UTF8));
             string folder = GetString(doc.RootElement, "folder");
             if (string.IsNullOrWhiteSpace(folder)) return null;
-            string parsed = ChatDiscoveryService.ParseWorkspacePath(folder);
+            string parsed = WorkspacePathUtils.ParseWorkspacePath(folder);
             string leaf = Path.GetFileName(parsed.TrimEnd('\\', '/'));
             return string.IsNullOrWhiteSpace(leaf) ? null : leaf;
         }

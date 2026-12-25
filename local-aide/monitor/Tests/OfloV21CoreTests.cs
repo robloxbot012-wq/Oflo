@@ -341,7 +341,7 @@ public sealed class OfloV21CoreTests : IDisposable
     }
 
     [Fact]
-    public async Task ChatDiscovery_AndDeclarativeCollector_SkipOptedOutHarnesses()
+    public async Task DeclarativeCollector_SkipsOptedOutHarnesses()
     {
         var (store, _, _, homeDir) = CreateIsolatedEnv();
         string claudeDir = Path.Combine(homeDir, ".claude", "projects", "demo");
@@ -355,22 +355,6 @@ public sealed class OfloV21CoreTests : IDisposable
             EnvVarOverride = name => name == "USERPROFILE" ? homeDir : null
         };
         store.Save(store.Load() with { OptedOutHarnesses = new List<string> { "claude" } }, projectCompatFiles: false);
-
-        // ChatDiscoveryService must skip claude
-        using var discovery = new ChatDiscoveryService(new ChatDiscoveryPaths
-        {
-            AntigravityBrainDir = Path.Combine(_root, "no-ag-brain"),
-            AntigravitySummariesDb = Path.Combine(_root, "no-ag.db"),
-            AntigravityAnnotationsDir = Path.Combine(_root, "no-ag-ann"),
-            CursorGlobalStorageDir = Path.Combine(_root, "no-cursor"),
-            ClaudeProjectsDir = Path.Combine(homeDir, ".claude", "projects"),
-            CodexSessionsDir = Path.Combine(_root, "no-codex"),
-            GraphifySessionsDir = Path.Combine(_root, "no-gf"),
-            LocalAideSessionsDir = Path.Combine(_root, "no-la")
-        }, enableHubRpc: false, harnessRegistry: registry);
-
-        var tabs = await discovery.DiscoverAsync(null, null);
-        Assert.DoesNotContain(tabs, t => t.HarnessId == "claude");
 
         // DeclarativeHarnessUsageCollector must skip claude
         var collector = new DeclarativeHarnessUsageCollector(registry, new ModelPricingService(store.StateDir));

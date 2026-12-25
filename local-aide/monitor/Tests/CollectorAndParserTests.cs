@@ -108,8 +108,8 @@ public sealed class CollectorAndParserTests
                 $"{{\"type\":\"USER_INPUT\",\"content\":\"Check {escaped} please\"}}\n" +
                 $"{{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Reading {escaped}\"}}\n");
 
-            string inferred = ChatDiscoveryService.InferWorkspaceFromTranscript(transcript);
-            Assert.Equal(ChatDiscoveryService.NormalizePath(repo), inferred);
+            string inferred = WorkspacePathUtils.InferWorkspaceFromTranscript(transcript);
+            Assert.Equal(WorkspacePathUtils.NormalizePath(repo), inferred);
         }
         finally
         {

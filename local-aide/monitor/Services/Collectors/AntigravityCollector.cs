@@ -172,7 +172,7 @@ public sealed class AntigravityCollector : IUsageCollector
 
         if (string.IsNullOrWhiteSpace(inferredProject))
         {
-            string inferredWs = ChatDiscoveryService.InferWorkspaceFromTranscript(transcriptPath);
+            string inferredWs = WorkspacePathUtils.InferWorkspaceFromTranscript(transcriptPath);
             if (!string.IsNullOrWhiteSpace(inferredWs))
                 inferredProject = CleanProjectLabel(inferredWs);
         }

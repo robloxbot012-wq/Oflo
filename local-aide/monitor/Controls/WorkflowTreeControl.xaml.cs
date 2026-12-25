@@ -24,7 +24,6 @@ public partial class WorkflowTreeControl : UserControl
     private int? _selectedSlotNumber;
     private bool _expandIdleSlots;
 
-    public event Action? OpenGraphifyRequested;
     public event Action<string, int>? StopSlotRequested;
     public event Action? StopAllSlotsRequested;
 
@@ -156,7 +155,6 @@ public partial class WorkflowTreeControl : UserControl
         // Tier 4: Return to Cloud Verify
         var vf = snap.VerifyFooter;
         VerifyFooterText.Text = $"state: {vf.StatusText} · {vf.FilesTouchedCount} files touched · {Formatters.FormatCount(vf.LocalTokensSaved)} tok saved locally";
-        OpenGraphifyBtn.Content = vf.HasGraphifyGraph ? "[ OPEN GRAPHIFY ▸ ]" : "[ GRAPHIFY (BUILD) ▸ ]";
 
         Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
     }
@@ -1029,7 +1027,4 @@ public partial class WorkflowTreeControl : UserControl
         StopAllSlotsBtn.IsEnabled = false;
         StopAllSlotsRequested?.Invoke();
     }
-
-    private void GraphifyTile_Click(object sender, MouseButtonEventArgs e) => OpenGraphifyRequested?.Invoke();
-    private void OpenGraphify_Click(object sender, RoutedEventArgs e) => OpenGraphifyRequested?.Invoke();
 }

@@ -72,6 +72,9 @@ public sealed class LanStatsServer : IDisposable
     private IReadOnlyList<ClusterPeerDto>? _cachedClusterPeers;
     private ClusterStatusSnapshot? _cachedClusterStatus;
     private DateTimeOffset _lastClusterPeerRefreshUtc = DateTimeOffset.MinValue;
+    private int _clusterPeersMissStreak;
+    private int _inferenceOnlineMissStreak;
+    private volatile bool _llamaLoading;
 
     public OfloConfigStore? OfloConfigStore { get; set; }
     public LanPairingManager? PairingManager { get; set; }
@@ -1019,13 +1022,68 @@ public sealed class LanStatsServer : IDisposable
         return ("200 OK", JsonSerializer.Serialize(new PairUnpairResponse(true, true, removedClients)));
     }
 
+    internal bool IsClusterOrchestratedInference()
+    {
+        var cfg = OfloConfigStore?.Load();
+        if (!OfloConfigStore.IsClusterServer(cfg))
+            return false;
+
+        var clusterStatus = ClusterStatusProviderOverride?.Invoke() ?? Volatile.Read(ref _cachedClusterStatus);
+        if (clusterStatus != null)
+        {
+            if (clusterStatus.InferencePoolMode != ClusterInferencePoolMode.Solo)
+                return true;
+
+            string phase = (clusterStatus.OrchestratorPhase ?? "").Trim();
+            if (!string.IsNullOrEmpty(phase)
+                && !string.Equals(phase, "solo", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(phase, "idle", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (clusterStatus.Leases is { Count: > 0 })
+            {
+                foreach (var lease in clusterStatus.Leases)
+                {
+                    if (lease == null || lease.Capability == null) continue;
+                    if (lease.LeaseState is not (ClusterLeaseState.Active or ClusterLeaseState.Draining)) continue;
+                    if (!lease.Capability.Online || !lease.Capability.ContributeHardware) continue;
+                    if (!string.Equals(lease.Capability.Role, "server", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+        }
+
+        var peers = ClusterPeersProviderOverride?.Invoke() ?? Volatile.Read(ref _cachedClusterPeers);
+        if (peers is { Count: > 0 })
+        {
+            foreach (var p in peers)
+            {
+                if (p == null || !p.Online || !p.ContributeHostHardware) continue;
+                if (!string.Equals(p.Role, "server", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        return cfg?.Cluster?.Enabled == true && cfg.Cluster.ForcePipelinePool;
+    }
+
+    internal bool IsClusterReconfiguringNow()
+    {
+        var clusterStatus = ClusterStatusProviderOverride?.Invoke() ?? Volatile.Read(ref _cachedClusterStatus);
+        if (clusterStatus == null) return false;
+        string phase = (clusterStatus.OrchestratorPhase ?? "").Trim().ToLowerInvariant();
+        return phase is "reconfiguring" or "draining" or "loading" or "starting";
+    }
+
     private async Task RefreshClusterPeersCacheAsync(CancellationToken ct)
     {
         try
         {
             string baseUrl = (ClusterDaemonBaseUrlOverride ?? "http://127.0.0.1:11438").TrimEnd('/');
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(600));
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/oflo/cluster/status");
             string? token = ResolveExpectedHostToken();
             if (!string.IsNullOrWhiteSpace(token))
@@ -1033,19 +1091,26 @@ public sealed class LanStatsServer : IDisposable
             using var resp = await _http.SendAsync(req, timeoutCts.Token);
             if (!resp.IsSuccessStatusCode)
             {
-                Volatile.Write(ref _cachedClusterPeers, null);
-                Volatile.Write(ref _cachedClusterStatus, null);
+                if (++_clusterPeersMissStreak >= 3)
+                {
+                    Volatile.Write(ref _cachedClusterPeers, null);
+                    Volatile.Write(ref _cachedClusterStatus, null);
+                }
                 return;
             }
             string body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
             var parsed = JsonSerializer.Deserialize<ClusterStatusSnapshot>(body, _jsonOpts);
+            _clusterPeersMissStreak = 0;
             Volatile.Write(ref _cachedClusterStatus, parsed);
             Volatile.Write(ref _cachedClusterPeers, parsed?.Peers);
         }
         catch
         {
-            Volatile.Write(ref _cachedClusterPeers, null);
-            Volatile.Write(ref _cachedClusterStatus, null);
+            if (++_clusterPeersMissStreak >= 3)
+            {
+                Volatile.Write(ref _cachedClusterPeers, null);
+                Volatile.Write(ref _cachedClusterStatus, null);
+            }
         }
     }
 
@@ -1054,7 +1119,8 @@ public sealed class LanStatsServer : IDisposable
         var trainingStatus = ReadTrainingStatus();
         var lockState = EvaluateTrainingLockState();
         bool isTrainingActive = lockState.ActiveLocked;
-        bool serverOnline = _ollamaOnline || isTrainingActive;
+        bool isClusterReconfiguring = IsClusterReconfiguringNow();
+        bool serverOnline = _ollamaOnline || _llamaLoading || isTrainingActive || isClusterReconfiguring;
         var ofloCfg = OfloConfigStore?.Load();
         var contributingNodes = BuildClusterContributingNodes(ofloCfg);
         var pendingNodes = BuildConfiguredPendingNodes(ofloCfg);
@@ -3740,6 +3806,12 @@ public sealed class LanStatsServer : IDisposable
         if (ct.IsCancellationRequested || !IsHostOrStandaloneRole() || IsTrainingLocked())
             return false;
 
+        // In Cluster Server Mode with active orchestration, Rust oflo-mcp (InferenceOrchestratorActor)
+        // is the sole owner of llama-server and jstack-router. Never kill llama-server mid-load or
+        // force-failover engine-config.json back to Ollama.
+        if (IsClusterOrchestratedInference())
+            return false;
+
         var mode = GetConfiguredEngineMode();
         if (mode == "canary")
             return false;
@@ -3962,7 +4034,7 @@ public sealed class LanStatsServer : IDisposable
 
     private async Task CheckInferenceLivenessAsync(CancellationToken ct)
     {
-        if (ct.IsCancellationRequested || IsTrainingLocked()) return;
+        if (ct.IsCancellationRequested || IsTrainingLocked() || IsClusterOrchestratedInference() || _llamaLoading) return;
         var mode = GetConfiguredEngineMode();
         if (mode == "canary") return;
         if (!_ollamaOnline || _latestModels.Count == 0 || _latestGpu.UtilizationPct >= 5) return;
@@ -4047,16 +4119,21 @@ public sealed class LanStatsServer : IDisposable
         {
             try
             {
-                await RefreshHardwareOnceAsync(ct);
                 var cfgNow = OfloConfigStore?.Load();
                 if (OfloConfigStore.IsClusterServer(cfgNow))
                 {
                     var now = UtcNow();
-                    if ((now - _lastClusterPeerRefreshUtc).TotalSeconds >= 3)
+                    if ((now - _lastClusterPeerRefreshUtc).TotalSeconds >= 2.5)
                     {
                         _lastClusterPeerRefreshUtc = now;
                         await RefreshClusterPeersCacheAsync(ct);
                     }
+                }
+
+                await RefreshHardwareOnceAsync(ct);
+
+                if (OfloConfigStore.IsClusterServer(cfgNow))
+                {
                     var nodes = BuildClusterContributingNodes(cfgNow);
                     _store.SampleTick(nodes.Count > 0 ? AggregatePooledGpu(nodes, _latestGpu) : _latestGpu);
                 }
@@ -4070,12 +4147,18 @@ public sealed class LanStatsServer : IDisposable
                     ReapStaleTrainingLockIfDead();
 
                     var engineMode = GetConfiguredEngineMode();
-                    if (!IsTrainingLocked())
+                    if (IsClusterOrchestratedInference())
+                    {
+                        // Rust InferenceOrchestratorActor owns llama-server + jstack-router in Cluster Mode.
+                        Interlocked.Exchange(ref _consecutiveInferenceFailures, 0);
+                        _livenessFailStreak = 0;
+                    }
+                    else if (!IsTrainingLocked())
                     {
                         Interlocked.Exchange(ref _loraDrainDoneForWindow, 0);
                         if (engineMode != "canary")
                         {
-                            bool inferenceHealthy = await ProbeInferenceHealthAsync(engineMode, ct);
+                            bool inferenceHealthy = _llamaLoading || await ProbeInferenceHealthAsync(engineMode, ct);
                             if (inferenceHealthy)
                             {
                                 RecordHealthyInferenceProbe();
@@ -4084,7 +4167,7 @@ public sealed class LanStatsServer : IDisposable
                                 {
                                     _ = Task.Run(() => PrewarmActiveModelAsync(ct), ct);
                                 }
-                                else if (_latestModels.Count > 0 && _latestGpu.UtilizationPct < 5 &&
+                                else if (!_llamaLoading && _latestModels.Count > 0 && _latestGpu.UtilizationPct < 5 &&
                                     (DateTime.UtcNow - _lastLivenessProbeUtc).TotalSeconds >= 60 &&
                                     GetSnapshot().ActiveSlots == 0)
                                 {
@@ -4132,17 +4215,116 @@ public sealed class LanStatsServer : IDisposable
 
     public async Task RefreshHardwareOnceAsync(CancellationToken ct)
     {
+        bool onlineNow = false;
+        bool loadingNow = false;
+        List<OllamaModelInfo>? discoveredModels = null;
+
+        // 1. Check jstack-router first (authoritative when running llama-server or cluster pipeline)
         try
         {
-            var resp = await _http.GetStringAsync("http://127.0.0.1:11434/api/ps", ct);
-            _ollamaOnline = true;
-            _latestModels = ParseOllamaPs(resp);
+            using var routerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            routerCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
+            using var routerResp = await _http.GetAsync("http://127.0.0.1:11434/router/status", routerCts.Token);
+            if (routerResp.IsSuccessStatusCode)
+            {
+                onlineNow = true;
+                var routerJson = await routerResp.Content.ReadAsStringAsync(routerCts.Token);
+                string routerEngine = "";
+                try
+                {
+                    using var doc = JsonDocument.Parse(routerJson);
+                    if (doc.RootElement.TryGetProperty("engine", out var engEl) && engEl.ValueKind == JsonValueKind.String)
+                        routerEngine = engEl.GetString() ?? "";
+                }
+                catch { }
+
+                // Check llama-server directly for loaded model + loading state
+                if (!string.Equals(routerEngine, "ollama", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        using var healthCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        healthCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                        using var healthResp = await _http.GetAsync("http://127.0.0.1:11436/health", healthCts.Token);
+                        loadingNow = (int)healthResp.StatusCode == 503;
+                    }
+                    catch { }
+
+                    discoveredModels = await TryReadLlamaServerModelsAsync(ct);
+                }
+            }
         }
-        catch
+        catch { }
+
+        // 2. Check Ollama /api/ps (standalone Ollama or router proxying Ollama)
+        if (!onlineNow || discoveredModels == null)
         {
-            _ollamaOnline = false;
-            _latestModels = new();
+            try
+            {
+                using var psCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                psCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
+                using var psResp = await _http.GetAsync("http://127.0.0.1:11434/api/ps", psCts.Token);
+                if (psResp.IsSuccessStatusCode)
+                {
+                    onlineNow = true;
+                    var resp = await psResp.Content.ReadAsStringAsync(psCts.Token);
+                    var parsed = ParseOllamaPs(resp);
+                    if (parsed.Count > 0 || discoveredModels == null)
+                        discoveredModels = parsed;
+                }
+            }
+            catch { }
         }
+
+        // 3. Fallback: probe llama-server :11436/health directly (200 = ready, 503 = actively loading model)
+        if (!onlineNow)
+        {
+            try
+            {
+                using var llamaCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                llamaCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
+                using var llamaResp = await _http.GetAsync("http://127.0.0.1:11436/health", llamaCts.Token);
+                int code = (int)llamaResp.StatusCode;
+                if (llamaResp.IsSuccessStatusCode)
+                {
+                    onlineNow = true;
+                    loadingNow = false;
+                    discoveredModels = await TryReadLlamaServerModelsAsync(ct);
+                }
+                else if (code == 503)
+                {
+                    onlineNow = true;
+                    loadingNow = true;
+                }
+            }
+            catch { }
+        }
+
+        _llamaLoading = loadingNow;
+        if (onlineNow)
+        {
+            _inferenceOnlineMissStreak = 0;
+            _ollamaOnline = true;
+            if (discoveredModels != null && discoveredModels.Count > 0)
+                _latestModels = discoveredModels;
+            else if (!loadingNow && discoveredModels != null && _latestModels.Count == 0)
+                _latestModels = discoveredModels;
+        }
+        else if (IsClusterReconfiguringNow())
+        {
+            // Keep online state stable while Rust orchestrator restarts llama-server
+            _inferenceOnlineMissStreak = 0;
+        }
+        else
+        {
+            _inferenceOnlineMissStreak++;
+            if (_inferenceOnlineMissStreak >= 3)
+            {
+                _ollamaOnline = false;
+                _latestModels = new();
+            }
+        }
+
         var queried = QueryNvidiaSmi();
         if (queried.Available)
         {
@@ -4155,6 +4337,41 @@ public sealed class LanStatsServer : IDisposable
             _gpuMissStreak++;
             _latestGpu = (_lastValidGpu.Available && _gpuMissStreak <= 3) ? _lastValidGpu : queried;
         }
+    }
+
+    private async Task<List<OllamaModelInfo>?> TryReadLlamaServerModelsAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var modelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            modelCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            using var resp = await _http.GetAsync("http://127.0.0.1:11436/v1/models", modelCts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+            var json = await resp.Content.ReadAsStringAsync(modelCts.Token);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<OllamaModelInfo>();
+                foreach (var item in data.EnumerateArray())
+                {
+                    string id = item.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+                        ? (idEl.GetString() ?? "").Trim()
+                        : "";
+                    if (string.IsNullOrEmpty(id)) continue;
+                    string activeAlias = (OfloConfigStore?.Load()?.ActiveModel?.Tag ?? "").Trim();
+                    string displayName = !string.IsNullOrEmpty(activeAlias) ? activeAlias : Path.GetFileNameWithoutExtension(id);
+                    list.Add(new OllamaModelInfo
+                    {
+                        Name = displayName,
+                        SizeVramMb = Math.Max(0L, _latestGpu.VramUsedMb),
+                        ContextLength = 32768
+                    });
+                }
+                return list;
+            }
+        }
+        catch { }
+        return null;
     }
 
     public static List<OllamaModelInfo> ParseOllamaPs(string json)

@@ -84,7 +84,6 @@ public partial class App : System.Windows.Application
 
     private MainWindow? _mainWindow;
     private MiniBarWindow? _miniBar;
-    private readonly Dictionary<string, ChatVisualizerWindow> _popOutWindows = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly object CrashLogLock = new();
     private const long MaxCrashLogBytes = 512 * 1024;
@@ -238,11 +237,9 @@ public partial class App : System.Windows.Application
             collectors: CloudTelemetryCoordinator.CreateDefaultCollectors(_settingsStore, _ofloStore, _pricingService),
             ofloConfigStore: _ofloStore);
         _githubCollector = new GitHubCollector(stateDir, settings.GitHubRefreshIntervalSeconds, _githubAuth);
-        var chatDiscovery = new ChatDiscoveryService(harnessRegistry: _harnessRegistry);
-        _workflowCoord = new JStackWorkflowCoordinator(_poller, _settingsStore, discovery: chatDiscovery, ofloConfigStore: _ofloStore);
+        _workflowCoord = new JStackWorkflowCoordinator(_poller, _settingsStore, ofloConfigStore: _ofloStore);
         _poller.ForceRefreshRequested += () =>
         {
-            chatDiscovery.InvalidateCaches();
             if (_cloudCoord != null)
             {
                 _cloudCoord.ClearCache();
@@ -250,7 +247,6 @@ public partial class App : System.Windows.Application
             }
         };
         _ = Task.Run(() => _pricingCatalog.RefreshIfStaleAsync());
-        _workflowCoord.SnapshotUpdated += snap => Dispatcher.BeginInvoke(new Action(() => CloseArchivedPopOuts(snap)));
 
         _mainWindow = new MainWindow(_poller, _settingsStore, _cloudCoord, _githubCollector, _workflowCoord);
         _mainWindow.ConfigureOflo(
@@ -700,9 +696,6 @@ public partial class App : System.Windows.Application
                     ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, ollamaCatalog, engineOrch, trainOrch,
                     () => 24576, envDiscovery, pricingService, pricingCatalog, ServerModeController, ghAuth);
                 mw.NavigateTo(NavSection.Workflow);
-                mw.SetWorkflowViewMode(WorkflowViewMode.Graphify);
-                mw.SetWorkflowViewMode(WorkflowViewMode.Split);
-                mw.SetWorkflowViewMode(WorkflowViewMode.Workflow);
                 mw.NavigateTo(NavSection.Overview);
                 mw.NavigateTo(NavSection.Local);
                 mw.SetLocalSubView(LocalSubView.Training);
@@ -716,17 +709,13 @@ public partial class App : System.Windows.Application
                 mw.SelectSettingsTab("training");
                 mw.SelectSettingsTab("server");
                 mw.SelectSettingsTab("cluster");
+                mw.SelectSettingsTab("test");
                 mw.SelectSettingsTab("general");
                 mw.DismissSettings();
 
-                var sampleTab = new ChatTabDescriptor(
-                    ChatTabDescriptor.FleetChatId, ChatHostKind.Fleet, "ALL", "ALL CHATS", "", "", "", "", 0, 0,
-                    false, false, true, DateTimeOffset.UtcNow, "", Array.Empty<ChildSubagentNode>());
-                var popWin = new ChatVisualizerWindow(wfCoord, sampleTab);
                 var mb = new MiniBarWindow(poller, () => { }, cloudCoord);
                 var lhw = new LossHistoryWindow(poller);
 
-                popWin.Close();
                 mb.Close();
                 lhw.Close();
                 mw.Close();
@@ -949,7 +938,6 @@ public partial class App : System.Windows.Application
             // 1. Workflow View — New Custom Pixel-Art Logo & "Offload" Branding (Dark)
             ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Dark);
             mw.NavigateTo(NavSection.Workflow);
-            mw.SetWorkflowViewMode(WorkflowViewMode.Workflow);
             await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "01-workflow-new-logo-dark.png"));
 
             // 2. Local Inference View — Clean Header (no Server Mode toggle/card, no hardcoded qwen4) (Dark)
@@ -2016,39 +2004,6 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private void CloseArchivedPopOuts(WorkflowFleetSnapshot snap)
-    {
-        if (_popOutWindows.Count == 0 || snap.Revision <= 0) return;
-        foreach (var kv in _popOutWindows.ToList())
-        {
-            if (string.Equals(kv.Key, ChatTabDescriptor.FleetChatId, StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (!snap.ByChatId.ContainsKey(kv.Key))
-            {
-                try { kv.Value.Close(); } catch { }
-            }
-        }
-    }
-
-    public void OpenChatVisualizerWindow(ChatTabDescriptor tab)
-    {
-        if (_workflowCoord == null) return;
-        if (_popOutWindows.TryGetValue(tab.ChatId, out var existing))
-        {
-            if (existing.WindowState == WindowState.Minimized)
-                existing.WindowState = WindowState.Normal;
-            existing.Activate();
-            existing.Focus();
-            return;
-        }
-        var settings = _settingsStore?.LoadSettings();
-        bool expandIdle = settings?.ExpandIdleSlots == true;
-        var win = new ChatVisualizerWindow(_workflowCoord, tab, expandIdle);
-        _popOutWindows[tab.ChatId] = win;
-        win.Closed += (_, _) => _popOutWindows.Remove(tab.ChatId);
-        win.Show();
-    }
-
     public void OpenDashboard()
     {
         if (_mainWindow == null) return;
@@ -2081,11 +2036,6 @@ public partial class App : System.Windows.Application
         _iconGreen?.Dispose();
         _iconAmber?.Dispose();
         _iconRed?.Dispose();
-        foreach (var pop in _popOutWindows.Values.ToList())
-        {
-            try { pop.Close(); } catch { }
-        }
-        _popOutWindows.Clear();
         try { _miniBar?.Close(); } catch { }
         try
         {

@@ -79,7 +79,6 @@ public partial class MainWindow : Window
             WorkflowPanel.SetExpandIdleSlots(initSettings.ExpandIdleSlots);
         }
 
-        WorkflowPanel.PopOutRequested += tab => (System.Windows.Application.Current as App)?.OpenChatVisualizerWindow(tab);
         WorkflowPanel.OpenTrainingScheduleRequested += () => OpenSettings("training");
         SettingsOverlay.SettingsSaved += s =>
         {
@@ -255,8 +254,6 @@ public partial class MainWindow : Window
     public void SetGitHubAuthPreviewForCapture(GitHubAuthState? state) => GitHubPanel.SetAuthStateForPreview(state);
 
     public Views.SettingsSheet SettingsModal => SettingsOverlay;
-
-    public void SetWorkflowViewMode(WorkflowViewMode mode) => WorkflowPanel.SetViewMode(mode);
 
     public void OpenSettings(string? initialTab = null)
     {

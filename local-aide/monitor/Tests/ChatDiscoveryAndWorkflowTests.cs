@@ -2,10 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Services;
-using Microsoft.Data.Sqlite;
 using Xunit;
 
 namespace LocalAideMonitor.Tests;
@@ -13,88 +13,126 @@ namespace LocalAideMonitor.Tests;
 public sealed class ChatDiscoveryAndWorkflowTests
 {
     [Fact]
-    public async Task Discovery_ReadsWalSqliteSnapshotsGroupsSubagentsAndMultiHostSessions()
+    public async Task LanStatsServer_ClusterOrchestratedInference_SkipsAutoRecoveryAndKeepsServerOnlineDuringReconfigure()
     {
-        var tmp = Path.Combine(Path.GetTempPath(), $"jstack-disc-{Guid.NewGuid():N}");
-        var agRoot = Path.Combine(tmp, "ag");
-        var agBrain = Path.Combine(agRoot, "brain");
-        var curDir = Path.Combine(tmp, "cursor");
-        Directory.CreateDirectory(agBrain);
-        Directory.CreateDirectory(Path.Combine(agRoot, "presence"));
-        Directory.CreateDirectory(curDir);
-        string agDb = Path.Combine(agRoot, "conversation_summaries.db");
-        string curDb = Path.Combine(curDir, "conversation-search.db");
-
+        var tmp = Path.Combine(Path.GetTempPath(), $"oflo-cluster-own-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
         try
         {
-            using (var conn = new SqliteConnection($"Data Source={agDb}"))
+            var cfgStore = new OfloConfigStore(tmp);
+            cfgStore.Save(OfloConfig.Default with
             {
-                conn.Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"
-                    PRAGMA journal_mode=WAL;
-                    CREATE TABLE conversation_summaries (
-                        conversation_id TEXT PRIMARY KEY,
-                        title TEXT, preview TEXT, step_count INTEGER,
-                        last_modified_time TEXT, workspace_uris TEXT,
-                        status TEXT, agent_name TEXT,
-                        parent_conversation_id TEXT, not_fully_idle INTEGER
-                    );
-                    INSERT INTO conversation_summaries VALUES
-                        ('parent-1', 'Main Feature', 'Building UI', 24, '2026-12-19T10:15:00Z', 'file:///C:/repo/app', 'CASCADE_RUN_STATUS_RUNNING', '', '', 1),
-                        ('child-1', 'Researcher', 'Scanning files', 8, '2026-12-19T10:14:00Z', 'file:///C:/repo/app', 'CASCADE_RUN_STATUS_RUNNING', 'research', 'parent-1', 1);";
-                cmd.ExecuteNonQuery();
-            }
+                Role = OfloRole.Cluster,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Server,
+                    ForcePipelinePool = true
+                }
+            }, projectCompatFiles: false);
 
-            using (var conn = new SqliteConnection($"Data Source={curDb}"))
+            using var srv = new LanStatsServer(new TelemetryStore(tmp), port: 0, enableBackgroundServices: false);
+            srv.OfloConfigStore = cfgStore;
+            srv.ClusterStatusProviderOverride = () => new ClusterStatusSnapshot
             {
-                conn.Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"
-                    CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, scope TEXT, updated_at TEXT, is_archived INTEGER);
-                    INSERT INTO conversations VALUES ('cur-1', 'Cursor Refactor', 'C:/repo/api', '2026-12-19T10:10:00Z', 0);";
-                cmd.ExecuteNonQuery();
-            }
-
-            File.WriteAllText(Path.Combine(agRoot, "presence", "parent-1.lock"), "1");
-
-            using var svc = new ChatDiscoveryService(new ChatDiscoveryPaths
-            {
-                AntigravityRoot = agRoot,
-                AntigravityBrainDir = agBrain,
-                AntigravitySummariesDb = agDb,
-                CursorGlobalStorageDir = curDir,
-                GraphifySessionsDir = Path.Combine(tmp, "gf"),
-                LocalAideSessionsDir = Path.Combine(tmp, "sessions")
-            }, enableHubRpc: false);
-
-            var gfSessions = new List<GraphifySessionDto>
-            {
-                new() { Host = "claude", ConversationId = "cc-1", RepoRoot = "C:/repo/scripts", UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() },
-                new() { Host = "codex", ConversationId = "cx-1", RepoRoot = "C:/repo/cli", UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }
+                DaemonOnline = true,
+                InferencePoolMode = ClusterInferencePoolMode.WiredRpc,
+                OrchestratorPhase = "reconfiguring"
             };
 
-            var tabs = await svc.DiscoverAsync(new[] { "cur-1" }, gfSessions);
+            bool recoveryCalled = false;
+            srv.EngineEnsureRunnerOverride = (_, _) =>
+            {
+                recoveryCalled = true;
+                return Task.FromResult(true);
+            };
 
-            Assert.Equal(ChatTabDescriptor.FleetChatId, tabs[0].ChatId);
-            Assert.DoesNotContain(tabs, t => t.ChatId == "child-1");
+            Assert.True(srv.IsClusterOrchestratedInference());
+            Assert.True(srv.IsClusterReconfiguringNow());
+            Assert.True(srv.GetSnapshot().ServerOnline);
 
-            var parent = Assert.Single(tabs, t => t.ChatId == "parent-1");
-            Assert.Equal(ChatHostKind.Antigravity, parent.Host);
-            Assert.True(parent.IsActive);
-            Assert.True(parent.IsOpenPresence);
-            Assert.Single(parent.ChildSubagents);
-            Assert.Equal("research", parent.ChildSubagents[0].AgentName);
-
-            Assert.Contains(tabs, t => t.ChatId == "cur-1" && t.Host == ChatHostKind.Cursor && t.IsPinned);
-            Assert.Contains(tabs, t => t.ChatId == "cc-1" && t.Host == ChatHostKind.ClaudeCode);
-            Assert.Contains(tabs, t => t.ChatId == "cx-1" && t.Host == ChatHostKind.Codex);
+            // Watchdog must NOT kill llama-server or fail over to Ollama while Rust orchestrator owns the engine
+            bool recovered = await srv.TryAutoRecoverInferenceAsync(CancellationToken.None, bypassBackoff: true);
+            Assert.False(recovered);
+            Assert.False(recoveryCalled);
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             try { Directory.Delete(tmp, true); } catch { }
         }
+    }
+
+    [Fact]
+    public void StatsPoller_ResolveServerCandidateIps_FailsOverAcrossEthernetAndWifiIps()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"oflo-failover-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var cfgStore = new OfloConfigStore(tmp);
+            var cfg = OfloConfig.Default with
+            {
+                Role = OfloRole.Cluster,
+                LanHost = new LanHostBinding("192.168.137.1", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow),
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Host,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Ethernet
+                }
+            };
+            cfgStore.Save(cfg, projectCompatFiles: false);
+
+            using var poller = new StatsPoller(new TelemetryStore(tmp), cfgStore);
+            poller.LatestClusterStatus = new ClusterStatusSnapshot
+            {
+                DaemonOnline = true,
+                Peers = new List<ClusterPeerDto>
+                {
+                    new()
+                    {
+                        NodeId = "server-main",
+                        HostName = "ServerPC",
+                        Role = "server",
+                        IsCoordinator = true,
+                        Online = true,
+                        LanIp = "192.168.137.1",
+                        CoordinatorRouteIp = "192.168.1.29"
+                    }
+                }
+            };
+
+            var candidates = poller.ResolveServerCandidateIps(cfg);
+            Assert.Equal("192.168.137.1", candidates[0]);
+            Assert.Contains("192.168.1.29", candidates);
+            Assert.Equal(2, candidates.Count);
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void WorkflowUi_RemovesChatBarSplitAndGraphifyButtonWhileKeepingGraphifyBackend()
+    {
+        string monitorDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+        string workflowViewXaml = File.ReadAllText(Path.Combine(monitorDir, "Views", "WorkflowView.xaml"));
+        string workflowBodyXaml = File.ReadAllText(Path.Combine(monitorDir, "Views", "WorkflowChatBody.xaml"));
+        string workflowTreeXaml = File.ReadAllText(Path.Combine(monitorDir, "Controls", "WorkflowTreeControl.xaml"));
+
+        Assert.DoesNotContain("ChatTabsPanel", workflowViewXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("PopOutBtn", workflowViewXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("ModeGraphifyBtn", workflowBodyXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("ModeSplitBtn", workflowBodyXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("GraphifyCanvas", workflowBodyXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("OpenGraphifyBtn", workflowTreeXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("GraphifyTile_Click", workflowTreeXaml, StringComparison.Ordinal);
+        Assert.Contains("ZeroGraphifyText", workflowTreeXaml, StringComparison.Ordinal);
+
+        Assert.False(File.Exists(Path.Combine(monitorDir, "ChatVisualizerWindow.xaml")));
+        Assert.False(File.Exists(Path.Combine(monitorDir, "Controls", "GraphifyCanvasControl.xaml")));
+        Assert.False(File.Exists(Path.Combine(monitorDir, "Services", "ChatDiscoveryService.cs")));
     }
 
     [Fact]
@@ -157,101 +195,9 @@ public sealed class ChatDiscoveryAndWorkflowTests
     [Fact]
     public void NormalizePath_StripsLeadingSlashBeforeDriveAndUnescapesPercentEncoding()
     {
-        Assert.Equal(@"C:\Users\Dev\two-pc-display", ChatDiscoveryService.NormalizePath(@"\C:\Users\Dev\two-pc-display"));
-        Assert.Equal(@"C:\Users\Dev\two-pc-display", ChatDiscoveryService.NormalizePath("/c%3A/Users/Dev/two-pc-display/"));
-        Assert.Equal(@"C:\Users\Dev\local-aide", ChatDiscoveryService.NormalizePath("C:/Users/Dev/local-aide"));
-    }
-
-    [Fact]
-    public async Task ChatDiscovery_FiltersOutStaleGraphifySessionsOlderThan24h()
-    {
-        var tmp = Path.Combine(Path.GetTempPath(), "jstack-stale-test-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tmp);
-        try
-        {
-            var paths = new ChatDiscoveryPaths
-            {
-                AntigravityRoot = tmp,
-                AntigravityBrainDir = Path.Combine(tmp, "brain"),
-                AntigravitySummariesDb = Path.Combine(tmp, "missing.db"),
-                CursorGlobalStorageDir = Path.Combine(tmp, "cursor"),
-                GraphifySessionsDir = Path.Combine(tmp, "gf"),
-                LocalAideSessionsDir = Path.Combine(tmp, "la")
-            };
-            using var svc = new ChatDiscoveryService(paths, enableHubRpc: false);
-            var sessions = new List<GraphifySessionDto>
-            {
-                new() { ConversationId = "fresh-1", Host = "claude", RepoRoot = @"C:\repo\a", UpdatedAt = DateTimeOffset.UtcNow.AddMinutes(-30).ToUnixTimeSeconds() },
-                new() { ConversationId = "stale-old", Host = "claude", RepoRoot = @"C:\repo\b", UpdatedAt = DateTimeOffset.UtcNow.AddDays(-5).ToUnixTimeSeconds() }
-            };
-
-            var tabs = await svc.DiscoverAsync(Array.Empty<string>(), sessions);
-            Assert.Contains(tabs, t => t.ChatId == "fresh-1");
-            Assert.DoesNotContain(tabs, t => t.ChatId == "stale-old");
-        }
-        finally
-        {
-            try { Directory.Delete(tmp, true); } catch { }
-        }
-    }
-
-    [Fact]
-    public async Task ChatDiscovery_AutomaticallyDeletesArchivedChatsFromAnnotationsEvenWhenPinned()
-    {
-        var tmp = Path.Combine(Path.GetTempPath(), "jstack-archive-test-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tmp);
-        var annDir = Path.Combine(tmp, "annotations");
-        Directory.CreateDirectory(annDir);
-        try
-        {
-            string dbPath = Path.Combine(tmp, "conversation_summaries.db");
-            using (var conn = new SqliteConnection($"Data Source={dbPath}"))
-            {
-                conn.Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"
-                    CREATE TABLE conversation_summaries (
-                        conversation_id TEXT PRIMARY KEY,
-                        title TEXT,
-                        preview TEXT,
-                        step_count INTEGER,
-                        last_modified_time INTEGER,
-                        workspace_uris TEXT,
-                        status TEXT,
-                        agent_name TEXT,
-                        parent_conversation_id TEXT,
-                        not_fully_idle INTEGER
-                    );
-                    INSERT INTO conversation_summaries VALUES ('active-chat-1', 'Active Chat', 'working', 10, 1797600000, '', 'CASCADE_RUN_STATUS_RUNNING', '', '', 1);
-                    INSERT INTO conversation_summaries VALUES ('archived-chat-2', 'Archived Chat', 'done', 20, 1797600000, '', 'CASCADE_RUN_STATUS_IDLE', '', '', 0);
-                ";
-                cmd.ExecuteNonQuery();
-            }
-
-            File.WriteAllText(Path.Combine(annDir, "active-chat-1.pbtxt"), "title:\"Active Chat\" last_user_view_time:{seconds:1797600000}");
-            File.WriteAllText(Path.Combine(annDir, "archived-chat-2.pbtxt"), "title:\"Archived Chat\" archived:true archival_status_timestamp:{seconds:1797600100}");
-
-            var paths = new ChatDiscoveryPaths
-            {
-                AntigravityRoot = tmp,
-                AntigravityBrainDir = Path.Combine(tmp, "brain"),
-                AntigravitySummariesDb = dbPath,
-                AntigravityAnnotationsDir = annDir,
-                CursorGlobalStorageDir = Path.Combine(tmp, "cursor"),
-                GraphifySessionsDir = Path.Combine(tmp, "gf"),
-                LocalAideSessionsDir = Path.Combine(tmp, "la")
-            };
-            using var svc = new ChatDiscoveryService(paths, enableHubRpc: false);
-
-            // Even if archived-chat-2 was previously pinned, archiving it removes it immediately.
-            var tabs = await svc.DiscoverAsync(new[] { "archived-chat-2" }, Array.Empty<GraphifySessionDto>());
-            Assert.Contains(tabs, t => t.ChatId == "active-chat-1");
-            Assert.DoesNotContain(tabs, t => t.ChatId == "archived-chat-2");
-        }
-        finally
-        {
-            try { Directory.Delete(tmp, true); } catch { }
-        }
+        Assert.Equal(@"C:\Users\Dev\two-pc-display", WorkspacePathUtils.NormalizePath(@"\C:\Users\Dev\two-pc-display"));
+        Assert.Equal(@"C:\Users\Dev\two-pc-display", WorkspacePathUtils.NormalizePath("/c%3A/Users/Dev/two-pc-display/"));
+        Assert.Equal(@"C:\Users\Dev\local-aide", WorkspacePathUtils.NormalizePath("C:/Users/Dev/local-aide"));
     }
 
     [Fact]

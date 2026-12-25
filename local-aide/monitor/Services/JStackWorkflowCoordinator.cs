@@ -51,7 +51,6 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     private readonly StatsPoller _poller;
     private readonly SettingsStore _settingsStore;
     private readonly OfloConfigStore _ofloConfigStore;
-    private readonly ChatDiscoveryService _discovery;
     private readonly LocalAgentStopService _agentStopper;
     private readonly NativeTelemetryConfigDto _telemetryConfig;
     private readonly SemaphoreSlim _telemetryGate = new(1, 1);
@@ -62,9 +61,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     private readonly CancellationTokenSource _cts = new();
 
     private SafeTelemetryHandle? _telemetryHandle;
-    private IReadOnlyList<ChatTabDescriptor> _cachedTabs = Array.Empty<ChatTabDescriptor>();
     private long _revision;
-    private int _tickCount;
     private volatile bool _isVisible = true;
     private int _pollInFlight;
 
@@ -74,14 +71,12 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     public JStackWorkflowCoordinator(
         StatsPoller poller,
         SettingsStore settingsStore,
-        ChatDiscoveryService? discovery = null,
         NativeTelemetryConfigDto? telemetryConfig = null,
         OfloConfigStore? ofloConfigStore = null)
     {
         _poller = poller;
         _settingsStore = settingsStore;
         _ofloConfigStore = ofloConfigStore ?? new OfloConfigStore(settingsStore.StateDir);
-        _discovery = discovery ?? new ChatDiscoveryService(harnessRegistry: new HarnessRegistryService(_ofloConfigStore));
         _agentStopper = new LocalAgentStopService();
         string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         _telemetryConfig = telemetryConfig ?? new NativeTelemetryConfigDto
@@ -100,7 +95,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     {
         if (string.IsNullOrWhiteSpace(repoRoot))
             return !_graphBuildsInFlight.IsEmpty;
-        return _graphBuildsInFlight.ContainsKey(ChatDiscoveryService.NormalizePath(repoRoot));
+        return _graphBuildsInFlight.ContainsKey(WorkspacePathUtils.NormalizePath(repoRoot));
     }
 
     public async Task<LocalAgentStopResult> StopLocalAgentAsync(string? jobId, int? slotNumber, CancellationToken ct = default)
@@ -150,36 +145,14 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                     _telemetryHandle ??= NativeGraphEngine.OpenTelemetry(_telemetryConfig);
                 }
 
-                var preSessions = Latest.Revision > 0 ? null : PollInitialGraphifySessions();
-                _cachedTabs = await _discovery.DiscoverAsync(settings.PinnedChatIds, preSessions, ct);
-                _tickCount++;
-
                 if (_telemetryHandle != null && !_telemetryHandle.IsInvalid)
                 {
                     var req = new NativeTelemetryPollRequestDto
                     {
                         NowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                        Chats = _cachedTabs
-                            .Where(t => !t.IsFleet)
-                            .Select(t => new NativeActiveChatInputDto
-                            {
-                                ChatId = t.ChatId,
-                                Host = HostKindToSlug(t.Host),
-                                Title = t.Title,
-                                WorkspaceRoot = t.WorkspaceRoot,
-                                TranscriptPath = t.TranscriptPath,
-                                IsActive = t.IsActive,
-                                LastModifiedMs = t.LastModifiedUtc.ToUnixTimeMilliseconds()
-                            })
-                            .ToList()
+                        Chats = new List<NativeActiveChatInputDto>()
                     };
                     rollup = NativeGraphEngine.PollTelemetry(_telemetryHandle, req);
-
-                    // Re-discover immediately if Rust found additional Graphify sessions not yet in tab bar
-                    if (rollup != null && rollup.GraphifySessions.Count > 0 && _tickCount <= 2)
-                    {
-                        _cachedTabs = await _discovery.DiscoverAsync(settings.PinnedChatIds, rollup.GraphifySessions, ct);
-                    }
                 }
             }
             finally
@@ -187,24 +160,41 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                 _telemetryGate.Release();
             }
 
-            // Graphify Owned & Enabled by Default: auto-index active workspace repos once per repo per session
-            if (settings.GraphifyAutoIndexByDefault)
+            // Graphify stays active in the backend stack: auto-index active workspace repos reported by Rust sessions.
+            if (settings.GraphifyAutoIndexByDefault && rollup?.GraphifySessions is { Count: > 0 })
             {
-                ScheduleAutoGraphifyBuildsForActiveRepos(_cachedTabs);
+                ScheduleAutoGraphifyBuildsForSessions(rollup.GraphifySessions);
             }
 
-            var discoveredTel = _discovery.GetAllDiscoveredChatTelemetry();
+            var fleetTab = new ChatTabDescriptor(
+                ChatTabDescriptor.FleetChatId,
+                ChatHostKind.Fleet,
+                "ALL",
+                "FLEET",
+                "",
+                "",
+                "",
+                "",
+                0,
+                0,
+                IsActive: stats.ActiveSlots > 0,
+                IsOpenPresence: true,
+                IsPinned: true,
+                LastModifiedUtc: DateTimeOffset.UtcNow,
+                AgentName: "",
+                ChildSubagents: Array.Empty<ChildSubagentNode>());
+
             var snap = BuildFleetSnapshot(
                 Interlocked.Increment(ref _revision),
                 stats,
-                _cachedTabs,
+                new[] { fleetTab },
                 rollup,
                 NativeGraphEngine.IsAvailable,
                 NativeGraphEngine.LastLoadError,
                 settings: settings,
                 ofloConfig: ofloConfig,
                 graphifyBuilding: IsGraphifyBuildInFlight(),
-                discoveredTelemetry: discoveredTel,
+                discoveredTelemetry: null,
                 connectedHarnessesCount: ofloConfig.ConnectedHarnesses?.Count ?? 0);
 
             Latest = snap;
@@ -222,14 +212,14 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         }
     }
 
-    private void ScheduleAutoGraphifyBuildsForActiveRepos(IReadOnlyList<ChatTabDescriptor> tabs)
+    private void ScheduleAutoGraphifyBuildsForSessions(IReadOnlyList<GraphifySessionDto> sessions)
     {
-        foreach (var tab in tabs)
+        foreach (var sess in sessions)
         {
-            if (tab.IsFleet || !tab.IsActive || string.IsNullOrWhiteSpace(tab.WorkspaceRoot))
+            if (sess == null || string.IsNullOrWhiteSpace(sess.RepoRoot))
                 continue;
 
-            string norm = ChatDiscoveryService.NormalizePath(tab.WorkspaceRoot);
+            string norm = WorkspacePathUtils.NormalizePath(sess.RepoRoot);
             if (HasGraphifyIndex(norm) || !IsSafeRepoForAutoGraphify(norm))
                 continue;
 
@@ -247,7 +237,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     /// </summary>
     public async Task<bool> TriggerGraphifyBuildAsync(string repoRoot, CancellationToken ct = default)
     {
-        string norm = ChatDiscoveryService.NormalizePath(repoRoot);
+        string norm = WorkspacePathUtils.NormalizePath(repoRoot);
         if (!IsSafeRepoForAutoGraphify(norm))
             return false;
 
@@ -324,14 +314,14 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     public static bool IsSafeRepoForAutoGraphify(string? repoRoot)
     {
         if (string.IsNullOrWhiteSpace(repoRoot)) return false;
-        string norm = ChatDiscoveryService.NormalizePath(repoRoot);
+        string norm = WorkspacePathUtils.NormalizePath(repoRoot);
         if (norm.Length <= 3 || !Directory.Exists(norm)) return false;
 
-        string userHome = ChatDiscoveryService.NormalizePath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        string userHome = WorkspacePathUtils.NormalizePath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
         if (string.Equals(norm, userHome, StringComparison.OrdinalIgnoreCase))
             return false;
 
-        string tempRoot = ChatDiscoveryService.NormalizePath(Path.GetTempPath());
+        string tempRoot = WorkspacePathUtils.NormalizePath(Path.GetTempPath());
         if (!string.IsNullOrWhiteSpace(tempRoot)
             && (string.Equals(norm, tempRoot, StringComparison.OrdinalIgnoreCase)
                 || norm.StartsWith(tempRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
@@ -449,7 +439,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         if (!NativeGraphEngine.IsAvailable)
             return GraphProjectionDto.Empty("error", $"Rust engine unavailable: {NativeGraphEngine.LastLoadError}", repoRoot);
 
-        string norm = ChatDiscoveryService.NormalizePath(repoRoot);
+        string norm = WorkspacePathUtils.NormalizePath(repoRoot);
         var slot = _repoGraphs.GetOrAdd(norm, key =>
         {
             var h = NativeGraphEngine.OpenGraph(key);
@@ -580,23 +570,13 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             .GroupBy(c => c.ChatId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-        // Merge rich telemetry discovered directly from Claude Code, Codex CLI, Cline, Continue, VS Code, Gemini CLI
-        foreach (var tab in tabs)
+        if (discoveredTelemetry != null)
         {
-            if (tab.IsFleet) continue;
-            bool needsEnrich = !perChatMap.TryGetValue(tab.ChatId, out var existing)
-                || (string.IsNullOrWhiteSpace(existing.ModelId)
-                    && existing.InputTokens == 0 && existing.CacheReadTokens == 0 && existing.OutputTokens == 0);
-            if (!needsEnrich) continue;
-
-            PerChatTelemetryDto? enriched = null;
-            if (discoveredTelemetry != null && discoveredTelemetry.TryGetValue(tab.ChatId, out var dt))
-                enriched = dt;
-            else if (tab.Host != ChatHostKind.Antigravity && !string.IsNullOrWhiteSpace(tab.TranscriptPath))
-                enriched = ChatDiscoveryService.TryReadNonAntigravitySessionTelemetry(tab);
-
-            if (enriched != null)
-                perChatMap[tab.ChatId] = enriched;
+            foreach (var kv in discoveredTelemetry)
+            {
+                if (!perChatMap.ContainsKey(kv.Key))
+                    perChatMap[kv.Key] = kv.Value;
+            }
         }
 
         // Compute relevant live Supervisor Rail telemetry fields
@@ -689,9 +669,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                 hasGraph);
 
             string repoShort = string.IsNullOrWhiteSpace(resolvedRepo) ? "~" : Path.GetFileName(resolvedRepo);
-            string cmdLine = tab.IsFleet
-                ? $"~/{repoShort} $ oflo --fleet --chats {Math.Max(0, tabs.Count - 1)} --model {activeModelDisplay}"
-                : $"~/{repoShort} $ oflo --host {HostKindToSlug(tab.Host)} --chat {(tab.ChatId.Length > 8 ? tab.ChatId[..8] : tab.ChatId)} --model {activeModelDisplay}";
+            string cmdLine = $"~/{repoShort} $ oflo --fleet --model {activeModelDisplay}";
 
             int busySlots = localSlots.Count(s => s.IsActive);
             string statusLine = $"local-aide [{busySlots}/{Math.Max(1, localSlots.Count)} active · {stats.CurrentTps:0.0} t/s]   " +
@@ -834,21 +812,21 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         Dictionary<string, PerChatTelemetryDto> perChatMap)
     {
         var activeWithGraph = tabs.FirstOrDefault(t => !t.IsFleet && t.IsActive && HasGraphifyIndex(t.WorkspaceRoot));
-        if (activeWithGraph != null) return ChatDiscoveryService.NormalizePath(activeWithGraph.WorkspaceRoot);
+        if (activeWithGraph != null) return WorkspacePathUtils.NormalizePath(activeWithGraph.WorkspaceRoot);
 
         var activeWithRepo = tabs.FirstOrDefault(t => !t.IsFleet && t.IsActive && !string.IsNullOrWhiteSpace(t.WorkspaceRoot));
-        if (activeWithRepo != null) return ChatDiscoveryService.NormalizePath(activeWithRepo.WorkspaceRoot);
+        if (activeWithRepo != null) return WorkspacePathUtils.NormalizePath(activeWithRepo.WorkspaceRoot);
 
         var anyWithGraph = tabs.FirstOrDefault(t => !t.IsFleet && HasGraphifyIndex(t.WorkspaceRoot));
-        if (anyWithGraph != null) return ChatDiscoveryService.NormalizePath(anyWithGraph.WorkspaceRoot);
+        if (anyWithGraph != null) return WorkspacePathUtils.NormalizePath(anyWithGraph.WorkspaceRoot);
 
         var anyWithRepo = tabs.FirstOrDefault(t => !t.IsFleet && !string.IsNullOrWhiteSpace(t.WorkspaceRoot));
-        if (anyWithRepo != null) return ChatDiscoveryService.NormalizePath(anyWithRepo.WorkspaceRoot);
+        if (anyWithRepo != null) return WorkspacePathUtils.NormalizePath(anyWithRepo.WorkspaceRoot);
 
         foreach (var tel in perChatMap.Values)
         {
             if (!string.IsNullOrWhiteSpace(tel.GraphifySession?.RepoRoot))
-                return ChatDiscoveryService.NormalizePath(tel.GraphifySession!.RepoRoot);
+                return WorkspacePathUtils.NormalizePath(tel.GraphifySession!.RepoRoot);
         }
 
         return "";
@@ -880,7 +858,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     internal static (int Nodes, int Edges)? TryReadGraphifyCounts(string? repoRoot)
     {
         if (string.IsNullOrWhiteSpace(repoRoot)) return null;
-        string norm = ChatDiscoveryService.NormalizePath(repoRoot);
+        string norm = WorkspacePathUtils.NormalizePath(repoRoot);
 
         // 1. Fast path: read tiny graphify-out/auto_state.json
         string statePath = Path.Combine(norm, "graphify-out", "auto_state.json");
@@ -1090,7 +1068,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             if (matched == null)
             {
                 string callerHarness = activeJob != null && !string.IsNullOrWhiteSpace(activeJob.Caller)
-                    ? ChatDiscoveryService.HostToHarnessId(ChatDiscoveryService.ParseHostKind(activeJob.Caller))
+                    ? WorkspacePathUtils.HostToHarnessId(WorkspacePathUtils.ParseHostKind(activeJob.Caller))
                     : "";
                 string jobWorkspace = NormalizeComparablePath(agentFile?.Workspace);
 
@@ -1123,10 +1101,10 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             perChatMap.TryGetValue(t.ChatId, out var tel);
             string harnessId = ResolveTabHarnessId(t);
             AiTool tool = ModelNormalizer.HarnessIdToAiTool(harnessId);
-            var (defDark, defLight) = ChatDiscoveryService.HostToAccents(t.Host);
+            var (defDark, defLight) = WorkspacePathUtils.HostToAccents(t.Host);
             string dark = string.IsNullOrWhiteSpace(t.AccentColorDark) ? defDark : t.AccentColorDark;
             string light = string.IsNullOrWhiteSpace(t.AccentColorLight) ? defLight : t.AccentColorLight;
-            string badge = string.IsNullOrWhiteSpace(t.HostBadge) ? ChatDiscoveryService.HostToBadge(t.Host) : t.HostBadge;
+            string badge = string.IsNullOrWhiteSpace(t.HostBadge) ? WorkspacePathUtils.HostToBadge(t.Host) : t.HostBadge;
 
             // Check if an active job reported a live CallerModel for this chat
             string rawModel = tel?.ModelId ?? "";
@@ -1174,7 +1152,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     private static string ResolveTabHarnessId(ChatTabDescriptor t)
         => !string.IsNullOrWhiteSpace(t.HarnessId)
             ? t.HarnessId.Trim().ToLowerInvariant()
-            : ChatDiscoveryService.HostToHarnessId(t.Host);
+            : WorkspacePathUtils.HostToHarnessId(t.Host);
 
     internal static IReadOnlyList<LocalSlotCardState> BuildFiveSlots(
         ChatTabDescriptor tab,
@@ -1471,10 +1449,10 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         IReadOnlyList<TouchedFileInputDto> touchedFiles)
     {
         if (!string.IsNullOrWhiteSpace(tab.WorkspaceRoot))
-            return ChatDiscoveryService.NormalizePath(tab.WorkspaceRoot);
+            return WorkspacePathUtils.NormalizePath(tab.WorkspaceRoot);
 
         if (!string.IsNullOrWhiteSpace(chatTel?.GraphifySession?.RepoRoot))
-            return ChatDiscoveryService.NormalizePath(chatTel!.GraphifySession!.RepoRoot);
+            return WorkspacePathUtils.NormalizePath(chatTel!.GraphifySession!.RepoRoot);
 
         string inferred = InferRepoFromTouchedFiles(touchedFiles);
         if (!string.IsNullOrWhiteSpace(inferred))
@@ -1483,16 +1461,16 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         if (tab.IsFleet)
         {
             var activeWithGraph = allTabs.FirstOrDefault(t => !t.IsFleet && t.IsActive && HasGraphifyIndex(t.WorkspaceRoot));
-            if (activeWithGraph != null) return ChatDiscoveryService.NormalizePath(activeWithGraph.WorkspaceRoot);
+            if (activeWithGraph != null) return WorkspacePathUtils.NormalizePath(activeWithGraph.WorkspaceRoot);
 
             var activeWithRepo = allTabs.FirstOrDefault(t => !t.IsFleet && t.IsActive && !string.IsNullOrWhiteSpace(t.WorkspaceRoot));
-            if (activeWithRepo != null) return ChatDiscoveryService.NormalizePath(activeWithRepo.WorkspaceRoot);
+            if (activeWithRepo != null) return WorkspacePathUtils.NormalizePath(activeWithRepo.WorkspaceRoot);
 
             var anyWithGraph = allTabs.FirstOrDefault(t => !t.IsFleet && HasGraphifyIndex(t.WorkspaceRoot));
-            if (anyWithGraph != null) return ChatDiscoveryService.NormalizePath(anyWithGraph.WorkspaceRoot);
+            if (anyWithGraph != null) return WorkspacePathUtils.NormalizePath(anyWithGraph.WorkspaceRoot);
 
             var firstWithRepo = allTabs.FirstOrDefault(t => !t.IsFleet && !string.IsNullOrWhiteSpace(t.WorkspaceRoot));
-            if (firstWithRepo != null) return ChatDiscoveryService.NormalizePath(firstWithRepo.WorkspaceRoot);
+            if (firstWithRepo != null) return WorkspacePathUtils.NormalizePath(firstWithRepo.WorkspaceRoot);
         }
         return "";
     }
@@ -1500,7 +1478,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     internal static bool HasGraphifyIndex(string? repoRoot)
     {
         if (string.IsNullOrWhiteSpace(repoRoot)) return false;
-        string norm = ChatDiscoveryService.NormalizePath(repoRoot);
+        string norm = WorkspacePathUtils.NormalizePath(repoRoot);
         return File.Exists(Path.Combine(norm, "graphify-out", "graph.json"));
     }
 
@@ -1511,7 +1489,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         foreach (var tf in touchedFiles.Take(24))
         {
             if (string.IsNullOrWhiteSpace(tf.Path)) continue;
-            string p = ChatDiscoveryService.NormalizePath(tf.Path);
+            string p = WorkspacePathUtils.NormalizePath(tf.Path);
             if (p.Length < 3 || p[1] != ':') continue;
             try
             {
@@ -1520,9 +1498,9 @@ public sealed class JStackWorkflowCoordinator : IDisposable
                 while (!string.IsNullOrWhiteSpace(dir) && hops++ < 10)
                 {
                     if (File.Exists(Path.Combine(dir, "graphify-out", "graph.json")))
-                        return ChatDiscoveryService.NormalizePath(dir);
+                        return WorkspacePathUtils.NormalizePath(dir);
                     if (gitFallback == null && (Directory.Exists(Path.Combine(dir, ".git")) || File.Exists(Path.Combine(dir, ".git"))))
-                        gitFallback = ChatDiscoveryService.NormalizePath(dir);
+                        gitFallback = WorkspacePathUtils.NormalizePath(dir);
                     dir = Path.GetDirectoryName(dir);
                 }
             }
@@ -1535,7 +1513,7 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         => string.IsNullOrWhiteSpace(p) ? "" : p.Trim().Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
 
     private static string HostKindToSlug(ChatHostKind kind)
-        => ChatDiscoveryService.HostToHarnessId(kind);
+        => WorkspacePathUtils.HostToHarnessId(kind);
 
     private async Task LoopAsync(CancellationToken ct)
     {
@@ -1550,7 +1528,6 @@ public sealed class JStackWorkflowCoordinator : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
-        _discovery.Dispose();
         _telemetryGate.Dispose();
         _graphBuildConcurrencyGate.Dispose();
         _telemetryHandle?.Dispose();

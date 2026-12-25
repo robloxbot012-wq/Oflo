@@ -1037,69 +1037,53 @@ public sealed class OfloV2Tests : IDisposable
     // -------------------------------------------------------------------------
 
     [Fact]
-    public async Task AnthropicOnlyUser_ChatDiscoveryAndWorkflow_DiscoversLiveClaudeChatWithZeroAntigravity()
+    public void AnthropicOnlyUser_WorkflowFleet_HydratesClaudeCodeLeadWithZeroAntigravity()
     {
         string baseDir = MakeSubdir("anthropic-only");
-        string claudeProjectsDir = Path.Combine(baseDir, "claude-projects", "C--Users-dev-projects-billing-api");
         string fakeRepoDir = Path.Combine(baseDir, "repos", "billing-api");
-        Directory.CreateDirectory(claudeProjectsDir);
         Directory.CreateDirectory(fakeRepoDir);
 
-        string nowIso = DateTimeOffset.UtcNow.ToString("o");
-        string escapedRepo = fakeRepoDir.Replace("\\", "\\\\");
-        string sessFile = Path.Combine(claudeProjectsDir, "sess-file.jsonl");
-        File.WriteAllText(sessFile,
-            $"{{\"type\":\"user\",\"sessionId\":\"claude-live-99\",\"cwd\":\"{escapedRepo}\",\"timestamp\":\"{nowIso}\",\"message\":{{\"role\":\"user\",\"content\":\"Refactor Stripe webhook retries\"}}}}\n" +
-            $"{{\"type\":\"assistant\",\"sessionId\":\"claude-live-99\",\"cwd\":\"{escapedRepo}\",\"timestamp\":\"{nowIso}\",\"message\":{{\"id\":\"msg_live_1\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"usage\":{{\"input_tokens\":1200,\"cache_creation_input_tokens\":800,\"cache_read_input_tokens\":12000,\"output_tokens\":90}}}}}}\n" +
-            $"{{\"type\":\"assistant\",\"sessionId\":\"claude-live-99\",\"cwd\":\"{escapedRepo}\",\"timestamp\":\"{nowIso}\",\"message\":{{\"id\":\"msg_live_1\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"usage\":{{\"input_tokens\":1200,\"cache_creation_input_tokens\":800,\"cache_read_input_tokens\":12000,\"output_tokens\":350}}}}}}\n",
-            new UTF8Encoding(false));
+        var fleetTab = new ChatTabDescriptor(
+            ChatTabDescriptor.FleetChatId, ChatHostKind.Fleet, "ALL", "FLEET", "", "", "", "", 0, 0,
+            IsActive: true, IsOpenPresence: true, IsPinned: true, LastModifiedUtc: DateTimeOffset.UtcNow,
+            AgentName: "", ChildSubagents: Array.Empty<ChildSubagentNode>());
+        var claudeTab = new ChatTabDescriptor(
+            "claude-live-99", ChatHostKind.ClaudeCode, "CC", "Refactor Stripe webhook retries", "",
+            WorkspacePathUtils.NormalizePath(fakeRepoDir), "", "", 0, 2,
+            IsActive: true, IsOpenPresence: true, IsPinned: false, LastModifiedUtc: DateTimeOffset.UtcNow,
+            AgentName: "", ChildSubagents: Array.Empty<ChildSubagentNode>(), HarnessId: "claude");
 
-        // Point Antigravity/Cursor/Codex to completely nonexistent paths (ZERO Antigravity installed!)
-        string nonexistent = Path.Combine(baseDir, "does-not-exist");
-        using var discovery = new ChatDiscoveryService(new ChatDiscoveryPaths
+        var telemetry = new Dictionary<string, PerChatTelemetryDto>(StringComparer.OrdinalIgnoreCase)
         {
-            AntigravityRoot = nonexistent,
-            AntigravityBrainDir = Path.Combine(nonexistent, "brain"),
-            AntigravitySummariesDb = Path.Combine(nonexistent, "conversation_summaries.db"),
-            AntigravityAnnotationsDir = Path.Combine(nonexistent, "annotations"),
-            CursorGlobalStorageDir = Path.Combine(nonexistent, "cursor"),
-            ClaudeProjectsDir = Path.Combine(baseDir, "claude-projects"),
-            CodexSessionsDir = Path.Combine(nonexistent, "codex"),
-            GraphifySessionsDir = Path.Combine(nonexistent, "graphify"),
-            LocalAideSessionsDir = Path.Combine(nonexistent, "local-aide")
-        }, enableHubRpc: false);
+            ["claude-live-99"] = new PerChatTelemetryDto
+            {
+                ChatId = "claude-live-99",
+                ModelId = "claude-opus-4-6",
+                InputTokens = 2000,
+                CacheReadTokens = 12000,
+                OutputTokens = 350,
+                CurrentFocus = "Refactor Stripe webhook retries"
+            }
+        };
 
-        var tabs = await discovery.DiscoverAsync(Array.Empty<string>(), Array.Empty<GraphifySessionDto>());
-        Assert.Equal(ChatTabDescriptor.FleetChatId, tabs[0].ChatId);
-        Assert.DoesNotContain(tabs, t => t.Host == ChatHostKind.Antigravity);
-
-        var claudeTab = Assert.Single(tabs, t => t.ChatId == "claude-live-99");
-        Assert.Equal(ChatHostKind.ClaudeCode, claudeTab.Host);
-        Assert.Equal("CC", claudeTab.HostBadge);
-        Assert.Equal("claude", claudeTab.HarnessId);
-        Assert.Equal("Refactor Stripe webhook retries", claudeTab.Title);
-        Assert.True(claudeTab.IsActive);
-        Assert.Equal(ChatDiscoveryService.NormalizePath(fakeRepoDir), claudeTab.WorkspaceRoot);
-
-        // WorkflowFleetSnapshot hydrates [01] CLOUD LEAD · Claude Code with live model & deduplicated tokens
         var fleetSnap = JStackWorkflowCoordinator.BuildFleetSnapshot(
             revision: 1,
             stats: new StatsSnapshot { ServerOnline = true, MaxSlots = 4 },
-            tabs: tabs,
+            tabs: new[] { fleetTab, claudeTab },
             rollup: null,
             engineAvailable: true,
             engineError: "",
             settings: AppSettings.Default,
-            discoveredTelemetry: discovery.GetAllDiscoveredChatTelemetry());
+            discoveredTelemetry: telemetry);
 
         var fleetView = fleetSnap.ByChatId[ChatTabDescriptor.FleetChatId];
         var lead = Assert.Single(fleetView.Leads);
         Assert.Equal("claude", lead.HarnessId);
         Assert.Equal("Claude Code", lead.HarnessDisplayName);
         Assert.Equal("Claude Opus 4.6", lead.ModelDisplay);
-        Assert.Equal(2000L, lead.InputTokens); // 1200 + 800
+        Assert.Equal(2000L, lead.InputTokens);
         Assert.Equal(12000L, lead.CacheReadTokens);
-        Assert.Equal(350L, lead.OutputTokens); // deduplicated (NOT 440!)
+        Assert.Equal(350L, lead.OutputTokens);
         Assert.Equal("billing-api", lead.RepoLabel);
         Assert.True(lead.IsRunning);
     }

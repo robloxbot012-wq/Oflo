@@ -4,13 +4,6 @@ using System.Text.Json.Serialization;
 
 namespace LocalAideMonitor.Models;
 
-public enum WorkflowViewMode
-{
-    Workflow = 0,
-    Graphify = 1,
-    Split = 2
-}
-
 public sealed class TouchedFileInputDto
 {
     [JsonPropertyName("path")] public string Path { get; set; } = "";

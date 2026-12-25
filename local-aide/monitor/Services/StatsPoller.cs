@@ -58,6 +58,7 @@ public sealed class StatsPoller : IDisposable
     private long _lastSyncedRemoteConfigVersion = 0;
     private volatile string? _lastRemoteHostIp;
     private int _consecutiveRemoteFailures = 0;
+    private int _clusterStatusMissStreak = 0;
     private StatsSnapshot? _lastRemoteSnap;
     private DateTime _lastRemoteSnapUtc = DateTime.MinValue;
     private string? _remoteGatewayUrl;
@@ -275,7 +276,7 @@ public sealed class StatsPoller : IDisposable
     }
 
     public ClusterDaemonService? ClusterDaemon { get; set; }
-    public ClusterStatusSnapshot? LatestClusterStatus { get; private set; }
+    public ClusterStatusSnapshot? LatestClusterStatus { get; internal set; }
     public ClusterStatusSnapshot? LatestLocalClusterStatus { get; private set; }
     public string LastClusterDaemonError { get; private set; } = "";
     private DateTime _lastClusterStatusFetchUtc = DateTime.MinValue;
@@ -545,6 +546,61 @@ public sealed class StatsPoller : IDisposable
         snap.ContributingNodes = result;
     }
 
+    internal List<string> ResolveServerCandidateIps(OfloConfig cfg)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            if (Domain.LanAddressPolicy.TryValidateClusterLanIp(raw.Trim(), allowEthernetDirectLinkLocal: true, out var norm, out _)
+                && seen.Add(norm))
+            {
+                list.Add(norm);
+            }
+        }
+
+        // Primary configured Server PC IP first (e.g. Ethernet 192.168.137.1)
+        TryAdd(cfg.LanHost?.Ip);
+        // Last responsive IP (fast path during active failover)
+        TryAdd(_lastRemoteHostIp);
+        TryAdd(_activeServerHost);
+
+        // Alternate Server PC endpoints reported by Rust cluster daemon (e.g. Wi-Fi 192.168.1.29)
+        foreach (var st in new[] { LatestClusterStatus, LatestLocalClusterStatus })
+        {
+            if (st?.Peers is { Count: > 0 })
+            {
+                foreach (var p in st.Peers)
+                {
+                    if (p == null) continue;
+                    bool isServerPeer = p.IsCoordinator
+                        || string.Equals(p.Role, "server", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(p.NodeMode, "server", StringComparison.OrdinalIgnoreCase);
+                    if (!isServerPeer) continue;
+                    TryAdd(p.LanIp);
+                    TryAdd(p.CoordinatorRouteIp);
+                    TryAdd(p.ObservedPeerIp);
+                }
+            }
+            if (st?.Leases is { Count: > 0 })
+            {
+                foreach (var l in st.Leases)
+                {
+                    var cap = l?.Capability;
+                    if (cap == null || !string.Equals(cap.Role, "server", StringComparison.OrdinalIgnoreCase)) continue;
+                    TryAdd(cap.PreferredIp);
+                }
+            }
+        }
+
+        foreach (var h in _remoteHosts)
+            TryAdd(h);
+
+        return list;
+    }
+
     private async Task RefreshLiveClusterStatusForPollAsync(StatsSnapshot snap, OfloConfig cfg)
     {
         bool clusterRelevant = cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true;
@@ -565,32 +621,51 @@ public sealed class StatsPoller : IDisposable
                     && cfg.LanHost != null
                     && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
                 {
-                    using var statusCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-                    statusCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
-                    var remoteTask = _controlClient.GetClusterStatusAsync(
-                        hostIp: cfg.LanHost.Ip,
-                        monitorPort: cfg.LanHost.MonitorPort,
-                        bearerToken: ResolveFreshRemoteToken(),
-                        ct: statusCts.Token);
+                    var candidates = ResolveServerCandidateIps(cfg);
+                    if (candidates.Count == 0)
+                        candidates.Add(cfg.LanHost.Ip.Trim());
 
-                    Task<(ClusterStatusSnapshot? Status, string Error)>? localTask = null;
                     if (daemon != null)
                     {
-                        using var localCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-                        localCts.CancelAfter(TimeSpan.FromMilliseconds(900));
-                        localTask = daemon.GetLocalStatusAsync(localCts.Token);
                         try
                         {
-                            var (localStatus, _) = await localTask.ConfigureAwait(false);
+                            using var localCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                            localCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+                            var (localStatus, _) = await daemon.GetLocalStatusAsync(localCts.Token).ConfigureAwait(false);
                             if (localStatus != null)
                                 LatestLocalClusterStatus = localStatus;
                         }
                         catch { }
                     }
 
-                    var res = await remoteTask.ConfigureAwait(false);
-                    if (res.Ok && res.Data != null)
+                    OfloApiResult<ClusterStatusSnapshot>? res = null;
+                    string? lastErr = null;
+                    string bearer = ResolveFreshRemoteToken() ?? "";
+                    foreach (var ip in candidates)
                     {
+                        try
+                        {
+                            using var statusCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                            statusCts.CancelAfter(TimeSpan.FromMilliseconds(3500));
+                            var attempt = await _controlClient.GetClusterStatusAsync(
+                                hostIp: ip,
+                                monitorPort: cfg.LanHost.MonitorPort,
+                                bearerToken: bearer,
+                                ct: statusCts.Token).ConfigureAwait(false);
+                            res = attempt;
+                            lastErr = attempt.Error;
+                            if (attempt.Ok && attempt.Data != null)
+                                break;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastErr = ex.Message;
+                        }
+                    }
+
+                    if (res != null && res.Ok && res.Data != null)
+                    {
+                        _clusterStatusMissStreak = 0;
                         LatestClusterStatus = res.Data;
                         var errs = new List<string>();
                         if (res.Data.ClusterErrors is { Count: > 0 })
@@ -599,21 +674,27 @@ public sealed class StatsPoller : IDisposable
                             errs.Add(LatestLocalClusterStatus!.LocalWorkerError!.Trim());
                         LastClusterDaemonError = errs.Count > 0 ? string.Join(" | ", errs) : "";
                     }
-                    else if (!string.IsNullOrWhiteSpace(res.Error))
+                    else if (!string.IsNullOrWhiteSpace(lastErr))
                     {
-                        LatestClusterStatus = null;
-                        LastClusterDaemonError = res.Error;
+                        if (++_clusterStatusMissStreak >= 3)
+                            LatestClusterStatus = null;
+                        LastClusterDaemonError = lastErr;
                     }
                 }
                 else if (daemon != null)
                 {
                     using var statusCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-                    statusCts.CancelAfter(TimeSpan.FromMilliseconds(900));
+                    statusCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
                     var (status, err) = await daemon.GetLocalStatusAsync(statusCts.Token).ConfigureAwait(false);
                     if (status != null)
                     {
+                        _clusterStatusMissStreak = 0;
                         LatestClusterStatus = status;
                         LatestLocalClusterStatus = status;
+                    }
+                    else if (++_clusterStatusMissStreak >= 3)
+                    {
+                        LatestClusterStatus = null;
                     }
                     LastClusterDaemonError = err;
                 }
@@ -746,9 +827,9 @@ public sealed class StatsPoller : IDisposable
             _controlClient = new OfloControlClient(_ofloStore);
             _ownsControlClient = true;
         }
-        _http = CreateFreshHttpClient(TimeSpan.FromMilliseconds(2500));
-        _syncHttp = CreateFreshHttpClient(TimeSpan.FromSeconds(4));
-        _routerHttp = CreateFreshHttpClient(TimeSpan.FromMilliseconds(650));
+        _http = CreateFreshHttpClient(TimeSpan.FromMilliseconds(4500));
+        _syncHttp = CreateFreshHttpClient(TimeSpan.FromSeconds(6));
+        _routerHttp = CreateFreshHttpClient(TimeSpan.FromMilliseconds(2000));
         RefreshRemoteConfigIfNeeded();
     }
 
@@ -758,7 +839,7 @@ public sealed class StatsPoller : IDisposable
         {
             PooledConnectionLifetime = TimeSpan.FromSeconds(20),
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(10),
-            ConnectTimeout = TimeSpan.FromMilliseconds(1200)
+            ConnectTimeout = TimeSpan.FromMilliseconds(2000)
         };
         return new HttpClient(handler, disposeHandler: true) { Timeout = timeout };
     }
@@ -1623,6 +1704,10 @@ public sealed class StatsPoller : IDisposable
         var routerSnap = await ProbeRouterStatusAsync(snap);
         _latestRouterStatus = routerSnap;
         snap.RouterStatus = routerSnap;
+        if (routerSnap != null && snap.SourceKind != SnapshotSourceKind.CachedFallback)
+        {
+            snap.ServerOnline = true;
+        }
         Latest = snap;
         SnapshotUpdated?.Invoke(snap);
     }
@@ -1649,7 +1734,7 @@ public sealed class StatsPoller : IDisposable
         {
             if (!string.IsNullOrWhiteSpace(_activeServerHost))
                 candidates.Add(_activeServerHost);
-            foreach (var h in _remoteHosts)
+            foreach (var h in ResolveServerCandidateIps(cfg))
             {
                 if (!string.IsNullOrWhiteSpace(h) && !candidates.Contains(h))
                     candidates.Add(h);
@@ -1935,43 +2020,52 @@ public sealed class StatsPoller : IDisposable
                 TriggerBackgroundHostContributionReport(ofloCfg, false);
             }
 
-            string serverIp = ofloCfg.LanHost.Ip;
-            int monitorPort = ResolveMonitorPortForHost(serverIp);
-            if (!await CheckRemotePairingAliveAsync(serverIp, monitorPort))
+            var candidateIps = ResolveServerCandidateIps(ofloCfg);
+            if (candidateIps.Count == 0)
+                candidateIps.Add(ofloCfg.LanHost.Ip);
+
+            string primaryServerIp = candidateIps[0];
+            int primaryMonitorPort = ResolveMonitorPortForHost(primaryServerIp);
+            if (!await CheckRemotePairingAliveAsync(primaryServerIp, primaryMonitorPort))
             {
                 var unpairedCfg = _ofloStore.Load();
                 return BuildDisconnectedClusterHostSnapshot(unpairedCfg, "Unpaired by Main Server PC");
             }
-            try
+
+            foreach (var candidateIp in candidateIps)
             {
-                var remote = await FetchRemoteStatsSnapshotAsync(serverIp, monitorPort);
-                if (remote != null)
+                int monitorPort = ResolveMonitorPortForHost(candidateIp);
+                try
                 {
-                    _consecutiveRemoteFailures = 0;
-                    _lastRemoteHostIp = serverIp;
-                    _activeServerHost = serverIp;
-                    remote.Source = $"lan-host ({serverIp})";
-                    remote.SourceKind = SnapshotSourceKind.RemoteLanHost;
-                    remote = ApplyClusterHostContributionProjection(remote, ofloCfg, contributeHost);
-                    _lastRemoteSnap = remote;
-                    _lastRemoteSnapUtc = DateTime.UtcNow;
-                    TriggerBackgroundTelemetrySync(serverIp);
-                    return remote;
+                    var remote = await FetchRemoteStatsSnapshotAsync(candidateIp, monitorPort);
+                    if (remote != null)
+                    {
+                        _consecutiveRemoteFailures = 0;
+                        _lastRemoteHostIp = candidateIp;
+                        _activeServerHost = candidateIp;
+                        remote.Source = $"lan-host ({candidateIp})";
+                        remote.SourceKind = SnapshotSourceKind.RemoteLanHost;
+                        remote = ApplyClusterHostContributionProjection(remote, ofloCfg, contributeHost);
+                        _lastRemoteSnap = remote;
+                        _lastRemoteSnapUtc = DateTime.UtcNow;
+                        TriggerBackgroundTelemetrySync(candidateIp);
+                        return remote;
+                    }
                 }
+                catch { }
             }
-            catch { }
 
             _consecutiveRemoteFailures++;
             if (_lastRemoteSnap != null
                 && _lastReportedContributeState == contributeHost
-                && _consecutiveRemoteFailures < 3
-                && (DateTime.UtcNow - _lastRemoteSnapUtc).TotalSeconds < 6)
+                && _consecutiveRemoteFailures < 5
+                && (DateTime.UtcNow - _lastRemoteSnapUtc).TotalSeconds < 15)
             {
                 return _lastRemoteSnap;
             }
 
             // NEVER leak local PC nvidia-smi GPU metrics when Server PC is unreachable!
-            return BuildDisconnectedClusterHostSnapshot(ofloCfg, $"Server PC unreachable ({serverIp})");
+            return BuildDisconnectedClusterHostSnapshot(ofloCfg, $"Server PC unreachable ({primaryServerIp})");
         }
 
         var hosts = _remoteHosts;
