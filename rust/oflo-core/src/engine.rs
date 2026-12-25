@@ -637,6 +637,10 @@ pub fn build_llama_server_args(
         if !joined.is_empty() {
             a.push("--rpc".into());
             a.push(joined);
+            // Disable llama.cpp's multi-pass --fit dry-run loop when Oflo supplies an explicit
+            // physics-calculated --device / --tensor-split topology (avoids 160s repeated RPC retries).
+            a.push("--fit".into());
+            a.push("off".into());
         }
     }
     if let Some(dev_val) = cfg.get("deviceOrder") {
@@ -1011,8 +1015,10 @@ pub fn spawn_llama_server_configured(
     model_path: &str,
 ) -> Result<u32, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-    let ls_args = build_llama_server_args(engine_cfg, engine_host, engine_port, model_path);
+    let mut ls_args = build_llama_server_args(engine_cfg, engine_host, engine_port, model_path);
     let ls_log_path = state_dir.join("llama-server-prod.log");
+    ls_args.push("--log-file".into());
+    ls_args.push(ls_log_path.to_string_lossy().into_owned());
     let ls_stdout = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1511,14 +1517,13 @@ fn is_matched_b13642_rpc_engine_present(engine_dir: &Path) -> bool {
     if !has_cpu_dll {
         return false;
     }
-    if engine_dir.join("llama-b13642-matched.stamp").is_file() {
-        return true;
-    }
-    // b13642 CUDA 12.4 ggml-cuda.dll is ~798 MB; reject smaller foreign/Ollama ggml-cuda.dll builds.
+    // Exact byte size of official ggml-org/llama.cpp b13642 Win-CUDA-12.4 ggml-cuda.dll (836,680,192 B),
+    // always checked directly so foreign/Ollama ggml-cuda.dll builds or stale stamps never slip past.
+    const B13642_GGML_CUDA_DLL_BYTES: u64 = 836_680_192;
     let cuda_len = fs::metadata(engine_dir.join("ggml-cuda.dll"))
         .map(|m| m.len())
         .unwrap_or(0);
-    cuda_len >= 500 * 1024 * 1024
+    cuda_len == B13642_GGML_CUDA_DLL_BYTES
 }
 
 #[cfg(windows)]

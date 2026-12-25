@@ -3396,8 +3396,16 @@ pub fn plan_inference_pool_with_options(
             device_order.push(format!("RPC{idx}"));
         }
 
+        // Reserve fixed CUDA0 primary overhead (token embeddings, output head, cuBLAS workspace,
+        // and compute scratch buffers) before computing layer-split ratios so CUDA0 never OOMs
+        // while remote RPC GPUs sit with spare VRAM.
+        const PRIMARY_CUDA0_FIXED_OVERHEAD_MB: u64 = 3_584;
+        let primary_layer_budget = primary_usable_mb
+            .saturating_sub(PRIMARY_CUDA0_FIXED_OVERHEAD_MB)
+            .max(primary_usable_mb / 2)
+            .max(1024);
         let mut usable_list: Vec<u64> = Vec::with_capacity(1 + rpc_workers.len());
-        usable_list.push(primary_usable_mb.max(1024));
+        usable_list.push(primary_layer_budget);
         for w in &rpc_workers {
             usable_list.push(safe_usable_vram_mb(w).max(1024));
             if w.link_class.priority_rank() < slowest_rpc_link_class.priority_rank() {
