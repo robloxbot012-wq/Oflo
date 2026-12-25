@@ -860,7 +860,7 @@ pub async fn wait_for_health_or_exit(
                 return Err(format!("Process PID {p} exited before {url} became healthy."));
             }
         }
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Ok(false)
 }
@@ -1877,12 +1877,12 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     return Err(format!("llama-server not found at {}", llama_exe.display()));
                 }
                 verify_rpc_engine_completeness(&llama_exe, has_rpc)?;
-                if has_rpc && !is_jstack_router_healthy(router_port).await {
+                if !is_jstack_router_healthy(router_port).await {
                     // Release VRAM and :11434 if Ollama grabbed the port after an earlier solo fallback.
                     stop_ollama_if_squatting_router_port();
                 }
                 let _ = stop_llama_server_only(&sd);
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 let log_path = sd.join("llama-server-prod.log");
                 let log_start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
                 let pid = spawn_llama_server_configured(
@@ -1893,6 +1893,15 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     DEFAULT_ENGINE_PORT,
                     &model_path,
                 )?;
+                // Start jstack-router immediately alongside llama-server so :11434 responds in <200ms
+                // and queues incoming requests cleanly while llama-server finishes loading.
+                ensure_jstack_router_running_after_rpc_reload(
+                    &sd,
+                    &ed,
+                    &cfg_file,
+                    router_port,
+                )
+                .await;
                 match wait_for_health_or_exit(
                     &format!("http://{DEFAULT_ENGINE_HOST}:{DEFAULT_ENGINE_PORT}/health"),
                     Some(pid),
@@ -1901,15 +1910,13 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                 .await
                 {
                     Ok(true) => {
-                        if has_rpc {
-                            ensure_jstack_router_running_after_rpc_reload(
-                                &sd,
-                                &ed,
-                                &cfg_file,
-                                router_port,
-                            )
-                            .await;
-                        }
+                        ensure_jstack_router_running_after_rpc_reload(
+                            &sd,
+                            &ed,
+                            &cfg_file,
+                            router_port,
+                        )
+                        .await;
                         Ok(())
                     }
                     Ok(false) => {

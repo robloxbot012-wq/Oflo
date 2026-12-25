@@ -2870,18 +2870,13 @@ impl ClusterSupervisorState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| cfg.active_model.digest.clone());
-        let actual_size_mb = (cfg.active_model.size_bytes.max(0) as u64) / (1024 * 1024);
-        let model_gguf_mb = if actual_size_mb >= 512 {
-            actual_size_mb
-        } else {
-            ModelArchitectureSpec::infer_from_tag_and_bytes(
-                &model_tag,
-                &model_digest,
-                cfg.active_model.size_bytes.max(0) as u64,
-            )
-            .effective_gguf_size_mb()
-            .max(2048)
-        };
+        let model_gguf_mb = ModelArchitectureSpec::infer_from_tag_and_bytes(
+            &model_tag,
+            &model_digest,
+            cfg.active_model.size_bytes.max(0) as u64,
+        )
+        .effective_gguf_size_mb()
+        .max(512);
         let max_slots = cfg.slots.resolved_count.max(1) as u32;
         let ctx_size = cfg.slots.kv_per_slot_tokens.max(4096) as u32;
         let token = self
@@ -3019,18 +3014,13 @@ impl ClusterSupervisorState {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| cfg.active_model.digest.clone());
-                let actual_size_mb = (cfg.active_model.size_bytes.max(0) as u64) / (1024 * 1024);
-                let model_gguf_mb = if actual_size_mb >= 512 {
-                    actual_size_mb
-                } else {
-                    ModelArchitectureSpec::infer_from_tag_and_bytes(
-                        &model_tag,
-                        &model_digest,
-                        cfg.active_model.size_bytes.max(0) as u64,
-                    )
-                    .effective_gguf_size_mb()
-                    .max(2048)
-                };
+                let model_gguf_mb = ModelArchitectureSpec::infer_from_tag_and_bytes(
+                    &model_tag,
+                    &model_digest,
+                    cfg.active_model.size_bytes.max(0) as u64,
+                )
+                .effective_gguf_size_mb()
+                .max(512);
                 let router_url = st_collect
                     .router_push_url
                     .lock()

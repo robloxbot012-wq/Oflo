@@ -205,6 +205,33 @@ pub enum OrchestratorEvent {
     Shutdown,
 }
 
+/// Checks whether an existing `engine-config.json` on disk still carries stale non-empty
+/// `rpcEndpoints` from an earlier `WiredRpc` session so a cold-boot transition back to `Solo`
+/// cleanly strips `--rpc` and relaunches fast local `CUDA0` inference.
+fn engine_config_has_stale_rpc(state_dir: &std::path::Path, engine_dir: &std::path::Path) -> bool {
+    let candidates = [
+        engine_dir.join("engine-config.json"),
+        state_dir.join("engine-config.json"),
+    ];
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let has_rpc = match val.get("rpcEndpoints") {
+                    Some(serde_json::Value::Array(arr)) => arr
+                        .iter()
+                        .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+                    Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                    _ => false,
+                };
+                if has_rpc {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` iff transitioning from `prev` to `next` requires reloading ServerPC `llama-server`
 /// (i.e. `--rpc`, `--device`, `--split-mode`, or `--tensor-split` changed).
 /// Transitions between `Solo <-> ParallelSlots <-> SpeculativeDraft` return `false` for zero downtime.
@@ -774,7 +801,10 @@ impl InferenceOrchestratorActor {
             return;
         }
 
-        let need_restart = requires_llama_server_restart(&previous, &plan);
+        let stale_disk_rpc = previous.applied_fingerprint.is_empty()
+            && plan.rpc_endpoints.is_empty()
+            && engine_config_has_stale_rpc(&input.state_dir, &input.engine_dir);
+        let need_restart = requires_llama_server_restart(&previous, &plan) || stale_disk_rpc;
 
         // Zero-restart fast path for Solo <-> ParallelSlots <-> SpeculativeDraft transitions.
         if !need_restart {

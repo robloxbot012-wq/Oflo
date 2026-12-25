@@ -270,9 +270,9 @@ public sealed class ClusterDaemonService : IDisposable
             }
         }
 
-        for (int i = 0; i < 12 && !ct.IsCancellationRequested; i++)
+        for (int i = 0; i < 45 && !ct.IsCancellationRequested; i++)
         {
-            await Task.Delay(250, ct);
+            await Task.Delay(40, ct);
             if (await ProbeHealthAsync(ct))
             {
                 LastError = "";
@@ -540,6 +540,23 @@ public sealed class ClusterDaemonService : IDisposable
     {
         try
         {
+            // Fast native check (<2 ms): skip spawning PowerShell entirely when no orphan sidecar exists.
+            var mcpProcs = Process.GetProcessesByName("oflo-mcp");
+            var nodeProcs = Process.GetProcessesByName("oflo-node");
+            bool hasMcp = mcpProcs.Length > 0;
+            foreach (var mp in mcpProcs) { try { mp.Dispose(); } catch { } }
+
+            // Kill any legacy oflo-node directly in-process (zero PowerShell overhead).
+            foreach (var np in nodeProcs)
+            {
+                try { if (!np.HasExited) np.Kill(entireProcessTree: true); } catch { }
+                finally { try { np.Dispose(); } catch { } }
+            }
+
+            if (!hasMcp)
+                return;
+
+            // Only invoke PowerShell CIM inspection if an oflo-mcp process actually exists.
             var psi = new ProcessStartInfo
             {
                 FileName = "powershell.exe",
@@ -550,11 +567,11 @@ public sealed class ClusterDaemonService : IDisposable
             psi.ArgumentList.Add("-NoProfile");
             psi.ArgumentList.Add("-Command");
             psi.ArgumentList.Add(
-                $"Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | " +
-                $"Where-Object {{ ($_.Name -eq 'oflo-mcp.exe' -and $_.CommandLine -match '\\b(cluster-daemon|worker)\\b' -and $_.CommandLine -match '--port\\s+{port}\\b') -or $_.Name -eq 'oflo-node.exe' }} | " +
+                $"Get-CimInstance Win32_Process -Filter \"Name='oflo-mcp.exe'\" -ErrorAction SilentlyContinue | " +
+                $"Where-Object {{ $_.CommandLine -match '\\b(cluster-daemon|worker)\\b' -and $_.CommandLine -match '--port\\s+{port}\\b' }} | " +
                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }");
             using var p = Process.Start(psi);
-            p?.WaitForExit(3000);
+            p?.WaitForExit(1500);
         }
         catch { }
     }

@@ -2430,14 +2430,18 @@ impl WorkerAgent {
             );
             return false;
         };
+        let rpc_cache_dir = self.workspace_root.join("rpc-cache");
+        let _ = fs::create_dir_all(&rpc_cache_dir);
         let rpc_args = vec![
             "--host".to_string(),
             "127.0.0.1".to_string(),
             "--port".to_string(),
             rpc_backend_port.to_string(),
+            "--cache".to_string(),
         ];
         let mut cmd = Command::new(&rpc_exe);
-        cmd.args(&rpc_args);
+        cmd.args(&rpc_args)
+            .env("LLAMA_CACHE", &rpc_cache_dir);
         if let Some(parent) = rpc_exe.parent() {
             if !parent.as_os_str().is_empty() && parent.is_dir() {
                 cmd.current_dir(parent);
@@ -2474,6 +2478,8 @@ impl WorkerAgent {
             h.rpc_retry_not_before = None;
         }
         self.set_phase(WorkerPhase::RpcServing, None);
+        // Immediately notify coordinator so it does not wait a full 3s heartbeat interval to see RpcServing!
+        self.wake_notify.notify_one();
         true
     }
 

@@ -327,6 +327,7 @@ public sealed class LanDiscoveryService : IDisposable
         bool includeLl = allowWiredLinkLocal || ethernetOnly;
         var ifaces = LanAddressPolicy.GetDiscoveryInterfaces(ethernetOnly, includeLl);
         var scanFound = new ConcurrentDictionary<string, DiscoveredLanHost>(StringComparer.OrdinalIgnoreCase);
+        int earlyFinishScheduled = 0;
 
         void RecordHost(DiscoveredLanHost host)
         {
@@ -334,6 +335,11 @@ public sealed class LanDiscoveryService : IDisposable
                 return;
             _discovered[host.LanIp] = host;
             scanFound[host.LanIp] = host;
+            // Fast settle: once a Server PC responds, allow a brief 250ms window for sibling NICs then finish immediately.
+            if (Interlocked.CompareExchange(ref earlyFinishScheduled, 1, 0) == 0)
+            {
+                try { scanCts.CancelAfter(TimeSpan.FromMilliseconds(250)); } catch { }
+            }
         }
 
         // Gather ARP neighbors + wired direct .1/.2 + explicit hint IPs (e.g. LastKnownLanHost)
