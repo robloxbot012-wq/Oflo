@@ -2074,14 +2074,27 @@ impl WorkerAgent {
     }
 
     /// Renews deadman timers on any running `slot_guard` or `rpc_guard`.
-    pub async fn renew_active_guards(&self, ttl: Duration) {
-        let h = self.handles.lock().await;
+    /// Returns `false` if an expected guard lease already expired or its child exited,
+    /// signaling `apply_directive` to cleanly restart the active work unit.
+    pub async fn renew_active_guards(&self, ttl: Duration) -> bool {
+        let mut h = self.handles.lock().await;
+        let mut ok = true;
         if let Some(ref sg) = h.slot_guard {
-            let _ = sg.renew_lease(ttl);
+            if !sg.renew_lease(ttl) {
+                ok = false;
+            }
         }
         if let Some(ref rg) = h.rpc_guard {
-            let _ = rg.renew_lease(ttl);
+            if rg.renew_lease(ttl).is_err() {
+                ok = false;
+            }
         }
+        if let Some(ref mut rc) = h.rpc_child {
+            if !rc.is_alive() {
+                ok = false;
+            }
+        }
+        ok
     }
 
     /// Checks whether the live Python worker child is still running.
@@ -2228,40 +2241,49 @@ impl WorkerAgent {
         }
 
         if current == directive.work_unit {
-            self.renew_active_guards(ttl).await;
-            self.clear_transient_reconnect_error(&current);
-            if matches!(current, WorkUnitSpec::Standby) {
-                let cur_phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
-                let cur_err = self
-                    .worker_error
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let has_bundle = self
-                    .synced_bundle_version
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some();
-                let has_engine_bundle = self
-                    .synced_engine_bundle_version
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some();
-                let is_calm_wait_msg = matches!(
-                    cur_err.as_deref(),
-                    Some(RPC_MISSING_WAIT_MSG) | Some(LLAMA_MISSING_WAIT_MSG)
+            let guards_healthy = self.renew_active_guards(ttl).await;
+            let needs_guard_restart = !guards_healthy
+                && matches!(
+                    current,
+                    WorkUnitSpec::RpcBackbone { .. }
+                        | WorkUnitSpec::SlotWorker { .. }
+                        | WorkUnitSpec::DraftHelper { .. }
                 );
-                if matches!(
-                    cur_phase,
-                    WorkerPhase::Idle | WorkerPhase::Probing | WorkerPhase::OfflineSolo
-                ) || (cur_phase == WorkerPhase::SyncingScripts
-                    && (has_bundle || has_engine_bundle))
-                    || (cur_phase == WorkerPhase::Ready && is_calm_wait_msg)
-                {
-                    self.set_phase(WorkerPhase::Ready, None);
+            if !needs_guard_restart {
+                self.clear_transient_reconnect_error(&current);
+                if matches!(current, WorkUnitSpec::Standby) {
+                    let cur_phase = *self.phase.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_err = self
+                        .worker_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let has_bundle = self
+                        .synced_bundle_version
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some();
+                    let has_engine_bundle = self
+                        .synced_engine_bundle_version
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some();
+                    let is_calm_wait_msg = matches!(
+                        cur_err.as_deref(),
+                        Some(RPC_MISSING_WAIT_MSG) | Some(LLAMA_MISSING_WAIT_MSG)
+                    );
+                    if matches!(
+                        cur_phase,
+                        WorkerPhase::Idle | WorkerPhase::Probing | WorkerPhase::OfflineSolo
+                    ) || (cur_phase == WorkerPhase::SyncingScripts
+                        && (has_bundle || has_engine_bundle))
+                        || (cur_phase == WorkerPhase::Ready && is_calm_wait_msg)
+                    {
+                        self.set_phase(WorkerPhase::Ready, None);
+                    }
                 }
+                return;
             }
-            return;
         }
 
         let target_is_training = matches!(

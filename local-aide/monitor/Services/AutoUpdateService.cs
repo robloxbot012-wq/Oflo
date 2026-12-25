@@ -845,14 +845,20 @@ public sealed class AutoUpdateService : IDisposable
                         AddFile(archive, f, $"local-aide/engine/{rel}");
                     }
                 }
-                // 7b. Optional ggml-rpc backend binaries (ggml-rpc.dll, rpc-server.exe, ggml-rpc-server.exe)
-                // so a paired ServerPC missing the RPC backend plugin receives it automatically over LAN.
+                // 7b. Optional RPC-enabled llama.cpp core engine files (matching same build ABI)
+                // so a paired ServerPC built without -DGGML_RPC=ON upgrades cleanly over LAN.
                 string userEngineDir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                     "local-aide", "engine");
-                if (Directory.Exists(userEngineDir))
+                if (Directory.Exists(userEngineDir)
+                    && File.Exists(Path.Combine(userEngineDir, "ggml-rpc.dll")))
                 {
-                    foreach (string rpcFile in new[] { "ggml-rpc.dll", "rpc-server.exe", "ggml-rpc-server.exe" })
+                    foreach (string rpcFile in new[]
+                    {
+                        "ggml-rpc.dll", "rpc-server.exe", "ggml-rpc-server.exe",
+                        "llama-server.exe", "llama-server-impl.dll", "llama-common.dll",
+                        "llama.dll", "ggml.dll", "ggml-base.dll", "mtmd.dll"
+                    })
                     {
                         string rp = Path.Combine(userEngineDir, rpcFile);
                         if (File.Exists(rp))
@@ -1478,7 +1484,7 @@ if ($engEntry) {{
     }}
 }}
 
-# 4b. Install missing ggml-rpc backend files (ggml-rpc.dll, rpc-server.exe, ggml-rpc-server.exe) into local-aide\engine
+# 4b. Install missing ggml-rpc backend files and upgrade non-RPC llama-server builds automatically
 $rpcStageDir = Join-Path $extractDir 'engine-rpc'
 if (Test-Path -LiteralPath $rpcStageDir) {{
     $userEngineDir = Join-Path $env:USERPROFILE 'local-aide\engine'
@@ -1489,11 +1495,27 @@ if (Test-Path -LiteralPath $rpcStageDir) {{
     }}
     foreach ($dstDir in $rpcDstDirs) {{
         if (-not (Test-Path -LiteralPath $dstDir)) {{ continue }}
+        $llamaExe = Join-Path $dstDir 'llama-server.exe'
+        $needsRpcUpgrade = $false
+        if (Test-Path -LiteralPath $llamaExe) {{
+            try {{
+                $probeOut = (& $llamaExe --rpc 127.0.0.1:1 --list-devices 2>&1 | Out-String)
+                if ($probeOut -match 'RPC not supported in this build') {{
+                    $needsRpcUpgrade = $true
+                    Write-ApplyLog ""Detected non-RPC llama-server in $dstDir — upgrading core engine files for Cluster RPC support.""
+                }}
+            }} catch {{ }}
+        }}
+        if ($needsRpcUpgrade) {{
+            Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 400
+        }}
         foreach ($rf in Get-ChildItem -LiteralPath $rpcStageDir -File) {{
             $dstFile = Join-Path $dstDir $rf.Name
-            if (-not (Test-Path -LiteralPath $dstFile)) {{
+            $isRpcHelper = $rf.Name -in @('ggml-rpc.dll','rpc-server.exe','ggml-rpc-server.exe')
+            if ($needsRpcUpgrade -or ($isRpcHelper -and -not (Test-Path -LiteralPath $dstFile))) {{
                 $okRpc = Copy-WithRetry $rf.FullName $dstFile
-                Write-ApplyLog ""Installed missing $($rf.Name) -> $dstDir : ok=$okRpc""
+                Write-ApplyLog ""Synced engine-rpc $($rf.Name) -> $dstDir : ok=$okRpc""
             }}
         }}
     }}
