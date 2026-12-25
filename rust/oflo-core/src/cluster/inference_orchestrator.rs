@@ -553,6 +553,10 @@ impl InferenceOrchestratorHandle {
     }
 }
 
+/// Cooldown before retrying an identical topology fingerprint after a failed `llama-server` reload,
+/// preventing infinite crash/disconnect loops while allowing instant retry on explicit config/model change.
+const FAILED_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
+
 /// Core single-writer actor driving `OrchestratorState`.
 pub struct InferenceOrchestratorActor {
     state: OrchestratorState,
@@ -563,6 +567,8 @@ pub struct InferenceOrchestratorActor {
     draft_demoted: bool,
     force_pipeline_pool: bool,
     last_error: Option<String>,
+    last_failed_fingerprint: Option<String>,
+    last_failed_at: Option<Instant>,
 }
 
 impl InferenceOrchestratorActor {
@@ -590,6 +596,8 @@ impl InferenceOrchestratorActor {
             draft_demoted: false,
             force_pipeline_pool: false,
             last_error: None,
+            last_failed_fingerprint: None,
+            last_failed_at: None,
         };
         let join = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
@@ -722,9 +730,11 @@ impl InferenceOrchestratorActor {
             return;
         }
 
-        // Reset draft demotion when model or config explicitly changes.
+        // Reset draft demotion and failed-reload cooldown when model or config explicitly changes.
         if matches!(reason, TransitionReason::ModelChanged | TransitionReason::ConfigChanged) {
             self.draft_demoted = false;
+            self.last_failed_fingerprint = None;
+            self.last_failed_at = None;
         }
         self.force_pipeline_pool = input.options.force_pipeline_pool;
 
@@ -803,20 +813,32 @@ impl InferenceOrchestratorActor {
             return;
         }
 
+        // Failure backoff guard: never loop-restart the same failing topology on heartbeats.
+        if !matches!(reason, TransitionReason::ConfigChanged | TransitionReason::ModelChanged)
+            && self
+                .last_failed_fingerprint
+                .as_deref()
+                .is_some_and(|fp| fp == plan.desired_topology_fingerprint)
+            && self
+                .last_failed_at
+                .is_some_and(|t| t.elapsed() < FAILED_RELOAD_COOLDOWN)
+        {
+            return;
+        }
+
         // Full reload path:
+        // Clear any stale error from an earlier attempt before starting this reload.
+        self.last_error = None;
         // 1) Arm hold queue BEFORE draining (so continuous traffic cannot starve drain).
         let load_timeout = compute_rpc_load_timeout(
             plan.remote_rpc_bytes_estimate,
             estimate_link_bytes_per_sec(plan.slowest_rpc_link_class),
         );
         let hold_timeout_ms = (load_timeout.as_millis() as u64).clamp(15_000, 60_000);
-        if let Err(e) = self
+        let _ = self
             .hooks
             .set_router_reconfiguring(input.router_base_url.clone(), true, hold_timeout_ms)
-            .await
-        {
-            self.last_error = Some(format!("Hold queue arm warning: {e}"));
-        }
+            .await;
 
         // 2) Enter Draining state and poll GET /internal/cluster/pool-stats up to drain_grace.
         let started_at = Instant::now();
@@ -939,6 +961,8 @@ impl InferenceOrchestratorActor {
                     },
                 };
                 self.last_error = None;
+                self.last_failed_fingerprint = None;
+                self.last_failed_at = None;
                 self.state = OrchestratorState::from_active(next_topo);
             }
             Ok(outcome) => {
@@ -948,6 +972,8 @@ impl InferenceOrchestratorActor {
                     .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
                     .await;
                 self.last_error = outcome.error_detail.or(Some(outcome.message));
+                self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
+                self.last_failed_at = Some(Instant::now());
                 self.state = OrchestratorState::from_active(previous);
             }
             Err(err) => {
@@ -956,6 +982,8 @@ impl InferenceOrchestratorActor {
                     .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
                     .await;
                 self.last_error = Some(err);
+                self.last_failed_fingerprint = Some(plan.desired_topology_fingerprint.clone());
+                self.last_failed_at = Some(Instant::now());
                 self.state = OrchestratorState::from_active(previous);
             }
         }

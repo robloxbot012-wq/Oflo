@@ -1487,6 +1487,63 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
     Err("engine-config.json missing valid modelPath / active-shards.manifest.json / fallbackModelPath".to_string())
 }
 
+/// Preflight check ensuring `llama-server` has its companion RPC, CPU, and OpenMP backend DLLs
+/// co-located before attempting an RPC pool reload (preventing silent crashes or Windows DLL popups).
+fn verify_rpc_engine_completeness(llama_exe: &Path, has_rpc: bool) -> Result<(), String> {
+    if !has_rpc {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let Some(dir) = llama_exe.parent() else {
+            return Ok(());
+        };
+        let mut missing = Vec::new();
+        if !dir.join("ggml-rpc.dll").is_file() {
+            missing.push("ggml-rpc.dll");
+        }
+        let has_cpu_dll = fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("ggml-cpu") && name.ends_with(".dll")
+            });
+        if !has_cpu_dll {
+            missing.push("ggml-cpu-*.dll");
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "Incomplete llama.cpp RPC engine in '{}' (missing {}). Re-install or sync matching llama.cpp CUDA+RPC build.",
+                dir.display(),
+                missing.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_new_log_tail_since(log_path: &Path, start_offset: u64, max_lines: usize) -> String {
+    let Ok(bytes) = fs::read(log_path) else {
+        return String::new();
+    };
+    let slice = if (start_offset as usize) < bytes.len() {
+        &bytes[start_offset as usize..]
+    } else {
+        &[][..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join(" | ")
+}
+
 async fn is_jstack_router_healthy(router_port: u16) -> bool {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(900))
@@ -1623,12 +1680,15 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     .get("rpcEndpoints")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty());
+                verify_rpc_engine_completeness(&llama_exe, has_rpc)?;
                 if has_rpc && !is_jstack_router_healthy(router_port).await {
                     // Release VRAM and :11434 if Ollama grabbed the port after an earlier solo fallback.
                     stop_ollama_if_squatting_router_port();
                 }
                 let _ = stop_llama_server_only(&sd);
                 tokio::time::sleep(Duration::from_millis(400)).await;
+                let log_path = sd.join("llama-server-prod.log");
+                let log_start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
                 let pid = spawn_llama_server_configured(
                     &sd,
                     &llama_exe,
@@ -1658,26 +1718,26 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     }
                     Ok(false) => {
                         kill_pid_best_effort(pid);
-                        Err(format!(
-                            "llama-server (PID {pid}) timed out waiting for /health after {}s during RPC pool reconfigure",
-                            load_timeout.as_secs()
-                        ))
+                        let tail = read_new_log_tail_since(&log_path, log_start_offset, 10);
+                        if tail.is_empty() {
+                            Err(format!(
+                                "llama-server (PID {pid}) timed out waiting for /health after {}s during RPC pool reconfigure",
+                                load_timeout.as_secs()
+                            ))
+                        } else {
+                            Err(format!(
+                                "llama-server (PID {pid}) timed out after {}s during RPC pool reconfigure [log: {tail}]",
+                                load_timeout.as_secs()
+                            ))
+                        }
                     }
                     Err(e) => {
                         kill_pid_best_effort(pid);
-                        let tail = fs::read_to_string(sd.join("llama-server-prod.log"))
-                            .ok()
-                            .map(|txt| {
-                                let lines: Vec<&str> = txt
-                                    .lines()
-                                    .filter(|l| !l.trim().is_empty())
-                                    .collect();
-                                let start = lines.len().saturating_sub(12);
-                                lines[start..].join(" | ")
-                            })
-                            .unwrap_or_default();
+                        let tail = read_new_log_tail_since(&log_path, log_start_offset, 10);
                         if tail.is_empty() {
-                            Err(format!("llama-server failed during RPC pool reconfigure: {e}"))
+                            Err(format!(
+                                "llama-server failed during RPC pool reconfigure (no new log output — possible mismatched CUDA/CPU DLL ABI or GPU OOM): {e}"
+                            ))
                         } else {
                             Err(format!(
                                 "llama-server failed during RPC pool reconfigure: {e} [log: {tail}]"
