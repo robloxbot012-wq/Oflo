@@ -2855,13 +2855,18 @@ impl ClusterSupervisorState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| cfg.active_model.digest.clone());
-        let model_gguf_mb = ModelArchitectureSpec::infer_from_tag_and_bytes(
-            &model_tag,
-            &model_digest,
-            cfg.active_model.size_bytes.max(0) as u64,
-        )
-        .effective_gguf_size_mb()
-        .max(2048);
+        let actual_size_mb = (cfg.active_model.size_bytes.max(0) as u64) / (1024 * 1024);
+        let model_gguf_mb = if actual_size_mb >= 512 {
+            actual_size_mb
+        } else {
+            ModelArchitectureSpec::infer_from_tag_and_bytes(
+                &model_tag,
+                &model_digest,
+                cfg.active_model.size_bytes.max(0) as u64,
+            )
+            .effective_gguf_size_mb()
+            .max(2048)
+        };
         let max_slots = cfg.slots.resolved_count.max(1) as u32;
         let ctx_size = cfg.slots.kv_per_slot_tokens.max(4096) as u32;
         let token = self
@@ -2999,13 +3004,18 @@ impl ClusterSupervisorState {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| cfg.active_model.digest.clone());
-                let model_gguf_mb = ModelArchitectureSpec::infer_from_tag_and_bytes(
-                    &model_tag,
-                    &model_digest,
-                    cfg.active_model.size_bytes.max(0) as u64,
-                )
-                .effective_gguf_size_mb()
-                .max(2048);
+                let actual_size_mb = (cfg.active_model.size_bytes.max(0) as u64) / (1024 * 1024);
+                let model_gguf_mb = if actual_size_mb >= 512 {
+                    actual_size_mb
+                } else {
+                    ModelArchitectureSpec::infer_from_tag_and_bytes(
+                        &model_tag,
+                        &model_digest,
+                        cfg.active_model.size_bytes.max(0) as u64,
+                    )
+                    .effective_gguf_size_mb()
+                    .max(2048)
+                };
                 let router_url = st_collect
                     .router_push_url
                     .lock()
@@ -5405,57 +5415,63 @@ async fn handle_cluster_worker_status(
 
 async fn handle_cluster_config_patch(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(st): State<Arc<ClusterSupervisorState>>,
     Json(req): Json<ClusterConfigPatchRequest>,
 ) -> Response {
-    if let Err(resp) = guard_loopback_only(addr.ip()) {
-        return resp;
+    let is_loopback = lan_policy::is_loopback(addr.ip());
+    if !is_loopback {
+        if let Err(resp) = guard_cluster_req(&st, addr.ip(), &headers) {
+            return resp;
+        }
     }
     let mut cfg = st.config_store.load();
-    if let Some(en) = req.enabled {
-        cfg.cluster.enabled = en;
-    }
-    if let Some(contrib) = req.contribute_host_hardware {
-        cfg.cluster.contribute_host_hardware = contrib;
-        st.local_profile
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contribute_host_hardware = contrib;
-        // ROLE-1 fix: immediately flip live WorkerAgent `contribute_hardware` AtomicBool!
-        if let Some(wc) = st
-            .worker_control
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            wc.set_contribute_hardware(contrib);
+    if is_loopback {
+        if let Some(en) = req.enabled {
+            cfg.cluster.enabled = en;
         }
-    }
-    if let Some(ttl) = req.lease_ttl_sec {
-        let clamped = clamp_lease_ttl_sec(ttl);
-        cfg.cluster.lease_ttl_sec = clamped;
-        cfg.cluster.lease_ttl_ms = clamped * 1000;
-        st.lease_registry.set_default_lease_ttl_sec(clamped);
-    }
-    if let Some(cap) = req.model_cache_cap_gb {
-        cfg.cluster.model_cache_cap_gb = cap.max(1);
-    }
-    if let Some(mode) = req.transport_mode {
-        cfg.cluster.set_transport_mode(mode);
-    }
-    if let Some(ref ip) = req.coordinator_ip {
-        let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
-        if let Ok(clean) = lan_policy::validate_cluster_peer_ip(ip, allow_ll) {
-            if !cfg.cluster.manual_peer_ips.contains(&clean) {
-                cfg.cluster.manual_peer_ips.insert(0, clean);
+        if let Some(contrib) = req.contribute_host_hardware {
+            cfg.cluster.contribute_host_hardware = contrib;
+            st.local_profile
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contribute_host_hardware = contrib;
+            // ROLE-1 fix: immediately flip live WorkerAgent `contribute_hardware` AtomicBool!
+            if let Some(wc) = st
+                .worker_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                wc.set_contribute_hardware(contrib);
             }
         }
-    }
-    if let Some(tag) = req.desired_model_tag {
-        *st.desired_model_tag.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag);
-    }
-    if let Some(dig) = req.desired_model_digest {
-        *st.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(dig);
+        if let Some(ttl) = req.lease_ttl_sec {
+            let clamped = clamp_lease_ttl_sec(ttl);
+            cfg.cluster.lease_ttl_sec = clamped;
+            cfg.cluster.lease_ttl_ms = clamped * 1000;
+            st.lease_registry.set_default_lease_ttl_sec(clamped);
+        }
+        if let Some(cap) = req.model_cache_cap_gb {
+            cfg.cluster.model_cache_cap_gb = cap.max(1);
+        }
+        if let Some(mode) = req.transport_mode {
+            cfg.cluster.set_transport_mode(mode);
+        }
+        if let Some(ref ip) = req.coordinator_ip {
+            let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+            if let Ok(clean) = lan_policy::validate_cluster_peer_ip(ip, allow_ll) {
+                if !cfg.cluster.manual_peer_ips.contains(&clean) {
+                    cfg.cluster.manual_peer_ips.insert(0, clean);
+                }
+            }
+        }
+        if let Some(tag) = req.desired_model_tag {
+            *st.desired_model_tag.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag);
+        }
+        if let Some(dig) = req.desired_model_digest {
+            *st.desired_model_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(dig);
+        }
     }
     if let Some(force_pp) = req.force_pipeline_pool {
         cfg.cluster.force_pipeline_pool = force_pp;

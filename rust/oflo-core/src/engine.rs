@@ -1339,12 +1339,63 @@ fn resolve_reconfiguring_endpoint(raw_url: &str) -> String {
 /// 3. Restarts ONLY `llama-server` via PID-targeted `stop_llama_server_only` + `spawn_llama_server_configured`.
 /// 4. Waits for `/health` up to `load_timeout` (fast-failing `<1s` if PID exits).
 /// 5. On failure, restores `.bak` AND restarts `llama-server` on the restored config, always clearing `rpcReconfiguring = false`.
+fn resolve_reconfigure_engine_config_path(state_dir: &Path, engine_dir: &Path) -> PathBuf {
+    let in_engine = engine_dir.join("engine-config.json");
+    if in_engine.is_file() {
+        return in_engine;
+    }
+    state_dir.join("engine-config.json")
+}
+
+fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<String, String> {
+    if let Some(p) = cfg_val
+        .get("modelPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+    {
+        return Ok(p.to_string());
+    }
+    let manifest_path = engine_dir.join("active-shards.manifest.json");
+    if let Ok(raw) = fs::read_to_string(&manifest_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(p) = v
+                .get("modelPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && Path::new(s).is_file())
+            {
+                return Ok(p.to_string());
+            }
+        }
+    }
+    if let Some(arr) = cfg_val.get("modelShardPaths").and_then(Value::as_array) {
+        if let Some(first) = arr
+            .first()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        {
+            return Ok(first.to_string());
+        }
+    }
+    if let Some(fb) = cfg_val
+        .get("fallbackModelPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+    {
+        return Ok(fb.to_string());
+    }
+    Err("engine-config.json missing valid modelPath / active-shards.manifest.json / fallbackModelPath".to_string())
+}
+
 pub async fn reconfigure_rpc_pool_atomic_with_options(
     state_dir: &Path,
     engine_dir: &Path,
     opts: &RpcPoolReconfigureOptions,
 ) -> Result<RpcPoolReconfigureOutcome, String> {
-    let config_path = state_dir.join("engine-config.json");
+    let config_path = resolve_reconfigure_engine_config_path(state_dir, engine_dir);
     let sd = state_dir.to_path_buf();
     let ed = engine_dir.to_path_buf();
     let router_url = opts
@@ -1382,11 +1433,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
             let sd = sd.clone();
             let ed = ed.clone();
             async move {
-                let model_path = cfg_val
-                    .get("modelPath")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "engine-config.json missing modelPath".to_string())?
-                    .to_string();
+                let model_path = resolve_reconfigure_model_path(&ed, &cfg_val)?;
                 let llama_exe = resolve_llama_server_exe(&ed);
                 if !llama_exe.is_file() {
                     return Err(format!("llama-server not found at {}", llama_exe.display()));

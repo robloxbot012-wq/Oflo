@@ -319,6 +319,34 @@ public sealed class ClusterDaemonService : IDisposable
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
             {
+                // When running as a Cluster Host PC, also forward cluster-wide inference policy
+                // (forcePipelinePool, draftModelTag, draftModelPath) to the paired Server PC coordinator
+                // so toggling Settings -> CLUSTER works seamlessly over LAN, Ethernet, or Wi-Fi.
+                if (!cluster.EffectiveIsServer() && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                {
+                    try
+                    {
+                        string remoteIp = cfg.LanHost.Ip.Trim();
+                        string? pairedToken = _configStore.LoadSecrets().PairedHostToken;
+                        if (!string.IsNullOrWhiteSpace(pairedToken))
+                        {
+                            string remotePayload = JsonSerializer.Serialize(new
+                            {
+                                forcePipelinePool = payload.ForcePipelinePool,
+                                draftModelTag = payload.DraftModelTag,
+                                draftModelPath = payload.DraftModelPath
+                            });
+                            using var remoteReq = new HttpRequestMessage(HttpMethod.Post, $"http://{remoteIp}:{DaemonPort}/oflo/cluster/config")
+                            {
+                                Content = new StringContent(remotePayload, Encoding.UTF8, "application/json")
+                            };
+                            remoteReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pairedToken.Trim());
+                            using var _ = await _http.SendAsync(remoteReq, ct).ConfigureAwait(false);
+                        }
+                    }
+                    catch { }
+                }
+
                 LastError = "";
                 return (true, $"Pushed cluster config to {BaseUrl}/oflo/cluster/config.");
             }
