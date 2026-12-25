@@ -164,17 +164,32 @@
                                    VerticalAlignment="Center"
                                    Margin="0,0,6,0"/>
                         <ComboBox x:Name="MaxTokensCombo"
-                                  Width="78"
+                                  Width="104"
                                   Height="26"
+                                  IsEditable="True"
                                   FontFamily="{StaticResource MonoFontFamily}"
                                   FontSize="11"
-                                  SelectedIndex="1"
+                                  SelectedIndex="3"
+                                  ToolTip="Pick a preset, type any custom token limit (up to 32768), or choose Unlimited"
                                   VerticalContentAlignment="Center">
-                            <ComboBoxItem Content="128"/>
                             <ComboBoxItem Content="256"/>
                             <ComboBoxItem Content="512"/>
                             <ComboBoxItem Content="1024"/>
+                            <ComboBoxItem Content="2048"/>
+                            <ComboBoxItem Content="4096"/>
+                            <ComboBoxItem Content="8192"/>
+                            <ComboBoxItem Content="16384"/>
+                            <ComboBoxItem Content="Unlimited"/>
                         </ComboBox>
+                        <Button x:Name="ResetMaxTokensBtn"
+                                Content="[ RESET ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="8,2"
+                                MinHeight="26"
+                                FontSize="9.5"
+                                Margin="6,0,0,0"
+                                ToolTip="Reset token limit to Unlimited"
+                                Click="ResetMaxTokens_Click"/>
                     </StackPanel>
                 </DockPanel>
             </StackPanel>

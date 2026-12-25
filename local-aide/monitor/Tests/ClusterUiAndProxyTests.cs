@@ -3109,6 +3109,11 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal("ONLINE", routerUp.PillText);
         Assert.True(routerUp.IsOnline);
 
+        Assert.Null(LocalAiTestSettingsPanel.ParseMaxTokensInput("Unlimited"));
+        Assert.Null(LocalAiTestSettingsPanel.ParseMaxTokensInput("0"));
+        Assert.Equal(4096, LocalAiTestSettingsPanel.ParseMaxTokensInput("4096"));
+        Assert.Equal(32768, LocalAiTestSettingsPanel.ParseMaxTokensInput("99999"));
+
         // 2. No confusing "fail-open to cloud" wording in workflow alerts
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
         string coordCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "JStackWorkflowCoordinator.cs"));

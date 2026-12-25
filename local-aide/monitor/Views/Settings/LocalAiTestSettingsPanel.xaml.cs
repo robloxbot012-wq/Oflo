@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -357,15 +358,34 @@ public partial class LocalAiTestSettingsPanel : UserControl
         }
     }
 
-    private int GetSelectedMaxTokens()
+    internal static int? ParseMaxTokensInput(string? raw)
     {
-        if (MaxTokensCombo.SelectedItem is ComboBoxItem item
-            && int.TryParse(item.Content?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int n)
-            && n > 0)
+        string s = (raw ?? "").Trim();
+        if (string.IsNullOrEmpty(s)
+            || string.Equals(s, "unlimited", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "none", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "max", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "0", StringComparison.Ordinal))
         {
-            return n;
+            return null;
         }
-        return 256;
+        if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n > 0)
+            return Math.Clamp(n, 16, 32768);
+        return 2048;
+    }
+
+    private int? GetSelectedMaxTokens()
+    {
+        string raw = MaxTokensCombo.IsEditable && !string.IsNullOrWhiteSpace(MaxTokensCombo.Text)
+            ? MaxTokensCombo.Text
+            : (MaxTokensCombo.SelectedItem is ComboBoxItem item ? item.Content?.ToString() ?? "" : "");
+        return ParseMaxTokensInput(raw);
+    }
+
+    private void ResetMaxTokens_Click(object sender, RoutedEventArgs e)
+    {
+        MaxTokensCombo.SelectedIndex = 7; // Unlimited
+        MaxTokensCombo.Text = "Unlimited";
     }
 
     private void SetRunningUi(bool running)
@@ -443,9 +463,9 @@ public partial class LocalAiTestSettingsPanel : UserControl
         }
 
         CancelActiveRun();
-        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(180));
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(600));
         _activeRunCts = cts;
-        int maxTokens = GetSelectedMaxTokens();
+        int? maxTokens = GetSelectedMaxTokens();
         var cfg = _configStore?.Load() ?? OfloConfig.Default;
         var target = ResolveInferenceTarget(cfg);
         string modelToRequest = !string.IsNullOrWhiteSpace(_resolvedModelTag)
@@ -454,7 +474,8 @@ public partial class LocalAiTestSettingsPanel : UserControl
 
         SetRunningUi(true);
         OutputBox.Text = "";
-        MetricsSummaryText.Text = $"SENDING · Waiting for first token from {target.HostLabel} ({modelToRequest})...";
+        string limitLabel = maxTokens.HasValue ? $"{maxTokens.Value} max tok" : "unlimited tok";
+        MetricsSummaryText.Text = $"SENDING · Waiting for first token from {target.HostLabel} ({modelToRequest} · {limitLabel})...";
 
         _ = RunPromptStreamAsync(target, modelToRequest, prompt, maxTokens, cts.Token);
     }
@@ -463,7 +484,7 @@ public partial class LocalAiTestSettingsPanel : UserControl
         InferenceTargetInfo target,
         string modelName,
         string prompt,
-        int maxTokens,
+        int? maxTokens,
         CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -478,17 +499,20 @@ public partial class LocalAiTestSettingsPanel : UserControl
 
         try
         {
-            var payload = new
+            var payload = new Dictionary<string, object?>
             {
-                model = modelName,
-                messages = new[]
+                ["model"] = modelName,
+                ["messages"] = new[]
                 {
                     new { role = "user", content = prompt }
                 },
-                max_tokens = maxTokens,
-                temperature = 0.2,
-                stream = true
+                ["temperature"] = 0.2,
+                ["stream"] = true
             };
+            if (maxTokens.HasValue)
+            {
+                payload["max_tokens"] = maxTokens.Value;
+            }
 
             string jsonBody = JsonSerializer.Serialize(payload);
             using var req = new HttpRequestMessage(HttpMethod.Post, target.ChatCompletionsUrl)
