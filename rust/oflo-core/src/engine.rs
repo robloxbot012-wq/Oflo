@@ -1672,7 +1672,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                                     .lines()
                                     .filter(|l| !l.trim().is_empty())
                                     .collect();
-                                let start = lines.len().saturating_sub(4);
+                                let start = lines.len().saturating_sub(12);
                                 lines[start..].join(" | ")
                             })
                             .unwrap_or_default();

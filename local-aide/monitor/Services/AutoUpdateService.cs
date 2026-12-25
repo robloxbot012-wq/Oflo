@@ -845,6 +845,21 @@ public sealed class AutoUpdateService : IDisposable
                         AddFile(archive, f, $"local-aide/engine/{rel}");
                     }
                 }
+                // 7b. Optional ggml-rpc backend binaries (ggml-rpc.dll, rpc-server.exe, ggml-rpc-server.exe)
+                // so a paired ServerPC missing the RPC backend plugin receives it automatically over LAN.
+                string userEngineDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "local-aide", "engine");
+                if (Directory.Exists(userEngineDir))
+                {
+                    foreach (string rpcFile in new[] { "ggml-rpc.dll", "rpc-server.exe", "ggml-rpc-server.exe" })
+                    {
+                        string rp = Path.Combine(userEngineDir, rpcFile);
+                        if (File.Exists(rp))
+                            AddFile(archive, rp, $"engine-rpc/{rpcFile}");
+                    }
+                }
+
                 string tsDir = Path.Combine(installRoot, "local-aide", "training-staging");
                 if (Directory.Exists(tsDir))
                 {
@@ -1460,6 +1475,27 @@ if ($engEntry) {{
     New-Item -ItemType Directory -Path $engDstDir -Force | Out-Null
     Get-ChildItem -LiteralPath $engEntry.DirectoryName | ForEach-Object {{
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $engDstDir $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+}}
+
+# 4b. Install missing ggml-rpc backend files (ggml-rpc.dll, rpc-server.exe, ggml-rpc-server.exe) into local-aide\engine
+$rpcStageDir = Join-Path $extractDir 'engine-rpc'
+if (Test-Path -LiteralPath $rpcStageDir) {{
+    $userEngineDir = Join-Path $env:USERPROFILE 'local-aide\engine'
+    $rpcDstDirs = @($userEngineDir)
+    foreach ($sub in @('cuda_v13','cuda_v12')) {{
+        $subPath = Join-Path $userEngineDir $sub
+        if (Test-Path -LiteralPath $subPath) {{ $rpcDstDirs += $subPath }}
+    }}
+    foreach ($dstDir in $rpcDstDirs) {{
+        if (-not (Test-Path -LiteralPath $dstDir)) {{ continue }}
+        foreach ($rf in Get-ChildItem -LiteralPath $rpcStageDir -File) {{
+            $dstFile = Join-Path $dstDir $rf.Name
+            if (-not (Test-Path -LiteralPath $dstFile)) {{
+                $okRpc = Copy-WithRetry $rf.FullName $dstFile
+                Write-ApplyLog ""Installed missing $($rf.Name) -> $dstDir : ok=$okRpc""
+            }}
+        }}
     }}
 }}
 
