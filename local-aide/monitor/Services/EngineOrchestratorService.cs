@@ -129,17 +129,27 @@ public sealed class EngineOrchestratorService
             candidates.Add(Path.Combine(repoRoot, "rust", "target", "release", "oflo-mcp.exe"));
         }
 
+        string? bestPath = null;
+        DateTime bestMtime = DateTime.MinValue;
         foreach (string candidate in candidates)
         {
             try
             {
                 if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
-                    return Path.GetFullPath(candidate);
+                {
+                    string full = Path.GetFullPath(candidate);
+                    DateTime mtime = File.GetLastWriteTimeUtc(full);
+                    if (bestPath == null || mtime > bestMtime)
+                    {
+                        bestPath = full;
+                        bestMtime = mtime;
+                    }
+                }
             }
             catch { }
         }
 
-        return null;
+        return bestPath;
     }
 
     internal static string[] BuildRustSwitchEngineArgs(

@@ -1393,12 +1393,41 @@ try {{
     Start-Sleep -Milliseconds 400
 }} catch {{ }}
 $rustBinNames = @('oflo-mcp.exe','jstack-router.exe','jstack-fast.exe','oflo-verifyd.exe','oflo-node.exe','jstack_graph_engine.dll')
-$primaryRustBin = Join-Path $primaryRoot 'rust\bin'
+$rustBinDirs = New-Object System.Collections.Generic.List[string]
+foreach ($d in @((Join-Path $primaryRoot 'rust\bin'), $localAideBinDir)) {{
+    if (-not [string]::IsNullOrWhiteSpace($d) -and -not $rustBinDirs.Contains($d)) {{ [void]$rustBinDirs.Add($d) }}
+}}
+foreach ($t in $targets) {{
+    if ([string]::IsNullOrWhiteSpace($t)) {{ continue }}
+    $td = Split-Path -Parent $t
+    if (Test-Path -LiteralPath (Join-Path $td 'oflo-mcp.exe')) {{
+        if (-not $rustBinDirs.Contains($td)) {{ [void]$rustBinDirs.Add($td) }}
+    }}
+    $tRoot = if ((Split-Path -Leaf $td) -ieq 'dist') {{ Split-Path -Parent $td }} else {{ $td }}
+    $tRustBin = Join-Path $tRoot 'rust\bin'
+    if (-not [string]::IsNullOrWhiteSpace($tRustBin) -and -not $rustBinDirs.Contains($tRustBin)) {{
+        [void]$rustBinDirs.Add($tRustBin)
+    }}
+}}
+$cfgJsonPath = Join-Path $stateDir 'oflo-config.json'
+if (Test-Path -LiteralPath $cfgJsonPath) {{
+    try {{
+        $cfgObj = Get-Content -LiteralPath $cfgJsonPath -Raw | ConvertFrom-Json
+        if ($cfgObj.paths -and $cfgObj.paths.repoRoot) {{
+            $cfgRustBin = Join-Path $cfgObj.paths.repoRoot 'rust\bin'
+            if (-not $rustBinDirs.Contains($cfgRustBin)) {{ [void]$rustBinDirs.Add($cfgRustBin) }}
+        }}
+    }} catch {{ }}
+}}
 foreach ($bn in $rustBinNames) {{
     $src = Get-ChildItem -LiteralPath $extractDir -Filter $bn -Recurse -File | Select-Object -First 1
     if ($src) {{
-        [void](Copy-WithRetry $src.FullName (Join-Path $primaryRustBin $bn))
-        [void](Copy-WithRetry $src.FullName (Join-Path $localAideBinDir $bn))
+        foreach ($dstDir in $rustBinDirs) {{
+            $okBin = Copy-WithRetry $src.FullName (Join-Path $dstDir $bn)
+            if ($bn -eq 'oflo-mcp.exe') {{
+                Write-ApplyLog ""Updated $bn -> $dstDir : ok=$okBin""
+            }}
+        }}
     }}
 }}
 

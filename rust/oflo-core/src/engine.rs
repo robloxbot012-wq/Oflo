@@ -1420,14 +1420,7 @@ fn resolve_reconfigure_engine_config_path(state_dir: &Path, engine_dir: &Path) -
 }
 
 fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<String, String> {
-    if let Some(p) = cfg_val
-        .get("modelPath")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && Path::new(s).is_file())
-    {
-        return Ok(p.to_string());
-    }
+    // 1. Prefer staged active-shards.manifest.json first (critical for multi-shard Ollama models).
     let manifest_path = engine_dir.join("active-shards.manifest.json");
     if let Ok(raw) = fs::read_to_string(&manifest_path) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -1441,15 +1434,46 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
             }
         }
     }
+    // 2. If modelShardPaths has 2+ shards, prefer (or stage) engine_dir/active-shards/model-00001-of-NNNNN.gguf.
     if let Some(arr) = cfg_val.get("modelShardPaths").and_then(Value::as_array) {
-        if let Some(first) = arr
-            .first()
-            .and_then(Value::as_str)
+        let shards: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && Path::new(s).is_file())
-        {
-            return Ok(first.to_string());
+            .map(str::to_string)
+            .collect();
+        if shards.len() >= 2 {
+            let total_count = shards.len();
+            let cur_dir = engine_dir.join("active-shards");
+            let first_shard = cur_dir.join(format!("model-00001-of-{total_count:05}.gguf"));
+            if !first_shard.is_file() {
+                let _ = fs::create_dir_all(&cur_dir);
+                for (idx, src) in shards.iter().enumerate() {
+                    let dst = cur_dir.join(format!(
+                        "model-{:05}-of-{:05}.gguf",
+                        idx + 1,
+                        total_count
+                    ));
+                    if !dst.is_file() && fs::hard_link(src, &dst).is_err() {
+                        let _ = fs::copy(src, &dst);
+                    }
+                }
+            }
+            if first_shard.is_file() {
+                return Ok(first_shard.to_string_lossy().into_owned());
+            }
+        } else if let Some(first) = shards.first() {
+            return Ok(first.clone());
         }
+    }
+    if let Some(p) = cfg_val
+        .get("modelPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+    {
+        return Ok(p.to_string());
     }
     if let Some(fb) = cfg_val
         .get("fallbackModelPath")
@@ -1462,12 +1486,90 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
     Err("engine-config.json missing valid modelPath / active-shards.manifest.json / fallbackModelPath".to_string())
 }
 
+async fn is_jstack_router_healthy(router_port: u16) -> bool {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(900))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let url = format!("http://127.0.0.1:{router_port}/router/health");
+    client
+        .get(&url)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+fn stop_ollama_if_squatting_router_port() {
+    #[cfg(windows)]
+    {
+        for img in ["ollama.exe", "ollama app.exe"] {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/F", "/T", "/IM", img])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_window(&mut cmd);
+            let _ = cmd.status();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("pkill").args(["-f", "ollama"]).status();
+    }
+}
+
+async fn ensure_jstack_router_running_after_rpc_reload(
+    state_dir: &Path,
+    engine_dir: &Path,
+    config_path: &Path,
+    router_port: u16,
+) {
+    if is_jstack_router_healthy(router_port).await {
+        return;
+    }
+    stop_ollama_if_squatting_router_port();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let Some(router_bin) = resolve_binary("jstack-router", state_dir, engine_dir, None) else {
+        return;
+    };
+    let router_log_path = state_dir.join("llama-router.log");
+    let Ok(r_stdout) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&router_log_path)
+    else {
+        return;
+    };
+    let Ok(r_stderr) = r_stdout.try_clone() else {
+        return;
+    };
+    let mut r_cmd = Command::new(&router_bin);
+    r_cmd
+        .env("LOCAL_AIDE_ENGINE_CONFIG", config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(r_stdout))
+        .stderr(Stdio::from(r_stderr));
+    hide_window(&mut r_cmd);
+    if let Ok(child) = r_cmd.spawn() {
+        let _ = wait_for_health_or_exit(
+            &format!("http://127.0.0.1:{router_port}/router/health"),
+            Some(child.id()),
+            Duration::from_secs(12),
+        )
+        .await;
+    }
+}
+
 pub async fn reconfigure_rpc_pool_atomic_with_options(
     state_dir: &Path,
     engine_dir: &Path,
     opts: &RpcPoolReconfigureOptions,
 ) -> Result<RpcPoolReconfigureOutcome, String> {
     let config_path = resolve_reconfigure_engine_config_path(state_dir, engine_dir);
+    let config_path_for_restart = config_path.clone();
     let sd = state_dir.to_path_buf();
     let ed = engine_dir.to_path_buf();
     let router_url = opts
@@ -1504,11 +1606,25 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
         move |cfg_val| {
             let sd = sd.clone();
             let ed = ed.clone();
+            let cfg_file = config_path_for_restart.clone();
             async move {
                 let model_path = resolve_reconfigure_model_path(&ed, &cfg_val)?;
                 let llama_exe = resolve_llama_server_exe(&ed);
                 if !llama_exe.is_file() {
                     return Err(format!("llama-server not found at {}", llama_exe.display()));
+                }
+                let router_port = cfg_val
+                    .get("routerPort")
+                    .and_then(Value::as_u64)
+                    .map(|p| p as u16)
+                    .unwrap_or(DEFAULT_ROUTER_PORT);
+                let has_rpc = cfg_val
+                    .get("rpcEndpoints")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if has_rpc && !is_jstack_router_healthy(router_port).await {
+                    // Release VRAM and :11434 if Ollama grabbed the port after an earlier solo fallback.
+                    stop_ollama_if_squatting_router_port();
                 }
                 let _ = stop_llama_server_only(&sd);
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1527,7 +1643,18 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                 )
                 .await
                 {
-                    Ok(true) => Ok(()),
+                    Ok(true) => {
+                        if has_rpc {
+                            ensure_jstack_router_running_after_rpc_reload(
+                                &sd,
+                                &ed,
+                                &cfg_file,
+                                router_port,
+                            )
+                            .await;
+                        }
+                        Ok(())
+                    }
                     Ok(false) => {
                         kill_pid_best_effort(pid);
                         Err(format!(
@@ -1663,6 +1790,7 @@ where
                 obj.insert("preRpcGpuLayers".to_string(), cur_ngl);
             }
         }
+        obj.insert("mode".to_string(), Value::String("llama-server".to_string()));
         obj.insert("gpuLayers".to_string(), json!(99));
         let dev_cleaned: Vec<String> = device_order
             .iter()
