@@ -205,38 +205,84 @@ $primaryExe = {Q(primaryExe)}
 $primaryDir = {Q(primaryDir)}
 $newVersion = {Q(latestVer)}
 $cleanupDir = {Q(workDir)}
+$stateDir = Join-Path $env:USERPROFILE 'local-aide\state'
+$logPath = Join-Path $stateDir 'autoupdate-node-apply.log'
+try {{ New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }} catch {{ }}
+
+function Write-ApplyLog([string]$msg) {{
+    try {{
+        Add-Content -LiteralPath $logPath -Value ""[$([DateTimeOffset]::UtcNow.ToString('o'))] $msg"" -Encoding UTF8 -ErrorAction SilentlyContinue
+    }} catch {{ }}
+}}
+
+function Copy-WithRetry([string]$src, [string]$dst) {{
+    $parent = Split-Path -Parent $dst
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}
+    $tmpDst = ""$dst.updating.$([Guid]::NewGuid().ToString('N').Substring(0,8))""
+    for ($a = 1; $a -le 20; $a++) {{
+        try {{
+            Copy-Item -LiteralPath $src -Destination $tmpDst -Force
+            Move-Item -LiteralPath $tmpDst -Destination $dst -Force
+            return $true
+        }} catch {{
+            try {{ if (Test-Path -LiteralPath $tmpDst) {{ Remove-Item -LiteralPath $tmpDst -Force -ErrorAction SilentlyContinue }} }} catch {{ }}
+            if ($a % 4 -eq 0) {{
+                foreach ($pn in @('OfloNode','oflo-node','oflo-verifyd')) {{
+                    Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                }}
+            }}
+            if ($a -eq 20) {{ Write-ApplyLog ""Copy failed after 20 attempts: $src -> $dst ($($_.Exception.Message))"" }}
+            Start-Sleep -Milliseconds 500
+        }}
+    }}
+    return $false
+}}
+
+Write-ApplyLog ""Starting OfloNode apply to v$newVersion (parentPid=$parentPid, primaryExe=$primaryExe)""
 
 for ($i = 0; $i -lt 30; $i++) {{
     if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 300
 }}
-foreach ($p in @('OfloNode','oflo-node')) {{
+foreach ($p in @('OfloNode','oflo-node','oflo-verifyd')) {{
     Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }}
-Start-Sleep -Milliseconds 600
+Start-Sleep -Milliseconds 700
 
 $targets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 [void]$targets.Add($primaryExe)
 try {{
     $wsh = New-Object -ComObject WScript.Shell
-    $tb = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\OfloNode.lnk'
-    if (Test-Path -LiteralPath $tb) {{
-        $t = $wsh.CreateShortcut($tb).TargetPath
-        if ($t -and ([System.IO.Path]::GetFileName($t) -ieq 'OfloNode.exe')) {{ [void]$targets.Add($t) }}
+    foreach ($lnkDir in @(
+        (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'),
+        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
+    )) {{
+        if (-not (Test-Path -LiteralPath $lnkDir)) {{ continue }}
+        Get-ChildItem -LiteralPath $lnkDir -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {{
+            try {{
+                $t = $wsh.CreateShortcut($_.FullName).TargetPath
+                if ($t -and ([System.IO.Path]::GetFileName($t) -ieq 'OfloNode.exe')) {{ [void]$targets.Add($t) }}
+            }} catch {{ }}
+        }}
     }}
 }} catch {{ }}
 
 $stagedUi = Get-ChildItem -LiteralPath $extractDir -Filter 'OfloNode.exe' -Recurse -File | Select-Object -First 1
 $stagedDaemon = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-node.exe' -Recurse -File | Select-Object -First 1
+$stagedVerifyd = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-verifyd.exe' -Recurse -File | Select-Object -First 1
 $stagedIcon = Get-ChildItem -LiteralPath $extractDir -Filter 'app.ico' -Recurse -File | Select-Object -First 1
 $smEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'server-mode.ps1' -Recurse -File | Select-Object -First 1
 
 foreach ($targetExe in $targets) {{
     $dir = Split-Path -Parent $targetExe
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    if ($stagedUi) {{ Copy-Item -LiteralPath $stagedUi.FullName -Destination $targetExe -Force -ErrorAction SilentlyContinue }}
-    if ($stagedDaemon) {{ Copy-Item -LiteralPath $stagedDaemon.FullName -Destination (Join-Path $dir 'oflo-node.exe') -Force -ErrorAction SilentlyContinue }}
-    if ($stagedIcon) {{ Copy-Item -LiteralPath $stagedIcon.FullName -Destination (Join-Path $dir 'app.ico') -Force -ErrorAction SilentlyContinue }}
+    if ($stagedUi) {{
+        $okUi = Copy-WithRetry $stagedUi.FullName $targetExe
+        Write-ApplyLog ""Replaced OfloNode.exe target $targetExe : ok=$okUi""
+    }}
+    if ($stagedDaemon) {{ [void](Copy-WithRetry $stagedDaemon.FullName (Join-Path $dir 'oflo-node.exe')) }}
+    if ($stagedVerifyd) {{ [void](Copy-WithRetry $stagedVerifyd.FullName (Join-Path $dir 'oflo-verifyd.exe')) }}
+    if ($stagedIcon) {{ [void](Copy-WithRetry $stagedIcon.FullName (Join-Path $dir 'app.ico')) }}
     if ($smEntry) {{
         $smDst = Join-Path $dir 'server-mode'
         New-Item -ItemType Directory -Path $smDst -Force | Out-Null
@@ -252,10 +298,19 @@ if (Test-Path -LiteralPath $uk) {{
 }}
 
 if (Test-Path -LiteralPath $primaryExe) {{
-    {(startedMinimized ? "Start-Process -FilePath $primaryExe -ArgumentList '--minimized' -WorkingDirectory $primaryDir" : "Start-Process -FilePath $primaryExe -WorkingDirectory $primaryDir")}
+    $cmdLine = {(startedMinimized ? "'\"' + $primaryExe + '\" --minimized'" : "'\"' + $primaryExe + '\"'")}
+    try {{
+        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $primaryDir }}
+        if ($null -eq $cim -or $cim.ReturnValue -ne 0) {{ throw ""Win32_Process Create returned $($cim.ReturnValue)"" }}
+        Write-ApplyLog ""Relaunched via Win32_Process: $cmdLine (pid=$($cim.ProcessId))""
+    }} catch {{
+        {(startedMinimized ? "Start-Process -FilePath $primaryExe -ArgumentList '--minimized' -WorkingDirectory $primaryDir" : "Start-Process -FilePath $primaryExe -WorkingDirectory $primaryDir")}
+        Write-ApplyLog ""Relaunched via Start-Process: $cmdLine""
+    }}
 }}
 Start-Sleep -Seconds 2
 Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
+Write-ApplyLog ""Apply complete for OfloNode v$newVersion""
 ";
             File.WriteAllText(scriptPath, ps, new UTF8Encoding(false));
 

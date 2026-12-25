@@ -41,7 +41,10 @@ $StageServerModeDir    = Join-Path $StageDir 'server-mode'
 $CargoProfile          = if ($DebugBuild) { 'debug' } else { 'release' }
 $DotnetConfig          = if ($DebugBuild) { 'Debug' } else { 'Release' }
 $AppUserModelId        = 'Oflo.Node'
-$DisplayVersion        = '2.5.1'
+$PkgJsonPath           = Join-Path $RepoRoot 'package.json'
+$DisplayVersion        = if (Test-Path -LiteralPath $PkgJsonPath) {
+    try { [string](Get-Content -LiteralPath $PkgJsonPath -Raw | ConvertFrom-Json).version } catch { '3.0.0' }
+} else { '3.0.0' }
 
 function Copy-BinarySafe {
     param(
