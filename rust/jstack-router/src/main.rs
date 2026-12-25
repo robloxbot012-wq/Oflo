@@ -1595,10 +1595,18 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
     let routing_mode = state.refresh_routing_mode();
     let meta = state.effective_model_meta();
     let cluster_active = state.cluster_bridge.is_active();
+    let pool_stats = state.multi_node_pool.stats();
+    let multi_node_active = pool_stats.backends.len() > 1;
     let (max_slots, queue_depth, free_slots, slots_json) = if cluster_active {
         let (max_s, q, slots) = state.scheduler.snapshot();
         let free = slots.iter().filter(|s| !s.busy).count();
         (max_s, q, free, json!(slots))
+    } else if multi_node_active {
+        let total_s: usize = pool_stats.backends.iter().map(|b| b.max_slots).sum();
+        let busy_s: usize = pool_stats.backends.iter().map(|b| b.active_slots).sum();
+        let q: usize = pool_stats.backends.iter().map(|b| b.queued_requests).sum();
+        let (_p_max, _p_q, slots) = state.multi_node_pool.primary_slot_snapshot();
+        (total_s.max(1), q, total_s.saturating_sub(busy_s), json!(slots))
     } else {
         let (max_s, q, slots) = state.multi_node_pool.primary_slot_snapshot();
         let free = slots.iter().filter(|s| !s.busy).count();
@@ -1631,7 +1639,9 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
             "cacheMisses": cache_misses,
             "cacheEntries": cache_entries,
             "cacheBytes": cache_bytes,
-            "clusterActive": cluster_active,
+            "clusterActive": cluster_active || multi_node_active,
+            "poolMode": pool_stats.pool_mode,
+            "poolBackends": pool_stats.backends,
             "cluster": cluster_json
         }),
     )

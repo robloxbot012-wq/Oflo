@@ -1019,6 +1019,92 @@ pub fn find_primary_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Resolves a launchable GGUF path in `dir` for `llama-server.exe`.
+/// When Ollama multi-shard blobs (`sha256-*` without `-00001-of-NNNNN.gguf` suffixes) are present,
+/// reads each shard's `split.no` / `split.count` GGUF header metadata and stages zero-copy NTFS
+/// hardlinks in `dir/staged-shards/model-00001-of-NNNNN.gguf` .. `model-NNNNN-of-NNNNN.gguf`
+/// so `llama-server.exe` never fails with `invalid split file name`.
+pub fn stage_gguf_shards_for_worker(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    type RawShard = (PathBuf, u64, Option<(u16, u16)>);
+    let mut named_first: Vec<(PathBuf, u64)> = Vec::new();
+    let mut raw_shards: Vec<RawShard> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "part" | "tmp" | "json" | "txt" | "log" | "md")
+            || file_name.ends_with(".part")
+            || file_name.ends_with(".tmp")
+        {
+            continue;
+        }
+        let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if ext == "gguf" && file_name.contains("-00001-of-") {
+            named_first.push((path, len));
+        } else if ext == "gguf" || is_gguf_magic_file(&path) {
+            let split = crate::gguf::read_gguf_split_info(&path);
+            raw_shards.push((path, len, split));
+        }
+    }
+
+    if !named_first.is_empty() {
+        named_first.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return named_first.into_iter().next().map(|(p, _)| p);
+    }
+
+    if raw_shards.is_empty() {
+        return None;
+    }
+    if raw_shards.len() == 1 {
+        return Some(raw_shards[0].0.clone());
+    }
+
+    // Multi-shard GGUF blobs without -00001-of-NNNNN.gguf names: stage zero-copy hardlinks.
+    raw_shards.sort_by(|a, b| match (a.2, b.2) {
+        (Some((no_a, _)), Some((no_b, _))) => no_a.cmp(&no_b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+    });
+
+    let staged_dir = dir.join("staged-shards");
+    if fs::create_dir_all(&staged_dir).is_err() {
+        return Some(raw_shards[0].0.clone());
+    }
+    let total = raw_shards.len();
+    let mut first_path: Option<PathBuf> = None;
+    for (idx, (src, _, _)) in raw_shards.iter().enumerate() {
+        let dst = staged_dir.join(format!("model-{:05}-of-{:05}.gguf", idx + 1, total));
+        let needs_link = fs::metadata(&dst)
+            .ok()
+            .zip(fs::metadata(src).ok())
+            .is_none_or(|(d, s)| d.len() != s.len());
+        if needs_link {
+            let _ = fs::remove_file(&dst);
+            if fs::hard_link(src, &dst).is_err() && fs::copy(src, &dst).is_err() {
+                return Some(raw_shards[0].0.clone());
+            }
+        }
+        if idx == 0 {
+            first_path = Some(dst);
+        }
+    }
+    first_path
+}
+
 /// Returns `true` when `a` and `b` belong to the same persistent warm training session so
 /// prewarm (`round = 0` / `start_round`) -> round `R` and round advances (`round 1 -> round 2`)
 /// keep the live Python worker warm instead of restarting it.
@@ -2519,11 +2605,11 @@ impl WorkerAgent {
             return false;
         };
         let model_dir = self.model_cache.digest_dir(model_digest);
-        let Some(model_path) = find_primary_gguf_in_dir(&model_dir) else {
+        let Some(model_path) = stage_gguf_shards_for_worker(&model_dir) else {
             self.set_phase(WorkerPhase::SyncingModel, Some(format!("Waiting for cached GGUF for digest '{model_digest}'")));
             return false;
         };
-        let llama_args = vec![
+        let mut llama_args = vec![
             "--host".to_string(),
             "127.0.0.1".to_string(),
             "--port".to_string(),
@@ -2532,26 +2618,61 @@ impl WorkerAgent {
             model_path.to_string_lossy().into_owned(),
             "--no-webui".to_string(),
             "--offline".to_string(),
-            "-ngl".to_string(),
-            gpu_layers.to_string(),
             "-np".to_string(),
             parallel_slots.max(1).to_string(),
             "-c".to_string(),
             ctx_size.max(2048).to_string(),
+            "--flash-attn".to_string(),
+            "on".to_string(),
+            "--cache-type-k".to_string(),
+            "q8_0".to_string(),
+            "--cache-type-v".to_string(),
+            "q8_0".to_string(),
             "--slots".to_string(),
+            "--metrics".to_string(),
         ];
+        if gpu_layers >= 99 {
+            llama_args.push("-ngl".to_string());
+            llama_args.push("999".to_string());
+            llama_args.push("--fit".to_string());
+            llama_args.push("off".to_string());
+        } else {
+            // Let llama.cpp's MoE-aware --fit on keep ALL attention + KV + maximum MoE layers
+            // on GPU while spilling only minimal excess routed experts to system RAM.
+            llama_args.push("--fit".to_string());
+            llama_args.push("on".to_string());
+            llama_args.push("--fit-target".to_string());
+            llama_args.push("1536".to_string());
+        }
         let mut cmd = Command::new(&llama_exe);
-        cmd.args(&llama_args);
+        cmd.args(&llama_args)
+            .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
         if let Some(parent) = llama_exe.parent() {
             if !parent.as_os_str().is_empty() && parent.is_dir() {
                 cmd.current_dir(parent);
             }
         }
         let _ = self.configure_child_io_and_window(&mut cmd, WORKER_SLOT_LOG_FILE, &llama_exe, &llama_args);
-        let child = match ZeroZombieChildGuard::spawn(cmd) {
+        let mut child = match ZeroZombieChildGuard::spawn(cmd) {
             Ok(c) => c,
-            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning llama-server: {e}"))); return false; }
+            Err(e) => {
+                self.handles.lock().await.slot_retry_not_before =
+                    Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+                self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning llama-server: {e}")));
+                return false;
+            }
         };
+        // Catch immediate launch/load crashes (missing DLL, invalid filename, OOM) before advertising SlotServing.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if !child.is_alive() {
+            self.handles.lock().await.slot_retry_not_before =
+                Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+            self.set_phase(
+                WorkerPhase::Error,
+                Some("Worker llama-server exited immediately after launch (check worker-slot.log)".to_string()),
+            );
+            return false;
+        }
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), slot_guard_port);
         let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_llama_port);
         let coord_link_class = Self::resolve_active_link_class(cfg);
@@ -2571,6 +2692,7 @@ impl WorkerAgent {
                 h.slot_retry_not_before = None;
                 drop(h);
                 self.set_phase(WorkerPhase::SlotServing, None);
+                self.wake_notify.notify_one();
                 true
             }
             Err(e) => {

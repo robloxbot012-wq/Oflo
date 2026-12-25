@@ -397,6 +397,7 @@ public partial class LocalAiTestSettingsPanel : UserControl
     {
         _isRunning = running;
         SendPromptBtn.IsEnabled = !running;
+        if (ParallelTestBtn != null) ParallelTestBtn.IsEnabled = !running;
         StopPromptBtn.IsEnabled = running;
         RefreshTargetBtn.IsEnabled = !running;
     }
@@ -483,6 +484,123 @@ public partial class LocalAiTestSettingsPanel : UserControl
         MetricsSummaryText.Text = $"SENDING · Waiting for first token from {target.HostLabel} ({modelToRequest} · {limitLabel})...";
 
         _ = RunPromptStreamAsync(target, modelToRequest, prompt, maxTokens, cts.Token);
+    }
+
+    private void ParallelTest_Click(object sender, RoutedEventArgs e)
+    {
+        string basePrompt = (PromptInputBox.Text ?? "").Trim();
+        if (string.IsNullOrEmpty(basePrompt))
+            basePrompt = "Explain in 6 concise technical bullet points how parallel multi-GPU inference scales LLM throughput.";
+
+        CancelActiveRun();
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(600));
+        _activeRunCts = cts;
+        int? maxTokens = GetSelectedMaxTokens();
+        var cfg = _configStore?.Load() ?? OfloConfig.Default;
+        var target = ResolveInferenceTarget(cfg);
+        string modelToRequest = !string.IsNullOrWhiteSpace(_resolvedModelTag)
+            ? _resolvedModelTag
+            : (!string.IsNullOrWhiteSpace(target.ConfiguredModelTag) ? target.ConfiguredModelTag : "default");
+
+        SetRunningUi(true);
+        OutputBox.Text = "";
+        MetricsSummaryText.Text = $"PARALLEL 2-GPU TEST · Firing 2 simultaneous streams to {target.HostLabel} ({modelToRequest})...";
+
+        _ = RunParallelDualStreamAsync(target, modelToRequest, basePrompt, maxTokens, cts.Token);
+    }
+
+    private async Task RunParallelDualStreamAsync(
+        InferenceTargetInfo target,
+        string modelName,
+        string basePrompt,
+        int? maxTokens,
+        CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        string nonceA = Guid.NewGuid().ToString("N")[..6];
+        string nonceB = Guid.NewGuid().ToString("N")[..6];
+        string promptA = $"[Stream-A {nonceA}] {basePrompt}";
+        string promptB = $"[Stream-B {nonceB}] {basePrompt} Focus on hardware memory bandwidth and latency tradeoffs.";
+
+        async Task<(bool Ok, string Text, int Tokens, double TtftMs, double Tps, string Error)> RunOneAsync(string promptText)
+        {
+            var oneSw = Stopwatch.StartNew();
+            double ttft = -1;
+            int chunks = 0;
+            int? serverToks = null;
+            double? reportedTps = null;
+            var content = new StringBuilder();
+            var reasoning = new StringBuilder();
+            try
+            {
+                var payload = new Dictionary<string, object?>
+                {
+                    ["model"] = modelName,
+                    ["messages"] = new[] { new { role = "user", content = promptText } },
+                    ["temperature"] = 0.25,
+                    ["stream"] = true
+                };
+                if (maxTokens.HasValue)
+                    payload["max_tokens"] = maxTokens.Value;
+
+                using var req = new HttpRequestMessage(HttpMethod.Post, target.ChatCompletionsUrl)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+                };
+                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                using var resp = await SharedHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                    return (false, "", 0, -1, 0, $"HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase})");
+
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                using var cancelReg = ct.Register(() => { try { stream.Dispose(); } catch { } try { resp.Dispose(); } catch { } });
+                using var reader = new StreamReader(stream, Encoding.UTF8);
+                while (!ct.IsCancellationRequested)
+                {
+                    string? line = await reader.ReadLineAsync().ConfigureAwait(false);
+                    if (line == null) break;
+                    var delta = TryExtractStreamDelta(line);
+                    if (delta.IsDone) break;
+                    if (delta.CompletionTokens.HasValue) serverToks = delta.CompletionTokens;
+                    if (delta.ReportedTokPerSec.HasValue) reportedTps = delta.ReportedTokPerSec;
+                    if (!string.IsNullOrEmpty(delta.ContentDelta)) { content.Append(delta.ContentDelta); chunks++; if (ttft < 0) ttft = oneSw.Elapsed.TotalMilliseconds; }
+                    else if (!string.IsNullOrEmpty(delta.ReasoningDelta)) { reasoning.Append(delta.ReasoningDelta); chunks++; if (ttft < 0) ttft = oneSw.Elapsed.TotalMilliseconds; }
+                }
+                int finalToks = serverToks ?? chunks;
+                double genSec = ttft > 0 ? Math.Max(0.05, (oneSw.Elapsed.TotalMilliseconds - ttft) / 1000.0) : Math.Max(0.05, oneSw.Elapsed.TotalSeconds);
+                double tps = reportedTps ?? (finalToks / genSec);
+                return (true, BuildDisplayOutput(content, reasoning), finalToks, ttft, tps, "");
+            }
+            catch (Exception ex)
+            {
+                return (false, "", chunks, ttft, 0, ex.Message);
+            }
+        }
+
+        try
+        {
+            var t1 = RunOneAsync(promptA);
+            var t2 = RunOneAsync(promptB);
+            var results = await Task.WhenAll(t1, t2).ConfigureAwait(false);
+            var r1 = results[0];
+            var r2 = results[1];
+            double wallSec = Math.Max(0.05, sw.Elapsed.TotalSeconds);
+            int totalToks = r1.Tokens + r2.Tokens;
+            double combinedTps = totalToks / wallSec;
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                string s1 = r1.Ok ? $"{r1.Tokens} tok · TTFT {r1.TtftMs:0}ms · {r1.Tps:0.0} tok/s" : $"ERR: {r1.Error}";
+                string s2 = r2.Ok ? $"{r2.Tokens} tok · TTFT {r2.TtftMs:0}ms · {r2.Tps:0.0} tok/s" : $"ERR: {r2.Error}";
+                MetricsSummaryText.Text = $"PARALLEL DONE · Combined {combinedTps:0.1} tok/s ({totalToks} tok in {wallSec:0.2}s) | GPU-A [{s1}] | GPU-B [{s2}]";
+                OutputBox.Text = $"=== STREAM A ({s1}) ===\n{r1.Text}\n\n=== STREAM B ({s2}) ===\n{r2.Text}";
+                SetStatusPill(r1.Ok && r2.Ok ? "ONLINE" : "PARTIAL", isOk: r1.Ok && r2.Ok, isWarn: r1.Ok || r2.Ok);
+            });
+        }
+        finally
+        {
+            await Dispatcher.InvokeAsync(() => SetRunningUi(false));
+        }
     }
 
     private async Task RunPromptStreamAsync(

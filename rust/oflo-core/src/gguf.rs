@@ -21,6 +21,62 @@ const TYPE_UINT64: u32 = 10;
 const TYPE_INT64: u32 = 11;
 const TYPE_FLOAT64: u32 = 12;
 
+/// Reads `(split.no, split.count)` from a GGUF v2/v3 header in <1 ms without scanning tensors.
+/// Returns `None` if the file is not a valid split GGUF shard.
+pub fn read_gguf_split_info(path: &Path) -> Option<(u16, u16)> {
+    if !path.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let total_len = file.metadata().ok()?.len();
+    if total_len < 24 {
+        return None;
+    }
+    let mut reader = BufReader::with_capacity(32768, file);
+    if read_u32(&mut reader).ok()? != GGUF_MAGIC {
+        return None;
+    }
+    let version = read_u32(&mut reader).ok()?;
+    if !(2..=3).contains(&version) {
+        return None;
+    }
+    let _tensor_count = read_u64(&mut reader).ok()?;
+    let kv_count = read_u64(&mut reader).ok()?;
+    if kv_count > 100_000 {
+        return None;
+    }
+
+    let mut split_no: Option<u16> = None;
+    let mut split_count: Option<u16> = None;
+    for _ in 0..kv_count {
+        let key = read_gguf_string(&mut reader, 512).ok()?;
+        let val_type = read_u32(&mut reader).ok()?;
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "split.no" {
+            if let Some(v) = try_read_scalar_i64(&mut reader, val_type).ok()? {
+                split_no = u16::try_from(v).ok();
+                if split_no.is_some() && split_count.is_some() {
+                    break;
+                }
+                continue;
+            }
+        } else if key_lower == "split.count" {
+            if let Some(v) = try_read_scalar_i64(&mut reader, val_type).ok()? {
+                split_count = u16::try_from(v).ok();
+                if split_no.is_some() && split_count.is_some() {
+                    break;
+                }
+                continue;
+            }
+        }
+        skip_gguf_value(&mut reader, val_type).ok()?;
+    }
+    match (split_no, split_count) {
+        (Some(no), Some(cnt)) if cnt > 1 => Some((no, cnt)),
+        _ => None,
+    }
+}
+
 /// Streaming GGUF v2/v3 header & tensor-name classifier.
 /// Seeks past multi-MB `tokenizer.*` arrays without allocating strings so tensor tables
 /// (MTP draft heads, hybrid SSM / `linear_attn` layers) parse in <2 ms even on 15 MB headers.

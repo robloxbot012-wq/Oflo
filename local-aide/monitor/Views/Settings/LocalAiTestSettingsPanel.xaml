@@ -146,6 +146,16 @@
                                 IsEnabled="False"
                                 motion:FluidBehaviors.PressScaleEnabled="True"
                                 Click="StopPrompt_Click"/>
+                        <Button x:Name="ParallelTestBtn"
+                                Content="[ PARALLEL 2-GPU ]"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="11,4"
+                                MinHeight="28"
+                                FontSize="10.5"
+                                Margin="0,0,6,0"
+                                ToolTip="Fire 2 concurrent prompts simultaneously across both GPUs to verify parallel saturation and combined tok/s"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="ParallelTest_Click"/>
                         <Button x:Name="SendPromptBtn"
                                 Content="[ SEND PROMPT ]"
                                 Style="{DynamicResource ApplePrimaryButton}"
