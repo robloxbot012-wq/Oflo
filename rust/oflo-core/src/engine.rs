@@ -860,52 +860,124 @@ pub async fn wait_for_health_or_exit(
     Ok(false)
 }
 
-/// Stops ONLY the tracked `llama-server` process from `state_dir/llama-server.pid`,
+/// Stops ONLY the tracked `llama-server` process from `state_dir/llama-server.pid`
+/// (with a port-scoped fallback for `DEFAULT_ENGINE_PORT` when the PID file is absent or stale),
 /// preserving `jstack-router` (`:11434`), `oflo-verifyd`, and any co-resident draft/slot servers.
 pub fn stop_llama_server_only(state_dir: &Path) -> EngineStopResult {
+    stop_llama_server_only_on_port(state_dir, DEFAULT_ENGINE_PORT)
+}
+
+#[cfg(windows)]
+fn find_listening_llama_server_pids_on_port(port: u16) -> Vec<u32> {
+    let mut cmd = Command::new("netstat");
+    cmd.args(["-ano", "-p", "TCP"]);
+    hide_window(&mut cmd);
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let port_suffix = format!(":{port}");
+    let mut candidate_pids = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5
+            && cols[0].eq_ignore_ascii_case("TCP")
+            && cols[1].ends_with(&port_suffix)
+            && cols[3].eq_ignore_ascii_case("LISTENING")
+        {
+            if let Ok(pid) = cols[4].parse::<u32>() {
+                if pid > 0 && !candidate_pids.contains(&pid) {
+                    candidate_pids.push(pid);
+                }
+            }
+        }
+    }
+    let mut llama_pids = Vec::new();
+    for pid in candidate_pids {
+        let mut tl = Command::new("tasklist");
+        tl.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
+        hide_window(&mut tl);
+        if let Ok(tl_out) = tl.output() {
+            let line = String::from_utf8_lossy(&tl_out.stdout).to_ascii_lowercase();
+            if line.contains("llama-server") {
+                llama_pids.push(pid);
+            }
+        }
+    }
+    llama_pids
+}
+
+fn kill_single_llama_pid(pid: u32, stopped: &mut Vec<String>, warnings: &mut Vec<String>) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut graceful = Command::new("taskkill");
+        graceful
+            .args(["/PID", &pid.to_string(), "/T"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_window(&mut graceful);
+        let ok = graceful.status().is_ok_and(|s| s.success());
+        if !ok {
+            let mut forced = Command::new("taskkill");
+            forced
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_window(&mut forced);
+            match forced.status() {
+                Ok(st) if st.success() => stopped.push(format!("llama-server(pid={pid})")),
+                Ok(_) => {}
+                Err(e) => warnings.push(format!("taskkill pid {pid}: {e}")),
+            }
+        } else {
+            stopped.push(format!("llama-server(pid={pid})"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        stopped.push(format!("llama-server(pid={pid})"));
+    }
+}
+
+pub fn stop_llama_server_only_on_port(state_dir: &Path, engine_port: u16) -> EngineStopResult {
     let mut stopped = Vec::new();
     let mut warnings = Vec::new();
+    let mut seen_pids = Vec::new();
     let pid_path = state_dir.join("llama-server.pid");
     if let Ok(raw) = fs::read_to_string(&pid_path) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
             if pid > 0 {
-                #[cfg(windows)]
-                {
-                    let mut graceful = Command::new("taskkill");
-                    graceful
-                        .args(["/PID", &pid.to_string(), "/T"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    hide_window(&mut graceful);
-                    let ok = graceful.status().is_ok_and(|s| s.success());
-                    if !ok {
-                        let mut forced = Command::new("taskkill");
-                        forced
-                            .args(["/F", "/T", "/PID", &pid.to_string()])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null());
-                        hide_window(&mut forced);
-                        match forced.status() {
-                            Ok(st) if st.success() => stopped.push(format!("llama-server(pid={pid})")),
-                            Ok(_) => {}
-                            Err(e) => warnings.push(format!("taskkill pid {pid}: {e}")),
-                        }
-                    } else {
-                        stopped.push(format!("llama-server(pid={pid})"));
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status();
-                    stopped.push(format!("llama-server(pid={pid})"));
-                }
+                seen_pids.push(pid);
+                kill_single_llama_pid(pid, &mut stopped, &mut warnings);
             }
         }
         let _ = fs::remove_file(&pid_path);
+    }
+
+    #[cfg(windows)]
+    {
+        for pid in find_listening_llama_server_pids_on_port(engine_port) {
+            if !seen_pids.contains(&pid) {
+                seen_pids.push(pid);
+                kill_single_llama_pid(pid, &mut stopped, &mut warnings);
+            }
+        }
+        // Give Windows a short window to release the listening socket before rebinding.
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        while std::time::Instant::now() < deadline {
+            if find_listening_llama_server_pids_on_port(engine_port).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
     }
 
     EngineStopResult {
@@ -1448,17 +1520,42 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     DEFAULT_ENGINE_PORT,
                     &model_path,
                 )?;
-                let healthy = wait_for_health_or_exit(
+                match wait_for_health_or_exit(
                     &format!("http://{DEFAULT_ENGINE_HOST}:{DEFAULT_ENGINE_PORT}/health"),
                     Some(pid),
                     load_timeout,
                 )
-                .await;
-                if matches!(healthy, Ok(true)) {
-                    Ok(())
-                } else {
-                    kill_pid_best_effort(pid);
-                    Err("llama-server failed health check during RPC pool reconfigure".to_string())
+                .await
+                {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        kill_pid_best_effort(pid);
+                        Err(format!(
+                            "llama-server (PID {pid}) timed out waiting for /health after {}s during RPC pool reconfigure",
+                            load_timeout.as_secs()
+                        ))
+                    }
+                    Err(e) => {
+                        kill_pid_best_effort(pid);
+                        let tail = fs::read_to_string(sd.join("llama-server-prod.log"))
+                            .ok()
+                            .map(|txt| {
+                                let lines: Vec<&str> = txt
+                                    .lines()
+                                    .filter(|l| !l.trim().is_empty())
+                                    .collect();
+                                let start = lines.len().saturating_sub(4);
+                                lines[start..].join(" | ")
+                            })
+                            .unwrap_or_default();
+                        if tail.is_empty() {
+                            Err(format!("llama-server failed during RPC pool reconfigure: {e}"))
+                        } else {
+                            Err(format!(
+                                "llama-server failed during RPC pool reconfigure: {e} [log: {tail}]"
+                            ))
+                        }
+                    }
                 }
             }
         },
@@ -1557,7 +1654,16 @@ where
         obj.remove("rpcEndpoints");
         obj.remove("splitMode");
         obj.remove("tensorSplit");
+        if let Some(prev_ngl) = obj.remove("preRpcGpuLayers") {
+            obj.insert("gpuLayers".to_string(), prev_ngl);
+        }
     } else {
+        if !obj.contains_key("preRpcGpuLayers") {
+            if let Some(cur_ngl) = obj.get("gpuLayers").cloned() {
+                obj.insert("preRpcGpuLayers".to_string(), cur_ngl);
+            }
+        }
+        obj.insert("gpuLayers".to_string(), json!(99));
         let dev_cleaned: Vec<String> = device_order
             .iter()
             .map(|s| s.trim().to_string())

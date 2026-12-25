@@ -2622,7 +2622,7 @@ impl ClusterSupervisorState {
             .inference_pool_mode
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let cluster_errors = self.lease_registry.cluster_errors();
+        let mut cluster_errors = self.lease_registry.cluster_errors();
         let (local_worker_phase, local_worker_error, _) = self
             .local_worker_phase
             .lock()
@@ -2644,6 +2644,21 @@ impl ClusterSupervisorState {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|h| h.snapshot());
+        if let Some(orch_err) = orch_snap
+            .as_ref()
+            .and_then(|s| s.last_error.as_ref())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if !cluster_errors.iter().any(|e| e.message == orch_err) {
+                cluster_errors.push(ClusterErrorEntry {
+                    node_id: self.node_id.clone(),
+                    code: "inference_orchestrator_error".to_string(),
+                    message: orch_err.to_string(),
+                    observed_utc: now_snap,
+                });
+            }
+        }
         let orchestrator_phase = orch_snap
             .as_ref()
             .map(|s| s.orchestrator_phase.clone())
@@ -5239,6 +5254,11 @@ async fn handle_cluster_heartbeat(
         .map(|ip| format!("http://{}:{coord_port}", ip.trim()));
 
     let now = Utc::now();
+    let prev_lease = st.lease_registry.get_lease(&cap.node_id);
+    let prev_phase = prev_lease.as_ref().map(|l| l.capability.worker_phase);
+    let prev_rpc_ready = prev_lease.as_ref().map(|l| l.capability.rpc_server_ready);
+    let incoming_phase = cap.worker_phase;
+    let incoming_rpc_ready = cap.rpc_server_ready;
     let rec = match st.lease_registry.upsert_heartbeat_with_route(
         now,
         cap,
@@ -5265,6 +5285,27 @@ async fn handle_cluster_heartbeat(
 
     st.train_coordinator.notify_topology_change();
     let router_payload = st.recompute_inference_pool_payload(now);
+    let desired_mode = *st
+        .inference_pool_mode
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let should_reconcile = prev_lease.is_none()
+        || prev_phase != Some(incoming_phase)
+        || prev_rpc_ready != Some(incoming_rpc_ready)
+        || st
+            .inference_orchestrator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|h| {
+                let s = h.snapshot();
+                s.orchestrator_phase == "solo"
+                    && desired_mode != InferencePoolMode::Solo
+                    && s.last_error.is_none()
+            });
+    if should_reconcile {
+        st.notify_inference_reconcile(TransitionReason::LeaseChanged);
+    }
     let push_st = Arc::clone(&st);
     tokio::spawn(async move {
         let url = push_st
