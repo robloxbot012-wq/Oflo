@@ -174,6 +174,10 @@ impl TelemetryStore {
             ev.caller_harness = ev.caller.clone();
         }
         self.pricing.stamp_telemetry_event(&mut ev);
+        if !is_countable_for_savings(&ev) {
+            ev.net_cloud_tokens_saved = Some(0);
+            ev.avoided_cloud_usd = Some(0.0);
+        }
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_jobs.remove(&ev.job_id);
@@ -353,9 +357,16 @@ impl TelemetryStore {
         let mut mode_map: FxHashMap<String, (usize, i64)> = FxHashMap::default();
 
         for ev in &real_events {
-            let saved = compute_net_cloud_tokens_saved(ev);
+            let countable = is_countable_for_savings(ev);
+            let saved = if countable {
+                compute_net_cloud_tokens_saved(ev)
+            } else {
+                0
+            };
             total_saved += saved;
-            total_avoided_usd += ev.avoided_cloud_usd.unwrap_or(0.0);
+            if countable {
+                total_avoided_usd += ev.avoided_cloud_usd.unwrap_or(0.0).max(0.0);
+            }
             if ev.cache_hit {
                 cache_hits += 1;
             }
@@ -452,26 +463,59 @@ impl TelemetryStore {
     }
 }
 
+const NON_COUNTABLE_SAVINGS_MODES: &[&str] = &[
+    "prompt-translator",
+    "prompt_translator",
+    "route",
+    "routing",
+    "triage-decision",
+    "classify",
+    "calibration",
+    "health-probe",
+    "auto-route",
+    "project_guide",
+    "project-guide",
+    "graphify-enrich",
+    "cues-enrich",
+    "cues-sidecar",
+    "graphify-index",
+    "session-track",
+    "self-test",
+    "bench",
+    "eval-ab",
+];
+
+const NON_COUNTABLE_STATUS_PATTERNS: &[&str] = &[
+    "error",
+    "fail",
+    "fallback",
+    "timeout",
+    "cancel",
+    "escalat",
+    "oscillat",
+    "stopped",
+    "bypass",
+    "skipped",
+];
+
 pub fn is_countable_for_savings(ev: &TelemetryEvent) -> bool {
-    if ev.synthetic {
+    if ev.plugin_overhead || ev.synthetic {
+        return false;
+    }
+    if ev.model.trim().eq_ignore_ascii_case("triage-direct") {
         return false;
     }
     let mode = ev.mode.trim().to_ascii_lowercase();
-    if mode == "prompt-translator" || mode == "prompt_translator" {
+    if NON_COUNTABLE_SAVINGS_MODES.contains(&mode.as_str()) {
         return false;
     }
     let status = ev.status.trim().to_ascii_lowercase();
     if status.is_empty() {
         return true;
     }
-    if status.contains("error")
-        || status.contains("fail")
-        || status.contains("fallback")
-        || status.contains("timeout")
-        || status.contains("cancel")
-        || status == "stopped"
-        || status == "bypass"
-        || status == "skipped"
+    if NON_COUNTABLE_STATUS_PATTERNS
+        .iter()
+        .any(|pat| status.contains(pat))
     {
         return false;
     }

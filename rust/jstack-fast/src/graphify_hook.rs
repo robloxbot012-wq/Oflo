@@ -1,9 +1,214 @@
 use crate::dialect::{arg_val, find_jstack_root, read_stdin_all};
-use serde_json::Value;
+use crate::runtime::{now_unix_ms, user_home};
+use oflo_core::{
+    evaluate_warm_pre_grep, evaluate_warm_pre_read, evaluate_warm_session_seed,
+    evaluate_warm_turn_delta, write_atomic_file, CueTier, GraphCueReader, SessionRoiLedger,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::env;
+use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DEFAULT_NET_TOKEN_MARGIN: u32 = 16;
+const WARM_NARROW_READ_CAP: i64 = 120;
+static PENDING_DROP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Python-compatible `SessionCursor` persisted at
+/// `<auto_home_dir>/sessions/<host>/<project_id>/<conv_hash_16>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionCursor {
+    #[serde(default = "default_cursor_schema_version")]
+    pub schema_version: u32,
+    pub host: String,
+    pub conversation_id: String,
+    pub project_id: String,
+    pub repo_root: String,
+    #[serde(default)]
+    pub epoch_id: String,
+    #[serde(default)]
+    pub seed_injected: bool,
+    #[serde(default)]
+    pub last_seen_revision: u64,
+    #[serde(default)]
+    pub last_structural_hash: String,
+    #[serde(default)]
+    pub turn_full_code_reads: u32,
+    #[serde(default)]
+    pub turn_graph_queried: bool,
+    #[serde(default)]
+    pub last_denied_key: String,
+    #[serde(default)]
+    pub updated_at: f64,
+}
+
+fn default_cursor_schema_version() -> u32 {
+    1
+}
+
+fn now_unix_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn sha256_hex_16(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn auto_home_dir() -> PathBuf {
+    for key in ["GRAPHIFY_AUTO_HOME", "GRAPHIFY_AUTO_STATE_DIR"] {
+        if let Ok(v) = env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    user_home().join(".graphify")
+}
+
+/// Zero-syscall lexical POSIX path normalization (avoids costly Win32 `fs::canonicalize`
+/// `CreateFileW` handles on every ancestor walk in the `<2 ms` warm hook hot path).
+fn normalize_path_posix(p: &Path) -> String {
+    let mut s = p.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_string();
+    }
+    // Collapse redundant "." and ".." segments lexically without hitting disk
+    let mut prefix = String::new();
+    let rest = if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        prefix.push_str(&s[..2]);
+        &s[2..]
+    } else if let Some(stripped) = s.strip_prefix('/') {
+        prefix.push('/');
+        stripped
+    } else {
+        s.as_str()
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if prefix.is_empty() {
+        parts.join("/")
+    } else if prefix == "/" {
+        format!("/{}", parts.join("/"))
+    } else {
+        format!("{prefix}/{}", parts.join("/"))
+    }
+}
+
+fn normalize_for_compare(p: &Path) -> String {
+    let norm = normalize_path_posix(p);
+    let trimmed = norm.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn project_id_for(repo_root: &Path) -> String {
+    sha256_hex_16(&normalize_for_compare(repo_root))
+}
+
+pub fn graphify_out_dir(repo_root: &Path) -> PathBuf {
+    if let Ok(out_name) = env::var("GRAPHIFY_OUT") {
+        let trimmed = out_name.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            };
+        }
+    }
+    repo_root.join("graphify-out")
+}
+
+pub fn cursor_file_path_in(
+    auto_home: &Path,
+    host: &str,
+    project_id: &str,
+    conversation_id: &str,
+) -> PathBuf {
+    let conv = conversation_id.trim();
+    let effective = if conv.is_empty() { "default" } else { conv };
+    let conv_hash = sha256_hex_16(effective);
+    auto_home
+        .join("sessions")
+        .join(host)
+        .join(project_id)
+        .join(format!("{conv_hash}.json"))
+}
+
+pub fn load_session_cursor_in(
+    auto_home: &Path,
+    host: &str,
+    project_id: &str,
+    conversation_id: &str,
+    repo_root: &str,
+) -> SessionCursor {
+    let path = cursor_file_path_in(auto_home, host, project_id, conversation_id);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(mut c) = serde_json::from_str::<SessionCursor>(raw.trim_start_matches('\u{feff}')) {
+            if c.schema_version == 0 {
+                c.schema_version = 1;
+            }
+            return c;
+        }
+    }
+    SessionCursor {
+        schema_version: 1,
+        host: host.to_string(),
+        conversation_id: if conversation_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            conversation_id.trim().to_string()
+        },
+        project_id: project_id.to_string(),
+        repo_root: repo_root.to_string(),
+        epoch_id: String::new(),
+        seed_injected: false,
+        last_seen_revision: 0,
+        last_structural_hash: String::new(),
+        turn_full_code_reads: 0,
+        turn_graph_queried: false,
+        last_denied_key: String::new(),
+        updated_at: now_unix_secs_f64(),
+    }
+}
+
+pub fn save_session_cursor_in(auto_home: &Path, cursor: &SessionCursor) {
+    let mut copy = cursor.clone();
+    copy.updated_at = now_unix_secs_f64();
+    let path = cursor_file_path_in(auto_home, &copy.host, &copy.project_id, &copy.conversation_id);
+    if let Ok(text) = serde_json::to_string(&copy) {
+        let _ = write_atomic_file(&path, &text);
+    }
+}
 
 fn resolve_python() -> String {
     if let Ok(p) = env::var("JSTACK_PYTHON_EXE") {
@@ -98,7 +303,6 @@ pub fn has_tool_error(parsed: &Value) -> bool {
 
 pub fn fail_open_json(host: &str, event: &str) -> &'static str {
     let is_pre_tool = matches!(event, "pretooluse" | "pre_tool");
-    let is_turn_start = matches!(event, "preinvocation" | "turn_start" | "beforesubmitprompt" | "userpromptsubmit");
     match host {
         "antigravity" => {
             if is_pre_tool {
@@ -110,14 +314,807 @@ pub fn fail_open_json(host: &str, event: &str) -> &'static str {
         "cursor" => {
             if is_pre_tool {
                 r#"{"permission":"allow"}"#
-            } else if is_turn_start {
-                r#"{"continue":true}"#
             } else {
                 r#"{"continue":true}"#
             }
         }
         _ => "{}",
     }
+}
+
+fn extract_conversation_id(parsed: &Value) -> String {
+    for key in [
+        "conversationId",
+        "conversation_id",
+        "session_id",
+        "sessionId",
+        "chat_id",
+        "chatId",
+    ] {
+        if let Some(s) = parsed.get(key).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    "default".to_string()
+}
+
+fn extract_tool_name_and_args(parsed: &Value) -> (&str, Option<&serde_json::Map<String, Value>>) {
+    let tool_name = parsed
+        .get("toolCall")
+        .and_then(|v| v.get("name"))
+        .or_else(|| parsed.get("tool_name"))
+        .or_else(|| parsed.get("toolName"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let args = parsed
+        .get("toolCall")
+        .and_then(|v| v.get("args"))
+        .or_else(|| parsed.get("tool_input"))
+        .or_else(|| parsed.get("input"))
+        .and_then(Value::as_object);
+    (tool_name, args)
+}
+
+fn extract_workspace_hint(parsed: &Value) -> Option<String> {
+    for list_key in ["workspace_roots", "workspaceRoots"] {
+        if let Some(arr) = parsed.get(list_key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for key in [
+        "workspace_root",
+        "workspaceRoot",
+        "cwd",
+        "directory",
+        "projectRoot",
+        "project_root",
+    ] {
+        if let Some(s) = parsed.get(key).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_target_paths(parsed: &Value, base_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_raw = |raw: &str| {
+        let t = raw.trim();
+        if t.is_empty() {
+            return;
+        }
+        let p = PathBuf::from(t);
+        let full = if p.is_absolute() {
+            p
+        } else if let Some(b) = base_dir {
+            b.join(p)
+        } else {
+            p
+        };
+        if !out.iter().any(|x| x == &full) {
+            out.push(full);
+        }
+    };
+
+    let (_, args_opt) = extract_tool_name_and_args(parsed);
+    if let Some(obj) = args_opt {
+        for k in [
+            "Path",
+            "TargetFile",
+            "AbsolutePath",
+            "SearchPath",
+            "path",
+            "file_path",
+            "target_file",
+            "notebook_path",
+            "dir",
+        ] {
+            if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                push_raw(s);
+            }
+        }
+        if let Some(arr) = obj.get("files").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_raw(s);
+                }
+            }
+        }
+    }
+    for k in ["file_path", "path", "target_file"] {
+        if let Some(s) = parsed.get(k).and_then(Value::as_str) {
+            push_raw(s);
+        }
+    }
+    out
+}
+
+fn find_repo_root_from_path(anchor: &Path) -> Option<PathBuf> {
+    let start = if anchor.is_file() {
+        anchor.parent()?
+    } else if anchor.is_dir() {
+        anchor
+    } else {
+        anchor.parent()?
+    };
+    let home_cmp = normalize_for_compare(&user_home());
+    let scratch_cmp = format!("{home_cmp}/.gemini/antigravity/scratch");
+
+    let mut cur = start;
+    for _ in 0..16 {
+        let cmp = normalize_for_compare(cur);
+        if cmp == home_cmp || cmp == scratch_cmp || cmp == "/" || (cmp.len() <= 3 && cmp.ends_with(':')) {
+            break;
+        }
+        if cur.join("graphify-out").join("cues.gidx").is_file() || cur.join(".git").exists() {
+            return Some(cur.to_path_buf());
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn resolve_warm_repo_root(parsed: &Value) -> Option<PathBuf> {
+    let ws = extract_workspace_hint(parsed).map(PathBuf::from);
+    let target_paths = extract_target_paths(parsed, ws.as_deref());
+    // Prefer the repo containing the actual target path (supports cross-repo / no-workspace sessions)
+    for tp in &target_paths {
+        if let Some(root) = find_repo_root_from_path(tp) {
+            return Some(root);
+        }
+    }
+    if let Some(ref w) = ws {
+        if let Some(root) = find_repo_root_from_path(w) {
+            return Some(root);
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if let Some(root) = find_repo_root_from_path(&cwd) {
+            return Some(root);
+        }
+    }
+    None
+}
+
+fn to_repo_rel_posix(path: &Path, repo_root: &Path) -> Option<String> {
+    let abs_p = normalize_path_posix(path);
+    let abs_root = normalize_path_posix(repo_root);
+    let root_trim = abs_root.trim_end_matches('/');
+    let rel = if cfg!(windows) {
+        let p_low = abs_p.to_ascii_lowercase();
+        let r_low = root_trim.to_ascii_lowercase();
+        let prefix = format!("{r_low}/");
+        if p_low.starts_with(&prefix) {
+            &abs_p[prefix.len()..]
+        } else {
+            return None;
+        }
+    } else {
+        let prefix = format!("{root_trim}/");
+        abs_p.strip_prefix(&prefix)?
+    };
+    let clean = rel.trim_start_matches('/');
+    if clean.is_empty() || clean.starts_with("../") || clean == ".." {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn is_narrow_read_args(args: &serde_json::Map<String, Value>) -> bool {
+    let num_at = |keys: &[&str]| -> i64 {
+        for k in keys {
+            if let Some(v) = args.get(*k) {
+                if let Some(n) = v.as_i64() {
+                    return n;
+                }
+                if let Some(f) = v.as_f64() {
+                    return f as i64;
+                }
+            }
+        }
+        0
+    };
+    let start_line = num_at(&["StartLine", "offset", "start_line_one_indexed"]);
+    let end_line = num_at(&["EndLine", "end_line_one_indexed"]);
+    let limit = num_at(&["limit"]);
+    (start_line > 0 && end_line >= start_line && (end_line - start_line + 1) <= WARM_NARROW_READ_CAP)
+        || (limit > 0 && limit <= WARM_NARROW_READ_CAP)
+}
+
+fn is_read_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "read_file" | "view_file" | "read" | "open_file" | "get_file_content"
+    )
+}
+
+fn is_grep_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "grep_search" | "grep" | "ripgrep" | "search_files" | "code_search"
+    )
+}
+
+fn is_edit_tool_name(name: &str, args: &[String]) -> bool {
+    args.iter().any(|a| a == "--mode=edit" || a == "edit")
+        || matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "write_file"
+                | "edit_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "write_to_file"
+                | "write"
+                | "strreplace"
+                | "edit"
+                | "multiedit"
+                | "editnotebook"
+                | "notebookedit"
+                | "apply_patch"
+        )
+}
+
+fn encode_inject_output(host: &str, event_kind: &str, text: &str) -> String {
+    if text.trim().is_empty() {
+        return match (host, event_kind) {
+            ("cursor", "turn_start") => r#"{"continue":true}"#.to_string(),
+            _ => "{}".to_string(),
+        };
+    }
+    match host {
+        "antigravity" => json!({
+            "injectSteps": [
+                { "systemMessage": { "systemMessage": text } }
+            ]
+        })
+        .to_string(),
+        "cursor" => {
+            if event_kind == "session_start" {
+                json!({ "additional_context": text }).to_string()
+            } else {
+                json!({ "continue": true, "additional_context": text }).to_string()
+            }
+        }
+        "claude" | "codex" => {
+            let ev_name = if event_kind == "session_start" {
+                "SessionStart"
+            } else {
+                "UserPromptSubmit"
+            };
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": ev_name,
+                    "additionalContext": text
+                }
+            })
+            .to_string()
+        }
+        _ => "{}".to_string(),
+    }
+}
+
+fn encode_guard_deny_output(host: &str, reason: &str) -> String {
+    match host {
+        "antigravity" => json!({ "decision": "deny", "reason": reason }).to_string(),
+        "cursor" => json!({
+            "permission": "deny",
+            "agent_message": reason,
+            "user_message": reason
+        })
+        .to_string(),
+        "claude" | "codex" => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason
+            }
+        })
+        .to_string(),
+        _ => "{}".to_string(),
+    }
+}
+
+fn read_auto_state_meta(out_dir: &Path) -> (u64, String, String, Value) {
+    let path = out_dir.join("auto_state.json");
+    let v = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_else(|| json!({}));
+    let rev = v.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let epoch = v
+        .get("epoch_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let shash = v
+        .get("structural_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    (rev, epoch, shash, v)
+}
+
+fn collect_changed_paths_since(auto_state: &Value, last_seen_rev: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(revs) = auto_state.get("revisions").and_then(Value::as_array) else {
+        return out;
+    };
+    for entry in revs {
+        let rev = entry
+            .get("revision")
+            .or_else(|| entry.get("rev"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if rev <= last_seen_rev {
+            continue;
+        }
+        for key in ["changed_files", "modified_files", "added_files", "files", "paths"] {
+            if let Some(arr) = entry.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let t = s.trim().replace('\\', "/");
+                        if !t.is_empty() && !out.iter().any(|x| x == &t) {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn enqueue_pending_drop_rust(
+    out_dir: &Path,
+    rel_paths: &[String],
+    reason: &str,
+    origin_conv: &str,
+) -> Option<PathBuf> {
+    let pdir = out_dir.join(".auto_pending");
+    let _ = fs::create_dir_all(&pdir);
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PENDING_DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = format!("{ns}_{}_{}.json", std::process::id(), seq);
+    let drop_path = pdir.join(fname);
+    let payload = json!({
+        "paths": rel_paths,
+        "reason": reason,
+        "origin_conv": origin_conv,
+        "ts": now_unix_secs_f64(),
+    });
+    let text = serde_json::to_string(&payload).ok()?;
+    write_atomic_file(&drop_path, &text).ok()?;
+    Some(drop_path)
+}
+
+fn spawn_detached_graphify_worker(repo_root: &Path, reason: &str) {
+    if env::var("GRAPHIFY_DISABLE_WORKER_SPAWN")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let out_dir = graphify_out_dir(repo_root);
+    // Avoid redundant worker spawns if a rebuild lock was touched within the last 2s
+    let lock_path = out_dir.join(".rebuild.lock");
+    if let Ok(meta) = fs::metadata(&lock_path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(elapsed) = SystemTime::now().duration_since(modified) {
+                if elapsed.as_secs() < 2 {
+                    return;
+                }
+            }
+        }
+    }
+
+    let py = resolve_python();
+    let jstack_root = find_jstack_root();
+    let graphify_pkg_root = jstack_root.join("graphify");
+    let mut cmd = Command::new(&py);
+    cmd.args([
+        "-m",
+        "graphify.auto.worker",
+        "--root",
+        &repo_root.to_string_lossy(),
+        "--reason",
+        reason,
+    ]);
+    let existing_pp = env::var("PYTHONPATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let new_pp = if existing_pp.is_empty() {
+        graphify_pkg_root.to_string_lossy().into_owned()
+    } else {
+        format!("{}{sep}{existing_pp}", graphify_pkg_root.to_string_lossy())
+    };
+    cmd.env("PYTHONPATH", new_pp);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let _ = cmd.spawn();
+}
+
+/// Pure-Rust warm Auto-Graphify hook evaluator (`<2 ms` in-process, zero Python spawn on warm repos).
+/// Returns `Some(json_output)` when handled in pure Rust, or `None` ONLY when `graphify-out/cues.gidx`
+/// is missing (cold repo) so `dispatch_graphify_hook` falls back to `python -S hook_fastpath.py`.
+pub fn evaluate_warm_graphify_event(
+    host: &str,
+    event: &str,
+    raw_stdin: &str,
+    args: &[String],
+) -> Option<String> {
+    let home = auto_home_dir();
+    evaluate_warm_graphify_event_with_home(host, event, raw_stdin, args, &home, true)
+}
+
+pub fn evaluate_warm_graphify_event_with_home(
+    host: &str,
+    event: &str,
+    raw_stdin: &str,
+    args: &[String],
+    auto_home: &Path,
+    allow_worker_spawn: bool,
+) -> Option<String> {
+    if args
+        .first()
+        .map(|s| s.eq_ignore_ascii_case("delta") || s == "--self-check-imports")
+        .unwrap_or(false)
+    {
+        return None;
+    }
+
+    let parsed: Value =
+        serde_json::from_str(raw_stdin.trim()).unwrap_or_else(|_| Value::Object(Default::default()));
+
+    // Ultra-fast mid-turn exit for Antigravity PreInvocation(invocationNum > 0)
+    if host == "antigravity" && matches!(event, "preinvocation" | "turn_start") {
+        let inv = parsed.get("invocationNum").and_then(Value::as_i64).unwrap_or(0);
+        if inv > 0 {
+            return Some("{}".to_string());
+        }
+    }
+
+    // Ultra-fast exit for errored PostToolUse or known non-code edits
+    let is_post = matches!(event, "posttooluse" | "post_tool" | "afterfileedit" | "file_edit");
+    if is_post {
+        if has_tool_error(&parsed) {
+            return Some("{}".to_string());
+        }
+        let (tool_name, args_opt) = extract_tool_name_and_args(&parsed);
+        if is_edit_tool_name(tool_name, args) {
+            if let Some(obj) = args_opt {
+                let p = obj
+                    .get("Path")
+                    .or_else(|| obj.get("TargetFile"))
+                    .or_else(|| obj.get("path"))
+                    .or_else(|| obj.get("file_path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !p.is_empty() && !is_code_ext(p) && is_definitely_non_code_ext(p) {
+                    return Some("{}".to_string());
+                }
+            }
+        }
+    }
+
+    let repo_root = resolve_warm_repo_root(&parsed)?;
+    if repo_root.join(".graphifyignore-auto").exists() {
+        return Some(fail_open_json(host, event).to_string());
+    }
+
+    let out_dir = graphify_out_dir(&repo_root);
+    let gidx_path = out_dir.join("cues.gidx");
+    if !gidx_path.is_file() {
+        // Cold repo: fall back to python -S hook_fastpath.py
+        return None;
+    }
+
+    let conv_id = extract_conversation_id(&parsed);
+    let project_id = project_id_for(&repo_root);
+    let repo_root_str = normalize_path_posix(&repo_root);
+    let roi_dir = auto_home.join("roi");
+    let ledger = SessionRoiLedger::new(&roi_dir, &format!("{host}-{project_id}-{conv_id}"));
+
+    // 1. PostToolUse (write .auto_pending drop + detached worker spawn, OR observe graph query)
+    if is_post {
+        let (tool_name, args_opt) = extract_tool_name_and_args(&parsed);
+        let is_edit = event == "afterfileedit"
+            || event == "file_edit"
+            || is_edit_tool_name(tool_name, args)
+            || tool_name.to_ascii_lowercase().contains("local_execute")
+            || tool_name.to_ascii_lowercase().contains("local_agent");
+        if is_edit {
+            let ws = extract_workspace_hint(&parsed).map(PathBuf::from);
+            let target_paths = extract_target_paths(&parsed, ws.as_deref().or(Some(&repo_root)));
+            let mut rel_code_paths = Vec::new();
+            for tp in &target_paths {
+                let s = tp.to_string_lossy();
+                if !is_code_ext(&s) {
+                    continue;
+                }
+                if let Some(rel) = to_repo_rel_posix(tp, &repo_root) {
+                    if !rel.starts_with("graphify-out/")
+                        && !rel.starts_with(".git/")
+                        && !rel_code_paths.iter().any(|x| x == &rel)
+                    {
+                        rel_code_paths.push(rel);
+                    }
+                }
+            }
+            if !rel_code_paths.is_empty() {
+                let _ = enqueue_pending_drop_rust(&out_dir, &rel_code_paths, "post_tool_use", &conv_id);
+                if allow_worker_spawn {
+                    spawn_detached_graphify_worker(&repo_root, "post_tool_use");
+                }
+            }
+            return Some("{}".to_string());
+        }
+
+        // Observe tool usage: mark turn_graph_queried when agent queries graphify/local_analyze
+        let tlow = tool_name.to_ascii_lowercase();
+        let queried = if tlow.contains("local_analyze") {
+            let m = args_opt
+                .and_then(|o| o.get("mode"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(m.as_str(), "investigate" | "graph_cues")
+        } else if matches!(tlow.as_str(), "run_command" | "shell" | "bash") {
+            let cmd = args_opt
+                .and_then(|o| o.get("CommandLine").or_else(|| o.get("command")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            cmd.contains("graphify")
+        } else {
+            false
+        };
+        if queried {
+            let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+            if !cursor.turn_graph_queried {
+                cursor.turn_graph_queried = true;
+                save_session_cursor_in(auto_home, &cursor);
+            }
+        }
+        return Some("{}".to_string());
+    }
+
+    // 4. PreToolUse (warm read & grep cue guard via evaluate_warm_pre_read / evaluate_warm_pre_grep)
+    if matches!(event, "pretooluse" | "pre_tool" | "tool_guard") {
+        let (tool_name, args_opt) = extract_tool_name_and_args(&parsed);
+        let Some(obj) = args_opt else {
+            return Some(fail_open_json(host, event).to_string());
+        };
+        let is_read = is_read_tool_name(tool_name);
+        let is_grep = !is_read && is_grep_tool_name(tool_name);
+        if !is_read && !is_grep {
+            return Some(fail_open_json(host, event).to_string());
+        }
+        if is_read && is_narrow_read_args(obj) {
+            return Some(fail_open_json(host, event).to_string());
+        }
+        let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+        if cursor.turn_graph_queried {
+            return Some(fail_open_json(host, event).to_string());
+        }
+
+        if is_read {
+            let ws = extract_workspace_hint(&parsed).map(PathBuf::from);
+            let target_paths = extract_target_paths(&parsed, ws.as_deref().or(Some(&repo_root)));
+            let Some(target) = target_paths.first() else {
+                return Some(fail_open_json(host, event).to_string());
+            };
+            let target_str = target.to_string_lossy();
+            if !is_code_ext(&target_str) {
+                return Some(fail_open_json(host, event).to_string());
+            }
+            let Some(rel) = to_repo_rel_posix(target, &repo_root) else {
+                return Some(fail_open_json(host, event).to_string());
+            };
+            if rel.starts_with("graphify-out/") || rel.starts_with(".git/") {
+                return Some(fail_open_json(host, event).to_string());
+            }
+
+            let deny_key = format!("read:{rel}");
+            if cursor.last_denied_key == deny_key {
+                cursor.last_denied_key.clear();
+                save_session_cursor_in(auto_home, &cursor);
+                return Some(fail_open_json(host, event).to_string());
+            }
+
+            let sidecar_path = out_dir.join("cues-sidecar.json");
+            let reader = GraphCueReader::open_gidx(
+                &gidx_path,
+                sidecar_path.is_file().then_some(sidecar_path.as_path()),
+            )
+            .ok()?;
+            if reader.stats().file_count < 15 {
+                return Some(fail_open_json(host, event).to_string());
+            }
+
+            let dec = evaluate_warm_pre_read(&reader, &rel, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
+            cursor.turn_full_code_reads = cursor.turn_full_code_reads.saturating_add(1);
+            if dec.action == CueTier::Suppress || dec.payload.is_empty() {
+                if !cursor.last_denied_key.is_empty() {
+                    cursor.last_denied_key.clear();
+                    save_session_cursor_in(auto_home, &cursor);
+                }
+                return Some(fail_open_json(host, event).to_string());
+            }
+
+            cursor.last_denied_key = deny_key;
+            save_session_cursor_in(auto_home, &cursor);
+            let reason = format!(
+                "Graphify warm cues ({}):\n{}\nPass StartLine/EndLine (<=120 lines) to read only the section you need.",
+                now_unix_ms() % 1000,
+                dec.payload
+            );
+            return Some(encode_guard_deny_output(host, &reason));
+        }
+
+        let query = obj
+            .get("Query")
+            .or_else(|| obj.get("pattern"))
+            .or_else(|| obj.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if query.is_empty() {
+            return Some(fail_open_json(host, event).to_string());
+        }
+        let deny_key = format!("grep:{query}");
+        if cursor.last_denied_key == deny_key {
+            cursor.last_denied_key.clear();
+            save_session_cursor_in(auto_home, &cursor);
+            return Some(fail_open_json(host, event).to_string());
+        }
+        let sidecar_path = out_dir.join("cues-sidecar.json");
+        let reader = GraphCueReader::open_gidx(
+            &gidx_path,
+            sidecar_path.is_file().then_some(sidecar_path.as_path()),
+        )
+        .ok()?;
+        if reader.stats().file_count < 15 {
+            return Some(fail_open_json(host, event).to_string());
+        }
+        let dec =
+            evaluate_warm_pre_grep(&reader, query, 5, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
+        if dec.action == CueTier::Suppress || dec.payload.is_empty() {
+            return Some(fail_open_json(host, event).to_string());
+        }
+        cursor.last_denied_key = deny_key;
+        save_session_cursor_in(auto_home, &cursor);
+        let reason = format!(
+            "Graphify warm grep cues for '{query}':\n{}\nRead the exact file:line range directly instead of broad grep.",
+            dec.payload
+        );
+        return Some(encode_guard_deny_output(host, &reason));
+    }
+
+    let sidecar_path = out_dir.join("cues-sidecar.json");
+    let reader = GraphCueReader::open_gidx(
+        &gidx_path,
+        sidecar_path.is_file().then_some(sidecar_path.as_path()),
+    )
+    .ok()?;
+
+    // 2. SessionStart (warm seed via evaluate_warm_session_seed)
+    if matches!(event, "sessionstart" | "session_start") {
+        let (state_rev, epoch_id, struct_hash, _) = read_auto_state_meta(&out_dir);
+        let rev = if state_rev > 0 {
+            state_rev
+        } else {
+            reader.stats().revision
+        };
+        let dec = evaluate_warm_session_seed(&reader, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
+        let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+        cursor.epoch_id = epoch_id;
+        cursor.seed_injected = true;
+        cursor.last_seen_revision = rev;
+        cursor.last_structural_hash = struct_hash;
+        cursor.turn_full_code_reads = 0;
+        cursor.turn_graph_queried = false;
+        cursor.last_denied_key.clear();
+        save_session_cursor_in(auto_home, &cursor);
+        let text = if dec.action != CueTier::Suppress {
+            dec.payload.as_str()
+        } else {
+            ""
+        };
+        return Some(encode_inject_output(host, "session_start", text));
+    }
+
+    // 3. PreInvocation / TurnStart (late seed or warm turn delta via evaluate_warm_turn_delta)
+    if matches!(
+        event,
+        "preinvocation" | "turn_start" | "beforesubmitprompt" | "userpromptsubmit"
+    ) {
+        let (state_rev, epoch_id, struct_hash, auto_state) = read_auto_state_meta(&out_dir);
+        let rev = if state_rev > 0 {
+            state_rev
+        } else {
+            reader.stats().revision
+        };
+        let mut cursor = load_session_cursor_in(auto_home, host, &project_id, &conv_id, &repo_root_str);
+        let counters_dirty = cursor.turn_full_code_reads != 0
+            || cursor.turn_graph_queried
+            || !cursor.last_denied_key.is_empty();
+        cursor.turn_full_code_reads = 0;
+        cursor.turn_graph_queried = false;
+        cursor.last_denied_key.clear();
+
+        if !cursor.seed_injected {
+            let dec = evaluate_warm_session_seed(&reader, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
+            cursor.epoch_id = epoch_id;
+            cursor.seed_injected = true;
+            cursor.last_seen_revision = rev;
+            cursor.last_structural_hash = struct_hash;
+            save_session_cursor_in(auto_home, &cursor);
+            let text = if dec.action != CueTier::Suppress {
+                dec.payload.as_str()
+            } else {
+                ""
+            };
+            return Some(encode_inject_output(host, "turn_start", text));
+        }
+
+        let epoch_mismatch = !cursor.epoch_id.is_empty() && !epoch_id.is_empty() && cursor.epoch_id != epoch_id;
+        if !epoch_mismatch && cursor.last_seen_revision == rev {
+            if counters_dirty {
+                save_session_cursor_in(auto_home, &cursor);
+            }
+            return Some(encode_inject_output(host, "turn_start", ""));
+        }
+
+        let changed = collect_changed_paths_since(&auto_state, cursor.last_seen_revision);
+        cursor.epoch_id = epoch_id;
+        cursor.last_seen_revision = rev;
+        cursor.last_structural_hash = struct_hash;
+        save_session_cursor_in(auto_home, &cursor);
+
+        if changed.is_empty() {
+            return Some(encode_inject_output(host, "turn_start", ""));
+        }
+        let dec = evaluate_warm_turn_delta(&reader, &changed, DEFAULT_NET_TOKEN_MARGIN, Some(&ledger));
+        let text = if dec.action != CueTier::Suppress {
+            dec.payload.as_str()
+        } else {
+            ""
+        };
+        return Some(encode_inject_output(host, "turn_start", text));
+    }
+
+    Some(fail_open_json(host, event).to_string())
 }
 
 pub fn dispatch_graphify_hook(args: &[String]) {
@@ -127,66 +1124,13 @@ pub fn dispatch_graphify_hook(args: &[String]) {
         .to_ascii_lowercase();
     let event = arg_val(args, "--event").unwrap_or_default().to_ascii_lowercase();
 
-    let parsed: Value =
-        serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::Object(Default::default()));
-
-    // Ultra-fast ~2ms Rust exit for Antigravity mid-turn PreInvocation(invocationNum > 0)
-    if host == "antigravity" && (event == "preinvocation" || event == "turn_start") {
-        let inv = parsed.get("invocationNum").and_then(Value::as_i64).unwrap_or(0);
-        if inv > 0 {
-            println!("{{}}");
-            return;
-        }
+    // Pure-Rust warm path (<2 ms, zero Python spawn when graphify-out/cues.gidx exists!)
+    if let Some(out_json) = evaluate_warm_graphify_event(&host, &event, &raw, args) {
+        println!("{out_json}");
+        return;
     }
 
-    // Ultra-fast ~2ms Rust exit for PostToolUse file edits on non-code files or errored tool calls
-    if event == "posttooluse" || event == "post_tool" || event == "afterfileedit" {
-        if has_tool_error(&parsed) {
-            println!("{{}}");
-            return;
-        }
-        let tool_name = parsed
-            .get("toolCall")
-            .and_then(|v| v.get("name"))
-            .or_else(|| parsed.get("tool_name"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let is_edit_tool = args.iter().any(|a| a == "--mode=edit" || a == "edit")
-            || matches!(
-                tool_name,
-                "write_file"
-                    | "edit_file"
-                    | "replace_file_content"
-                    | "multi_replace_file_content"
-                    | "write_to_file"
-                    | "Write"
-                    | "StrReplace"
-                    | "Edit"
-                    | "EditNotebook"
-            );
-        if is_edit_tool {
-            let tc = parsed
-                .get("toolCall")
-                .and_then(|v| v.get("args"))
-                .or_else(|| parsed.get("tool_input"));
-            if let Some(obj) = tc.and_then(Value::as_object) {
-                let p = obj
-                    .get("Path")
-                    .or_else(|| obj.get("TargetFile"))
-                    .or_else(|| obj.get("path"))
-                    .or_else(|| obj.get("file_path"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                // Fast-exit ONLY for known non-code extensions; pass through all 105 code exts AND unknown exts!
-                if !p.is_empty() && !is_code_ext(p) && is_definitely_non_code_ext(p) {
-                    println!("{{}}");
-                    return;
-                }
-            }
-        }
-    }
-
-    // Delegate full graphify state/guard/delta/worker orchestration to python -S hook_fastpath.py
+    // Cold repo fallback ONLY (when graphify-out/cues.gidx is missing) -> python -S hook_fastpath.py
     let repo = find_jstack_root();
     let script = repo
         .join("graphify")
@@ -271,5 +1215,349 @@ mod tests {
         assert_eq!(fail_open_json("cursor", "pre_tool"), r#"{"permission":"allow"}"#);
         assert_eq!(fail_open_json("claude", "pretooluse"), "{}");
         assert_eq!(fail_open_json("antigravity", "posttooluse"), "{}");
+    }
+
+    #[test]
+    fn warm_rust_graphify_hook_handles_all_four_events_and_cold_fallback() {
+        use oflo_core::{CueLink, CueSymbol, FileCueRecord};
+
+        let tmp = env::temp_dir().join(format!(
+            "jstack-fast-graphify-warm-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let auto_home = tmp.join("graphify-home");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&auto_home).unwrap();
+
+        let big_file = repo.join("src").join("router.rs");
+        let small_file = repo.join("src").join("tiny.rs");
+        fs::write(&big_file, "pub fn decide_route_v2() {}\n").unwrap();
+        fs::write(&small_file, "pub const X: u32 = 1;\n").unwrap();
+
+        // Cold repo (no cues.gidx) -> returns None so dispatch falls back to Python
+        let stdin_start = json!({
+            "conversationId": "warm-conv-1",
+            "workspaceRoots": [repo.to_string_lossy()]
+        })
+        .to_string();
+        assert!(evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "sessionstart",
+            &stdin_start,
+            &[],
+            &auto_home,
+            false
+        )
+        .is_none());
+
+        // Write a warm cues.gidx with 20 files (>=15 threshold)
+        let mut records = Vec::new();
+        records.push(FileCueRecord {
+            rel_path: "src/router.rs".into(),
+            sig_hash: "abc12345".into(),
+            lines: 420,
+            bytes: 14_400,
+            raw_tokens: 3600,
+            community_id: 1,
+            in_degree: 14,
+            out_degree: 8,
+            affected_files_est: 9,
+            summary: "Adaptive RouteLLM v2 cascade router and KV cliff gate.".into(),
+            summary_source: "deterministic".into(),
+            symbols: vec![CueSymbol {
+                label: "decide_route_v2".into(),
+                line: 180,
+                kind: "fn".into(),
+                degree: 12,
+            }],
+            cues: vec![CueLink {
+                label: "ModelCapabilityProfile".into(),
+                file: "src/profile.rs".into(),
+                line: 42,
+                rel: "calls".into(),
+                score: 0.85,
+            }],
+        });
+        records.push(FileCueRecord {
+            rel_path: "src/tiny.rs".into(),
+            sig_hash: "tiny1234".into(),
+            lines: 20,
+            bytes: 320,
+            raw_tokens: 80,
+            community_id: 1,
+            in_degree: 1,
+            out_degree: 0,
+            affected_files_est: 1,
+            summary: "Tiny constant file.".into(),
+            summary_source: "deterministic".into(),
+            symbols: vec![],
+            cues: vec![],
+        });
+        for i in 0..18 {
+            records.push(FileCueRecord {
+                rel_path: format!("src/mod_{i}.rs"),
+                sig_hash: format!("sig{i:05}"),
+                lines: 180,
+                bytes: 5600,
+                raw_tokens: 1400,
+                community_id: 1,
+                in_degree: 3,
+                out_degree: 2,
+                affected_files_est: 2,
+                summary: format!("Module {i} helper routines."),
+                summary_source: "deterministic".into(),
+                symbols: vec![],
+                cues: vec![],
+            });
+        }
+
+        let out_dir = repo.join("graphify-out");
+        fs::create_dir_all(&out_dir).unwrap();
+        GraphCueReader::write_gidx_for_test(&out_dir.join("cues.gidx"), 7, 1, 1024, 0, &records)
+            .unwrap();
+        fs::write(
+            out_dir.join("auto_state.json"),
+            json!({
+                "revision": 7,
+                "epoch_id": "ep-1",
+                "structural_hash": "sh-7",
+                "revisions": [
+                    { "revision": 8, "changed_files": ["src/router.rs"] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. Warm SessionStart -> injects seed and persists Python-compatible SessionCursor
+        let seed_out = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "sessionstart",
+            &stdin_start,
+            &[],
+            &auto_home,
+            false,
+        )
+        .expect("warm SessionStart must run purely in Rust");
+        let seed_val: Value = serde_json::from_str(&seed_out).unwrap();
+        assert!(seed_val.get("injectSteps").is_some(), "expected injectSteps: {seed_out}");
+
+        let pid = project_id_for(&repo);
+        let cursor = load_session_cursor_in(&auto_home, "antigravity", &pid, "warm-conv-1", "");
+        assert_eq!(cursor.schema_version, 1);
+        assert!(cursor.seed_injected);
+        assert_eq!(cursor.last_seen_revision, 7);
+        assert_eq!(cursor.epoch_id, "ep-1");
+
+        // 2. Warm PreInvocation (mid-turn invocationNum=1 -> instant {})
+        let mid_turn = json!({
+            "conversationId": "warm-conv-1",
+            "workspaceRoots": [repo.to_string_lossy()],
+            "invocationNum": 1
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_warm_graphify_event_with_home(
+                "antigravity",
+                "preinvocation",
+                &mid_turn,
+                &[],
+                &auto_home,
+                false
+            )
+            .as_deref(),
+            Some("{}")
+        );
+
+        // Bump revision to 8 and verify PreInvocation(invocationNum=0) emits warm turn delta!
+        fs::write(
+            out_dir.join("auto_state.json"),
+            json!({
+                "revision": 8,
+                "epoch_id": "ep-1",
+                "structural_hash": "sh-8",
+                "revisions": [
+                    { "revision": 8, "changed_files": ["src/router.rs"] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let turn_start = json!({
+            "conversationId": "warm-conv-1",
+            "workspaceRoots": [repo.to_string_lossy()],
+            "invocationNum": 0
+        })
+        .to_string();
+        let delta_out = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "preinvocation",
+            &turn_start,
+            &[],
+            &auto_home,
+            false
+        )
+        .unwrap();
+        assert!(delta_out.contains("src/router.rs"), "expected turn delta for src/router.rs: {delta_out}");
+
+        // 3. Warm PreToolUse read: large file emits cue card, 2nd consecutive read anti-loops to allow, small file suppressed!
+        let read_big = json!({
+            "conversationId": "warm-conv-1",
+            "workspaceRoots": [repo.to_string_lossy()],
+            "toolCall": { "name": "read_file", "args": { "Path": big_file.to_string_lossy() } }
+        })
+        .to_string();
+        let out_read_1 = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "pretooluse",
+            &read_big,
+            &[],
+            &auto_home,
+            false,
+        )
+        .unwrap();
+        assert!(out_read_1.contains("\"decision\":\"deny\""), "expected cue card on big read: {out_read_1}");
+        assert!(out_read_1.contains("decide_route_v2"), "expected symbol anchor: {out_read_1}");
+
+        // Anti-loop on immediate retry -> allow!
+        let out_read_2 = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "pretooluse",
+            &read_big,
+            &[],
+            &auto_home,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_read_2, r#"{"decision":"allow"}"#);
+
+        // Small file (<=100L) -> 100% suppressed (allow)!
+        let read_small = json!({
+            "conversationId": "warm-conv-1",
+            "workspaceRoots": [repo.to_string_lossy()],
+            "toolCall": { "name": "read_file", "args": { "Path": small_file.to_string_lossy() } }
+        })
+        .to_string();
+        let out_small = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "pretooluse",
+            &read_small,
+            &[],
+            &auto_home,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_small, r#"{"decision":"allow"}"#);
+
+        // Warm PreToolUse grep -> returns cue hits from cues.gidx!
+        let grep_call = json!({
+            "conversationId": "warm-conv-1",
+            "workspaceRoots": [repo.to_string_lossy()],
+            "toolCall": { "name": "grep_search", "args": { "Query": "decide_route_v2" } }
+        })
+        .to_string();
+        let out_grep = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "pretooluse",
+            &grep_call,
+            &[],
+            &auto_home,
+            false,
+        )
+        .unwrap();
+        assert!(out_grep.contains("src/router.rs"), "expected grep cue hit: {out_grep}");
+
+        // 4. Warm PostToolUse edit -> writes .auto_pending/*.json drop purely in Rust!
+        let post_edit = json!({
+            "conversationId": "warm-conv-1",
+            "workspaceRoots": [repo.to_string_lossy()],
+            "toolCall": { "name": "edit_file", "args": { "Path": big_file.to_string_lossy() } }
+        })
+        .to_string();
+        let out_post = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "posttooluse",
+            &post_edit,
+            &[],
+            &auto_home,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_post, "{}");
+        let drops: Vec<_> = fs::read_dir(out_dir.join(".auto_pending"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(drops.len(), 1);
+        let drop_json: Value =
+            serde_json::from_str(&fs::read_to_string(drops[0].path()).unwrap()).unwrap();
+        assert_eq!(drop_json["paths"][0], "src/router.rs");
+        assert_eq!(drop_json["origin_conv"], "warm-conv-1");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn warm_graphify_hook_real_offload_gidx_latency_under_2ms() {
+        let offload_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .unwrap();
+        let gidx = offload_root.join("graphify-out").join("cues.gidx");
+        if !gidx.is_file() {
+            return;
+        }
+        let tmp_home = env::temp_dir().join(format!(
+            "jstack-fast-real-gidx-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::create_dir_all(&tmp_home);
+
+        let target_file = offload_root.join("rust").join("oflo-core").join("src").join("routing.rs");
+        let stdin_read = json!({
+            "conversationId": "bench-real-gidx",
+            "workspaceRoots": [offload_root.to_string_lossy()],
+            "toolCall": { "name": "read_file", "args": { "Path": target_file.to_string_lossy() } }
+        })
+        .to_string();
+
+        // 1. Verify full end-to-end warm hook execution on real Offload/graphify-out/cues.gidx
+        let full_out = evaluate_warm_graphify_event_with_home(
+            "antigravity",
+            "pretooluse",
+            &stdin_read,
+            &[],
+            &tmp_home,
+            false,
+        )
+        .expect("real Offload/graphify-out/cues.gidx must execute on pure-Rust warm path");
+        assert!(
+            full_out.contains("routing.rs") || full_out == r#"{"decision":"allow"}"#,
+            "unexpected warm output: {full_out}"
+        );
+
+        // 2. Measure warm in-process lookup + NetTokenGate evaluation latency (<2.0 ms even in debug!)
+        let mut total_us: u128 = 0;
+        let iters = 20u128;
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let reader = GraphCueReader::open_gidx(&gidx, None).unwrap();
+            let dec = evaluate_warm_pre_read(&reader, "rust/oflo-core/src/routing.rs", DEFAULT_NET_TOKEN_MARGIN, None);
+            total_us += t0.elapsed().as_micros();
+            assert_ne!(dec.action, CueTier::Suppress);
+        }
+        let avg_ms = (total_us as f64) / (iters as f64) / 1000.0;
+        assert!(
+            avg_ms < 2.0,
+            "expected warm pure-Rust cues.gidx in-process latency <2.0 ms on real Offload/graphify-out/cues.gidx, measured {avg_ms:.3} ms"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_home);
     }
 }

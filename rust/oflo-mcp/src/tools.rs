@@ -1,20 +1,25 @@
-use crate::llm_client::{check_training_disabled_reason, LlmRequest, LocalLlmClient};
+use crate::llm_client::{check_training_disabled_reason, LlmRequest, LlmResponse, LocalLlmClient};
 use crate::telemetry_emit::{
     detect_caller_chat_id, detect_caller_model, detect_caller_platform, estimate_bpe_tokens,
     new_job_id, TelemetryEmitter, TelemetryParams,
 };
 use crate::zero_llm::{
-    apply_text_patches, assert_safe_git_ref, build_compact_diff_summary, build_repo_map,
-    cap_for_op, cap_output_bytes, deterministic_distill, extract_skeleton,
-    extract_skeletons_batch, extract_str_arg, hide_window, is_sensitive_write_path,
-    parse_json_object_loose, read_file_bounded, run_syntax_check, search_directory,
-    select_files_for_investigation, strip_outer_code_fence, write_file_atomic, TextPatch,
-    CAP_READ_SMART, CAP_REPOMAP, CAP_SKELETON, MAX_SKELETON_BYTES,
+    apply_text_patches, assert_safe_git_ref, build_compact_diff_summary, build_kv_bounded_cue_hints,
+    build_repo_map, cap_for_op, cap_output_bytes, cap_text_to_token_budget, deterministic_distill,
+    extract_skeleton, extract_skeletons_batch, extract_str_arg, find_graphify_root, hide_window,
+    is_sensitive_write_path, parse_json_object_loose, read_file_bounded, read_project_guide_topic,
+    run_syntax_check, search_directory, select_files_for_investigation, strip_outer_code_fence,
+    to_repo_rel_path, write_file_atomic, TextPatch, CAP_READ_SMART, CAP_REPOMAP, CAP_SKELETON,
+    MAX_SKELETON_BYTES,
 };
 use chrono::Utc;
-use oflo_core::routing::EscalationTracker;
-use oflo_core::OfloConfigStore;
+use oflo_core::{
+    classify_task_class, is_destructive_or_force_git, CalibrationStore, CueSurface, CueTier,
+    EscalationTracker, FileCueRecord, GraphCueReader, ModelCapabilityProfile, NetTokenGate,
+    OfloConfigStore, OscillationDetector, SessionRoiLedger, TaskClass, ToolCallContext,
+};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -35,14 +40,14 @@ pub fn mcp_tools_schema() -> Value {
     json!([
         {
             "name": "local_analyze",
-            "description": "Read-only local qwen4/0-LLM analysis (0 cloud tokens). Modes: prompt|files, read_smart, skeleton, repomap, search, diff, compact, investigate (graphify+files), code_review.",
+            "description": "Read-only local qwen4/0-LLM analysis (0 cloud tokens). Modes: prompt|files, read_smart, skeleton, repomap, search, diff, compact, investigate (graphify+files), code_review, graph_cues (alias graph_lookup), project_guide.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["prompt", "files", "read_smart", "skeleton", "repomap", "search", "diff", "compact", "investigate", "code_review"],
+                        "enum": ["prompt", "files", "read_smart", "skeleton", "repomap", "search", "diff", "compact", "investigate", "code_review", "graph_cues", "graph_lookup", "project_guide"],
                         "description": "Analysis mode."
                     },
                     "prompt": { "type": "string", "description": "Question/instruction." },
@@ -53,7 +58,8 @@ pub fn mcp_tools_schema() -> Value {
                     "staged": { "type": "boolean", "description": "Diff/review staged only." },
                     "text": { "type": "string", "description": "Text to compact." },
                     "goal": { "type": "string", "description": "Goal for compact/investigate." },
-                    "query": { "type": "string", "description": "Query for read_smart/investigate." },
+                    "query": { "type": "string", "description": "Query for read_smart/investigate/graph_cues." },
+                    "topic": { "type": "string", "description": "Topic for project_guide (build|architecture|routing|graphify|safety|evals|all)." },
                     "startLine": { "type": "number", "description": "1-based start line." },
                     "endLine": { "type": "number", "description": "1-based end line." },
                     "maxLines": { "type": "number", "description": "Line cap." },
@@ -169,6 +175,8 @@ pub fn resolve_operation(tool_name: &str, args: &Map<String, Value>) -> Resolved
             }
             match mode.as_str() {
                 "prompt" | "files" => ResolvedOp::Op("analyze:prompt".into()),
+                "graph_cues" | "graph_lookup" => ResolvedOp::Op("analyze:graph_cues".into()),
+                "project_guide" => ResolvedOp::Op("analyze:project_guide".into()),
                 "read_smart" | "skeleton" | "repomap" | "search" | "diff" | "compact"
                 | "investigate" | "code_review" => ResolvedOp::Op(format!("analyze:{mode}")),
                 _ => ResolvedOp::ValidationError(format!("local_analyze: unknown mode '{mode}'")),
@@ -230,6 +238,8 @@ pub struct ToolDispatcher {
     telemetry: Arc<TelemetryEmitter>,
     llm: Arc<LocalLlmClient>,
     escalation: EscalationTracker,
+    calibration: CalibrationStore,
+    oscillation: OscillationDetector,
 }
 
 impl ToolDispatcher {
@@ -239,11 +249,140 @@ impl ToolDispatcher {
         llm: Arc<LocalLlmClient>,
     ) -> Self {
         let escalation = EscalationTracker::new(store.state_dir());
+        let calibration = CalibrationStore::new(store.state_dir());
+        let oscillation = OscillationDetector::new(store.state_dir());
         Self {
             store,
             telemetry,
             llm,
             escalation,
+            calibration,
+            oscillation,
+        }
+    }
+
+    fn effective_kv_tokens(&self) -> usize {
+        let cfg = self.store.load();
+        let profile = ModelCapabilityProfile::from_config(&cfg.active_model, &cfg.slots, None);
+        profile.effective_kv_tokens as usize
+    }
+
+    /// Strictly bounds injected Graphify cue hints to `<= min(900, (0.15 * effective_kv_tokens) as usize)`.
+    fn kv_cue_budget(&self) -> usize {
+        let kv = self.effective_kv_tokens();
+        900usize.min(((kv as f64) * 0.15) as usize)
+    }
+
+    fn task_class_for_op(&self, op: &str, args: &Map<String, Value>) -> TaskClass {
+        let cfg = self.store.load();
+        match op {
+            "analyze:read_smart" | "analyze:investigate" | "analyze:search" | "analyze:diff" => {
+                TaskClass::ScopedCodeRead
+            }
+            "analyze:compact" => TaskClass::ContextCompression,
+            "analyze:code_review" => TaskClass::SingleFileReview,
+            "execute:write_file" | "execute:edit_file" | "execute:apply_patch" => {
+                TaskClass::LocalizedVerifiedEdit
+            }
+            "execute:test_fix_loop" | "execute:run_triage" => TaskClass::TestAndLintLoop,
+            "agent:swarm" | "agent:start" => TaskClass::MultiFileRefactor,
+            _ => {
+                let ctx = ToolCallContext {
+                    tool_name: op.to_string(),
+                    file_path: {
+                        let p = extract_str_arg(args, &["path", "filePath", "file"]);
+                        (!p.is_empty()).then_some(p)
+                    },
+                    command: {
+                        let c = extract_str_arg(args, &["command"]);
+                        (!c.is_empty()).then_some(c)
+                    },
+                    prompt_hint: {
+                        let q = extract_str_arg(args, &["prompt", "query", "instruction", "goal"]);
+                        (!q.is_empty()).then_some(q)
+                    },
+                    ..Default::default()
+                };
+                classify_task_class(&ctx, cfg.routing.mode)
+            }
+        }
+    }
+
+    /// Feeds local LLM execution outcomes into `CalibrationStore`, strictly separating
+    /// 0-token transport errors (`prompt_tokens == 0 && completion_tokens == 0` or `is_transport_error`)
+    /// from genuine model capability failures.
+    fn record_calibration_outcome(
+        &self,
+        op: &str,
+        args: &Map<String, Value>,
+        res: &LlmResponse,
+        succeeded: bool,
+    ) {
+        let cfg = self.store.load();
+        if !cfg.routing.calibration_enabled {
+            return;
+        }
+        let profile = ModelCapabilityProfile::from_config(&cfg.active_model, &cfg.slots, None);
+        let class = self.task_class_for_op(op, args);
+        let prior_p = profile.prior(class);
+        let is_transport =
+            res.is_transport_error || (!succeeded && res.prompt_tokens == 0 && res.completion_tokens == 0);
+        let realized_saved = if succeeded && !is_transport {
+            (res.prompt_tokens as i64 - res.completion_tokens as i64).max(0)
+        } else {
+            0
+        };
+        self.calibration.record_outcome(
+            &profile.model_fingerprint,
+            class,
+            prior_p,
+            succeeded,
+            realized_saved,
+            res.prompt_tokens,
+            res.completion_tokens,
+            is_transport,
+        );
+    }
+
+    fn record_oscillation_step(
+        &self,
+        op: &str,
+        args: &Map<String, Value>,
+        state_content: &str,
+        error_signature: Option<&str>,
+        lines_changed: usize,
+    ) {
+        let cfg = self.store.load();
+        if !cfg.routing.oscillation_guard_enabled {
+            return;
+        }
+        let caller_harness = detect_caller_platform("");
+        let chat_id = detect_caller_chat_id("", &caller_harness);
+        let key = {
+            let p = extract_str_arg(args, &["path", "filePath", "file", "command"]);
+            if p.is_empty() {
+                op.to_string()
+            } else {
+                p.chars().take(160).collect()
+            }
+        };
+        let mut h = Sha256::new();
+        h.update(state_content.as_bytes());
+        let state_hash = hex::encode(&h.finalize()[..8]);
+        let err_sig_trunc = error_signature.map(|s| s.chars().take(160).collect::<String>());
+        if self
+            .oscillation
+            .record_step(
+                &chat_id,
+                &key,
+                &state_hash,
+                err_sig_trunc.as_deref(),
+                lines_changed,
+            )
+            .is_some()
+            && cfg.routing.auto_escalate_on_failure
+        {
+            self.escalation.record_local_failure(&chat_id, &key);
         }
     }
 
@@ -337,6 +476,7 @@ impl ToolDispatcher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_zero_llm(
         &self,
         mode: &str,
@@ -348,6 +488,34 @@ impl ToolDispatcher {
         out_bytes: usize,
         summary: &str,
         workspace_hint: &str,
+    ) {
+        self.record_zero_llm_with_overhead(
+            mode,
+            raw_tokens,
+            returned_tokens,
+            written_tokens,
+            duration_ms,
+            in_bytes,
+            out_bytes,
+            summary,
+            workspace_hint,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_zero_llm_with_overhead(
+        &self,
+        mode: &str,
+        raw_tokens: i64,
+        returned_tokens: i64,
+        written_tokens: i64,
+        duration_ms: i64,
+        in_bytes: usize,
+        out_bytes: usize,
+        summary: &str,
+        workspace_hint: &str,
+        plugin_overhead: bool,
     ) {
         let ev = self.telemetry.build_event(TelemetryParams {
             job_id: new_job_id(),
@@ -369,6 +537,7 @@ impl ToolDispatcher {
             cache_hit: false,
             status: "done".into(),
             workspace_hint: workspace_hint.to_string(),
+            plugin_overhead,
         });
         self.telemetry
             .persist_finish_event(&ev, &format!("zero-llm:{mode}"), in_bytes, out_bytes);
@@ -382,6 +551,8 @@ impl ToolDispatcher {
         let raw_out = match op {
             "analyze:skeleton" => self.handle_skeleton(args),
             "analyze:repomap" => self.handle_repomap(args),
+            "analyze:graph_cues" => self.handle_graph_cues(args),
+            "analyze:project_guide" => self.handle_project_guide(args),
             "analyze:read_smart" => self.handle_read_smart(args).await,
             "analyze:search" => self.handle_search(args).await,
             "analyze:diff" => self.handle_diff(args).await,
@@ -420,6 +591,188 @@ impl ToolDispatcher {
             is_error: raw_out.is_error,
             text: final_text,
             op: raw_out.op,
+        }
+    }
+
+    fn handle_graph_cues(&self, args: &Map<String, Value>) -> ToolCallOutput {
+        let t0 = Instant::now();
+        let mut files = str_array(args.get("files"));
+        let single_file = extract_str_arg(args, &["file", "filePath", "path"]);
+        if !single_file.is_empty() && !files.iter().any(|f| f == &single_file) {
+            files.push(single_file);
+        }
+        let query = extract_str_arg(args, &["query", "prompt", "goal", "pattern"]);
+        let raw_dir = {
+            let d = extract_str_arg(args, &["dir", "repoDir"]);
+            if !d.is_empty() {
+                d
+            } else if let Some(first) = files.first() {
+                Path::new(first)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(Self::default_workspace)
+            } else {
+                Self::default_workspace()
+            }
+        };
+        let repo_root = find_graphify_root(Path::new(&raw_dir));
+        let max_files = num_usize(args.get("maxFiles"), 5).clamp(1, 10);
+
+        let reader = match GraphCueReader::open(&repo_root) {
+            Ok(r) => r,
+            Err(e) => {
+                return ToolCallOutput {
+                    is_error: false,
+                    text: format!(
+                        "graph_cues: cues.gidx not available under {} ({e}). Run auto-graphify index first.",
+                        repo_root.display()
+                    ),
+                    op: "analyze:graph_cues".into(),
+                };
+            }
+        };
+
+        let mut records: Vec<FileCueRecord> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for f in &files {
+            let rel = to_repo_rel_path(&repo_root, f);
+            if let Some(rec) = reader.lookup_file(&rel) {
+                if seen.insert(rec.rel_path.clone()) {
+                    records.push(rec);
+                }
+            }
+        }
+        if records.is_empty() && !query.is_empty() {
+            for hit in reader.query_tokens(&query, max_files) {
+                if seen.insert(hit.record.rel_path.clone()) {
+                    records.push(hit.record);
+                }
+            }
+        } else if records.is_empty() {
+            for rec in reader.top_hub_records(max_files) {
+                if seen.insert(rec.rel_path.clone()) {
+                    records.push(rec);
+                }
+            }
+        }
+
+        if records.is_empty() {
+            return ToolCallOutput {
+                is_error: false,
+                text: format!(
+                    "graph_cues: no matching entries in {} for files={:?} query=\"{}\".",
+                    repo_root.display(),
+                    files,
+                    query
+                ),
+                op: "analyze:graph_cues".into(),
+            };
+        }
+
+        let mut full_cards = Vec::new();
+        let mut compact_cards = Vec::new();
+        let mut minimal_cards = Vec::new();
+        let mut raw_tokens_total: u32 = 0;
+
+        for rec in &records {
+            raw_tokens_total = raw_tokens_total.saturating_add(rec.raw_tokens.max(120));
+            full_cards.push(GraphCueReader::format_cue_card(rec, CueTier::EmitFull));
+            compact_cards.push(GraphCueReader::format_cue_card(rec, CueTier::EmitCompact));
+            minimal_cards.push(GraphCueReader::format_cue_card(rec, CueTier::EmitMinimal));
+        }
+
+        let cfg = self.store.load();
+        let caller_harness = detect_caller_platform("");
+        let chat_id = detect_caller_chat_id("", &caller_harness);
+        let ledger = SessionRoiLedger::new(self.store.state_dir(), &chat_id);
+        let gate = NetTokenGate::new(cfg.routing.net_token_margin, ledger.current_beta());
+        let projected_saved = ((raw_tokens_total as f64) * 0.65) as u32;
+        let decision = gate.evaluate_tiers(
+            CueSurface::McpInvestigate,
+            projected_saved.min(8000),
+            &full_cards.join("\n\n"),
+            &compact_cards.join("\n"),
+            &minimal_cards.join("\n"),
+        );
+        let _ = ledger.record_decision(&decision);
+
+        let dur_ms = t0.elapsed().as_millis().max(1) as i64;
+        let text = if decision.action == CueTier::Suppress {
+            format!(
+                "graph_cues: suppressed by NetTokenGate ({}) for {} candidate(s).",
+                decision.reason,
+                records.len()
+            )
+        } else {
+            format!(
+                "=== GRAPHIFY CUES (0-LLM, tier={:?}, E[net]=+{} tok) ===\n{}",
+                decision.action, decision.expected_net_tokens, decision.payload
+            )
+        };
+        let returned_tok = estimate_bpe_tokens(&text);
+        let raw_tok_for_tel = if decision.action == CueTier::Suppress {
+            returned_tok
+        } else {
+            raw_tokens_total as i64
+        };
+        self.record_zero_llm(
+            "graph_cues",
+            raw_tok_for_tel,
+            returned_tok,
+            0,
+            dur_ms,
+            0,
+            text.len(),
+            &format!("Graph cues ({} files)", records.len()),
+            &repo_root.to_string_lossy(),
+        );
+        ToolCallOutput {
+            is_error: false,
+            text,
+            op: "analyze:graph_cues".into(),
+        }
+    }
+
+    fn handle_project_guide(&self, args: &Map<String, Value>) -> ToolCallOutput {
+        let t0 = Instant::now();
+        let topic = extract_str_arg(args, &["topic", "query", "prompt"]);
+        let dir = {
+            let d = extract_str_arg(args, &["dir", "repoDir"]);
+            if !d.is_empty() {
+                PathBuf::from(d)
+            } else {
+                let ws = PathBuf::from(Self::default_workspace());
+                if ws.join("docs").join("PROJECT_GUIDE.md").is_file() {
+                    ws
+                } else {
+                    self.store.resolve_repo_root()
+                }
+            }
+        };
+        let text = read_project_guide_topic(&dir, &topic);
+        let out_tok = estimate_bpe_tokens(&text);
+        // Strictly stamped plugin_overhead = true -> net_cloud_tokens_saved = 0!
+        self.record_zero_llm_with_overhead(
+            "project_guide",
+            out_tok,
+            out_tok,
+            0,
+            t0.elapsed().as_millis().max(1) as i64,
+            0,
+            text.len(),
+            &format!(
+                "Project guide ({})",
+                if topic.is_empty() { "index" } else { &topic }
+            ),
+            &dir.to_string_lossy(),
+            true,
+        );
+        ToolCallOutput {
+            is_error: false,
+            text,
+            op: "analyze:project_guide".into(),
         }
     }
 
@@ -720,6 +1073,7 @@ impl ToolDispatcher {
                 timeout_ms: if total_bytes > 32_000 { 35_000 } else { 20_000 },
             })
             .await;
+        self.record_calibration_outcome("analyze:read_smart", args, &res, !res.is_error);
         if res.is_error {
             self.record_local_failure("analyze:read_smart", args);
         }
@@ -800,6 +1154,7 @@ impl ToolDispatcher {
                 timeout_ms: 25_000,
             })
             .await;
+        self.record_calibration_outcome("analyze:search", args, &res, !res.is_error);
         if res.is_error {
             self.record_local_failure("analyze:search", args);
             // Graceful 0-LLM fallback to raw matches if router offline
@@ -900,6 +1255,7 @@ impl ToolDispatcher {
                 timeout_ms: 25_000,
             })
             .await;
+        self.record_calibration_outcome("analyze:diff", args, &res, !res.is_error);
         if res.is_error {
             self.record_local_failure("analyze:diff", args);
             return ToolCallOutput {
@@ -944,6 +1300,7 @@ impl ToolDispatcher {
                 timeout_ms: 45_000,
             })
             .await;
+        self.record_calibration_outcome("analyze:prompt", args, &res, !res.is_error);
         if res.is_error {
             self.record_local_failure("analyze:prompt", args);
         }
@@ -982,6 +1339,7 @@ impl ToolDispatcher {
                 timeout_ms: 20_000,
             })
             .await;
+        self.record_calibration_outcome("analyze:compact", args, &res, !res.is_error);
         if res.is_error {
             self.record_local_failure("analyze:compact", args);
             return ToolCallOutput {
@@ -1026,7 +1384,13 @@ impl ToolDispatcher {
                 op: "analyze:investigate".into(),
             };
         }
-        let prompt = format!("Question: {query}{}", graph.hints_text);
+        let cue_budget = self.kv_cue_budget();
+        let bounded_hints = cap_text_to_token_budget(&graph.hints_text, cue_budget);
+        let prompt = if bounded_hints.is_empty() {
+            format!("Question: {query}")
+        } else {
+            format!("Question: {query}\n\n{bounded_hints}")
+        };
         let res = self
             .llm
             .run(LlmRequest {
@@ -1040,6 +1404,7 @@ impl ToolDispatcher {
                 timeout_ms: 25_000,
             })
             .await;
+        self.record_calibration_outcome("analyze:investigate", args, &res, !res.is_error);
         if res.is_error {
             self.record_local_failure("analyze:investigate", args);
         }
@@ -1105,12 +1470,39 @@ impl ToolDispatcher {
         } else {
             format!("\nFocus area: {focus}")
         };
+        let mut changed_name_args = vec!["-C", repo_dir.as_str(), "diff", "--name-only"];
+        if staged {
+            changed_name_args.push("--staged");
+        }
+        let changed_files: Vec<String> = run_program("git", &changed_name_args, None)
+            .ok()
+            .filter(|(code, _, _)| *code == 0 || *code == 1)
+            .map(|(_, stdout, _)| {
+                stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cue_block = build_kv_bounded_cue_hints(
+            Path::new(&repo_dir),
+            &changed_files,
+            &focus,
+            self.kv_cue_budget(),
+        );
+        let cue_prefix = if cue_block.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{cue_block}\n")
+        };
         let res = self
             .llm
             .run(LlmRequest {
                 mode: "review".into(),
                 prompt: format!(
-                    "Review this {}git diff:{focus_note}\n\n=== GIT DIFF ===\n{bounded}\n=== END DIFF ===",
+                    "Review this {}git diff:{focus_note}{cue_prefix}\n\n=== GIT DIFF ===\n{bounded}\n=== END DIFF ===",
                     if staged { "staged " } else { "" }
                 ),
                 system_prompt: "You are a senior code reviewer. Analyze the git diff for real bugs, security vulnerabilities, regression risks, edge cases, and performance issues. Output findings concisely (<=1200 bytes) citing exact file:line. If no issues found, say \"No significant issues found.\"".into(),
@@ -1121,6 +1513,7 @@ impl ToolDispatcher {
                 timeout_ms: 25_000,
             })
             .await;
+        self.record_calibration_outcome("analyze:code_review", args, &res, !res.is_error);
         if res.is_error {
             self.record_local_failure("analyze:code_review", args);
         }
@@ -1379,6 +1772,25 @@ impl ToolDispatcher {
                 a.to_ascii_lowercase()
             }
         };
+        // Safety lock: explicitly reject force-push or destructive git flags (`--force`, `-f`, etc.)
+        let force_flag = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let raw_flags = extract_str_arg(args, &["flags", "extraArgs", "command"]);
+        let raw_remote = extract_str_arg(args, &["remote"]);
+        let raw_branch = extract_str_arg(args, &["branch"]);
+        let synthetic_git_cmd = format!("git {action} {raw_flags} {raw_remote} {raw_branch}");
+        let has_force_token = force_flag
+            || is_destructive_or_force_git(&synthetic_git_cmd)
+            || raw_flags
+                .split_whitespace()
+                .any(|tok| matches!(tok, "-f" | "--force" | "--force-with-lease" | "-f+" | "+"))
+            || raw_branch.starts_with('+');
+        if has_force_token {
+            return ToolCallOutput {
+                is_error: true,
+                text: "local_execute(git): refused force-push or destructive git flags (--force / -f / +ref). Routine non-force commit/push only; force-push requires explicit Cloud/operator confirmation.".into(),
+                op: "execute:git".into(),
+            };
+        }
         let remote = match assert_safe_git_ref(
             &{
                 let r = extract_str_arg(args, &["remote"]);
@@ -1489,40 +1901,61 @@ impl ToolDispatcher {
                 let mut commit_msg = explicit_msg;
                 if commit_msg.is_empty() {
                     let diff_txt = run_git(&["diff", "--staged"]).unwrap_or_default();
-                    let draft = self
-                        .llm
-                        .run(LlmRequest {
-                            mode: "git".into(),
-                            prompt: format!(
-                                "Write ONLY a single concise imperative git commit subject line (<=72 chars, no quotes, no markdown) summarizing these staged changes.\n\n=== GIT DIFF ===\n{}",
-                                diff_txt.chars().take(16_000).collect::<String>()
-                            ),
-                            system_prompt: String::new(),
-                            files: Vec::new(),
-                            summary: "Draft commit message".into(),
-                            workspace_hint: repo_dir.clone(),
-                            num_predict: 128,
-                            timeout_ms: 20_000,
-                        })
-                        .await;
-                    if draft.is_error {
-                        self.record_local_failure("execute:git", args);
-                    } else if !draft.text.is_empty() {
-                        commit_msg = draft
-                            .text
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .trim_matches(&['"', '\'', '`', ' '][..])
-                            .chars()
-                            .take(72)
-                            .collect();
-                        if !commit_msg.is_empty() {
-                            used_llm = true;
+                    let local_offline = env::var("LOCAL_AIDE_OFFLINE").ok().as_deref() == Some("1")
+                        || check_training_disabled_reason(&self.store).is_some();
+                    if !local_offline {
+                        let draft = self
+                            .llm
+                            .run(LlmRequest {
+                                mode: "git".into(),
+                                prompt: format!(
+                                    "Write ONLY a single concise imperative git commit subject line (<=72 chars, no quotes, no markdown) summarizing these staged changes.\n\n=== GIT DIFF ===\n{}",
+                                    diff_txt.chars().take(16_000).collect::<String>()
+                                ),
+                                system_prompt: String::new(),
+                                files: Vec::new(),
+                                summary: "Draft commit message".into(),
+                                workspace_hint: repo_dir.clone(),
+                                num_predict: 128,
+                                timeout_ms: 15_000,
+                            })
+                            .await;
+                        if !draft.is_error && !draft.text.is_empty() {
+                            commit_msg = draft
+                                .text
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim_matches(&['"', '\'', '`', ' '][..])
+                                .chars()
+                                .take(72)
+                                .collect();
+                            if !commit_msg.is_empty() {
+                                used_llm = true;
+                            }
                         }
                     }
+                    // Deterministic fallback when local GPU is offline or draft empty (never fail routine commit!)
                     if commit_msg.is_empty() {
-                        commit_msg = "Update project files".into();
+                        let staged_list: Vec<&str> = staged
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        commit_msg = if staged_list.len() == 1 {
+                            format!("Update {}", staged_list[0])
+                        } else if staged_list.len() <= 3 {
+                            format!("Update {}", staged_list.join(", "))
+                        } else {
+                            format!(
+                                "Update {} and {} other files",
+                                staged_list[0],
+                                staged_list.len().saturating_sub(1)
+                            )
+                        }
+                        .chars()
+                        .take(72)
+                        .collect();
                     }
                 }
                 match run_git(&["commit", "-m", &commit_msg]) {
@@ -1653,6 +2086,7 @@ impl ToolDispatcher {
             })
             .await;
 
+        self.record_calibration_outcome("execute:run_triage", args, &res, !res.is_error);
         if res.is_error {
             self.record_local_failure("execute:run_triage", args);
             let distilled = deterministic_distill(&combined, "run_triage", 2400);
@@ -1711,11 +2145,22 @@ impl ToolDispatcher {
             .and_then(|n| n.to_str())
             .unwrap_or(&target_path)
             .to_string();
+        let mut cue_files = context_files.clone();
+        cue_files.push(target_path.clone());
+        let cue_block =
+            build_kv_bounded_cue_hints(Path::new(&ws), &cue_files, &instruction, self.kv_cue_budget());
+        let cue_suffix = if cue_block.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{cue_block}")
+        };
         let res = self
             .llm
             .run(LlmRequest {
                 mode: "write".into(),
-                prompt: format!("Target file path: {target_path}\n\nInstruction:\n{instruction}"),
+                prompt: format!(
+                    "Target file path: {target_path}\n\nInstruction:\n{instruction}{cue_suffix}"
+                ),
                 system_prompt: sys,
                 files: context_files,
                 summary: format!("Local write: {bn}"),
@@ -1725,6 +2170,7 @@ impl ToolDispatcher {
             })
             .await;
         if res.is_error || res.text.trim().is_empty() {
+            self.record_calibration_outcome("execute:write_file", args, &res, false);
             self.record_local_failure("execute:write_file", args);
             return ToolCallOutput {
                 is_error: true,
@@ -1747,7 +2193,9 @@ impl ToolDispatcher {
                 op: "execute:write_file".into(),
             };
         }
+        self.record_calibration_outcome("execute:write_file", args, &res, true);
         let line_count = final_body.lines().count();
+        self.record_oscillation_step("execute:write_file", args, &final_body, None, line_count);
         let byte_count = final_body.len();
         let skel = extract_skeleton(&path, 40, 4096);
         ToolCallOutput {
@@ -1803,12 +2251,21 @@ impl ToolDispatcher {
             .and_then(|n| n.to_str())
             .unwrap_or(&target_path)
             .to_string();
+        let mut cue_files = vec![target_path.clone()];
+        cue_files.extend(context_files.iter().cloned());
+        let cue_block =
+            build_kv_bounded_cue_hints(Path::new(&ws), &cue_files, &instruction, self.kv_cue_budget());
+        let cue_section = if cue_block.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{cue_block}")
+        };
         let res = self
             .llm
             .run(LlmRequest {
                 mode: "edit".into(),
                 prompt: format!(
-                    "Target file: {target_path} (lines {start_line}-{end_line} of {})\nInstruction: {instruction}\n\n=== TARGET FILE SNIPPET ===\n{snippet}",
+                    "Target file: {target_path} (lines {start_line}-{end_line} of {})\nInstruction: {instruction}{cue_section}\n\n=== TARGET FILE SNIPPET ===\n{snippet}",
                     orig_lines.len()
                 ),
                 system_prompt: "You are a precise code editor. Return ONLY a valid JSON object (no prose) of the form:\n{\"summary\":\"one concise sentence\",\"edits\":[{\"target\":\"exact verbatim substring from the file\",\"replacement\":\"replacement text\"}]}\nRules: Every 'target' MUST appear verbatim and uniquely in the target file snippet.".into(),
@@ -1820,6 +2277,7 @@ impl ToolDispatcher {
             })
             .await;
         if res.is_error || res.text.trim().is_empty() {
+            self.record_calibration_outcome("execute:edit_file", args, &res, false);
             self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
                 is_error: true,
@@ -1832,6 +2290,8 @@ impl ToolDispatcher {
             };
         }
         let Some(parsed) = parse_json_object_loose(&res.text) else {
+            self.record_calibration_outcome("execute:edit_file", args, &res, false);
+            self.record_oscillation_step("execute:edit_file", args, &original, Some("invalid_json"), 0);
             self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
                 is_error: true,
@@ -1857,6 +2317,8 @@ impl ToolDispatcher {
             })
             .unwrap_or_default();
         if edits.is_empty() {
+            self.record_calibration_outcome("execute:edit_file", args, &res, false);
+            self.record_oscillation_step("execute:edit_file", args, &original, Some("empty_edits"), 0);
             self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
                 is_error: true,
@@ -1866,6 +2328,14 @@ impl ToolDispatcher {
         }
         let applied = apply_text_patches(&original, &edits, false);
         if !applied.ok {
+            self.record_calibration_outcome("execute:edit_file", args, &res, false);
+            self.record_oscillation_step(
+                "execute:edit_file",
+                args,
+                &original,
+                Some(&applied.errors.join("; ")),
+                0,
+            );
             self.record_local_failure("execute:edit_file", args);
             return ToolCallOutput {
                 is_error: true,
@@ -1883,7 +2353,15 @@ impl ToolDispatcher {
                 op: "execute:edit_file".into(),
             };
         }
+        self.record_calibration_outcome("execute:edit_file", args, &res, true);
         let diff = build_compact_diff_summary(&original, &applied.content, 24);
+        self.record_oscillation_step(
+            "execute:edit_file",
+            args,
+            &applied.content,
+            None,
+            diff.added_count + diff.removed_count,
+        );
         let summary_line = parsed
             .get("summary")
             .and_then(Value::as_str)
@@ -1986,6 +2464,7 @@ impl ToolDispatcher {
                 })
                 .await;
             if llm_res.is_error {
+                self.record_calibration_outcome("execute:test_fix_loop", args, &llm_res, false);
                 self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
                     is_error: true,
@@ -1994,6 +2473,8 @@ impl ToolDispatcher {
                 };
             }
             let Some(parsed) = parse_json_object_loose(&llm_res.text) else {
+                self.record_calibration_outcome("execute:test_fix_loop", args, &llm_res, false);
+                self.record_oscillation_step("execute:test_fix_loop", args, &last_err, Some("invalid_json"), 0);
                 self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
                     is_error: true,
@@ -2002,6 +2483,8 @@ impl ToolDispatcher {
                 };
             };
             let Some(file_edits) = parsed.get("fileEdits").and_then(Value::as_array) else {
+                self.record_calibration_outcome("execute:test_fix_loop", args, &llm_res, false);
+                self.record_oscillation_step("execute:test_fix_loop", args, &last_err, Some("missing_file_edits"), 0);
                 self.record_local_failure("execute:test_fix_loop", args);
                 return ToolCallOutput {
                     is_error: true,
@@ -2059,6 +2542,20 @@ impl ToolDispatcher {
                 };
             }
             if let Ok((next_code, next_out)) = run_shell_command(&command, &work_dir) {
+                self.record_calibration_outcome(
+                    "execute:test_fix_loop",
+                    args,
+                    &llm_res,
+                    next_code == 0,
+                );
+                let err_sig = (next_code != 0).then(|| next_out.lines().next().unwrap_or("test_failed"));
+                self.record_oscillation_step(
+                    "execute:test_fix_loop",
+                    args,
+                    &next_out,
+                    err_sig,
+                    applied_count.saturating_mul(4),
+                );
                 code = next_code;
                 last_err = next_out;
             } else {
@@ -2277,7 +2774,7 @@ impl ToolDispatcher {
                     Some((stem, mt))
                 })
                 .collect();
-            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            entries.sort_by_key(|b| std::cmp::Reverse(b.1));
             ids = entries.into_iter().take(8).map(|(id, _)| id).collect();
         }
         let statuses: Vec<Value> = ids
@@ -2434,7 +2931,7 @@ impl ToolDispatcher {
                 let sp = sys_prompt.clone();
                 futs.push(async move {
                     if prompt.is_empty() && files.is_empty() {
-                        return (false, format!("### {label}\n[error] empty prompt"));
+                        return (None, format!("### {label}\n[error] empty prompt"));
                     }
                     let res = llm
                         .run(LlmRequest {
@@ -2448,20 +2945,21 @@ impl ToolDispatcher {
                             timeout_ms: 45_000,
                         })
                         .await;
-                    (
-                        res.is_error,
-                        format!(
-                            "### {label}{}\n{}",
-                            if res.is_error { " [error]" } else { "" },
-                            res.text
-                        ),
-                    )
+                    let formatted = format!(
+                        "### {label}{}\n{}",
+                        if res.is_error { " [error]" } else { "" },
+                        res.text
+                    );
+                    (Some(res), formatted)
                 });
             }
             let batch_out = futures_util::future::join_all(futs).await;
-            for (is_err, txt) in batch_out {
-                if is_err {
-                    had_llm_error = true;
+            for (res_opt, txt) in batch_out {
+                if let Some(res) = res_opt {
+                    self.record_calibration_outcome("agent:swarm", args, &res, !res.is_error);
+                    if res.is_error {
+                        had_llm_error = true;
+                    }
                 }
                 results.push(txt);
             }

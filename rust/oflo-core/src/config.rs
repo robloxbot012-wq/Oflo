@@ -671,6 +671,12 @@ impl OfloConfigStore {
         cfg.slots.manual_count = cfg.slots.manual_count.clamp(1, 8);
         cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
         cfg.routing.max_local_retries = cfg.routing.max_local_retries.clamp(1, 5);
+        cfg.routing.safe_kv_percent = if cfg.routing.safe_kv_percent == 0 {
+            80
+        } else {
+            cfg.routing.safe_kv_percent.clamp(50, 95)
+        };
+        cfg.routing.net_token_margin = cfg.routing.net_token_margin.min(2000);
 
         // Clear stale cluster.enabled whenever role != Cluster so cluster state never leaks onto
         // Standalone, Host, or Client roles.
@@ -1078,12 +1084,18 @@ fn write_json_atomic(path: &Path, val: &Value) -> io::Result<()> {
 }
 
 pub(crate) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("oflo")
+        "{}.{}.{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("oflo"),
+        std::process::id(),
+        seq
     ));
     fs::write(&tmp, content.as_bytes())?;
     if path.exists() {
@@ -1091,6 +1103,84 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Public atomic file writer wrapping `write_atomic` with stringified errors for cross-crate callers.
+pub fn write_atomic_file(path: &Path, contents: &str) -> Result<(), String> {
+    write_atomic(path, contents).map_err(|e| e.to_string())
+}
+
+/// Windows-safe cross-process advisory lockfile guard using `create_new(true)`.
+///
+/// - Backoffs briefly when contested by another hook/process.
+/// - Reaps stale lockfiles older than 15 seconds (e.g. crashed process).
+/// - Guarantees lockfile removal on normal return or panic via RAII `Drop`.
+/// - Fails open after bounded wait (~2s) so interactive hooks never deadlock.
+pub fn with_file_lock<T>(lock_path: &Path, f: impl FnOnce() -> T) -> T {
+    use std::io::Write;
+    use std::time::{Duration, Instant, SystemTime};
+
+    struct LockGuard<'a> {
+        path: &'a Path,
+        acquired: bool,
+    }
+    impl Drop for LockGuard<'_> {
+        fn drop(&mut self) {
+            if self.acquired {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+
+    const STALE_LOCK_SECS: u64 = 15;
+    const MAX_WAIT_MS: u64 = 2000;
+
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(MAX_WAIT_MS);
+    let mut backoff_ms: u64 = 5;
+    let mut acquired = false;
+
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "pid={}", std::process::id());
+                acquired = true;
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let is_stale = fs::metadata(lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                    .is_some_and(|age| age > Duration::from_secs(STALE_LOCK_SECS));
+                if is_stale {
+                    let _ = fs::remove_file(lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms + 5).min(40);
+            }
+            Err(_) => {
+                break;
+            }
+        }
+    }
+
+    let _guard = LockGuard {
+        path: lock_path,
+        acquired,
+    };
+    f()
 }
 
 fn dedup_paths<const N: usize>(paths: [PathBuf; N]) -> Vec<PathBuf> {

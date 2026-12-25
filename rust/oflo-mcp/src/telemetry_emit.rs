@@ -456,7 +456,7 @@ pub fn detect_workspace_root(explicit: &str) -> String {
             .ok()
             .map(|p| p.to_string_lossy().into_owned()),
     ];
-    for c in candidates.into_iter().flatten() {
+    if let Some(c) = candidates.into_iter().flatten().next() {
         let pb = PathBuf::from(&c);
         if pb.is_absolute() {
             return pb.to_string_lossy().into_owned();
@@ -546,6 +546,49 @@ pub struct TelemetryParams {
     pub cache_hit: bool,
     pub status: String,
     pub workspace_hint: String,
+    pub plugin_overhead: bool,
+}
+
+pub fn is_plugin_overhead_mode(mode: &str, model: &str) -> bool {
+    if model.trim().eq_ignore_ascii_case("triage-direct") {
+        return true;
+    }
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "routing"
+            | "route"
+            | "triage"
+            | "triage-direct"
+            | "hook-triage"
+            | "project_guide"
+            | "project-guide"
+            | "graphify-enrich"
+            | "graphify_enrich"
+            | "cues-sidecar"
+            | "cues_sidecar"
+            | "cues-enrich"
+            | "cues_enrich"
+            | "prompt-translator"
+            | "prompt_translator"
+            | "self-test"
+            | "self_test"
+            | "bench"
+            | "eval-ab"
+            | "eval_ab"
+            | "session-track"
+            | "session_track"
+    )
+}
+
+fn is_non_done_or_failed_status(status: &str) -> bool {
+    let s = status.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    if s != "done" {
+        return true;
+    }
+    false
 }
 
 pub struct TelemetryEmitter {
@@ -604,8 +647,11 @@ impl TelemetryEmitter {
 
         let norm_mode = params.mode.trim().to_ascii_lowercase();
         let norm_status = params.status.trim().to_ascii_lowercase();
+        let plugin_overhead =
+            params.plugin_overhead || is_plugin_overhead_mode(&norm_mode, &params.model);
         let excluded = synthetic
-            || norm_status != "done"
+            || plugin_overhead
+            || is_non_done_or_failed_status(&norm_status)
             || params.model.eq_ignore_ascii_case("triage-direct");
 
         let net_saved = if excluded {
@@ -672,12 +718,18 @@ impl TelemetryEmitter {
             pricing_match_kind: None,
             avoided_cloud_usd: None,
             synthetic,
+            plugin_overhead,
         };
 
         self.pricing.stamp_telemetry_event(&mut ev);
+        if excluded || !oflo_core::is_countable_for_savings(&ev) {
+            ev.net_cloud_tokens_saved = Some(0);
+            ev.avoided_cloud_usd = Some(0.0);
+        }
         ev
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_running_event(
         &self,
         job_id: &str,

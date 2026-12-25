@@ -583,10 +583,28 @@ pub struct RoutingConfig {
     pub max_local_retries: u8,
     #[serde(default = "default_true")]
     pub zero_llm_always_on: bool,
+    #[serde(default = "default_safe_kv_percent")]
+    pub safe_kv_percent: u8,
+    #[serde(default = "default_true")]
+    pub calibration_enabled: bool,
+    #[serde(default = "default_true")]
+    pub oscillation_guard_enabled: bool,
+    #[serde(default = "default_net_token_margin")]
+    pub net_token_margin: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_override_bps: Option<u32>,
 }
 
 fn default_max_local_retries() -> u8 {
     1
+}
+
+fn default_safe_kv_percent() -> u8 {
+    80
+}
+
+fn default_net_token_margin() -> u32 {
+    40
 }
 
 impl Default for RoutingConfig {
@@ -596,6 +614,11 @@ impl Default for RoutingConfig {
             auto_escalate_on_failure: true,
             max_local_retries: 1,
             zero_llm_always_on: true,
+            safe_kv_percent: 80,
+            calibration_enabled: true,
+            oscillation_guard_enabled: true,
+            net_token_margin: 40,
+            lambda_override_bps: None,
         }
     }
 }
@@ -1262,6 +1285,8 @@ pub struct TelemetryEvent {
     pub avoided_cloud_usd: Option<f64>,
     #[serde(default)]
     pub synthetic: bool,
+    #[serde(default)]
+    pub plugin_overhead: bool,
 }
 
 fn default_mode() -> String {
@@ -1310,6 +1335,7 @@ impl Default for TelemetryEvent {
             pricing_match_kind: None,
             avoided_cloud_usd: None,
             synthetic: false,
+            plugin_overhead: false,
         }
     }
 }

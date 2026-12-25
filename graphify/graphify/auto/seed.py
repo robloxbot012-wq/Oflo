@@ -145,9 +145,18 @@ def _is_file_module_node(node: dict[str, Any], src_file: str, label: str, line: 
     return norm_lbl == base or norm_lbl == norm_src or norm_src.endswith("/" + norm_lbl)
 
 
+MIN_NET_TOKEN_REPO_FILES = 8
+
+
 def compute_dynamic_seed_budget(prod_files: int) -> int:
-    """Scale startup seed budget dynamically by production code file count."""
-    return min(700, 150 + 6 * max(0, int(prod_files)))
+    """Scale startup seed budget dynamically by production code file count.
+
+    NetTokenGate: tiny repos (< 8 code files) suppress startup seed injection (0 tokens).
+    """
+    n = max(0, int(prod_files))
+    if n < MIN_NET_TOKEN_REPO_FILES:
+        return 0
+    return min(700, 150 + 6 * n)
 
 
 def _is_meaningful_symbol(node: dict[str, Any]) -> bool:
@@ -235,6 +244,8 @@ def render_seed(
         file_symbols[src_file].append((degree.get(nid, 0), label, line))
 
     prod_files = len(prod_files_set) if prod_files_set else max(0, int(code_files))
+    if prod_files < MIN_NET_TOKEN_REPO_FILES:
+        return "", 0
     dynamic_budget = compute_dynamic_seed_budget(prod_files)
     effective_cap = min(hard_cap, dynamic_budget) if hard_cap > 0 else dynamic_budget
     target = min(dynamic_budget, effective_cap)

@@ -3100,6 +3100,26 @@ def dispatch_command(cmd: str) -> None:
         except Exception:
             pass
         print(f"  Degree:    {G.degree(nid)}")
+        try:
+            _gidx_path = gp.parent / "cues.gidx"
+            _sf = str(d.get("source_file") or "")
+            if _sf and _gidx_path.is_file():
+                from graphify.cues import lookup_file_gidx as _lfg
+                _cue_rec = _lfg(_gidx_path, _sf)
+                if _cue_rec:
+                    if _cue_rec.get("summary"):
+                        print(f"  Summary:   {_cue_rec['summary']}")
+                    _cues = _cue_rec.get("cues") or []
+                    if _cues:
+                        _cue_str = "; ".join(
+                            f"{c['label']} ({c['file']}:{c['line']}, {c['rel']})"
+                            for c in _cues[:5]
+                            if c.get("file")
+                        )
+                        if _cue_str:
+                            print(f"  See also:  {_cue_str}")
+        except Exception:
+            pass
         from graphify.build import edge_datas
         connections: list[tuple[str, str, dict]] = []  # (direction, neighbor_id, edge_data)
         # Classify by the edge's TRUE direction, not the loaded arc order:
@@ -6719,6 +6739,94 @@ def dispatch_command(cmd: str) -> None:
         from graphify.paths import write_json_atomic as _wja
         _wja(out_path2, merged2, ensure_ascii=False)
         print(f"Merged: {len(merged2['nodes'])} nodes, {len(merged2['edges'])} edges")
+
+    elif cmd == "cues":
+        _cues_usage = "Usage: graphify cues <target> [--graph path] [--json]"
+        args = sys.argv[2:]
+        if not args or args[0] in ("-h", "--help"):
+            print(_cues_usage)
+            return
+        as_json = "--json" in args
+        graph_path = _default_graph_path()
+        positionals: list[str] = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--graph" and i + 1 < len(args):
+                graph_path = args[i + 1]
+                i += 2
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
+                i += 1
+            elif a == "--json":
+                i += 1
+            elif not a.startswith("-"):
+                positionals.append(a)
+                i += 1
+            else:
+                i += 1
+        if not positionals:
+            print(_cues_usage, file=sys.stderr)
+            sys.exit(1)
+        from graphify.terse import cmd_cues
+        sys.exit(cmd_cues(graph_path, positionals[0], sys.stdout, sys.stderr, as_json=as_json))
+
+    elif cmd == "enrich-cues":
+        _enrich_usage = "Usage: graphify enrich-cues [--root PATH] [--max-hubs N] [--endpoint URL] [--json]"
+        args = sys.argv[2:]
+        if args and args[0] in ("-h", "--help"):
+            print(_enrich_usage)
+            return
+        root_arg = "."
+        max_hubs = 40
+        endpoint_arg: str | None = None
+        as_json = "--json" in args
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--root" and i + 1 < len(args):
+                root_arg = args[i + 1]
+                i += 2
+            elif a.startswith("--root="):
+                root_arg = a.split("=", 1)[1]
+                i += 1
+            elif a == "--max-hubs" and i + 1 < len(args):
+                try:
+                    max_hubs = max(1, int(args[i + 1]))
+                except ValueError:
+                    max_hubs = 40
+                i += 2
+            elif a.startswith("--max-hubs="):
+                try:
+                    max_hubs = max(1, int(a.split("=", 1)[1]))
+                except ValueError:
+                    max_hubs = 40
+                i += 1
+            elif a == "--endpoint" and i + 1 < len(args):
+                endpoint_arg = args[i + 1]
+                i += 2
+            elif a.startswith("--endpoint="):
+                endpoint_arg = a.split("=", 1)[1]
+                i += 1
+            elif a == "--json":
+                i += 1
+            elif not a.startswith("-"):
+                root_arg = a
+                i += 1
+            else:
+                i += 1
+        from graphify.cues_enrich import enrich_cues_sidecar
+        res = enrich_cues_sidecar(root_arg, max_hubs=max_hubs, endpoint=endpoint_arg)
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif res.get("skippedGpuOffline"):
+            print(f"enrich-cues: skipped (local GPU offline: {res.get('reason', 'offline')})")
+        else:
+            print(
+                f"enrich-cues: enriched={res.get('enrichedCount', 0)} reused={res.get('reusedCount', 0)} "
+                f"model={res.get('modelTag', 'local-gpu')} sidecar={res.get('sidecarPath')}"
+            )
+        sys.exit(0)
 
     elif cmd in _TERSE_COMMANDS:
         # Terse `file:line` lookups (def/callers/callees/chain/importers/tests/

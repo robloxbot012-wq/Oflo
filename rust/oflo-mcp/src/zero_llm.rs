@@ -1,3 +1,7 @@
+use oflo_core::{
+    estimate_code_tokens, normalize_rel_path, CueSurface, CueTier, FileCueRecord, GraphCueReader,
+    NetTokenGate,
+};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -23,7 +27,7 @@ pub fn cap_for_op(op: &str) -> usize {
     match sub {
         "repomap" => CAP_REPOMAP,
         "skeleton" => CAP_SKELETON,
-        "read_smart" => CAP_READ_SMART,
+        "read_smart" | "graph_cues" | "project_guide" => CAP_READ_SMART,
         _ => CAP_DEFAULT,
     }
 }
@@ -725,8 +729,178 @@ pub struct GraphifyLookupResult {
     pub hints_text: String,
 }
 
+pub fn cap_text_to_token_budget(text: &str, max_tokens: usize) -> String {
+    if text.trim().is_empty() || max_tokens == 0 {
+        return String::new();
+    }
+    if (estimate_code_tokens(text) as usize) <= max_tokens {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for line in text.lines() {
+        let candidate = if out.is_empty() {
+            line.to_string()
+        } else {
+            format!("{out}\n{line}")
+        };
+        if (estimate_code_tokens(&candidate) as usize) > max_tokens {
+            break;
+        }
+        out = candidate;
+    }
+    if out.is_empty() {
+        let max_chars = max_tokens.saturating_mul(3);
+        let mut s = slice_chars(text, max_chars).to_string();
+        while !s.is_empty() && (estimate_code_tokens(&s) as usize) > max_tokens {
+            let next_len = s.chars().count().saturating_sub(16);
+            s = slice_chars(&s, next_len).to_string();
+        }
+        return s;
+    }
+    out
+}
+
+pub fn find_graphify_root(start: &Path) -> PathBuf {
+    let mut cur = if start.is_file() {
+        start.parent().unwrap_or(start)
+    } else {
+        start
+    };
+    for _ in 0..=5 {
+        if cur.join("graphify-out").join("cues.gidx").is_file()
+            || cur
+                .join("graphify-out")
+                .join(".auto_symbol_index.json")
+                .is_file()
+        {
+            return cur.to_path_buf();
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    start.to_path_buf()
+}
+
+pub fn to_repo_rel_path(repo_root: &Path, path_str: &str) -> String {
+    let p = Path::new(path_str);
+    if let Ok(rel) = p.strip_prefix(repo_root) {
+        return normalize_rel_path(&rel.to_string_lossy());
+    }
+    if let (Ok(canon_root), Ok(canon_p)) = (fs::canonicalize(repo_root), fs::canonicalize(p)) {
+        if let Ok(rel) = canon_p.strip_prefix(&canon_root) {
+            return normalize_rel_path(&rel.to_string_lossy());
+        }
+    }
+    normalize_rel_path(path_str)
+}
+
 pub fn query_graphify_index(root_dir: &Path, query: &str, max_hints: usize) -> GraphifyLookupResult {
-    let keywords = extract_keywords(query);
+    let effective_root = find_graphify_root(root_dir);
+    let trimmed_q = query.trim();
+    if trimmed_q.is_empty() {
+        return GraphifyLookupResult {
+            used_graphify: false,
+            graph_files: HashSet::new(),
+            hints_text: String::new(),
+        };
+    }
+
+    // 1. Primary pure-Rust hot path: GCUE v1 binary index (`graphify-out/cues.gidx`).
+    //    Zero Python spawn, zero 48 MB `graph.json` DOM parse, strictly NetTokenGate-checked.
+    if let Ok(reader) = GraphCueReader::open(&effective_root) {
+        let mut records: Vec<FileCueRecord> = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        let limit = max_hints.clamp(1, 12);
+
+        let norm_q = to_repo_rel_path(&effective_root, trimmed_q);
+        if let Some(rec) = reader.lookup_file(&norm_q) {
+            if seen_paths.insert(rec.rel_path.clone()) {
+                records.push(rec);
+            }
+        }
+        for tok in trimmed_q.split_whitespace() {
+            if tok.contains('/') || tok.contains('\\') || tok.contains('.') {
+                let rel = to_repo_rel_path(
+                    &effective_root,
+                    tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ':' | '(' | ')')),
+                );
+                if let Some(rec) = reader.lookup_file(&rel) {
+                    if seen_paths.insert(rec.rel_path.clone()) {
+                        records.push(rec);
+                    }
+                }
+            }
+        }
+
+        if records.len() < limit {
+            for hit in reader.query_tokens(trimmed_q, limit) {
+                if seen_paths.insert(hit.record.rel_path.clone()) {
+                    records.push(hit.record);
+                    if records.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if records.is_empty() {
+            return GraphifyLookupResult {
+                used_graphify: false,
+                graph_files: HashSet::new(),
+                hints_text: String::new(),
+            };
+        }
+
+        let mut graph_files = HashSet::new();
+        let mut projected_saved: u32 = 0;
+        let mut full_cards = Vec::new();
+        let mut compact_cards = Vec::new();
+        let mut minimal_cards = Vec::new();
+
+        for rec in &records {
+            graph_files.insert(effective_root.join(&rec.rel_path));
+            for cue in rec.cues.iter().take(5) {
+                if !cue.file.is_empty() {
+                    graph_files.insert(effective_root.join(&cue.file));
+                }
+            }
+            let file_toks = rec.raw_tokens.max(120);
+            projected_saved = projected_saved.saturating_add((file_toks as f64 * 0.55) as u32);
+            full_cards.push(GraphCueReader::format_cue_card(rec, CueTier::EmitFull));
+            compact_cards.push(GraphCueReader::format_cue_card(rec, CueTier::EmitCompact));
+            minimal_cards.push(GraphCueReader::format_cue_card(rec, CueTier::EmitMinimal));
+        }
+
+        let gate = NetTokenGate::default();
+        let decision = gate.evaluate_tiers(
+            CueSurface::McpInvestigate,
+            projected_saved.min(6000),
+            &full_cards.join("\n"),
+            &compact_cards.join("\n"),
+            &minimal_cards.join("\n"),
+        );
+
+        let hints_text = if decision.action != CueTier::Suppress && !decision.payload.is_empty() {
+            format!(
+                "\n\n=== GRAPHIFY CUES (GCUE v1, zero-LLM) ===\n{}\n",
+                decision.payload
+            )
+        } else {
+            String::new()
+        };
+
+        return GraphifyLookupResult {
+            used_graphify: true,
+            graph_files,
+            hints_text,
+        };
+    }
+
+    // 2. Fallback ONLY when `cues.gidx` does not exist yet: `.auto_symbol_index.json` only.
+    //    NEVER loads the multi-megabyte `graph.json` DOM!
+    let keywords = extract_keywords(trimmed_q);
     if keywords.is_empty() {
         return GraphifyLookupResult {
             used_graphify: false,
@@ -739,7 +913,9 @@ pub fn query_graphify_index(root_dir: &Path, query: &str, max_hints: usize) -> G
     let mut graph_files = HashSet::new();
     let mut seen = HashSet::new();
 
-    let sym_idx_path = root_dir.join("graphify-out").join(".auto_symbol_index.json");
+    let sym_idx_path = effective_root
+        .join("graphify-out")
+        .join(".auto_symbol_index.json");
     if let Ok(raw) = fs::read_to_string(&sym_idx_path) {
         if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
             if let Some(files_obj) = v.get("files").and_then(Value::as_object) {
@@ -775,7 +951,7 @@ pub fn query_graphify_index(root_dir: &Path, query: &str, max_hints: usize) -> G
                         if score > 0 {
                             let key = format!("{label}:{rel_file}:{line}");
                             if seen.insert(key) {
-                                graph_files.insert(root_dir.join(rel_file));
+                                graph_files.insert(effective_root.join(rel_file));
                                 hints.push((
                                     score,
                                     label.to_string(),
@@ -791,62 +967,7 @@ pub fn query_graphify_index(root_dir: &Path, query: &str, max_hints: usize) -> G
         }
     }
 
-    if hints.len() < max_hints {
-        let graph_json_path = root_dir.join("graphify-out").join("graph.json");
-        if let Ok(raw) = fs::read_to_string(&graph_json_path) {
-            if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                let nodes = v
-                    .get("nodes")
-                    .or_else(|| v.get("graph").and_then(|g| g.get("nodes")))
-                    .and_then(Value::as_array);
-                if let Some(arr) = nodes {
-                    for node in arr {
-                        let id = node.get("id").and_then(Value::as_str).unwrap_or("");
-                        let label = node
-                            .get("name")
-                            .or_else(|| node.get("label"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(id);
-                        let file = node
-                            .get("source_file")
-                            .or_else(|| node.get("file"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if file.is_empty() {
-                            continue;
-                        }
-                        let search = format!("{label} {id} {file}").to_ascii_lowercase();
-                        for kw in &keywords {
-                            if search.contains(kw.as_str()) {
-                                let key = format!("{label}:{file}:0");
-                                if seen.insert(key) {
-                                    graph_files.insert(root_dir.join(file));
-                                    let sc = if label.to_ascii_lowercase().contains(kw.as_str()) {
-                                        8
-                                    } else {
-                                        4
-                                    };
-                                    hints.push((
-                                        sc,
-                                        label.to_string(),
-                                        file.to_string(),
-                                        0,
-                                        "symbol".into(),
-                                    ));
-                                }
-                                break;
-                            }
-                        }
-                        if hints.len() >= max_hints * 3 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    hints.sort_by(|a, b| b.0.cmp(&a.0));
+    hints.sort_by_key(|b| std::cmp::Reverse(b.0));
     hints.truncate(max_hints);
 
     let used_graphify = !hints.is_empty();
@@ -868,6 +989,178 @@ pub fn query_graphify_index(root_dir: &Path, query: &str, max_hints: usize) -> G
         graph_files,
         hints_text,
     }
+}
+
+/// Builds a strictly KV-bounded Graphify cue block (`<= max_tokens`) from `cues.gidx`
+/// for injection into local model prompts (`investigate`, `edit_file`, `write_file`, `code_review`, `agent_worker`).
+pub fn build_kv_bounded_cue_hints(
+    root_dir: &Path,
+    files: &[String],
+    query: &str,
+    max_tokens: usize,
+) -> String {
+    if max_tokens < 24 {
+        return String::new();
+    }
+    let effective_root = find_graphify_root(root_dir);
+    let Ok(reader) = GraphCueReader::open(&effective_root) else {
+        return String::new();
+    };
+
+    let mut records: Vec<FileCueRecord> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for f in files.iter().take(8) {
+        let rel = to_repo_rel_path(&effective_root, f);
+        if let Some(rec) = reader.lookup_file(&rel) {
+            if seen.insert(rec.rel_path.clone()) {
+                records.push(rec);
+            }
+        }
+    }
+    if !query.trim().is_empty() && records.len() < 6 {
+        for hit in reader.query_tokens(query, 6) {
+            if seen.insert(hit.record.rel_path.clone()) {
+                records.push(hit.record);
+                if records.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+    if records.is_empty() {
+        return String::new();
+    }
+
+    let header = "=== GRAPHIFY ASSOCIATIVE CUES (zero-LLM, KV-bounded) ===";
+    let mut body = String::from(header);
+    let mut added = 0usize;
+
+    for rec in &records {
+        let compact = GraphCueReader::format_cue_card(rec, CueTier::EmitCompact);
+        let candidate = format!("{body}\n{compact}");
+        if (estimate_code_tokens(&candidate) as usize) <= max_tokens {
+            body = candidate;
+            added += 1;
+            continue;
+        }
+        let minimal = GraphCueReader::format_cue_card(rec, CueTier::EmitMinimal);
+        let candidate_min = format!("{body}\n{minimal}");
+        if (estimate_code_tokens(&candidate_min) as usize) <= max_tokens {
+            body = candidate_min;
+            added += 1;
+        } else {
+            break;
+        }
+    }
+
+    if added == 0 {
+        return String::new();
+    }
+    cap_text_to_token_budget(&body, max_tokens)
+}
+
+fn find_project_guide_path(repo_root: &Path) -> Option<PathBuf> {
+    let mut cur = if repo_root.is_file() {
+        repo_root.parent().unwrap_or(repo_root)
+    } else {
+        repo_root
+    };
+    for _ in 0..=4 {
+        let cand = cur.join("docs").join("PROJECT_GUIDE.md");
+        if cand.is_file() {
+            return Some(cand);
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    None
+}
+
+/// Pure 0-LLM helper reading exact `## <topic>` sections (or topic index for `""` / `"index"`
+/// and full guide for `"all"`) from `docs/PROJECT_GUIDE.md` in `<1 ms`.
+pub fn read_project_guide_topic(repo_root: &Path, topic: &str) -> String {
+    let Some(guide_path) = find_project_guide_path(repo_root) else {
+        return format!(
+            "PROJECT_GUIDE.md not found under {}/docs/PROJECT_GUIDE.md",
+            repo_root.display()
+        );
+    };
+    let Ok(raw) = fs::read_to_string(&guide_path) else {
+        return format!("Failed to read {}", guide_path.display());
+    };
+    let normalized = normalize_lf(raw.trim_start_matches('\u{feff}'));
+
+    let mut title = String::from("# Project Guide");
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut current_name: Option<String> = None;
+    let mut current_lines: Vec<String> = Vec::new();
+
+    for line in normalized.lines() {
+        if let Some(rest) = line.strip_prefix("# ") {
+            if current_name.is_none() {
+                title = format!("# {}", rest.trim());
+            }
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("## ") {
+            if let Some(prev) = current_name.take() {
+                sections.push((prev, current_lines.join("\n").trim().to_string()));
+                current_lines.clear();
+            }
+            current_name = Some(heading.trim().to_string());
+        } else if current_name.is_some() {
+            current_lines.push(line.to_string());
+        }
+    }
+    if let Some(prev) = current_name.take() {
+        sections.push((prev, current_lines.join("\n").trim().to_string()));
+    }
+
+    let req = topic.trim().to_ascii_lowercase();
+    if req.is_empty() || req == "index" || req == "topics" || req == "list" {
+        let mut out = format!(
+            "{title}\nSource: {}\nAvailable topics:\n",
+            guide_path.display()
+        );
+        for (name, body) in &sections {
+            let preview = body
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("```"))
+                .unwrap_or("(details)");
+            out.push_str(&format!("- `{name}`: {}\n", slice_chars(preview, 120)));
+        }
+        out.push_str(
+            "\nCall local_analyze(mode=\"project_guide\", topic=\"<topic>\") or topic=\"all\".",
+        );
+        return out;
+    }
+
+    if req == "all" {
+        return format!("Source: {}\n\n{}", guide_path.display(), normalized.trim());
+    }
+
+    if let Some((name, body)) = sections
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(&req))
+        .or_else(|| {
+            sections
+                .iter()
+                .find(|(n, _)| n.to_ascii_lowercase().starts_with(&req))
+        })
+    {
+        return format!("## {name}\n\n{body}");
+    }
+
+    let valid: Vec<&str> = sections.iter().map(|(n, _)| n.as_str()).collect();
+    format!(
+        "Unknown project_guide topic '{}'. Valid topics: {}, all.",
+        topic.trim(),
+        valid.join(", ")
+    )
 }
 
 pub fn select_files_for_investigation(
@@ -955,7 +1248,7 @@ pub fn select_files_for_investigation(
     (selected, graph)
 }
 
-pub fn extract_str_arg<'a>(args: &'a Map<String, Value>, keys: &[&str]) -> String {
+pub fn extract_str_arg(args: &Map<String, Value>, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = args.get(*k).and_then(Value::as_str) {
             let trimmed = s.trim();

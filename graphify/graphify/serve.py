@@ -3487,6 +3487,17 @@ def _build_server(graph_path: str):
                 },
             ),
             types.Tool(
+                name="explain",
+                description="Explain a node with its deterministic file summary, associative cues, and top connections.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string", "description": "Node label or ID to explain"},
+                        "node_id": {"type": "string", "description": "Alias for label (node id)"},
+                    },
+                },
+            ),
+            types.Tool(
                 name="get_section",
                 description=(
                     "Return the text of a Markdown section (a heading node, with its "
@@ -3753,6 +3764,29 @@ def _build_server(graph_path: str):
             if len(raw_attrs) > 1000:
                 raw_attrs = raw_attrs[:997] + "..."
             attrs_line = [f"  Attributes: {_CONTROL_CHAR_RE.sub('', raw_attrs)}"]
+        cue_lines: list[str] = []
+        try:
+            gidx_p = Path(active_graph_path).parent / "cues.gidx"
+            sf = str(d.get("source_file") or "")
+            if sf and gidx_p.is_file():
+                from graphify.cues import lookup_file_gidx as _lfg
+                cue_rec = _lfg(gidx_p, sf)
+                if cue_rec:
+                    if cue_rec.get("summary"):
+                        cue_lines.append(f"  Summary: {sanitize_label(str(cue_rec['summary']))}")
+                    cues_list = cue_rec.get("cues") or []
+                    if cues_list:
+                        cue_fmt = "; ".join(
+                            f"{sanitize_label(str(c.get('label', '')))} "
+                            f"({sanitize_label(str(c.get('file', '')))}:{int(c.get('line') or 1)}, "
+                            f"{sanitize_label(str(c.get('rel', '')))})"
+                            for c in cues_list[:5]
+                            if c.get("file")
+                        )
+                        if cue_fmt:
+                            cue_lines.append(f"  See also: {cue_fmt}")
+        except Exception:
+            pass
         # Sanitise every LLM-derived field before concatenation (F-010).
         return "\n".join([
             f"Node: {sanitize_label(d.get('label', nid))}",
@@ -3769,8 +3803,22 @@ def _build_server(graph_path: str):
             f"  Type: {sanitize_label(str(d.get('file_type', '')))}",
             f"  Community: {sanitize_label(str(d.get('community_name') or d.get('community', '')))}",
             f"  Degree: {G.degree(nid)}",
+            *cue_lines,
             *attrs_line,
         ])
+
+    def _tool_explain(arguments: dict) -> str:
+        base = _tool_get_node(arguments)
+        raw = _node_arg(arguments)
+        if not raw:
+            return base
+        nid, err = _resolve_single_node(G, raw)
+        if err:
+            return err
+        nbrs = _neighbor_lines(G, nid, "")
+        if not nbrs:
+            return base
+        return base + "\nConnections:\n" + "\n".join(nbrs[:15])
 
     def _tool_get_section(arguments: dict) -> str:
         from graphify.sections import (
@@ -4003,6 +4051,7 @@ def _build_server(graph_path: str):
         "query_graph": _tool_query_graph,
         "affected": _tool_affected,
         "get_node": _tool_get_node,
+        "explain": _tool_explain,
         "get_section": _tool_get_section,
         "get_neighbors": _tool_get_neighbors,
         "get_community": _tool_get_community,

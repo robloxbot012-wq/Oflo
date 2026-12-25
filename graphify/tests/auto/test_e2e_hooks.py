@@ -55,7 +55,7 @@ def test_e2e_multiconversation_and_existing_chat_and_enforcement_guard(tmp_path)
     repo.mkdir()
     (repo / "pyproject.toml").write_text("[project]\nname='app'\n", encoding="utf-8")
 
-    # Make a >100-line Python file so the exploration guard can verify its outline redirect
+    # Make net-token-positive >=200-line Python files in a >=8-file repo so NetTokenGate activates
     big_lines = [
         "def authenticate_user(token):",
         "    return verify_token(token)",
@@ -64,14 +64,30 @@ def test_e2e_multiconversation_and_existing_chat_and_enforcement_guard(tmp_path)
         "    return bool(token)",
         "",
     ]
-    for i in range(95):
-        big_lines.append(f"# filler line {i}")
+    for i in range(210):
+        big_lines.append(f"# auth verification audit comment padding line {i} for realistic token volume")
     big_lines.extend(["", "def refresh_session(uid):", "    return authenticate_user(uid)", ""])
     (repo / "auth.py").write_text("\n".join(big_lines), encoding="utf-8")
     (repo / "billing.py").write_text(
-        "\n".join(["def charge_card(amount):", "    return amount"] + [f"# pad {i}" for i in range(90)]),
+        "\n".join(
+            [
+                '"""Billing charge processor and ledger settlement helpers."""',
+                "def charge_card(amount):",
+                "    return amount",
+            ]
+            + [f"# billing ledger settlement padding line {i} for net-positive token volume" for i in range(215)]
+        ),
         encoding="utf-8",
     )
+    (repo / "small_util.py").write_text(
+        "\n".join(["def helper_small():", "    return 1"] + [f"# pad {i}" for i in range(88)]),
+        encoding="utf-8",
+    )
+    for idx in range(5):
+        (repo / f"svc_{idx}.py").write_text(
+            f"def service_op_{idx}(x):\n    return x + {idx}\n",
+            encoding="utf-8",
+        )
 
     env = dict(os.environ)
     env["GRAPHIFY_AUTO_HOME"] = str(tmp_path / "auto_home")
@@ -139,6 +155,19 @@ def test_e2e_multiconversation_and_existing_chat_and_enforcement_guard(tmp_path)
         env,
     )
     assert g_narrow == {"decision": "allow"}
+
+    # 5a-2. Small file (<=100 lines) cleanly passes through under NetTokenGate
+    g_small = _run_hook(
+        "antigravity",
+        "PreToolUse",
+        {
+            "conversationId": "conv-A",
+            "cwd": str(repo),
+            "toolCall": {"name": "read_file", "args": {"Path": str(repo / "small_util.py")}},
+        },
+        env,
+    )
+    assert g_small == {"decision": "allow"}
 
     # 5b. 1st untargeted full-file read without consulting graph -> immediately denied WITH exact symbol:line outline!
     g_first = _run_hook(

@@ -231,6 +231,7 @@ fn routing_config_defaults_legacy_deserialization_hash_and_merge() {
         auto_escalate_on_failure: true,
         max_local_retries: 2,
         zero_llm_always_on: true,
+        ..Default::default()
     };
 
     let merged = merge_remote_host_config(&client_local, &host_remote);
@@ -272,7 +273,10 @@ fn low_mode_never_hard_blocks_while_routing_trivial_and_easy_locally() {
     assert_eq!(d_giant.tier, TaskTier::Trivial);
     assert_eq!(d_giant.target, RouteTarget::LocalZeroLlm);
     assert_eq!(d_giant.hook_action, HookAction::SoftHint);
-    assert_eq!(d_giant.recommended_tool.as_deref(), Some("local_file_skeleton"));
+    assert_eq!(
+        d_giant.recommended_tool.as_deref(),
+        Some("local_analyze(mode=\"skeleton\")")
+    );
 
     // Easy summary -> LocalGpu + SoftHint (NEVER hard-blocks!)
     let easy_summary = ToolCallContext {
@@ -339,7 +343,10 @@ fn medium_mode_redirects_wasteful_ops_but_never_blocks_narrow_slices_or_surgical
     let d_large = decide_route(&cfg, &large_read, &health, None);
     assert_eq!(d_large.target, RouteTarget::LocalZeroLlm);
     assert_eq!(d_large.hook_action, HookAction::RedirectLocal);
-    assert_eq!(d_large.recommended_tool.as_deref(), Some("local_file_skeleton"));
+    assert_eq!(
+        d_large.recommended_tool.as_deref(),
+        Some("local_analyze(mode=\"skeleton\")")
+    );
 
     // Raw verbose cargo test dump -> LocalGpu + RedirectLocal (local_exec)
     let raw_test = ToolCallContext {
@@ -351,7 +358,10 @@ fn medium_mode_redirects_wasteful_ops_but_never_blocks_narrow_slices_or_surgical
     assert_eq!(d_cmd.tier, TaskTier::Routine);
     assert_eq!(d_cmd.target, RouteTarget::LocalGpu);
     assert_eq!(d_cmd.hook_action, HookAction::RedirectLocal);
-    assert_eq!(d_cmd.recommended_tool.as_deref(), Some("local_exec"));
+    assert_eq!(
+        d_cmd.recommended_tool.as_deref(),
+        Some("local_execute(mode=\"run_triage\")")
+    );
 
     // Narrow surgical edit -> NEVER RedirectLocal (SoftHint only)
     let surgical_edit = ToolCallContext {
@@ -564,18 +574,21 @@ fn offline_gpu_training_or_circuit_open_fails_open_to_cloud_while_zero_llm_keeps
             training_active: false,
             free_slots: 0,
             circuit_open: false,
+            ..Default::default()
         },
         RuntimeHealth {
             gpu_online: true,
             training_active: true,
             free_slots: 0,
             circuit_open: false,
+            ..Default::default()
         },
         RuntimeHealth {
             gpu_online: true,
             training_active: false,
             free_slots: 4,
             circuit_open: true,
+            ..Default::default()
         },
     ];
 
@@ -641,6 +654,7 @@ async fn live_axum_routing_endpoints_control_client_and_lan_auth() {
         auto_escalate_on_failure: true,
         max_local_retries: 2,
         zero_llm_always_on: true,
+        ..Default::default()
     };
     let r_set = client.set_routing_mode(&agg, None, None, None).await;
     assert!(r_set.ok, "POST /oflo/routing failed: {}", r_set.error);

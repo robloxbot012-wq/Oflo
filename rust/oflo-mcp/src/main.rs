@@ -22,7 +22,10 @@ fn print_usage() {
     eprintln!("  oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--dry-run]");
     eprintln!("  oflo-mcp start-engine [--model <tag>] [--slots <auto|1..8>] [--dry-run]");
     eprintln!("  oflo-mcp stop-engine                            Gracefully stop llama-server + jstack-router");
-    eprintln!("  oflo-mcp route [low|medium|aggressive] [--classify <json>]");
+    eprintln!("  oflo-mcp route [low|medium|aggressive] [--explain] [--classify <json>] [--repo <dir>]");
+    eprintln!("  oflo-mcp graphify-roi [--dir <repo>] [--query <q>] [--file <rel>]");
+    eprintln!("  oflo-mcp bench [--repo <dir>] [--telemetry <path>]");
+    eprintln!("  oflo-mcp eval-ab [--dataset <jsonl>] [--live]");
     eprintln!("  oflo-mcp doctor                                 Run structured native Rust diagnostics");
     eprintln!("  oflo-mcp connect <id|all>                       Connect harness(es) via Oflo registry");
     eprintln!("  oflo-mcp disconnect <id|all>                    Disconnect harness(es)");
@@ -62,6 +65,12 @@ fn main() {
         "route" => {
             std::process::exit(cli::cmd_route(&args[1..]));
         }
+        "graphify-roi" => {
+            std::process::exit(cli::cmd_graphify_roi(&args[1..]));
+        }
+        "bench" => {
+            std::process::exit(cli::cmd_bench(&args[1..]));
+        }
         "doctor" => {
             std::process::exit(cli::cmd_doctor(&args[1..]));
         }
@@ -96,6 +105,7 @@ fn main() {
             "cluster" => cluster_cli::run_cluster_cli(&args[1..]).await,
             "cluster-daemon" => cluster_cli::run_cluster_daemon_cli(&args[1..], false).await,
             "worker" => cluster_cli::run_cluster_daemon_cli(&args[1..], true).await,
+            "eval-ab" => cli::cmd_eval_ab(&args[1..]).await,
             "--self-test" | "self-test" => cli::cmd_self_test().await,
             other => {
                 eprintln!("Unknown subcommand: {other}");
@@ -145,9 +155,11 @@ mod tests {
         .unwrap();
 
         let store = OfloConfigStore::new(&state_dir, Some(tmp.path().to_path_buf()));
-        let mut cfg = OfloConfig::default();
-        cfg.role = OfloRole::Client;
-        cfg.lan_host = Some(build_lan_host_binding("10.0.0.25", "GPU-HOST", 11434, 11435).unwrap());
+        let cfg = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(build_lan_host_binding("10.0.0.25", "GPU-HOST", 11434, 11435).unwrap()),
+            ..Default::default()
+        };
         store.save(cfg, false).unwrap();
 
         let eps = resolve_lan_endpoints(&store);
@@ -300,12 +312,15 @@ mod tests {
         fs::create_dir_all(&state_dir).unwrap();
 
         let store = Arc::new(OfloConfigStore::new(&state_dir, None));
-        let mut cfg = OfloConfig::default();
-        cfg.role = OfloRole::Client;
+        let mut cfg = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "LOCAL-TEST", addr.port(), addr.port())
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
         cfg.active_model.tag = "qwen2.5-coder:14b".into();
-        cfg.lan_host = Some(
-            build_lan_host_binding("127.0.0.1", "LOCAL-TEST", addr.port(), addr.port()).unwrap(),
-        );
         store.save(cfg, false).unwrap();
 
         // Point caller model env for pricing stamp verification (isolated inside test process)
@@ -467,12 +482,58 @@ mod tests {
 
     #[test]
     fn route_subcommand_persists_modes_and_classifies_tool_call_context() {
-        use crate::cli::execute_route_command;
-        use oflo_core::RoutingMode;
+        use crate::cli::{execute_route_command, RouterHealthCacheFile};
+        use oflo_core::{ActiveModelSelection, ModelCapabilityFlags, RoutingMode, SlotConfig, VramFitStatus};
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
         let store = OfloConfigStore::new(&state_dir, None);
+
+        // Configure realistic healthy 35B-A3B model + fresh router-health-cache.json
+        let init_cfg = OfloConfig {
+            active_model: ActiveModelSelection {
+                tag: "qwen4-35b-a3b:iq4xs".into(),
+                param_size: "35B-A3B".into(),
+                quant: "IQ4_XS".into(),
+                native_context_length: 131_072,
+                capabilities: ModelCapabilityFlags {
+                    is_instruct: true,
+                    is_base_model: false,
+                    is_moe: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            slots: SlotConfig {
+                kv_per_slot_tokens: 32_768,
+                fit_status: VramFitStatus::FitsVram,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        store.save(init_cfg, false).unwrap();
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let healthy_cache = RouterHealthCacheFile {
+            checked_at_ms: now_ms,
+            gpu_online: true,
+            backend_ready: true,
+            training_active: false,
+            circuit_open: false,
+            free_slots: 4,
+            live_slot_ctx_cap: Some(32_768),
+            endpoint: "http://127.0.0.1:11434".into(),
+        };
+        fs::write(
+            state_dir.join("router-health-cache.json"),
+            serde_json::to_string_pretty(&healthy_cache).unwrap(),
+        )
+        .unwrap();
 
         // 1. Default mode is medium
         let read_def = execute_route_command(&store, &[]).unwrap();
@@ -505,6 +566,18 @@ mod tests {
         assert_eq!(dec_agg["tier"], "complex");
         assert_eq!(dec_agg["target"], "local_gpu");
         assert_eq!(dec_agg["hookAction"], "redirect_local");
+
+        // --explain returns complete RouteExplanation + ModelCapabilityProfile + RuntimeHealth
+        let explained = execute_route_command(
+            &store,
+            &["--explain".into(), "--classify".into(), complex_ctx.clone()],
+        )
+        .unwrap();
+        assert_eq!(explained["ok"], true);
+        assert_eq!(explained["effectiveKvTokens"], 32768);
+        assert!(explained["decision"]["explain"]["taskClass"].is_string());
+        assert!(explained["modelProfile"]["modelFingerprint"].is_string());
+        assert_eq!(explained["runtimeHealth"]["gpuOnline"], true);
 
         // Hard auth path stays on Cloud even in Aggressive mode!
         let hard_ctx = json!({
@@ -587,14 +660,16 @@ mod tests {
         fs::write(&target_file, "pub fn old() {}\n").unwrap();
 
         let store = Arc::new(OfloConfigStore::new(&state_dir, None));
-        let mut cfg = OfloConfig::default();
-        cfg.role = OfloRole::Client;
+        let mut cfg = OfloConfig {
+            role: OfloRole::Client,
+            lan_host: Some(
+                build_lan_host_binding("127.0.0.1", "DEAD-TEST", closed_port, closed_port).unwrap(),
+            ),
+            ..Default::default()
+        };
         cfg.routing.mode = RoutingMode::Aggressive;
         cfg.routing.auto_escalate_on_failure = true;
         cfg.routing.max_local_retries = 1;
-        cfg.lan_host = Some(
-            build_lan_host_binding("127.0.0.1", "DEAD-TEST", closed_port, closed_port).unwrap(),
-        );
         store.save(cfg.clone(), false).unwrap();
 
         let pricing = Arc::new(ModelPricingService::new(&state_dir));
@@ -645,6 +720,392 @@ mod tests {
         assert!(
             !EscalationTracker::new(&state_off).file_path().exists(),
             "auto_escalate_on_failure=false must not record escalations"
+        );
+    }
+
+    #[test]
+    fn cluster_and_standalone_endpoint_priority_is_automatic_without_new_settings() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("local-aide").join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            tmp.path().join("local-aide").join("config.json"),
+            r#"{"hosts":["192.168.50.99"]}"#,
+        )
+        .unwrap();
+
+        let store = OfloConfigStore::new(&state_dir, Some(tmp.path().to_path_buf()));
+
+        // 1. Cluster mode MUST prioritize wired Ethernet / LAN cluster host + manual_peer_ips BEFORE loopback
+        let mut cluster_cfg = OfloConfig {
+            role: OfloRole::Cluster,
+            lan_host: Some(
+                build_lan_host_binding("10.0.10.2", "CLUSTER-COORD", 11434, 11435).unwrap(),
+            ),
+            last_known_lan_host: Some(
+                build_lan_host_binding("10.0.10.4", "LAST-HOST", 11434, 11435).unwrap(),
+            ),
+            ..Default::default()
+        };
+        cluster_cfg.cluster.enabled = true;
+        cluster_cfg.cluster.manual_peer_ips = vec!["10.0.10.3".into(), "100.88.1.2".into()];
+        store.save(cluster_cfg, false).unwrap();
+
+        let cluster_eps = resolve_lan_endpoints(&store);
+        let cluster_hosts: Vec<&str> = cluster_eps.iter().map(|e| e.host.as_str()).collect();
+        assert_eq!(cluster_hosts[0], "10.0.10.2");
+        assert_eq!(cluster_hosts[1], "10.0.10.3");
+        assert_eq!(*cluster_hosts.last().unwrap(), "127.0.0.1");
+        assert!(!cluster_hosts.iter().any(|h| h.starts_with("100.")));
+
+        // 1b. Cluster fallback to last_known_lan_host when lan_host is None
+        let mut cluster_lkh = OfloConfig {
+            role: OfloRole::Cluster,
+            lan_host: None,
+            last_known_lan_host: Some(
+                build_lan_host_binding("10.0.10.4", "LAST-HOST", 11434, 11435).unwrap(),
+            ),
+            ..Default::default()
+        };
+        cluster_lkh.cluster.enabled = true;
+        cluster_lkh.cluster.manual_peer_ips = vec!["10.0.10.3".into()];
+        store.save(cluster_lkh, false).unwrap();
+        let lkh_eps = resolve_lan_endpoints(&store);
+        let lkh_hosts: Vec<&str> = lkh_eps.iter().map(|e| e.host.as_str()).collect();
+        assert_eq!(lkh_hosts[0], "10.0.10.3");
+        assert_eq!(lkh_hosts[1], "10.0.10.4");
+        assert_eq!(*lkh_hosts.last().unwrap(), "127.0.0.1");
+
+        // 2. Standalone mode without paired LAN host MUST prioritize loopback 127.0.0.1 FIRST
+        let mut standalone_cfg = OfloConfig {
+            role: OfloRole::Standalone,
+            lan_host: None,
+            last_known_lan_host: None,
+            ..Default::default()
+        };
+        standalone_cfg.cluster.enabled = false;
+        store.save(standalone_cfg, false).unwrap();
+
+        let standalone_eps = resolve_lan_endpoints(&store);
+        let standalone_hosts: Vec<&str> = standalone_eps.iter().map(|e| e.host.as_str()).collect();
+        assert_eq!(standalone_hosts[0], "127.0.0.1");
+        assert!(standalone_hosts.contains(&"192.168.50.99"));
+    }
+
+    #[test]
+    fn honest_telemetry_excludes_plugin_overhead_and_non_done_statuses() {
+        use crate::telemetry_emit::TelemetryParams;
+        use oflo_core::is_countable_for_savings;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let emitter = TelemetryEmitter::new(store, pricing).with_force_persist(true);
+
+        for overhead_mode in [
+            "project_guide",
+            "routing",
+            "triage-direct",
+            "graphify-enrich",
+            "cues-sidecar",
+            "prompt-translator",
+            "self-test",
+            "bench",
+            "eval-ab",
+            "session-track",
+        ] {
+            let ev = emitter.build_event(TelemetryParams {
+                job_id: "ov-1".into(),
+                slot: 0,
+                target_host: "in-process".into(),
+                model: "zero-llm-parser".into(),
+                mode: overhead_mode.into(),
+                tier: "zero-llm".into(),
+                summary: "overhead test".into(),
+                prompt_tokens: 2000,
+                completion_tokens: 200,
+                raw_prompt_tokens: 2000,
+                cached_kv_tokens: 0,
+                unique_context_tokens: 2000,
+                returned_cloud_tokens: 100,
+                written_tokens: 0,
+                tokens_per_sec: 0.0,
+                duration_ms: 2,
+                cache_hit: false,
+                status: "done".into(),
+                workspace_hint: ".".into(),
+                plugin_overhead: false,
+            });
+            assert!(ev.plugin_overhead, "mode {overhead_mode} must set plugin_overhead=true");
+            assert_eq!(ev.net_cloud_tokens_saved, Some(0), "mode {overhead_mode} must save 0 tokens");
+            assert!(!is_countable_for_savings(&ev));
+        }
+
+        // Genuine completed read_smart call MUST count real net savings
+        let real_ev = emitter.build_event(TelemetryParams {
+            job_id: "real-1".into(),
+            slot: 1,
+            target_host: "127.0.0.1".into(),
+            model: "qwen4-35b-a3b:iq4xs".into(),
+            mode: "files".into(),
+            tier: "local-llm".into(),
+            summary: "Smart read".into(),
+            prompt_tokens: 3000,
+            completion_tokens: 200,
+            raw_prompt_tokens: 3000,
+            cached_kv_tokens: 0,
+            unique_context_tokens: 3000,
+            returned_cloud_tokens: 250,
+            written_tokens: 0,
+            tokens_per_sec: 45.0,
+            duration_ms: 400,
+            cache_hit: false,
+            status: "done".into(),
+            workspace_hint: ".".into(),
+            plugin_overhead: false,
+        });
+        assert!(!real_ev.plugin_overhead);
+        assert_eq!(real_ev.net_cloud_tokens_saved, Some(2750));
+        assert!(is_countable_for_savings(&real_ev));
+    }
+
+    #[tokio::test]
+    async fn mcp_project_guide_and_graph_cues_work_zero_llm_without_graph_json() {
+        use oflo_core::{CueLink, CueSymbol, FileCueRecord, GraphCueReader};
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(repo_dir.join("docs")).unwrap();
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+        fs::write(
+            repo_dir.join("docs").join("PROJECT_GUIDE.md"),
+            "# Test Guide\n\n## build\nRun cargo test --workspace.\n\n## safety\nNever force push.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join("src").join("router.rs"),
+            "pub fn decide_route_v2() -> bool { true }\n",
+        )
+        .unwrap();
+
+        // Write a real GCUE v1 cues.gidx (and intentionally NO graph.json!)
+        let gidx_path = repo_dir.join("graphify-out").join("cues.gidx");
+        let rec = FileCueRecord {
+            rel_path: "src/router.rs".into(),
+            sig_hash: "abc12345".into(),
+            lines: 420,
+            bytes: 16_000,
+            raw_tokens: 3800,
+            community_id: 1,
+            in_degree: 4,
+            out_degree: 2,
+            affected_files_est: 3,
+            summary: "Adaptive v2 cascade router implementing decide_route_v2.".into(),
+            summary_source: "deterministic".into(),
+            symbols: vec![CueSymbol {
+                label: "decide_route_v2".into(),
+                line: 1,
+                kind: "function".into(),
+                degree: 4,
+            }],
+            cues: vec![CueLink {
+                label: "ModelCapabilityProfile".into(),
+                file: "src/profile.rs".into(),
+                line: 42,
+                rel: "callee".into(),
+                score: 0.91,
+            }],
+        };
+        GraphCueReader::write_gidx_for_test(&gidx_path, 1, 0, 0, 0, &[rec]).unwrap();
+
+        let store = Arc::new(OfloConfigStore::new(&state_dir, Some(repo_dir.clone())));
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing).with_force_persist(true));
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = ToolDispatcher::new(store, telemetry, llm);
+
+        // 1. project_guide topic="build"
+        let mut pg_args = serde_json::Map::new();
+        pg_args.insert("topic".into(), json!("build"));
+        pg_args.insert("dir".into(), json!(repo_dir.to_string_lossy()));
+        let pg_out = dispatcher.dispatch("analyze:project_guide", &pg_args).await;
+        assert!(!pg_out.is_error);
+        assert!(pg_out.text.contains("cargo test --workspace"));
+        assert!(!pg_out.text.contains("Never force push"));
+
+        // Verify project_guide telemetry recorded plugin_overhead=true & net_cloud_tokens_saved=0
+        let tel_raw = fs::read_to_string(state_dir.join("telemetry.jsonl")).unwrap();
+        let last_ev: Value = serde_json::from_str(tel_raw.lines().last().unwrap()).unwrap();
+        assert_eq!(last_ev["mode"], "project_guide");
+        assert_eq!(last_ev["pluginOverhead"], true);
+        assert_eq!(last_ev["netCloudTokensSaved"], 0);
+
+        // 2. graph_cues via GCUE v1 cues.gidx
+        let mut gc_args = serde_json::Map::new();
+        gc_args.insert("dir".into(), json!(repo_dir.to_string_lossy()));
+        gc_args.insert("query".into(), json!("decide_route_v2"));
+        let gc_out = dispatcher.dispatch("analyze:graph_cues", &gc_args).await;
+        assert!(!gc_out.is_error);
+        assert!(gc_out.text.contains("src/router.rs"));
+        assert!(gc_out.text.contains("src/profile.rs"));
+    }
+
+    #[tokio::test]
+    async fn local_git_rejects_force_push_and_commits_deterministically_offline() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let store = Arc::new(OfloConfigStore::new(&state_dir, Some(repo_dir.clone())));
+        let pricing = Arc::new(ModelPricingService::new(&state_dir));
+        let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing));
+        let llm = Arc::new(LocalLlmClient::new(Arc::clone(&store), Arc::clone(&telemetry)));
+        let dispatcher = ToolDispatcher::new(store, telemetry, llm);
+
+        let mut force_args = serde_json::Map::new();
+        force_args.insert("repoDir".into(), json!(repo_dir.to_string_lossy()));
+        force_args.insert("action".into(), json!("push"));
+        force_args.insert("force".into(), json!(true));
+        let out_force = dispatcher.dispatch("execute:git", &force_args).await;
+        assert!(out_force.is_error);
+        assert!(out_force.text.contains("refused force-push"));
+
+        let mut flag_args = serde_json::Map::new();
+        flag_args.insert("repoDir".into(), json!(repo_dir.to_string_lossy()));
+        flag_args.insert("action".into(), json!("push"));
+        flag_args.insert("flags".into(), json!("-f"));
+        let out_flag = dispatcher.dispatch("execute:git", &flag_args).await;
+        assert!(out_flag.is_error);
+    }
+
+    #[test]
+    fn agent_worker_graph_tools_and_new_file_creation_work_in_process() {
+        use crate::agent_worker::{
+            agent_kv_cue_budget, apply_agent_edits, build_agent_graph_header,
+            execute_inprocess_tool,
+        };
+        use oflo_core::{estimate_code_tokens, CueLink, CueSymbol, FileCueRecord, GraphCueReader};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src").join("mod.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+
+        let gidx_path = ws.join("graphify-out").join("cues.gidx");
+        let rec = FileCueRecord {
+            rel_path: "src/mod.rs".into(),
+            sig_hash: "deadbeef".into(),
+            lines: 200,
+            bytes: 6000,
+            raw_tokens: 1500,
+            community_id: 0,
+            in_degree: 2,
+            out_degree: 1,
+            affected_files_est: 2,
+            summary: "Core module entry point.".into(),
+            summary_source: "deterministic".into(),
+            symbols: vec![CueSymbol {
+                label: "init_core".into(),
+                line: 2,
+                kind: "function".into(),
+                degree: 2,
+            }],
+            cues: vec![CueLink {
+                label: "test_init".into(),
+                file: "tests/mod_test.rs".into(),
+                line: 10,
+                rel: "test".into(),
+                score: 0.9,
+            }],
+        };
+        GraphCueReader::write_gidx_for_test(&gidx_path, 1, 0, 0, 0, &[rec]).unwrap();
+
+        // 1. KV-bounded header respects min(600, 0.12 * kv)
+        assert_eq!(agent_kv_cue_budget(4096), 491);
+        assert_eq!(agent_kv_cue_budget(32_768), 600);
+        let header = build_agent_graph_header(ws, &["src/mod.rs".into()], "init_core", 4096);
+        assert!(header.contains("src/mod.rs"));
+        assert!((estimate_code_tokens(&header) as usize) <= agent_kv_cue_budget(4096));
+
+        // 2. In-process 0-LLM tools: graph_lookup, graph_query, read_slice
+        let (t1, out1) = execute_inprocess_tool(
+            ws,
+            &[],
+            &json!({"tool":"graph_lookup","target":"src/mod.rs"}),
+            400,
+        )
+        .unwrap();
+        assert_eq!(t1, "graph_lookup");
+        assert!(out1.contains("tests/mod_test.rs"));
+
+        let (t2, out2) = execute_inprocess_tool(
+            ws,
+            &[],
+            &json!({"tool":"graph_query","query":"init_core"}),
+            400,
+        )
+        .unwrap();
+        assert_eq!(t2, "graph_query");
+        assert!(out2.contains("src/mod.rs"));
+
+        let (t3, out3) = execute_inprocess_tool(
+            ws,
+            &[],
+            &json!({"tool":"read_slice","file":"src/mod.rs","start":2,"end":3}),
+            400,
+        )
+        .unwrap();
+        assert_eq!(t3, "read_slice");
+        assert!(out3.contains("2: line2"));
+        assert!(out3.contains("3: line3"));
+
+        // 3. New file creation + exact patch edit inside owns[]
+        let changed = apply_agent_edits(
+            ws,
+            &["src/mod.rs".into(), "src/new_helper.rs".into()],
+            &json!({
+                "edits": [
+                    {"path": "src/new_helper.rs", "target": "entire file", "replacement": "pub fn created() {}\n"},
+                    {"path": "src/mod.rs", "target": "line2", "replacement": "line2_patched"}
+                ]
+            }),
+        );
+        assert_eq!(changed.len(), 2);
+        assert_eq!(
+            fs::read_to_string(ws.join("src").join("new_helper.rs")).unwrap(),
+            "pub fn created() {}\n"
+        );
+        assert!(fs::read_to_string(ws.join("src").join("mod.rs"))
+            .unwrap()
+            .contains("line2_patched"));
+    }
+
+    #[tokio::test]
+    async fn bench_and_multi_domain_eval_ab_pass_all_gates() {
+        use crate::cli::{execute_bench_command, execute_eval_ab_command};
+
+        let eval = execute_eval_ab_command(&[]).await.unwrap();
+        assert_eq!(eval["ok"], true);
+        assert_eq!(eval["mode"], "offline_deterministic_eval");
+        assert_eq!(eval["liveLlmInvoked"], false);
+        assert_eq!(eval["domainsCovered"].as_array().unwrap().len(), 6);
+        assert_eq!(eval["passGates"]["allQualityFloorsPass"], true);
+        assert_eq!(eval["passGates"]["monotonicityPass"], true);
+        assert_eq!(eval["pluginOverheadCreditedTokens"], 0);
+
+        let bench = execute_bench_command(&[]).unwrap();
+        assert_eq!(bench["routerInvariants"]["pass"], true);
+        assert_eq!(bench["routerInvariants"]["hardSafetyRetentionPct"], 100.0);
+        assert_eq!(bench["routerInvariants"]["failOpenRatePct"], 100.0);
+        assert_eq!(
+            bench["routerInvariants"]["transportInvariance50Timeouts"]["deltaMu"],
+            0.0
         );
     }
 }

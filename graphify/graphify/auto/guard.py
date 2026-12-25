@@ -17,8 +17,9 @@ from graphify.auto.config import (
 from graphify.auto.cursor_store import load_cursor, save_cursor
 from graphify.auto.delta import lookup_symbol_locations, render_file_outline
 from graphify.auto.guardrails import is_code_extension
-from graphify.auto.seed import graphify_cli_prefix
-from graphify.auto.models import AutoConfig, HookDecision, NormalizedHookEvent
+from graphify.auto.seed import MIN_NET_TOKEN_REPO_FILES, graphify_cli_prefix
+from graphify.auto.models import AutoConfig, HookDecision, NormalizedHookEvent, estimate_tokens
+from graphify.cues import lookup_file_gidx
 
 _FORCE_GUARD_RX = re.compile(
     r"(^|/)(?:\.gemini/antigravity/scratch|local-aide/(?:engine|monitor|scripts|training-staging))/",
@@ -39,7 +40,7 @@ _ALLOW_PATH_RX = re.compile(
 )
 
 _GRAPHIFY_CLI_SUBCMD_RX = re.compile(
-    r"\b(?:def|callers|callees|outline|importers|chain|tests|query|path|explain|section|auto)\b",
+    r"\b(?:def|callers|callees|outline|importers|chain|tests|query|path|explain|section|auto|cues|enrich-cues)\b",
     re.IGNORECASE,
 )
 
@@ -100,7 +101,97 @@ _IDENT_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{2,64}$")
 _READ_TOOLS = {"read_file", "view_file", "read"}
 _GREP_TOOLS = {"grep_search", "grep"}
 _MAX_NARROW_RANGE = 120
-_MIN_GUARD_LINES = 50
+_MIN_GUARD_LINES = 100
+T_FRAME_TOKENS = 140
+NET_MARGIN_TOKENS = 20
+NARROW_SLICE_LINES = 80
+ESTIMATED_SAVED_FRACTION = 0.65
+
+
+def projected_saved_tokens(line_count: int, raw_tokens: int) -> int:
+    """Estimate tokens saved by replacing a full-file read with a narrow ~80L targeted slice."""
+    if line_count <= NARROW_SLICE_LINES or raw_tokens <= 0:
+        return 0
+    saved_frac = min(0.85, max(0.0, (line_count - NARROW_SLICE_LINES) / float(line_count)))
+    return int(raw_tokens * saved_frac)
+
+
+def evaluate_net_token_gate(
+    *,
+    code_files: int,
+    line_count: int,
+    raw_tokens: int,
+    injected_tokens: int,
+    t_frame: int = T_FRAME_TOKENS,
+    margin: int = NET_MARGIN_TOKENS,
+) -> tuple[bool, int, str]:
+    """Enforce guaranteed positive net token ROI (Python fallback parity with Rust NetTokenGate).
+
+    Returns (allow_emit, net_saved_tokens, reason).
+    """
+    if code_files < MIN_NET_TOKEN_REPO_FILES:
+        return False, 0, "tiny_repo"
+    if line_count <= _MIN_GUARD_LINES:
+        return False, 0, "small_file"
+    projected_saved = projected_saved_tokens(line_count, raw_tokens)
+    net_saved = projected_saved - (max(0, injected_tokens) + max(0, t_frame))
+    if net_saved < margin:
+        return False, net_saved, "net_negative"
+    return True, net_saved, "net_positive"
+
+
+def _count_repo_code_files_capped(repo_root: str, cap: int = MIN_NET_TOKEN_REPO_FILES) -> int:
+    from graphify.auto.guardrails import is_skipped_dir_name
+
+    found = 0
+    stack = [repo_root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if not is_skipped_dir_name(entry.name):
+                                stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False) and is_code_extension(entry.name):
+                            found += 1
+                            if found >= cap:
+                                return found
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def _repo_code_file_count(repo_root: str, out_dir: Path) -> int:
+    st = read_json_resilient(out_dir / "auto_state.json")
+    if isinstance(st, dict):
+        stats = st.get("stats")
+        if isinstance(stats, dict) and isinstance(stats.get("code_files"), int):
+            return int(stats["code_files"])
+    return _count_repo_code_files_capped(repo_root, cap=MIN_NET_TOKEN_REPO_FILES)
+
+
+def _format_cue_outline_snippet(cue_rec: dict[str, Any]) -> tuple[str, str, str]:
+    """Return compact (summary_part, symbols_part, cues_part) from a FileCueRecord."""
+    summary = str(cue_rec.get("summary") or "").strip()
+    if len(summary) > 110:
+        summary = summary[:107].rstrip() + "..."
+    syms = cue_rec.get("symbols") or []
+    sym_items = [
+        f"{s.get('label')}:{s.get('line')}" if s.get("line") else str(s.get("label"))
+        for s in syms[:8]
+        if s.get("label")
+    ]
+    cues = cue_rec.get("cues") or []
+    cue_items = [
+        f"{c.get('label')} ({c.get('file')}:{c.get('line')}, {c.get('rel')})"
+        for c in cues[:2]
+        if c.get("file")
+    ]
+    return summary, ", ".join(sym_items), "; ".join(cue_items)
 
 
 def _extract_read_path(args: dict[str, Any], base_dir: str) -> str | None:
@@ -215,8 +306,8 @@ def evaluate_tool_guard(
                 return HookDecision(kind="noop", reason="allowed_path")
             if not to_posix_rel(abs_path, repo_root):
                 return HookDecision(kind="noop", reason="outside_repo")
-        if not _repo_has_any_code_file(repo_root):
-            return HookDecision(kind="noop", reason="empty_repo")
+        if _count_repo_code_files_capped(repo_root, cap=MIN_NET_TOKEN_REPO_FILES) < MIN_NET_TOKEN_REPO_FILES:
+            return HookDecision(kind="noop", reason="tiny_repo")
         py_exe = resolve_real_python()
         quoted_py = f'"{py_exe}"' if " " in py_exe else py_exe
         worker_cmd = f"{quoted_py} -m graphify.auto.worker"
@@ -228,6 +319,10 @@ def evaluate_tool_guard(
                 "before reading or grepping source files."
             ),
         )
+
+    code_files = _repo_code_file_count(repo_root, out_dir)
+    if code_files < MIN_NET_TOKEN_REPO_FILES:
+        return HookDecision(kind="noop", reason="tiny_repo")
 
     cursor = load_cursor(event.host, project_id, event.conversation_id, repo_root)
 
@@ -265,20 +360,55 @@ def evaluate_tool_guard(
             save_cursor(replace(cursor, turn_full_code_reads=new_count, last_denied_key=""))
             return HookDecision(kind="noop", reason="within_free_budget")
 
-        sym_index = read_json_resilient(out_dir / ".auto_symbol_index.json")
-        outline = render_file_outline(sym_index, rel, max_symbols=18)
+        cue_rec = lookup_file_gidx(out_dir / "cues.gidx", rel)
+        summary_part = ""
+        outline = ""
+        cues_part = ""
+        if cue_rec is not None:
+            summary_part, outline, cues_part = _format_cue_outline_snippet(cue_rec)
+            raw_tokens = int(cue_rec.get("rawTokens") or 0)
+        else:
+            raw_tokens = 0
+
         if not outline:
+            sym_index = read_json_resilient(out_dir / ".auto_symbol_index.json")
+            outline = render_file_outline(sym_index, rel, max_symbols=18)
+
+        if not outline and not summary_part:
             save_cursor(replace(cursor, turn_full_code_reads=new_count))
             return HookDecision(kind="noop", reason="file_not_indexed")
 
-        save_cursor(replace(cursor, turn_full_code_reads=new_count, last_denied_key=deny_key))
+        if raw_tokens <= 0:
+            try:
+                raw_tokens = max(1, (fpath.stat().st_size + 3) // 4)
+            except OSError:
+                raw_tokens = line_count * 8
+
         line_note = f"{line_count}+" if line_count > 400 else str(line_count)
-        reason = (
-            f"Graph-first token guard: '{rel}' ({line_note} lines) is already indexed in graphify-out/. "
-            f"Symbols: {outline}. "
+        parts = [f"Graph-first token guard: '{rel}' ({line_note} lines) is already indexed in graphify-out/."]
+        if summary_part:
+            parts.append(f"Summary: {summary_part}.")
+        if outline:
+            parts.append(f"Symbols: {outline}.")
+        if cues_part:
+            parts.append(f"See also: {cues_part}.")
+        parts.append(
             f"{_read_retry_hint(event, rel)}, "
             f"or run `{prefix} outline {rel}` / `{prefix} callers <NAME>`."
         )
+        reason = " ".join(parts)
+
+        injected_tokens = estimate_tokens(reason)
+        allow_emit, _net_saved, gate_reason = evaluate_net_token_gate(
+            code_files=code_files,
+            line_count=line_count,
+            raw_tokens=raw_tokens,
+            injected_tokens=injected_tokens,
+        )
+        if not allow_emit:
+            return HookDecision(kind="noop", reason=gate_reason)
+
+        save_cursor(replace(cursor, turn_full_code_reads=new_count, last_denied_key=deny_key))
         return HookDecision(kind="deny", reason=reason)
 
     # Blind symbol grep guard

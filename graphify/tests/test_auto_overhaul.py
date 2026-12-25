@@ -286,8 +286,24 @@ def test_guard_enforces_on_scratch_repo_path_and_fixes_cold_gate_command(monkeyp
     repo.mkdir(parents=True)
     (repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
     target = repo / "engine.py"
-    lines = ["def boot_engine():", "    return 42", ""] + [f"# line {i}" for i in range(90)]
+    lines = [
+        '"""Core workflow engine coordinator for scheduled graph tasks."""',
+        "def boot_engine(config_path: str, workers: int = 4) -> int:",
+        "    return workers + len(config_path)",
+        "",
+    ] + [
+        f"def step_handler_{i}(payload: dict) -> str: return f'processed-stage-{i}-{{payload}}'"
+        for i in range(220)
+    ]
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    small_target = repo / "small_helper.py"
+    small_lines = ["def small_fn():", "    return 1", ""] + [f"# line {i}" for i in range(90)]
+    small_target.write_text("\n".join(small_lines) + "\n", encoding="utf-8")
+    for idx in range(6):
+        (repo / f"module_{idx}.py").write_text(
+            f"def module_entry_{idx}(x):\n    return x + {idx}\n",
+            encoding="utf-8",
+        )
 
     # 1. Cold-build gate with graphify binary mocked onto PATH must still emit real python -m graphify.auto.worker
     monkeypatch.setattr(shutil, "which", lambda name: "C:/fake/bin/graphify.exe" if name == "graphify" else None)
@@ -312,6 +328,21 @@ def test_guard_enforces_on_scratch_repo_path_and_fixes_cold_gate_command(monkeyp
     warm = evaluate_tool_guard(ev, str(repo), "proj_scratch", AutoConfig())
     assert warm.kind == "deny"
     assert "boot_engine" in warm.reason
+
+    # 3. Small ~93-line file cleanly passes through (noop) under NetTokenGate
+    ev_small = NormalizedHookEvent(
+        host="antigravity",
+        kind="tool_guard",
+        raw_event="PreToolUse",
+        conversation_id="scratch-conv-2",
+        workspace_root=str(repo),
+        cwd=str(repo),
+        tool_name="read_file",
+        tool_args={"Path": str(small_target)},
+    )
+    small_res = evaluate_tool_guard(ev_small, str(repo), "proj_scratch", AutoConfig())
+    assert small_res.kind == "noop"
+    assert small_res.reason == "small_file"
 
 
 def test_observe_graphify_cli_touches_local_aide_session_call_with_20hex_sha256(monkeypatch, tmp_path):

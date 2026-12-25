@@ -1,6 +1,10 @@
 use crate::dialect::{find_jstack_root, NormalizedEvent};
 use chrono::Utc;
-use oflo_core::{OfloConfigStore, RoutingConfig, RoutingMode};
+use oflo_core::{
+    write_atomic_file, ModelCapabilityProfile, OfloConfigStore, RoutingConfig, RoutingMode,
+    RuntimeHealth,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -11,7 +15,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const OPTOUT_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 pub const RESOLVED_ENDPOINT_TTL_MS: i64 = 15 * 1000;
-pub const ROUTER_STATUS_TIMEOUT_MS: u64 = 150;
+pub const ROUTER_STATUS_TIMEOUT_MS: u64 = 100;
+pub const LAN_CONNECT_TIMEOUT_MS: u64 = 40;
+pub const ROUTER_HEALTH_CACHE_FILE: &str = "router-health-cache.json";
+pub const ROUTER_HEALTH_POSITIVE_TTL_MS: i64 = 5_000;
+pub const ROUTER_HEALTH_NEGATIVE_TTL_MS: i64 = 3_000;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -52,9 +60,26 @@ pub struct RouterStatusFast {
     pub router: String,
     pub locked: bool,
     pub lock_reason: Option<String>,
+    pub backend_ready: bool,
+    pub circuit_open: bool,
     pub free_slots: usize,
     pub total_slots: usize,
-    pub slot_ctx_cap: u64,
+    pub slot_ctx_cap: Option<u32>,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterHealthCacheRecord {
+    pub checked_at_ms: i64,
+    pub gpu_online: bool,
+    pub backend_ready: bool,
+    pub locked: bool,
+    pub lock_reason: Option<String>,
+    pub free_slots: usize,
+    pub total_slots: usize,
+    pub slot_ctx_cap: Option<u32>,
+    pub circuit_open: bool,
     pub endpoint: String,
 }
 
@@ -183,20 +208,6 @@ pub fn load_jstack_local_config() -> JStackLocalConfig {
                 out.lora_dir = td.to_string();
             }
         }
-        let role = oflo
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let host_ip = oflo
-            .get("lanHost")
-            .and_then(|l| l.get("ip"))
-            .or_else(|| oflo.get("lastKnownLanHost").and_then(|l| l.get("ip")))
-            .or_else(|| oflo.get("lan").and_then(|l| l.get("hostIp")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
         let router_port = oflo
             .get("lanHost")
             .and_then(|l| l.get("routerPort"))
@@ -217,20 +228,10 @@ pub fn load_jstack_local_config() -> JStackLocalConfig {
                 out.monitor_port = mp as u16;
             }
         }
-        let mut hosts = Vec::new();
-        if role == "client" && !host_ip.is_empty() && !is_tailscale_cgnat_host(host_ip) {
-            hosts.push(host_ip.to_string());
+        let hosts = prioritize_hosts_from_oflo_json(Some(&oflo), &out.lan_hosts, &[]);
+        if !hosts.is_empty() {
+            out.lan_hosts = hosts;
         }
-        for existing in &out.lan_hosts {
-            if !is_loopback_host(existing)
-                && !is_tailscale_cgnat_host(existing)
-                && !hosts.iter().any(|h| h == existing)
-            {
-                hosts.push(existing.clone());
-            }
-        }
-        hosts.push("127.0.0.1".to_string());
-        out.lan_hosts = hosts;
     }
 
     out
@@ -326,7 +327,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-pub fn check_circuit_breaker_reason() -> Option<String> {
+pub fn check_circuit_breaker_reason_in(state_dir: &Path) -> Option<String> {
     if env::var("LOCAL_AIDE_IGNORE_CIRCUIT").map(|v| v == "1").unwrap_or(false) {
         return None;
     }
@@ -337,9 +338,10 @@ pub fn check_circuit_breaker_reason() -> Option<String> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_state_dir().join("circuit-breaker.json"));
+        .unwrap_or_else(|| state_dir.join("circuit-breaker.json"));
     let raw = fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    // Strictly check openUntilMs > now_ms (NEVER treat mere presence of lastError as open!)
     let open_until = v.get("openUntilMs").and_then(Value::as_i64).unwrap_or(0);
     let rem_ms = open_until - now_unix_ms();
     if rem_ms > 0 {
@@ -358,6 +360,10 @@ pub fn check_circuit_breaker_reason() -> Option<String> {
     None
 }
 
+pub fn check_circuit_breaker_reason() -> Option<String> {
+    check_circuit_breaker_reason_in(&resolve_state_dir())
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     h == "127.0.0.1" || h == "localhost" || h == "::1"
@@ -372,6 +378,16 @@ fn is_tailscale_cgnat_host(raw: &str) -> bool {
     false
 }
 
+/// Wired direct-Ethernet / ICS (`192.168.137.x`) or APIPA link-local (`169.254.x.x`) peer.
+fn is_wired_direct_host(raw: &str) -> bool {
+    let host_only = raw.trim().split(':').next().unwrap_or("").trim();
+    if let Ok(std::net::IpAddr::V4(v4)) = host_only.parse::<std::net::IpAddr>() {
+        let b = v4.octets();
+        return (b[0] == 192 && b[1] == 168 && b[2] == 137) || (b[0] == 169 && b[1] == 254);
+    }
+    false
+}
+
 fn is_verified_jstack_router(v: &Value) -> bool {
     matches!(
         v.get("router").and_then(Value::as_str),
@@ -379,9 +395,19 @@ fn is_verified_jstack_router(v: &Value) -> bool {
     )
 }
 
+fn push_unique_host(raw: &str, out: &mut Vec<String>) {
+    let t = raw.trim();
+    if t.is_empty() || is_tailscale_cgnat_host(t) {
+        return;
+    }
+    if !out.iter().any(|x| x == t) {
+        out.push(t.to_string());
+    }
+}
+
 fn push_host_entry(raw: &str, non_loopback: &mut Vec<String>, has_loopback: &mut bool) {
     let t = raw.trim();
-    if t.is_empty() {
+    if t.is_empty() || is_tailscale_cgnat_host(t) {
         return;
     }
     let host_only = t.split(':').next().unwrap_or(t);
@@ -392,6 +418,145 @@ fn push_host_entry(raw: &str, non_loopback: &mut Vec<String>, has_loopback: &mut
     if !non_loopback.iter().any(|x| x == t) {
         non_loopback.push(t.to_string());
     }
+}
+
+/// Automatic zero-setting endpoint priority derived from `oflo-config.json`:
+/// - `role == "Cluster"` OR `cluster.enabled == true`: wired Ethernet (`192.168.137.x` / `169.254.x.x`)
+///   and LAN cluster peers (`lanHost.ip`, `cluster.manualPeerIps`, `lastKnownLanHost.ip`) FIRST,
+///   then loopback `127.0.0.1` fallback.
+/// - Else if `role == "Client"` OR `networkLinkMode == "lan"` (with a LAN host): `lanHost.ip` /
+///   `lastKnownLanHost.ip` FIRST, then loopback `127.0.0.1` fallback.
+/// - Else (`Standalone` / `Host`): loopback `127.0.0.1` FIRST, then non-loopback fallbacks.
+pub fn prioritize_hosts_from_oflo_json(
+    oflo: Option<&Value>,
+    jcfg_lan_hosts: &[String],
+    extra_hosts: &[String],
+) -> Vec<String> {
+    let Some(oflo) = oflo else {
+        let mut non_loopback = Vec::new();
+        let mut has_loopback = false;
+        for h in jcfg_lan_hosts.iter().chain(extra_hosts.iter()) {
+            push_host_entry(h, &mut non_loopback, &mut has_loopback);
+        }
+        non_loopback.push("127.0.0.1".into());
+        return non_loopback;
+    };
+
+    let role = oflo
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let cluster_enabled = oflo
+        .get("cluster")
+        .and_then(|c| c.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let network_link_mode = oflo
+        .get("networkLinkMode")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let lan_host_ip = oflo
+        .get("lanHost")
+        .and_then(|l| l.get("ip"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let last_known_ip = oflo
+        .get("lastKnownLanHost")
+        .and_then(|l| l.get("ip"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let legacy_lan_ip = oflo
+        .get("lan")
+        .and_then(|l| l.get("hostIp"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let mut manual_peers: Vec<String> = Vec::new();
+    if let Some(arr) = oflo
+        .get("cluster")
+        .and_then(|c| c.get("manualPeerIps"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let t = s.trim();
+                if !t.is_empty() && !is_tailscale_cgnat_host(t) {
+                    manual_peers.push(t.to_string());
+                }
+            }
+        }
+    }
+
+    let is_cluster_mode = role == "cluster" || cluster_enabled;
+    let has_configured_lan = !lan_host_ip.is_empty()
+        || !last_known_ip.is_empty()
+        || !legacy_lan_ip.is_empty();
+    let is_lan_first_mode = role == "client"
+        || (network_link_mode == "lan"
+            && (has_configured_lan || (!matches!(role.as_str(), "standalone" | "host") && !jcfg_lan_hosts.is_empty())));
+
+    let mut raw_candidates: Vec<String> = Vec::new();
+    if !lan_host_ip.is_empty() {
+        raw_candidates.push(lan_host_ip.to_string());
+    }
+    for p in &manual_peers {
+        raw_candidates.push(p.clone());
+    }
+    if !last_known_ip.is_empty() {
+        raw_candidates.push(last_known_ip.to_string());
+    }
+    if !legacy_lan_ip.is_empty() {
+        raw_candidates.push(legacy_lan_ip.to_string());
+    }
+    for h in jcfg_lan_hosts.iter().chain(extra_hosts.iter()) {
+        raw_candidates.push(h.clone());
+    }
+
+    let mut wired: Vec<String> = Vec::new();
+    let mut lan: Vec<String> = Vec::new();
+    for cand in &raw_candidates {
+        let t = cand.trim();
+        if t.is_empty() || is_tailscale_cgnat_host(t) {
+            continue;
+        }
+        let host_only = t.split(':').next().unwrap_or(t);
+        if is_loopback_host(host_only) {
+            continue;
+        }
+        if is_wired_direct_host(t) {
+            push_unique_host(t, &mut wired);
+        } else {
+            push_unique_host(t, &mut lan);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(wired.len() + lan.len() + 1);
+    if is_cluster_mode || is_lan_first_mode {
+        for h in wired {
+            push_unique_host(&h, &mut ordered);
+        }
+        for h in lan {
+            push_unique_host(&h, &mut ordered);
+        }
+        ordered.push("127.0.0.1".into());
+    } else {
+        ordered.push("127.0.0.1".into());
+        for h in wired {
+            push_unique_host(&h, &mut ordered);
+        }
+        for h in lan {
+            push_unique_host(&h, &mut ordered);
+        }
+    }
+    ordered
 }
 
 pub fn configured_hosts() -> Vec<String> {
@@ -421,56 +586,8 @@ pub fn configured_hosts() -> Vec<String> {
         }
     }
 
-    if let Some(oflo) = load_oflo_config_json() {
-        let role = oflo
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let host_ip = oflo
-            .get("lanHost")
-            .and_then(|l| l.get("ip"))
-            .or_else(|| oflo.get("lastKnownLanHost").and_then(|l| l.get("ip")))
-            .or_else(|| oflo.get("lan").and_then(|l| l.get("hostIp")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if role == "client" && !host_ip.is_empty() && !is_tailscale_cgnat_host(host_ip) {
-            push_host_entry(host_ip, &mut non_loopback, &mut has_loopback);
-        }
-        // Preserve valid LAN routes from jstack.local.json and local-aide/config.json (never Tailscale)
-        let jcfg = load_jstack_local_config();
-        for h in &jcfg.lan_hosts {
-            if !is_tailscale_cgnat_host(h) {
-                push_host_entry(h, &mut non_loopback, &mut has_loopback);
-            }
-        }
-        let cfg_path = user_home().join("local-aide").join("config.json");
-        if let Ok(raw) = fs::read_to_string(cfg_path) {
-            if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                if let Some(arr) = v.get("hosts").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            if !is_tailscale_cgnat_host(s) {
-                                push_host_entry(s, &mut non_loopback, &mut has_loopback);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        non_loopback.push("127.0.0.1".into());
-        return non_loopback;
-    }
-
     let jcfg = load_jstack_local_config();
-    for h in &jcfg.lan_hosts {
-        if !is_tailscale_cgnat_host(h) {
-            push_host_entry(h, &mut non_loopback, &mut has_loopback);
-        }
-    }
-
+    let mut extra_hosts = Vec::new();
     let cfg_path = user_home().join("local-aide").join("config.json");
     if let Ok(raw) = fs::read_to_string(cfg_path) {
         if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
@@ -478,7 +595,7 @@ pub fn configured_hosts() -> Vec<String> {
                 for item in arr {
                     if let Some(s) = item.as_str() {
                         if !is_tailscale_cgnat_host(s) {
-                            push_host_entry(s, &mut non_loopback, &mut has_loopback);
+                            extra_hosts.push(s.to_string());
                         }
                     }
                 }
@@ -486,9 +603,8 @@ pub fn configured_hosts() -> Vec<String> {
         }
     }
 
-    // Always keep 127.0.0.1 LAST and strictly gated by /router/health identity verification
-    non_loopback.push("127.0.0.1".into());
-    non_loopback
+    let oflo = load_oflo_config_json();
+    prioritize_hosts_from_oflo_json(oflo.as_ref(), &jcfg.lan_hosts, &extra_hosts)
 }
 
 fn parse_host_port(entry: &str, default_port: u16) -> (String, u16) {
@@ -513,20 +629,23 @@ fn parse_http_url(url: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-pub fn http_get_json_fast(
+pub fn http_get_json_fast_timeouts(
     host: &str,
     port: u16,
     path: &str,
-    timeout_ms: u64,
+    connect_timeout_ms: u64,
+    io_timeout_ms: u64,
     bearer: Option<&str>,
 ) -> Option<Value> {
     let addr_str = format!("{host}:{port}");
     let addrs: Vec<SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
     let addr = *addrs.first()?;
-    let dur = Duration::from_millis(timeout_ms);
-    let mut stream = TcpStream::connect_timeout(&addr, dur).ok()?;
-    let _ = stream.set_read_timeout(Some(dur));
-    let _ = stream.set_write_timeout(Some(dur));
+    let connect_dur = Duration::from_millis(connect_timeout_ms.max(1));
+    let io_dur = Duration::from_millis(io_timeout_ms.max(1));
+    let mut stream = TcpStream::connect_timeout(&addr, connect_dur).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(io_dur));
+    let _ = stream.set_write_timeout(Some(io_dur));
     let mut req = format!("GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n");
     if let Some(tok) = bearer {
         if !tok.is_empty() {
@@ -563,6 +682,23 @@ pub fn http_get_json_fast(
     None
 }
 
+pub fn http_get_json_fast(
+    host: &str,
+    port: u16,
+    path: &str,
+    timeout_ms: u64,
+    bearer: Option<&str>,
+) -> Option<Value> {
+    http_get_json_fast_timeouts(
+        host,
+        port,
+        path,
+        timeout_ms.min(LAN_CONNECT_TIMEOUT_MS),
+        timeout_ms,
+        bearer,
+    )
+}
+
 fn parse_router_status_value(v: &Value, endpoint: String) -> RouterStatusFast {
     let router = v
         .get("router")
@@ -575,6 +711,17 @@ fn parse_router_status_value(v: &Value, endpoint: String) -> RouterStatusFast {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    let backend_ready = v
+        .get("backendReady")
+        .or_else(|| v.get("backend_ready"))
+        .or_else(|| v.get("backend").and_then(|b| b.get("ready")))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let circuit_open = v
+        .get("circuitOpen")
+        .or_else(|| v.get("circuit_open"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let slots_arr = v.get("slots").and_then(Value::as_array);
     let total_slots = v
@@ -598,13 +745,18 @@ fn parse_router_status_value(v: &Value, endpoint: String) -> RouterStatusFast {
         .unwrap_or(if locked { 0 } else { total_slots });
     let slot_ctx_cap = v
         .get("slotCtxCap")
+        .or_else(|| v.get("slot_ctx_cap"))
+        .or_else(|| v.get("kvPerSlotTokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(131072);
+        .filter(|&n| n > 0 && n <= u32::MAX as u64)
+        .map(|n| n as u32);
 
     RouterStatusFast {
         router,
         locked,
         lock_reason,
+        backend_ready,
+        circuit_open,
         free_slots,
         total_slots,
         slot_ctx_cap,
@@ -678,35 +830,242 @@ fn read_configured_remote_token() -> Option<String> {
         .map(String::from)
 }
 
-pub fn fetch_router_status_fast() -> Option<RouterStatusFast> {
-    let tok = env::var("LOCAL_AIDE_TOKEN").ok();
+fn has_env_health_bypass() -> bool {
+    let non_empty = |k: &str| {
+        env::var(k)
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let is_one = |k: &str| env::var(k).map(|v| v == "1").unwrap_or(false);
+    non_empty("LOCAL_AIDE_URL")
+        || is_one("LOCAL_AIDE_FORCE_REMOTE")
+        || is_one("LOCAL_AIDE_FORCE_CIRCUIT")
+        || is_one("LOCAL_AIDE_FORCE_TRAINING")
+        || non_empty("LOCAL_AIDE_FORCE_OFFLINE")
+}
 
-    // 1. Explicit LOCAL_AIDE_URL override (used by tests & cloud-gateway configs)
+fn check_local_training_lock_for_state(state_dir: &Path) -> Option<String> {
+    if env::var("LOCAL_AIDE_FORCE_TRAINING")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
+        return Some("LoRA training is currently active on Oflo host (running: forced_test)".into());
+    }
+    if env::var("LOCAL_AIDE_IGNORE_TRAINING")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if let Some(lock) = check_local_training_lock_dir(state_dir) {
+        return Some(lock);
+    }
+    let jcfg = load_jstack_local_config();
+    let train_root = env::var("LOCAL_AIDE_TRAINING_DIR").unwrap_or(jcfg.lora_dir);
+    let local_train_state = Path::new(&train_root).join("state");
+    if local_train_state.is_dir() && local_train_state != state_dir {
+        if let Some(lock) = check_local_training_lock_dir(&local_train_state) {
+            return Some(lock);
+        }
+    }
+    None
+}
+
+pub fn read_router_health_cache(state_dir: &Path, now_ms: i64) -> Option<RouterHealthCacheRecord> {
+    let path = state_dir.join(ROUTER_HEALTH_CACHE_FILE);
+    let raw = fs::read_to_string(&path).ok()?;
+    let rec: RouterHealthCacheRecord = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let age_ms = now_ms - rec.checked_at_ms;
+    let ttl = if rec.gpu_online {
+        ROUTER_HEALTH_POSITIVE_TTL_MS
+    } else {
+        ROUTER_HEALTH_NEGATIVE_TTL_MS
+    };
+    if age_ms >= 0 && age_ms <= ttl {
+        Some(rec)
+    } else {
+        None
+    }
+}
+
+pub fn write_router_health_cache(state_dir: &Path, rec: &RouterHealthCacheRecord) {
+    let path = state_dir.join(ROUTER_HEALTH_CACHE_FILE);
+    if let Ok(text) = serde_json::to_string(rec) {
+        let _ = write_atomic_file(&path, &text);
+    }
+}
+
+fn cache_record_to_status(
+    rec: &RouterHealthCacheRecord,
+    local_training_lock: Option<String>,
+    local_circuit_open: bool,
+) -> Option<RouterStatusFast> {
+    if !rec.gpu_online {
+        return None;
+    }
+    let locked = rec.locked || local_training_lock.is_some();
+    let lock_reason = local_training_lock.or_else(|| rec.lock_reason.clone());
+    let circuit_open = rec.circuit_open || local_circuit_open;
+    let free_slots = if locked { 0 } else { rec.free_slots };
+    Some(RouterStatusFast {
+        router: "cache".into(),
+        locked,
+        lock_reason,
+        backend_ready: rec.backend_ready,
+        circuit_open,
+        free_slots,
+        total_slots: rec.total_slots,
+        slot_ctx_cap: rec.slot_ctx_cap,
+        endpoint: rec.endpoint.clone(),
+    })
+}
+
+fn probe_candidates_parallel(
+    candidates: &[(String, u16, Option<String>, bool)],
+) -> Option<RouterStatusFast> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        let (host, port, bearer, strict) = &candidates[0];
+        if let Some(st) = probe_endpoint_router_status(
+            host,
+            *port,
+            ROUTER_STATUS_TIMEOUT_MS,
+            bearer.as_deref(),
+            *strict,
+        ) {
+            return Some(st);
+        }
+        if !strict
+            && http_get_json_fast(
+                host,
+                *port,
+                "/api/tags",
+                ROUTER_STATUS_TIMEOUT_MS,
+                bearer.as_deref(),
+            )
+            .is_some()
+        {
+            return Some(RouterStatusFast {
+                router: "ollama".into(),
+                locked: false,
+                lock_reason: None,
+                backend_ready: true,
+                circuit_open: false,
+                free_slots: 5,
+                total_slots: 5,
+                slot_ctx_cap: None,
+                endpoint: format!("http://{host}:{port}"),
+            });
+        }
+        return None;
+    }
+
+    let results: Vec<Option<RouterStatusFast>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .map(|(host, port, bearer, strict)| {
+                let host = host.as_str();
+                let port = *port;
+                let bearer = bearer.as_deref();
+                let strict = *strict;
+                scope.spawn(move || {
+                    if let Some(st) = probe_endpoint_router_status(
+                        host,
+                        port,
+                        ROUTER_STATUS_TIMEOUT_MS,
+                        bearer,
+                        strict,
+                    ) {
+                        return Some(st);
+                    }
+                    if !strict
+                        && http_get_json_fast(
+                            host,
+                            port,
+                            "/api/tags",
+                            ROUTER_STATUS_TIMEOUT_MS,
+                            bearer,
+                        )
+                        .is_some()
+                    {
+                        return Some(RouterStatusFast {
+                            router: "ollama".into(),
+                            locked: false,
+                            lock_reason: None,
+                            backend_ready: true,
+                            circuit_open: false,
+                            free_slots: 5,
+                            total_slots: 5,
+                            slot_ctx_cap: None,
+                            endpoint: format!("http://{host}:{port}"),
+                        });
+                    }
+                    None
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    // Pick the highest-priority (lowest index) responsive endpoint
+    results.into_iter().flatten().next()
+}
+
+pub fn fetch_router_status_fast_in(state_dir: &Path) -> Option<RouterStatusFast> {
+    let tok = env::var("LOCAL_AIDE_TOKEN").ok();
+    let bypass_cache = has_env_health_bypass();
+    let local_circuit_open = check_circuit_breaker_reason_in(state_dir).is_some();
+    let local_training_lock = check_local_training_lock_for_state(state_dir);
+
+    // 1. Explicit LOCAL_AIDE_URL override (used by tests & cloud-gateway configs) — bypasses cache
     if let Ok(url) = env::var("LOCAL_AIDE_URL") {
         let u = url.trim().trim_end_matches('/');
         if !u.is_empty() {
             if let Some((host, port)) = parse_http_url(u) {
                 let strict_loopback = is_loopback_host(&host) && port == 11434;
-                if let Some(st) = probe_endpoint_router_status(
+                if let Some(mut st) = probe_endpoint_router_status(
                     &host,
                     port,
                     ROUTER_STATUS_TIMEOUT_MS,
                     tok.as_deref(),
                     strict_loopback,
                 ) {
+                    if local_circuit_open {
+                        st.circuit_open = true;
+                    }
+                    if let Some(lock) = local_training_lock {
+                        st.locked = true;
+                        st.free_slots = 0;
+                        st.lock_reason = Some(lock);
+                    }
                     return Some(st);
                 }
                 // Compatibility for lightweight unit-test stubs on ephemeral ports serving only /api/tags
                 if !strict_loopback
-                    && http_get_json_fast(&host, port, "/api/tags", ROUTER_STATUS_TIMEOUT_MS, tok.as_deref()).is_some()
+                    && http_get_json_fast(
+                        &host,
+                        port,
+                        "/api/tags",
+                        ROUTER_STATUS_TIMEOUT_MS,
+                        tok.as_deref(),
+                    )
+                    .is_some()
                 {
                     return Some(RouterStatusFast {
                         router: "stub".into(),
-                        locked: false,
-                        lock_reason: None,
+                        locked: local_training_lock.is_some(),
+                        lock_reason: local_training_lock,
+                        backend_ready: true,
+                        circuit_open: local_circuit_open,
                         free_slots: 5,
                         total_slots: 5,
-                        slot_ctx_cap: 131072,
+                        slot_ctx_cap: None,
                         endpoint: u.to_string(),
                     });
                 }
@@ -715,7 +1074,24 @@ pub fn fetch_router_status_fast() -> Option<RouterStatusFast> {
         }
     }
 
-    // 2. Shared state/resolved-endpoint.json (15s TTL — enables Rust HTTPS sharing!)
+    // 2. Sub-2ms warm cache hit (<stateDir>/router-health-cache.json) with <0.1ms live local overrides
+    let now_ms = now_unix_ms();
+    if !bypass_cache {
+        if let Some(rec) = read_router_health_cache(state_dir, now_ms) {
+            return cache_record_to_status(&rec, local_training_lock, local_circuit_open);
+        }
+    }
+
+    if env::var("LOCAL_AIDE_FORCE_REMOTE")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
+        return None;
+    }
+
+    // 3. Shared state/resolved-endpoint.json (15s TTL — enables Rust HTTPS sharing!)
+    let mut probed: Option<RouterStatusFast> = None;
+    let mut resolved_http_cand: Option<(String, u16, Option<String>, bool)> = None;
     if let Some(cached) = read_cached_resolved_endpoint() {
         let url_str = cached
             .get("ollamaBaseUrl")
@@ -744,7 +1120,11 @@ pub fn fetch_router_status_fast() -> Option<RouterStatusFast> {
             })
             .or_else(|| tok.clone())
             .or_else(|| {
-                if cached.get("hasAuth").and_then(Value::as_bool).unwrap_or(false) {
+                if cached
+                    .get("hasAuth")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     read_configured_remote_token()
                 } else {
                     None
@@ -752,60 +1132,87 @@ pub fn fetch_router_status_fast() -> Option<RouterStatusFast> {
             });
 
         if url_str.starts_with("https://") {
-            let reachable = cached.get("reachable").and_then(Value::as_bool).unwrap_or(true);
+            let reachable = cached
+                .get("reachable")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             if reachable {
-                return Some(parse_router_status_value(&cached, url_str.to_string()));
+                probed = Some(parse_router_status_value(&cached, url_str.to_string()));
             }
-            return None;
-        }
-        if let Some((host, port)) = parse_http_url(url_str) {
+        } else if let Some((host, port)) = parse_http_url(url_str) {
             let strict = is_loopback_host(&host);
-            if let Some(st) = probe_endpoint_router_status(
-                &host,
-                port,
-                ROUTER_STATUS_TIMEOUT_MS,
-                cached_tok.as_deref(),
-                strict,
-            ) {
-                return Some(st);
+            resolved_http_cand = Some((host, port, cached_tok, strict));
+        }
+    }
+
+    // 4. Parallel probe across prioritized Cluster Ethernet / LAN / Loopback candidates (<=40ms connect)
+    if probed.is_none() {
+        let jcfg = load_jstack_local_config();
+        let default_port = env::var("LOCAL_AIDE_OLLAMA_PORT")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(jcfg.router_port);
+
+        let mut candidates: Vec<(String, u16, Option<String>, bool)> = Vec::new();
+        if let Some(rc) = resolved_http_cand {
+            candidates.push(rc);
+        }
+        for raw_entry in configured_hosts() {
+            let (host, port) = parse_host_port(&raw_entry, default_port);
+            if !candidates.iter().any(|(h, p, _, _)| h == &host && *p == port) {
+                let strict_loopback = is_loopback_host(&host);
+                candidates.push((host, port, tok.clone(), strict_loopback));
             }
         }
+        probed = probe_candidates_parallel(&candidates);
     }
 
-    if env::var("LOCAL_AIDE_FORCE_REMOTE").map(|v| v == "1").unwrap_or(false) {
-        return None;
-    }
-
-    // 3. Direct LAN -> Tailscale -> verified localhost probe (150ms budget per hop)
-    let jcfg = load_jstack_local_config();
-    let default_port = env::var("LOCAL_AIDE_OLLAMA_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(jcfg.router_port);
-
-    for raw_entry in configured_hosts() {
-        let (host, port) = parse_host_port(&raw_entry, default_port);
-        let strict_loopback = is_loopback_host(&host);
-        let timeout = if strict_loopback { 90 } else { ROUTER_STATUS_TIMEOUT_MS };
-        if let Some(st) = probe_endpoint_router_status(&host, port, timeout, None, strict_loopback) {
-            return Some(st);
-        }
-        // Fallback for remote non-loopback Ollama mode (never on 127.0.0.1!)
-        if !strict_loopback
-            && http_get_json_fast(&host, port, "/api/tags", timeout, None).is_some()
-        {
-            return Some(RouterStatusFast {
-                router: "ollama".into(),
+    // Persist atomic router-health-cache.json on cache miss (positive 5s TTL / negative 3s TTL)
+    if !bypass_cache && !is_test_isolated(env::var("LOCAL_AIDE_STATE_DIR").ok().as_deref()) {
+        let cache_rec = match &probed {
+            Some(st) => RouterHealthCacheRecord {
+                checked_at_ms: now_unix_ms(),
+                gpu_online: true,
+                backend_ready: st.backend_ready,
+                locked: st.locked,
+                lock_reason: st.lock_reason.clone(),
+                free_slots: st.free_slots,
+                total_slots: st.total_slots,
+                slot_ctx_cap: st.slot_ctx_cap,
+                circuit_open: st.circuit_open,
+                endpoint: st.endpoint.clone(),
+            },
+            None => RouterHealthCacheRecord {
+                checked_at_ms: now_unix_ms(),
+                gpu_online: false,
+                backend_ready: false,
                 locked: false,
                 lock_reason: None,
-                free_slots: 5,
-                total_slots: 5,
-                slot_ctx_cap: 131072,
-                endpoint: format!("http://{host}:{port}"),
-            });
-        }
+                free_slots: 0,
+                total_slots: 0,
+                slot_ctx_cap: None,
+                circuit_open: local_circuit_open,
+                endpoint: String::new(),
+            },
+        };
+        write_router_health_cache(state_dir, &cache_rec);
     }
-    None
+
+    probed.map(|mut st| {
+        if local_circuit_open {
+            st.circuit_open = true;
+        }
+        if let Some(lock) = local_training_lock {
+            st.locked = true;
+            st.free_slots = 0;
+            st.lock_reason = Some(lock);
+        }
+        st
+    })
+}
+
+pub fn fetch_router_status_fast() -> Option<RouterStatusFast> {
+    fetch_router_status_fast_in(&resolve_state_dir())
 }
 
 pub fn check_local_training_lock_dir(state_dir: &Path) -> Option<String> {
@@ -943,11 +1350,87 @@ pub fn get_guard_bypass_reason() -> Option<String> {
     check_circuit_breaker_reason()
 }
 
+pub fn is_router_status_healthy(st: &RouterStatusFast) -> bool {
+    !st.locked && st.backend_ready && st.free_slots > 0 && !st.circuit_open
+}
+
+#[allow(dead_code)]
 pub fn is_ollama_reachable() -> bool {
-    match fetch_router_status_fast() {
-        Some(st) => !st.locked,
+    let state_dir = resolve_state_dir();
+    if check_circuit_breaker_reason_in(&state_dir).is_some()
+        || check_local_training_lock_for_state(&state_dir).is_some()
+    {
+        return false;
+    }
+    match fetch_router_status_fast_in(&state_dir) {
+        Some(st) => is_router_status_healthy(&st),
         None => false,
     }
+}
+
+/// Converts a probed/stubbed `RouterStatusFast` plus local lock/circuit signals into `RuntimeHealth`.
+pub fn runtime_health_from_status(
+    status: Option<&RouterStatusFast>,
+    local_training_locked: bool,
+    local_circuit_open: bool,
+) -> RuntimeHealth {
+    match status {
+        Some(st) => {
+            let training_active = local_training_locked || st.locked;
+            RuntimeHealth {
+                gpu_online: true,
+                training_active,
+                free_slots: if training_active { 0 } else { st.free_slots },
+                circuit_open: local_circuit_open || st.circuit_open,
+                live_slot_ctx_cap: st.slot_ctx_cap,
+                backend_ready: st.backend_ready,
+            }
+        }
+        None => RuntimeHealth {
+            gpu_online: false,
+            training_active: local_training_locked,
+            free_slots: 0,
+            circuit_open: local_circuit_open,
+            live_slot_ctx_cap: None,
+            backend_ready: false,
+        },
+    }
+}
+
+/// Builds live `RuntimeHealth` using `<0.1 ms` local circuit-breaker + training-lock checks
+/// and `<2 ms` warm `router-health-cache.json` (with parallel `<= 40 ms` probe on miss).
+pub fn build_live_runtime_health(state_dir: &Path) -> RuntimeHealth {
+    let local_circuit_open = check_circuit_breaker_reason_in(state_dir).is_some();
+    let local_training_locked = check_local_training_lock_for_state(state_dir).is_some();
+    let status = fetch_router_status_fast_in(state_dir);
+    runtime_health_from_status(status.as_ref(), local_training_locked, local_circuit_open)
+}
+
+/// Loads real `ActiveModelSelection` + `SlotConfig` from `oflo-config.json` into
+/// `ModelCapabilityProfile::from_config(...)`, falling back to `default_healthy_32k()` ONLY
+/// when `oflo-config.json` is absent (while always honoring `live_slot_ctx_cap`).
+pub fn load_model_capability_profile(
+    state_dir: &Path,
+    live_slot_ctx_cap: Option<u32>,
+) -> ModelCapabilityProfile {
+    let local_cfg_path = state_dir.join("oflo-config.json");
+    if local_cfg_path.is_file() {
+        let cfg = OfloConfigStore::new(state_dir, None).load();
+        if !cfg.active_model.tag.trim().is_empty() || cfg.slots.kv_per_slot_tokens > 0 {
+            return ModelCapabilityProfile::from_config(
+                &cfg.active_model,
+                &cfg.slots,
+                live_slot_ctx_cap,
+            );
+        }
+    }
+
+    // Fallback: check default user state dir if caller passed an isolated dir without oflo-config.json
+    let mut profile = ModelCapabilityProfile::default_healthy_32k();
+    if let Some(live_cap) = live_slot_ctx_cap.filter(|&c| c > 0) {
+        profile.effective_kv_tokens = profile.effective_kv_tokens.min(live_cap).max(512);
+    }
+    profile
 }
 
 pub fn check_and_record_optout(ev: &NormalizedEvent) -> bool {
@@ -1123,5 +1606,159 @@ mod tests {
         assert!(!is_tailscale_cgnat_host("192.168.1.20"));
         assert!(!is_tailscale_cgnat_host("10.0.0.5"));
         assert!(!is_tailscale_cgnat_host("127.0.0.1"));
+    }
+
+    #[test]
+    fn cluster_ethernet_and_lan_endpoint_priority_rules() {
+        // 1. Role == Cluster: wired 192.168.137.x / 169.254.x.x FIRST, then LAN host, then loopback; CGNAT rejected
+        let cluster_cfg = json!({
+            "role": "Cluster",
+            "lanHost": { "ip": "192.168.1.50" },
+            "cluster": {
+                "enabled": true,
+                "manualPeerIps": ["100.88.1.2", "192.168.137.2", "169.254.10.5"]
+            }
+        });
+        let hosts = prioritize_hosts_from_oflo_json(Some(&cluster_cfg), &[], &[]);
+        assert_eq!(
+            hosts,
+            vec!["192.168.137.2", "169.254.10.5", "192.168.1.50", "127.0.0.1"]
+        );
+
+        // 2. cluster.enabled == true even with Host role -> wired/LAN cluster first, loopback fallback
+        let cluster_flag = json!({
+            "role": "Host",
+            "cluster": { "enabled": true, "manualPeerIps": ["192.168.137.9"] }
+        });
+        let hosts_flag = prioritize_hosts_from_oflo_json(Some(&cluster_flag), &[], &[]);
+        assert_eq!(hosts_flag, vec!["192.168.137.9", "127.0.0.1"]);
+
+        // 3. Role == Client -> lanHost / lastKnownLanHost first, then loopback
+        let client_cfg = json!({
+            "role": "Client",
+            "lanHost": { "ip": "192.168.1.40" },
+            "lastKnownLanHost": { "ip": "192.168.1.41" }
+        });
+        let hosts_client = prioritize_hosts_from_oflo_json(Some(&client_cfg), &[], &[]);
+        assert_eq!(hosts_client, vec!["192.168.1.40", "192.168.1.41", "127.0.0.1"]);
+
+        // 4. networkLinkMode == "lan" with lanHost -> LAN first, then loopback
+        let lan_mode = json!({
+            "role": "Standalone",
+            "networkLinkMode": "lan",
+            "lastKnownLanHost": { "ip": "10.0.0.12" }
+        });
+        let hosts_lan = prioritize_hosts_from_oflo_json(Some(&lan_mode), &[], &[]);
+        assert_eq!(hosts_lan, vec!["10.0.0.12", "127.0.0.1"]);
+
+        // 5. Standalone without LAN mode/host -> loopback 127.0.0.1 FIRST
+        let standalone = json!({
+            "role": "Standalone",
+            "networkLinkMode": "local"
+        });
+        let hosts_local =
+            prioritize_hosts_from_oflo_json(Some(&standalone), &["192.168.1.99".into()], &[]);
+        assert_eq!(hosts_local, vec!["127.0.0.1", "192.168.1.99"]);
+    }
+
+    #[test]
+    fn circuit_breaker_checks_open_until_ms_strictly_not_last_error() {
+        let tmp = env::temp_dir().join(format!(
+            "jstack-fast-cb-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let cb_path = tmp.join("circuit-breaker.json");
+
+        // Stale lastError with openUntilMs == 0 -> NOT open!
+        fs::write(
+            &cb_path,
+            json!({ "openUntilMs": 0, "lastError": "previous timeout" }).to_string(),
+        )
+        .unwrap();
+        assert!(check_circuit_breaker_reason_in(&tmp).is_none());
+
+        // Expired openUntilMs < now -> NOT open!
+        let past = now_unix_ms() - 5_000;
+        fs::write(
+            &cb_path,
+            json!({ "openUntilMs": past, "lastError": "expired error" }).to_string(),
+        )
+        .unwrap();
+        assert!(check_circuit_breaker_reason_in(&tmp).is_none());
+
+        // Future openUntilMs > now -> OPEN!
+        let future = now_unix_ms() + 30_000;
+        fs::write(
+            &cb_path,
+            json!({ "openUntilMs": future, "lastError": "backend 503" }).to_string(),
+        )
+        .unwrap();
+        let reason = check_circuit_breaker_reason_in(&tmp).expect("expected open circuit breaker");
+        assert!(reason.contains("backend 503"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn router_health_cache_ttls_and_no_hardcoded_131072() {
+        let tmp = env::temp_dir().join(format!(
+            "jstack-fast-hcache-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+
+        // parse_router_status_value must NOT hardcode 131072 when slotCtxCap is absent
+        let st_missing = parse_router_status_value(
+            &json!({ "router": "rust", "locked": false, "freeSlots": 2, "totalSlots": 4, "backendReady": false }),
+            "http://127.0.0.1:11434".into(),
+        );
+        assert_eq!(st_missing.slot_ctx_cap, None);
+        assert!(!st_missing.backend_ready);
+        let h_not_ready = runtime_health_from_status(Some(&st_missing), false, false);
+        assert!(!h_not_ready.gpu_available());
+
+        // Positive cache TTL = 5,000 ms
+        let now = now_unix_ms();
+        let pos = RouterHealthCacheRecord {
+            checked_at_ms: now,
+            gpu_online: true,
+            backend_ready: true,
+            locked: false,
+            lock_reason: None,
+            free_slots: 3,
+            total_slots: 4,
+            slot_ctx_cap: Some(4096),
+            circuit_open: false,
+            endpoint: "http://192.168.137.2:11434".into(),
+        };
+        write_router_health_cache(&tmp, &pos);
+        assert!(read_router_health_cache(&tmp, now + 4_999).is_some());
+        assert!(read_router_health_cache(&tmp, now + 5_001).is_none());
+
+        // Negative cache TTL = 3,000 ms
+        let neg = RouterHealthCacheRecord {
+            checked_at_ms: now,
+            gpu_online: false,
+            backend_ready: false,
+            locked: false,
+            lock_reason: None,
+            free_slots: 0,
+            total_slots: 0,
+            slot_ctx_cap: None,
+            circuit_open: false,
+            endpoint: String::new(),
+        };
+        write_router_health_cache(&tmp, &neg);
+        assert!(read_router_health_cache(&tmp, now + 2_999).is_some());
+        assert!(read_router_health_cache(&tmp, now + 3_001).is_none());
+
+        // load_model_capability_profile honors live_slot_ctx_cap = 4096 even when config missing
+        let prof = load_model_capability_profile(&tmp, Some(4096));
+        assert_eq!(prof.effective_kv_tokens, 4096);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

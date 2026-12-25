@@ -31,6 +31,7 @@ from graphify.auto.dirty import (
 from graphify.auto.git_exclude import ensure_git_exclude
 from graphify.auto.seed import render_seed
 from graphify.auto.models import AutoConfig
+from graphify.cues import build_and_write_cue_index
 
 _MAX_DRAIN_PASSES = 4
 _COALESCE_WINDOW_MS = 120
@@ -139,9 +140,19 @@ def publish_after_rebuild(
         graph_size = 0
         graph_mtime_ns = 0
 
-    # Zero-parse fast path when graph.json did not change on disk and auto_state is warm
+    gidx_path = out_dir / "cues.gidx"
+    sidecar_path = out_dir / "cues-sidecar.json"
+    gidx_stale = not gidx_path.is_file()
+    if not gidx_stale and sidecar_path.is_file():
+        try:
+            gidx_stale = sidecar_path.stat().st_mtime_ns > gidx_path.stat().st_mtime_ns
+        except OSError:
+            gidx_stale = True
+
+    # Zero-parse fast path when graph.json did not change on disk and auto_state + cues.gidx are warm
     if (
         not is_cold
+        and not gidx_stale
         and graph_data is None
         and graph_size > 0
         and prev_state.get("graph_size") == graph_size
@@ -187,7 +198,20 @@ def publish_after_rebuild(
 
     if not is_cold and delta_entry is None:
         # No structural symbol/edge changes (e.g. body-only/comment edit):
-        # refresh metadata without bumping revision or injecting empty deltas.
+        # refresh cues.gidx if missing/stale or files were modified (docstrings/lines may have changed),
+        # without bumping revision or injecting empty deltas.
+        if gidx_stale or modified_files:
+            try:
+                build_and_write_cue_index(
+                    root,
+                    graph_data,
+                    out_dir=out_dir,
+                    revision=prev_rev,
+                    graph_mtime_ns=graph_mtime_ns,
+                    graph_size=graph_size,
+                )
+            except Exception as exc:
+                log_auto_error("publish:cues_gidx", exc)
         updated_state = dict(prev_state)
         updated_state["checked_at"] = now
         updated_state["git_fingerprint"] = git_fp
@@ -264,6 +288,19 @@ def publish_after_rebuild(
         },
         "revisions": revisions,
     }
+    # Emit cues.gidx atomically BEFORE swapping auto_state.json (non-fatal fallback on corrupt input)
+    try:
+        build_and_write_cue_index(
+            root,
+            graph_data,
+            out_dir=out_dir,
+            revision=new_rev,
+            graph_mtime_ns=graph_mtime_ns,
+            graph_size=graph_size,
+        )
+    except Exception as exc:
+        log_auto_error("publish:cues_gidx", exc)
+
     # Commit barrier: auto_state.json swaps LAST
     write_json_atomic(out_dir / "auto_state.json", new_state)
     return new_state

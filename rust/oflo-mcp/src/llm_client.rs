@@ -2,7 +2,7 @@ use crate::telemetry_emit::{
     estimate_bpe_tokens, is_local_aide_test_mode, new_job_id, TelemetryEmitter, TelemetryParams,
 };
 use futures_util::StreamExt;
-use oflo_core::{lan_policy, OfloConfigStore, OfloRole};
+use oflo_core::{allows_wired_link_local, lan_policy, OfloConfigStore, OfloRole};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::env;
@@ -46,11 +46,21 @@ pub struct LlmResponse {
     pub is_error: bool,
     pub text: String,
     pub tier: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub is_transport_error: bool,
 }
 
 /// Validates a host string against `oflo_core::lan_policy`.
 /// Preserves RFC1918 LAN routes and loopback; explicitly REJECTS Tailscale `100.64.0.0/10` and public IPs!
 pub fn validate_lan_host(raw: &str) -> Result<String, String> {
+    validate_lan_host_with_link_local(raw, false)
+}
+
+pub fn validate_lan_host_with_link_local(
+    raw: &str,
+    allow_link_local: bool,
+) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty host".into());
@@ -64,7 +74,9 @@ pub fn validate_lan_host(raw: &str) -> Result<String, String> {
     if lan_policy::is_tailscale_cgnat(ip) {
         return Err(format!("Tailscale CGNAT address '{trimmed}' is forbidden"));
     }
-    if !lan_policy::is_trusted_lan_or_loopback(ip) {
+    let allowed = lan_policy::is_trusted_lan_or_loopback(ip)
+        || (allow_link_local && lan_policy::is_rfc3927_link_local(ip));
+    if !allowed {
         return Err(format!("Non-RFC1918 address '{trimmed}' is forbidden"));
     }
     Ok(lan_policy::normalize_ip(ip).to_string())
@@ -102,14 +114,15 @@ fn read_json_file_hosts(path: &Path, pointer: &[&str]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn push_resolved_endpoint(
+fn push_resolved_endpoint_with_policy(
     out: &mut Vec<ResolvedEndpoint>,
     raw_host: &str,
     router_port: u16,
     monitor_port: u16,
     tok: Option<String>,
+    allow_link_local: bool,
 ) {
-    let Ok(clean_ip) = validate_lan_host(raw_host) else {
+    let Ok(clean_ip) = validate_lan_host_with_link_local(raw_host, allow_link_local) else {
         return;
     };
     let ollama_base_url = format!("http://{clean_ip}:{router_port}");
@@ -128,6 +141,16 @@ fn push_resolved_endpoint(
         monitor_base_url,
         bearer_token: tok,
     });
+}
+
+fn push_resolved_endpoint(
+    out: &mut Vec<ResolvedEndpoint>,
+    raw_host: &str,
+    router_port: u16,
+    monitor_port: u16,
+    tok: Option<String>,
+) {
+    push_resolved_endpoint_with_policy(out, raw_host, router_port, monitor_port, tok, false);
 }
 
 /// Resolves ordered, strictly LAN-policy-validated inference + monitor endpoints using
@@ -194,29 +217,19 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
         }
     }
 
-    // 3. Authoritative OfloConfigStore LAN host (paired or lastKnownLanHost on Client)
-    if cfg.role == OfloRole::Client {
-        if let Some(ref lh) = cfg.lan_host {
-            push_resolved_endpoint(
-                &mut out,
-                &lh.ip,
-                lh.router_port,
-                lh.monitor_port,
-                default_token.clone(),
-            );
-        }
-        if let Some(ref lkh) = cfg.last_known_lan_host {
-            push_resolved_endpoint(
-                &mut out,
-                &lkh.ip,
-                lkh.router_port,
-                lkh.monitor_port,
-                default_token.clone(),
-            );
-        }
-    }
+    // 3. Automatic zero-setting endpoint priority derived from existing oflo-config.json:
+    //    - Cluster (`role == Cluster || cluster.enabled`): wired Ethernet / LAN cluster host
+    //      (`lan_host`, `cluster.manual_peer_ips`, `last_known_lan_host`) FIRST, then loopback.
+    //    - Client / paired LAN (`role == Client || (lan_host present && network_link_mode == lan)`):
+    //      `lan_host` / `last_known_lan_host` FIRST, then loopback.
+    //    - Standalone / Host: loopback `127.0.0.1` FIRST, then RFC1918 fallback routes.
+    let allow_link_local = allows_wired_link_local(&cfg);
+    let is_cluster_priority = cfg.role == OfloRole::Cluster || cfg.cluster.enabled;
+    let is_client_or_lan_priority = cfg.role == OfloRole::Client
+        || (cfg.lan_host.is_some()
+            && cfg.network_link_mode.as_str().eq_ignore_ascii_case("lan"));
 
-    // 4. Preserve existing valid RFC1918 LAN routes from local-aide/config.json & jstack.local.json
+    let mut fallback_lan_hosts: Vec<(String, u16)> = Vec::new();
     let local_aide_root = store
         .state_dir()
         .parent()
@@ -224,25 +237,124 @@ pub fn resolve_lan_endpoints(store: &OfloConfigStore) -> Vec<ResolvedEndpoint> {
     for h in read_json_file_hosts(&local_aide_root.join("config.json"), &["hosts"]) {
         let (host, port) = split_host_port(&h, router_port_default);
         if host != "127.0.0.1" && host != "localhost" {
-            push_resolved_endpoint(&mut out, &host, port, monitor_port_default, default_token.clone());
+            fallback_lan_hosts.push((host, port));
         }
     }
     let jstack_local = store.resolve_repo_root().join("jstack.local.json");
     for h in read_json_file_hosts(&jstack_local, &["localAide", "lanHosts"]) {
         let (host, port) = split_host_port(&h, router_port_default);
         if host != "127.0.0.1" && host != "localhost" {
-            push_resolved_endpoint(&mut out, &host, port, monitor_port_default, default_token.clone());
+            fallback_lan_hosts.push((host, port));
         }
     }
 
-    // 5. Loopback last
-    push_resolved_endpoint(
-        &mut out,
-        "127.0.0.1",
-        router_port_default,
-        monitor_port_default,
-        default_token,
-    );
+    if is_cluster_priority {
+        if let Some(ref lh) = cfg.lan_host {
+            push_resolved_endpoint_with_policy(
+                &mut out,
+                &lh.ip,
+                lh.router_port,
+                lh.monitor_port,
+                default_token.clone(),
+                allow_link_local,
+            );
+        }
+        for peer in &cfg.cluster.manual_peer_ips {
+            let (host, port) = split_host_port(peer, router_port_default);
+            push_resolved_endpoint_with_policy(
+                &mut out,
+                &host,
+                port,
+                monitor_port_default,
+                default_token.clone(),
+                allow_link_local,
+            );
+        }
+        if let Some(ref lkh) = cfg.last_known_lan_host {
+            push_resolved_endpoint_with_policy(
+                &mut out,
+                &lkh.ip,
+                lkh.router_port,
+                lkh.monitor_port,
+                default_token.clone(),
+                allow_link_local,
+            );
+        }
+        for (host, port) in &fallback_lan_hosts {
+            push_resolved_endpoint_with_policy(
+                &mut out,
+                host,
+                *port,
+                monitor_port_default,
+                default_token.clone(),
+                allow_link_local,
+            );
+        }
+        push_resolved_endpoint(
+            &mut out,
+            "127.0.0.1",
+            router_port_default,
+            monitor_port_default,
+            default_token,
+        );
+    } else if is_client_or_lan_priority {
+        if let Some(ref lh) = cfg.lan_host {
+            push_resolved_endpoint_with_policy(
+                &mut out,
+                &lh.ip,
+                lh.router_port,
+                lh.monitor_port,
+                default_token.clone(),
+                allow_link_local,
+            );
+        }
+        if let Some(ref lkh) = cfg.last_known_lan_host {
+            push_resolved_endpoint_with_policy(
+                &mut out,
+                &lkh.ip,
+                lkh.router_port,
+                lkh.monitor_port,
+                default_token.clone(),
+                allow_link_local,
+            );
+        }
+        for (host, port) in &fallback_lan_hosts {
+            push_resolved_endpoint_with_policy(
+                &mut out,
+                host,
+                *port,
+                monitor_port_default,
+                default_token.clone(),
+                allow_link_local,
+            );
+        }
+        push_resolved_endpoint(
+            &mut out,
+            "127.0.0.1",
+            router_port_default,
+            monitor_port_default,
+            default_token,
+        );
+    } else {
+        // Standalone / Host: loopback FIRST, then any discovered RFC1918 fallback routes
+        push_resolved_endpoint(
+            &mut out,
+            "127.0.0.1",
+            router_port_default,
+            monitor_port_default,
+            default_token.clone(),
+        );
+        for (host, port) in &fallback_lan_hosts {
+            push_resolved_endpoint_with_policy(
+                &mut out,
+                host,
+                *port,
+                monitor_port_default,
+                default_token.clone(),
+                allow_link_local,
+            );
+        }
+    }
     out
 }
 
@@ -368,7 +480,9 @@ impl LocalLlmClient {
         self.http.get_or_init(|| {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(4))
-                .pool_idle_timeout(Duration::from_secs(30))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(8)
+                .tcp_keepalive(Duration::from_secs(30))
                 .tcp_nodelay(true)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
@@ -390,6 +504,9 @@ impl LocalLlmClient {
                     "Local AI disabled ({reason}). Local models cannot be used right now—proceed directly on the cloud model."
                 ),
                 tier: "local-llm".into(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                is_transport_error: true,
             };
         }
 
@@ -404,6 +521,9 @@ impl LocalLlmClient {
                         is_error: true,
                         text: format!("oflo-mcp: file not found: {f}"),
                         tier: "local-llm".into(),
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        is_transport_error: true,
                     };
                 }
                 if remaining <= 500 {
@@ -420,6 +540,9 @@ impl LocalLlmClient {
                             is_error: true,
                             text: format!("oflo-mcp: read error for {f}: {e}"),
                             tier: "local-llm".into(),
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            is_transport_error: true,
                         };
                     }
                 }
@@ -439,6 +562,9 @@ impl LocalLlmClient {
                 is_error: true,
                 text: "oflo-mcp: empty prompt".into(),
                 tier: "local-llm".into(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                is_transport_error: true,
             };
         }
 
@@ -448,6 +574,9 @@ impl LocalLlmClient {
                 text: "oflo-mcp: offline (LOCAL_AIDE_OFFLINE=1) — proceed directly on the cloud model."
                     .into(),
                 tier: "local-llm".into(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                is_transport_error: true,
             };
         }
 
@@ -465,6 +594,9 @@ impl LocalLlmClient {
                 text: "oflo-mcp: no valid LAN or loopback inference endpoints configured (Tailscale is disabled). Proceed directly on the cloud model."
                     .into(),
                 tier: "local-llm".into(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                is_transport_error: true,
             };
         }
 
@@ -499,6 +631,7 @@ impl LocalLlmClient {
                         cache_hit: true,
                         status: "done".into(),
                         workspace_hint: req.workspace_hint.clone(),
+                        plugin_overhead: false,
                     });
                     self.telemetry.persist_finish_event(
                         &ev,
@@ -518,6 +651,9 @@ impl LocalLlmClient {
                         is_error: false,
                         text: trimmed.to_string(),
                         tier: "cache-hit".into(),
+                        prompt_tokens: est_prompt_tokens.max(0) as u64,
+                        completion_tokens: ret_tok.max(0) as u64,
+                        is_transport_error: false,
                     };
                 }
             }
@@ -626,6 +762,7 @@ impl LocalLlmClient {
                         cache_hit: stream_res.router_cache_hit,
                         status: "done".into(),
                         workspace_hint: req.workspace_hint.clone(),
+                        plugin_overhead: false,
                     });
                     self.telemetry.persist_finish_event(
                         &done_ev,
@@ -651,6 +788,9 @@ impl LocalLlmClient {
                         is_error: false,
                         text: stream_res.content,
                         tier: tier.into(),
+                        prompt_tokens: p_tok.max(0) as u64,
+                        completion_tokens: c_tok.max(0) as u64,
+                        is_transport_error: false,
                     };
                 }
                 Err(e) => {
@@ -680,6 +820,7 @@ impl LocalLlmClient {
             cache_hit: false,
             status: "error".into(),
             workspace_hint: req.workspace_hint,
+            plugin_overhead: false,
         });
         self.telemetry
             .persist_finish_event(&err_ev, &req.mode, prompt_bytes, 0);
@@ -696,6 +837,9 @@ impl LocalLlmClient {
                 "oflo-mcp: local inference unreachable ({last_err}). Proceed directly on the cloud model."
             ),
             tier: "local-llm".into(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            is_transport_error: true,
         }
     }
 

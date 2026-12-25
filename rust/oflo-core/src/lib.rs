@@ -8,6 +8,7 @@ pub mod dpapi;
 pub mod engine;
 pub mod gguf;
 pub mod github;
+pub mod graph_cues;
 pub mod graph_engine;
 pub mod harnesses;
 pub mod lan_discovery;
@@ -18,6 +19,8 @@ pub mod models;
 pub mod ollama;
 pub mod pricing;
 pub mod routing;
+pub mod routing_calibration;
+pub mod routing_profile;
 pub mod schedule;
 pub mod server_mode;
 pub mod sessions;
@@ -40,7 +43,7 @@ pub use cluster::{
 };
 pub use config::{
     allows_wired_link_local, compute_semantic_hash, merge_remote_host_config,
-    resolve_engine_target_mode, OfloConfigStore,
+    resolve_engine_target_mode, with_file_lock, write_atomic_file, OfloConfigStore,
 };
 pub use connectors::{
     contrast_ratio, dynamic_tier1_gap_px, parse_hex_rgb, relative_luminance,
@@ -65,14 +68,34 @@ pub use lan_server::{
     build_lan_router, start_lan_server, InferenceWatchdogState, LanServerState,
     WatchdogRecoveryDecision, DEFAULT_LAN_PORT,
 };
+pub use graph_cues::{
+    estimate_code_tokens, evaluate_warm_pre_grep, evaluate_warm_pre_read,
+    evaluate_warm_session_seed, evaluate_warm_turn_delta, fnv1a_64, normalize_rel_path,
+    tokenize_cue_query, CueLink, CueQueryHit, CueSurface, CueSymbol, CueTier, FileCentrality,
+    FileCueRecord, GraphCueReader, GraphCueStats, NetTokenDecision, NetTokenGate, SessionRoiLedger,
+    SessionRoiState, FNV1A_64_OFFSET, FNV1A_64_PRIME, GCUE_FLAG_SIDECAR_MERGED, GCUE_HEADER_SIZE,
+    GCUE_MAGIC, GCUE_VERSION,
+};
 pub use models::*;
 pub use ollama::{pull_via_http_endpoint, OllamaCatalogService, PipeRingBuffer};
 pub use pricing::ModelPricingService;
 pub use routing::{
-    classify_task_prompt, classify_tool_call, decide_route, decide_route_for_tier,
-    derive_escalation_key, has_hard_reasoning_keywords, is_high_risk_path, EscalationTracker,
-    HookAction, RouteDecision, RouteTarget, RuntimeHealth, TaskTier, ToolCallContext,
-    DEFAULT_ESCALATION_TTL_SECS,
+    classify_prompt_class, classify_task_class, classify_task_prompt, classify_tool_call,
+    decide_route, decide_route_for_tier, decide_route_v2, derive_escalation_key,
+    extract_task_features, has_hard_reasoning_keywords, is_high_risk_path, resolve_lambda,
+    EscalationTracker, HookAction, RouteDecision, RouteExplanation, RouteTarget, RuntimeHealth,
+    TaskFeatureVector, TaskTier, ToolCallContext, DEFAULT_ESCALATION_TTL_SECS,
+};
+pub use routing_calibration::{
+    evaluate_oscillation_samples, CalibrationBucket, CalibrationSnapshot, CalibrationStore,
+    OscillationDetector, OscillationHistory, OscillationReason, OscillationSample,
+    CALIBRATION_SCHEMA_VERSION, DEFAULT_DECAY_GAMMA, DEFAULT_LCB_Z,
+    DEFAULT_OSCILLATION_WINDOW_SECS, DEFAULT_PRIOR_STRENGTH_KAPPA, MAX_OSCILLATION_RING_LEN,
+};
+pub use routing_profile::{
+    classify_swarm_brief, has_frontier_math_or_reasoning_keywords, is_destructive_or_force_git,
+    is_git_zero_llm_only, is_routine_git_push_or_commit, quant_fidelity_factor, vram_fit_factor,
+    ModelCapabilityProfile, SwarmTaskClass, TaskClass,
 };
 pub use schedule::{
     is_within_window, is_within_window_naive, schedule_status, schedule_status_naive,
@@ -80,5 +103,7 @@ pub use schedule::{
 };
 pub use server_mode::ServerModeController;
 pub use sessions::{SafeSqliteSnapshot, ScanSnapshot, SessionUsageScanner};
-pub use telemetry::TelemetryStore;
+pub use telemetry::{
+    compute_net_cloud_tokens_saved, is_countable_for_savings, TelemetryStore,
+};
 pub use usage::aggregate_dashboard;

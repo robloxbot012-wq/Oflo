@@ -54,10 +54,18 @@ def _make_repo(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     repo.mkdir()
     (repo / "pyproject.toml").write_text("[project]\nname='app'\n", encoding="utf-8")
     auth = ["def authenticate_user(token):", "    return verify_token(token)", "", "def verify_token(token):", "    return bool(token)", ""]
-    auth += [f"# filler line {i}" for i in range(95)]
+    auth += [f"# auth verification audit comment padding line {i} for realistic token volume" for i in range(210)]
     (repo / "auth.py").write_text("\n".join(auth), encoding="utf-8")
-    billing = ["def charge_card(amount):", "    return amount"] + [f"# pad {i}" for i in range(90)]
+    billing = [
+        '"""Billing charge processor and ledger settlement helpers."""',
+        "def charge_card(amount):",
+        "    return amount",
+    ] + [f"# billing ledger settlement padding line {i} for net-positive token volume" for i in range(215)]
     (repo / "billing.py").write_text("\n".join(billing), encoding="utf-8")
+    small = ["def small_helper():", "    return 1"] + [f"# pad {i}" for i in range(88)]
+    (repo / "small_util.py").write_text("\n".join(small), encoding="utf-8")
+    for idx in range(5):
+        (repo / f"svc_{idx}.py").write_text(f"def service_op_{idx}(x):\n    return x + {idx}\n", encoding="utf-8")
     env = dict(os.environ)
     env["GRAPHIFY_AUTO_HOME"] = str(tmp_path / "auto_home")
     env["GRAPHIFY_AUTO_ALLOW_ROOTS"] = str(tmp_path)
@@ -81,6 +89,9 @@ def test_claude_seed_guard_and_delta_over_hook_specific_output(tmp_path):
 
     def read(path: Path) -> dict:
         return _run_hook("claude", "PreToolUse", {"session_id": "claude-1", "cwd": str(repo), "tool_name": "Read", "tool_input": {"file_path": str(path)}}, env)
+
+    # Small file (<=100 lines) cleanly passes through under NetTokenGate
+    assert read(repo / "small_util.py") == {}
 
     denied = read(repo / "billing.py")["hookSpecificOutput"]
     assert denied["permissionDecision"] == "deny"

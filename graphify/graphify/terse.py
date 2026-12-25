@@ -88,8 +88,9 @@ class TerseGraph:
     callee) without any canonicalization to undo.
     """
 
-    def __init__(self, raw: dict, root: Path):
+    def __init__(self, raw: dict, root: Path, *, graph_path: Path | None = None):
         self.root = root
+        self.graph_path = graph_path
         self.nodes: dict[str, dict] = {}
         for n in raw.get("nodes") or []:
             nid = n.get("id")
@@ -147,7 +148,40 @@ def load_graph(graph_path: str) -> "TerseGraph | tuple[None, str]":
     except Exception as exc:  # noqa: BLE001 - surface any parse failure terse-style
         return None, f"error: could not load graph: {exc}"
     root = graph_root_for(gp)
-    return TerseGraph(raw, root)
+    return TerseGraph(raw, root, graph_path=gp)
+
+
+def _gidx_path_for_graph(graph: TerseGraph) -> Path | None:
+    if graph.graph_path is None:
+        return None
+    cand = graph.graph_path.parent / "cues.gidx"
+    return cand if cand.is_file() else None
+
+
+def _cue_record_for_file(graph: TerseGraph, source_file: str) -> dict | None:
+    gidx = _gidx_path_for_graph(graph)
+    if gidx is None or not source_file:
+        return None
+    from graphify.cues import lookup_file_gidx
+
+    return lookup_file_gidx(gidx, source_file)
+
+
+def _format_cue_footer(rec: dict, *, max_cues: int = 5) -> list[str]:
+    lines: list[str] = []
+    summary = str(rec.get("summary") or "").strip()
+    if summary:
+        lines.append(f"Summary: {summary}")
+    cues = rec.get("cues") or []
+    if cues:
+        items = [
+            f"{c.get('label')} ({c.get('file')}:{c.get('line')}, {c.get('rel')})"
+            for c in cues[:max_cues]
+            if c.get("file")
+        ]
+        if items:
+            lines.append("See also: " + "; ".join(items))
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +441,12 @@ def cmd_def(graph: TerseGraph, name: str, out, err) -> int:
     # def LISTS every definition (ambiguity is the answer here, not a refusal).
     for n in nodes:
         print(_fmt_def(graph, n), file=out)
+    if len(nodes) == 1:
+        sf = str(nodes[0].get("source_file") or "")
+        rec = _cue_record_for_file(graph, sf)
+        if rec is not None:
+            for line in _format_cue_footer(rec, max_cues=5):
+                print(line, file=out)
     return EXIT_OK
 
 
@@ -833,9 +873,99 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
     if not rows:
         print(f"no symbols recorded for '{target}'", file=out)
         return EXIT_OK
+    cue_recs: list[dict] = []
+    if len(source_files) == 1:
+        only_sf = next(iter(source_files))
+        rec = _cue_record_for_file(graph, only_sf)
+        if rec is not None:
+            cue_recs.append(rec)
+            if rec.get("summary"):
+                print(f"Summary: {rec['summary']}", file=out)
     for line, sf, label in sorted(rows, key=lambda r: (r[1], r[0], r[2])):
         loc = f"{sf}:{line}" if line else sf
         print(f"{loc}  {label}", file=out)
+    for rec in cue_recs:
+        cues = rec.get("cues") or []
+        if cues:
+            items = [
+                f"{c.get('label')} ({c.get('file')}:{c.get('line')}, {c.get('rel')})"
+                for c in cues[:5]
+                if c.get("file")
+            ]
+            if items:
+                print("See also: " + "; ".join(items), file=out)
+    return EXIT_OK
+
+
+def cmd_cues(
+    graph_path: str,
+    target: str,
+    out,
+    err,
+    *,
+    as_json: bool = False,
+) -> int:
+    """Fast cue + summary lookup reading cues.gidx directly (fallback to graph.json)."""
+    import json as _json
+    from graphify.cues import build_cue_records, find_file_gidx, normalize_rel_path
+    from graphify.paths import graph_root_for
+
+    gp = Path(graph_path).resolve()
+    gidx = gp.parent / "cues.gidx"
+    rec: dict | None = None
+    if gidx.is_file():
+        rec = find_file_gidx(gidx, target)
+    if rec is None:
+        if not gp.exists():
+            print(f"error: neither cues.gidx nor graph file found at {gp.parent}", file=err)
+            return 1
+        loaded = load_graph(str(gp))
+        if isinstance(loaded, tuple):
+            print(loaded[1], file=err)
+            return 1
+        raw_graph = {"nodes": list(loaded.nodes.values()), "links": loaded.links}
+        records, _, _ = build_cue_records(raw_graph, graph_root_for(gp))
+        norm_t = normalize_rel_path(target).lower()
+        bn_t = norm_t.rsplit("/", 1)[-1]
+        for r in records:
+            rp = normalize_rel_path(r.get("relPath", "")).lower()
+            if rp == norm_t or rp.endswith("/" + norm_t) or rp.rsplit("/", 1)[-1] == bn_t:
+                rec = r
+                break
+            for s in r.get("symbols") or ():
+                if str(s.get("label") or "").rstrip("()").lstrip(".").lower() == bn_t:
+                    rec = r
+                    break
+            if rec is not None:
+                break
+
+    if rec is None:
+        print(f"not found: no cue record matching '{target}'", file=err)
+        return EXIT_NOT_FOUND
+
+    if as_json:
+        print(_json.dumps(rec, indent=2, ensure_ascii=False), file=out)
+        return EXIT_OK
+
+    print(
+        f"{rec['relPath']}  ({rec.get('lines', 0)}L, ~{rec.get('rawTokens', 0)} tok, "
+        f"in={rec.get('inDegree', 0)} out={rec.get('outDegree', 0)} blast={rec.get('affectedFilesEst', 0)})",
+        file=out,
+    )
+    if rec.get("summary"):
+        print(f"Summary [{rec.get('summarySource', 'ast')}]: {rec['summary']}", file=out)
+    syms = rec.get("symbols") or []
+    if syms:
+        sym_str = ", ".join(f"{s['label']}:{s['line']}" for s in syms[:10])
+        print(f"Symbols: {sym_str}", file=out)
+    cues = rec.get("cues") or []
+    if cues:
+        print("See also:", file=out)
+        for c in cues[:5]:
+            print(
+                f"  - {c['label']} ({c['file']}:{c['line']}, {c['rel']}, score={c.get('score', 0):.3f})",
+                file=out,
+            )
     return EXIT_OK
 
 

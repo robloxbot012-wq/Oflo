@@ -1,19 +1,285 @@
 use crate::llm_client::{LlmRequest, LocalLlmClient};
 use crate::telemetry_emit::TelemetryEmitter;
 use crate::zero_llm::{
-    apply_text_patches, is_sensitive_write_path, parse_json_object_loose, write_file_atomic,
+    apply_text_patches, build_kv_bounded_cue_hints, cap_text_to_token_budget, find_graphify_root,
+    is_sensitive_write_path, parse_json_object_loose, to_repo_rel_path, write_file_atomic,
     TextPatch,
 };
 use chrono::Utc;
-use oflo_core::{ModelPricingService, OfloConfigStore};
+use oflo_core::{
+    CueTier, GraphCueReader, ModelCapabilityProfile, ModelPricingService, OfloConfigStore,
+};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+const MAX_INPROCESS_HOPS: usize = 3;
+const MAX_READ_SLICE_LINES: usize = 120;
+const MAX_READ_SLICE_BYTES: usize = 8192;
+
+/// Computes the worker Graphify cue token cap: `<= min(600, (0.12 * effective_kv_tokens) as usize)`.
+pub(crate) fn agent_kv_cue_budget(effective_kv_tokens: usize) -> usize {
+    600usize.min(((effective_kv_tokens as f64) * 0.12) as usize)
+}
+
+/// Builds a KV-bounded Graphify cue header covering `owns[]` and optional `prompt` keywords.
+pub(crate) fn build_agent_graph_header(
+    workspace: &Path,
+    owns: &[String],
+    prompt: &str,
+    effective_kv_tokens: usize,
+) -> String {
+    let budget = agent_kv_cue_budget(effective_kv_tokens);
+    build_kv_bounded_cue_hints(workspace, owns, prompt, budget)
+}
+
+fn resolve_safe_read_path(workspace: &Path, read_roots: &[String], raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_sensitive_write_path(trimmed) {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    let candidate = if p.is_absolute() {
+        p
+    } else {
+        // Reject parent traversal (`..`) for relative paths
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        workspace.join(p)
+    };
+    if is_sensitive_write_path(&candidate.to_string_lossy()) || !candidate.is_file() {
+        return None;
+    }
+    let canon_file = fs::canonicalize(&candidate).ok()?;
+    if let Ok(canon_ws) = fs::canonicalize(workspace) {
+        if canon_file.starts_with(&canon_ws) {
+            return Some(canon_file);
+        }
+    }
+    for root in read_roots {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            if canon_file.starts_with(&canon_root) {
+                return Some(canon_file);
+            }
+        }
+    }
+    None
+}
+
+/// Serves an in-process Graphify / bounded file-slice tool request emitted by a local agent
+/// (`graph_lookup`, `graph_query`, `read_slice`) in `<1 ms` with zero cloud tokens.
+pub(crate) fn execute_inprocess_tool(
+    workspace: &Path,
+    read_roots: &[String],
+    tool_obj: &Value,
+    max_result_tokens: usize,
+) -> Option<(String, String)> {
+    let tool = tool_obj
+        .get("tool")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    let graph_root = find_graphify_root(workspace);
+
+    match tool.as_str() {
+        "graph_lookup" => {
+            let target = tool_obj
+                .get("target")
+                .or_else(|| tool_obj.get("file"))
+                .or_else(|| tool_obj.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() {
+                return Some((tool, "graph_lookup: missing 'target'".into()));
+            }
+            let Ok(reader) = GraphCueReader::open(&graph_root) else {
+                return Some((tool, "graph_lookup: cues.gidx unavailable in workspace.".into()));
+            };
+            let rel = to_repo_rel_path(&graph_root, target);
+            let out = if let Some(rec) = reader.lookup_file(&rel) {
+                GraphCueReader::format_cue_card(&rec, CueTier::EmitFull)
+            } else {
+                let hits = reader.query_tokens(target, 3);
+                if hits.is_empty() {
+                    format!("graph_lookup: no entry matching '{target}'.")
+                } else {
+                    hits.iter()
+                        .map(|h| GraphCueReader::format_cue_card(&h.record, CueTier::EmitCompact))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            };
+            Some((tool, cap_text_to_token_budget(&out, max_result_tokens)))
+        }
+        "graph_query" => {
+            let query = tool_obj
+                .get("query")
+                .or_else(|| tool_obj.get("target"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                return Some((tool, "graph_query: missing 'query'".into()));
+            }
+            let Ok(reader) = GraphCueReader::open(&graph_root) else {
+                return Some((tool, "graph_query: cues.gidx unavailable in workspace.".into()));
+            };
+            let hits = reader.query_tokens(query, 5);
+            let out = if hits.is_empty() {
+                format!("graph_query: no matches for '{query}'.")
+            } else {
+                hits.iter()
+                    .map(|h| GraphCueReader::format_cue_card(&h.record, CueTier::EmitCompact))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Some((tool, cap_text_to_token_budget(&out, max_result_tokens)))
+        }
+        "read_slice" => {
+            let file = tool_obj
+                .get("file")
+                .or_else(|| tool_obj.get("path"))
+                .or_else(|| tool_obj.get("target"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let start = tool_obj
+                .get("start")
+                .or_else(|| tool_obj.get("startLine"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            let end_req = tool_obj
+                .get("end")
+                .or_else(|| tool_obj.get("endLine"))
+                .and_then(Value::as_u64)
+                .unwrap_or((start + 60) as u64) as usize;
+            let end = end_req
+                .max(start)
+                .min(start.saturating_add(MAX_READ_SLICE_LINES - 1));
+            let Some(abs_path) = resolve_safe_read_path(workspace, read_roots, file) else {
+                return Some((
+                    tool,
+                    format!("read_slice: file not found or outside workspace/readRoots: {file}"),
+                ));
+            };
+            let Ok(raw) = fs::read_to_string(&abs_path) else {
+                return Some((tool, format!("read_slice: failed reading {file}")));
+            };
+            let lines: Vec<&str> = raw.lines().collect();
+            if lines.is_empty() {
+                return Some((tool, format!("=== {file} (empty file) ===")));
+            }
+            let s = start.min(lines.len());
+            let e = end.min(lines.len());
+            let mut body = format!("=== {file} L{s}-L{e} of {} ===\n", lines.len());
+            for (idx, line) in lines[s - 1..e].iter().enumerate() {
+                let row = format!("{}: {line}\n", s + idx);
+                if body.len() + row.len() > MAX_READ_SLICE_BYTES {
+                    body.push_str("...(slice byte cap reached)\n");
+                    break;
+                }
+                body.push_str(&row);
+            }
+            Some((tool, cap_text_to_token_budget(&body, max_result_tokens)))
+        }
+        _ => None,
+    }
+}
+
+fn path_is_within_owns(workspace: &Path, owns: &[String], candidate: &Path) -> bool {
+    if owns.is_empty() {
+        return true;
+    }
+    let norm_cand = to_repo_rel_path(workspace, &candidate.to_string_lossy()).to_ascii_lowercase();
+    for own in owns {
+        let own_clean = own.trim().trim_end_matches('*').trim_end_matches(['/', '\\']);
+        if own_clean.is_empty() {
+            continue;
+        }
+        let norm_own = to_repo_rel_path(workspace, own_clean).to_ascii_lowercase();
+        if norm_cand == norm_own
+            || norm_cand.starts_with(&format!("{norm_own}/"))
+            || norm_cand.ends_with(&format!("/{norm_own}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Applies edits returned by the local agent, supporting both exact text patches on existing files
+/// AND clean new-file creation (when file does not exist yet or `target` is empty / `"entire file"`).
+pub(crate) fn apply_agent_edits(
+    workspace: &Path,
+    owns: &[String],
+    parsed: &Value,
+) -> Vec<String> {
+    let mut files_changed = Vec::new();
+    let Some(edits) = parsed.get("edits").and_then(Value::as_array) else {
+        return files_changed;
+    };
+    for e in edits {
+        let Some(ep) = e.get("path").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if ep.is_empty() {
+            continue;
+        }
+        let tgt = e.get("target").and_then(Value::as_str).unwrap_or("");
+        let Some(rep) = e.get("replacement").and_then(Value::as_str) else {
+            continue;
+        };
+        let p = PathBuf::from(ep);
+        if !p.is_absolute() && p.components().any(|c| matches!(c, Component::ParentDir)) {
+            continue;
+        }
+        let full = if p.is_absolute() { p } else { workspace.join(p) };
+        if is_sensitive_write_path(&full.to_string_lossy()) {
+            continue;
+        }
+        if !path_is_within_owns(workspace, owns, &full) {
+            continue;
+        }
+        let trimmed_tgt = tgt.trim();
+        let is_full_write = !full.is_file()
+            || trimmed_tgt.is_empty()
+            || trimmed_tgt.eq_ignore_ascii_case("entire file")
+            || trimmed_tgt.eq_ignore_ascii_case("__new_file__");
+
+        if is_full_write {
+            if let Some(parent) = full.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+            if write_file_atomic(&full, rep).is_ok() {
+                files_changed.push(ep.to_string());
+            }
+        } else if let Ok(orig) = fs::read_to_string(&full) {
+            let applied = apply_text_patches(
+                &orig,
+                &[TextPatch {
+                    target: tgt.to_string(),
+                    replacement: rep.to_string(),
+                }],
+                false,
+            );
+            if applied.ok && write_file_atomic(&full, &applied.content).is_ok() {
+                files_changed.push(ep.to_string());
+            }
+        }
+    }
+    files_changed
+}
+
 /// Lightweight native Rust worker invoked by `oflo-mcp agent-worker --job-file <path>`.
-/// Executes a bounded local LLM task, applies optional file edits inside owned workspace paths,
-/// and updates `<jobId>.json` atomically.
+/// Injects KV-bounded Graphify associative cues, supports a bounded 3-hop in-process tool loop
+/// (`graph_lookup`, `graph_query`, `read_slice`), applies patches or creates new files inside
+/// owned workspace paths, and updates `<jobId>.json` atomically.
 pub async fn run_worker(args: &[String]) -> i32 {
     let mut job_file: Option<PathBuf> = None;
     let mut i = 0;
@@ -65,6 +331,16 @@ pub async fn run_worker(args: &[String]) -> i32 {
                 .collect()
         })
         .unwrap_or_default();
+    let read_roots: Vec<String> = state
+        .get("readRoots")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
 
     update_job_state(&path, &mut state, "running", 1, "running local LLM", "", "");
 
@@ -73,6 +349,18 @@ pub async fn run_worker(args: &[String]) -> i32 {
     let telemetry = Arc::new(TelemetryEmitter::new(Arc::clone(&store), pricing));
     let llm = LocalLlmClient::new(Arc::clone(&store), telemetry);
 
+    let cfg = store.load();
+    let profile = ModelCapabilityProfile::from_config(&cfg.active_model, &cfg.slots, None);
+    let effective_kv = profile.effective_kv_tokens as usize;
+    let ws_path = PathBuf::from(&workspace);
+
+    let graph_header = build_agent_graph_header(&ws_path, &owns, &prompt, effective_kv);
+    let graph_section = if graph_header.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{graph_header}")
+    };
+
     let context_files: Vec<String> = owns
         .iter()
         .map(|o| {
@@ -80,69 +368,92 @@ pub async fn run_worker(args: &[String]) -> i32 {
             if p.is_absolute() {
                 p
             } else {
-                Path::new(&workspace).join(p)
+                ws_path.join(p)
             }
         })
         .filter(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    let res = llm
-        .run(LlmRequest {
-            mode: "local-agent".into(),
-            prompt: format!(
-                "Workspace: {workspace}\nRole: {name}\nTask:\n{prompt}\n\nIf edits are needed, you may include JSON {{\"edits\":[{{\"path\":\"...\",\"target\":\"...\",\"replacement\":\"...\"}}]}}; otherwise provide a concise summary."
-            ),
-            system_prompt: "You are an autonomous local engineering agent. Execute the task concisely and accurately.".into(),
-            files: context_files,
-            summary: format!("Agent: {name}"),
-            workspace_hint: workspace.clone(),
-            num_predict: 4096,
-            timeout_ms: 60_000,
-        })
-        .await;
+    let sys_prompt = "You are an autonomous local engineering agent with in-process Graphify graph tools.\n\
+Before your final answer, you may optionally request up to 3 fast local tool lookups by outputting ONLY a single JSON object:\n\
+- {\"tool\":\"graph_lookup\",\"target\":\"relative/path_or_symbol\"}\n\
+- {\"tool\":\"graph_query\",\"query\":\"keywords\"}\n\
+- {\"tool\":\"read_slice\",\"file\":\"relative/path\",\"start\":1,\"end\":80}\n\
+When ready to finish, output either a concise summary or JSON edits: \
+{\"edits\":[{\"path\":\"...\",\"target\":\"exact verbatim text or 'entire file' for new files\",\"replacement\":\"...\"}]}.";
 
-    if res.is_error {
-        update_job_state(&path, &mut state, "error", 1, "llm_error", "", &res.text);
-        return 1;
-    }
+    let mut conversation = format!(
+        "Workspace: {workspace}\nRole: {name}\nOwns: {:?}{graph_section}\n\nTask:\n{prompt}",
+        owns
+    );
 
-    let mut files_changed = Vec::new();
-    if let Some(parsed) = parse_json_object_loose(&res.text) {
-        if let Some(edits) = parsed.get("edits").and_then(Value::as_array) {
-            for e in edits {
-                let Some(ep) = e.get("path").and_then(Value::as_str) else { continue };
-                let Some(tgt) = e.get("target").and_then(Value::as_str) else { continue };
-                let Some(rep) = e.get("replacement").and_then(Value::as_str) else { continue };
-                let full = if Path::new(ep).is_absolute() {
-                    PathBuf::from(ep)
+    let hop_result_budget = agent_kv_cue_budget(effective_kv).max(200);
+    let mut final_text = String::new();
+    let mut step = 1usize;
+
+    for hop in 0..=MAX_INPROCESS_HOPS {
+        step = hop + 1;
+        let res = llm
+            .run(LlmRequest {
+                mode: "local-agent".into(),
+                prompt: conversation.clone(),
+                system_prompt: sys_prompt.into(),
+                files: if hop == 0 {
+                    context_files.clone()
                 } else {
-                    Path::new(&workspace).join(ep)
-                };
-                if is_sensitive_write_path(&full.to_string_lossy()) || !full.is_file() {
-                    continue;
-                }
-                if let Ok(orig) = fs::read_to_string(&full) {
-                    let applied = apply_text_patches(
-                        &orig,
-                        &[TextPatch {
-                            target: tgt.to_string(),
-                            replacement: rep.to_string(),
-                        }],
-                        false,
-                    );
-                    if applied.ok && write_file_atomic(&full, &applied.content).is_ok() {
-                        files_changed.push(ep.to_string());
+                    Vec::new()
+                },
+                summary: format!("Agent: {name} (step {step})"),
+                workspace_hint: workspace.clone(),
+                num_predict: 4096,
+                timeout_ms: 60_000,
+            })
+            .await;
+
+        if res.is_error {
+            update_job_state(&path, &mut state, "error", step, "llm_error", "", &res.text);
+            return 1;
+        }
+
+        if hop < MAX_INPROCESS_HOPS {
+            if let Some(parsed) = parse_json_object_loose(&res.text) {
+                if parsed.get("edits").is_none() {
+                    if let Some((tool_name, tool_output)) =
+                        execute_inprocess_tool(&ws_path, &read_roots, &parsed, hop_result_budget)
+                    {
+                        update_job_state(
+                            &path,
+                            &mut state,
+                            "running",
+                            step,
+                            &format!("in-process tool: {tool_name}"),
+                            "",
+                            "",
+                        );
+                        conversation.push_str(&format!(
+                            "\n\n=== TOOL RESULT ({tool_name}, 0-LLM) ===\n{tool_output}\n\nContinue with the next tool lookup or return your final answer/edits JSON."
+                        ));
+                        continue;
                     }
                 }
             }
         }
+
+        final_text = res.text;
+        break;
     }
+
+    let files_changed = if let Some(parsed) = parse_json_object_loose(&final_text) {
+        apply_agent_edits(&ws_path, &owns, &parsed)
+    } else {
+        Vec::new()
+    };
 
     if let Some(m) = state.as_object_mut() {
         m.insert("filesChanged".into(), json!(files_changed));
     }
-    update_job_state(&path, &mut state, "done", 1, "completed", &res.text, "");
+    update_job_state(&path, &mut state, "done", step, "completed", &final_text, "");
     0
 }
 
