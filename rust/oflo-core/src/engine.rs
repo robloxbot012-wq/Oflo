@@ -620,7 +620,24 @@ pub fn build_llama_server_args(
         a.push(format!("{lora}:{scale}"));
     }
 
-    // LAN Cluster pooling & speculative draft extensions (--rpc, --split-mode, --tensor-split, -ot, --model-draft)
+    // LAN Cluster pooling & speculative draft extensions (--device, --rpc, --split-mode, --tensor-split, -ot, --model-draft)
+    if let Some(dev_val) = cfg.get("deviceOrder") {
+        let joined = match dev_val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        };
+        if !joined.is_empty() {
+            a.push("--device".into());
+            a.push(joined);
+        }
+    }
     if let Some(rpc_val) = cfg.get("rpcEndpoints") {
         let joined = match rpc_val {
             Value::String(s) => s.trim().to_string(),
@@ -843,6 +860,138 @@ pub async fn wait_for_health_or_exit(
     Ok(false)
 }
 
+/// Stops ONLY the tracked `llama-server` process from `state_dir/llama-server.pid`,
+/// preserving `jstack-router` (`:11434`), `oflo-verifyd`, and any co-resident draft/slot servers.
+pub fn stop_llama_server_only(state_dir: &Path) -> EngineStopResult {
+    let mut stopped = Vec::new();
+    let mut warnings = Vec::new();
+    let pid_path = state_dir.join("llama-server.pid");
+    if let Ok(raw) = fs::read_to_string(&pid_path) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid > 0 {
+                #[cfg(windows)]
+                {
+                    let mut graceful = Command::new("taskkill");
+                    graceful
+                        .args(["/PID", &pid.to_string(), "/T"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    hide_window(&mut graceful);
+                    let ok = graceful.status().is_ok_and(|s| s.success());
+                    if !ok {
+                        let mut forced = Command::new("taskkill");
+                        forced
+                            .args(["/F", "/T", "/PID", &pid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        hide_window(&mut forced);
+                        match forced.status() {
+                            Ok(st) if st.success() => stopped.push(format!("llama-server(pid={pid})")),
+                            Ok(_) => {}
+                            Err(e) => warnings.push(format!("taskkill pid {pid}: {e}")),
+                        }
+                    } else {
+                        stopped.push(format!("llama-server(pid={pid})"));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                    stopped.push(format!("llama-server(pid={pid})"));
+                }
+            }
+        }
+        let _ = fs::remove_file(&pid_path);
+    }
+
+    EngineStopResult {
+        ok: true,
+        stopped_images: stopped,
+        warnings,
+    }
+}
+
+/// Physics-based RPC model load timeout clamped into `30s..=240s` so multi-GB remote layer
+/// streaming over 1GbE, 2.5GbE, or Wi-Fi is never killed mid-transfer.
+pub fn compute_rpc_load_timeout(remote_bytes: u64, link_bytes_per_sec: u64) -> Duration {
+    if remote_bytes == 0 {
+        return Duration::from_secs(45);
+    }
+    let bps = link_bytes_per_sec.max(5 * 1024 * 1024) as f64;
+    let est_secs = 20.0 + ((remote_bytes as f64) / bps) * 1.8;
+    Duration::from_secs(est_secs.round().clamp(30.0, 240.0) as u64)
+}
+
+/// Spawns `llama-server` with consistent CUDA environment (`GGML_CUDA_ENABLE_UNIFIED_MEMORY=0`,
+/// `cuda_v13`/`cuda_v12` `PATH`, `current_dir`), log redirection (`llama-server-prod.log`),
+/// and PID tracking (`state_dir/llama-server.pid`).
+pub fn spawn_llama_server_configured(
+    state_dir: &Path,
+    engine_exe: &Path,
+    engine_cfg: &Value,
+    engine_host: &str,
+    engine_port: u16,
+    model_path: &str,
+) -> Result<u32, String> {
+    fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
+    let ls_args = build_llama_server_args(engine_cfg, engine_host, engine_port, model_path);
+    let ls_log_path = state_dir.join("llama-server-prod.log");
+    let ls_stdout = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ls_log_path)
+        .map_err(|e| format!("Failed opening {}: {e}", ls_log_path.display()))?;
+    let ls_stderr = ls_stdout
+        .try_clone()
+        .map_err(|e| format!("Failed cloning log handle: {e}"))?;
+
+    let mut ls_cmd = Command::new(engine_exe);
+    ls_cmd
+        .args(&ls_args)
+        .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(ls_stdout))
+        .stderr(Stdio::from(ls_stderr));
+
+    if let Some(lib_dir) = engine_exe.parent() {
+        let cuda13 = lib_dir.join("cuda_v13");
+        let cuda12 = lib_dir.join("cuda_v12");
+        let use_dir = if cuda13.is_dir() {
+            cuda13
+        } else if cuda12.is_dir() {
+            cuda12
+        } else {
+            lib_dir.to_path_buf()
+        };
+        if let Ok(cur_path) = env::var("PATH") {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            ls_cmd.env(
+                "PATH",
+                format!(
+                    "{}{sep}{}{sep}{cur_path}",
+                    use_dir.display(),
+                    lib_dir.display()
+                ),
+            );
+        }
+        if use_dir.is_dir() {
+            ls_cmd.current_dir(&use_dir);
+        }
+    }
+    hide_window(&mut ls_cmd);
+
+    let ls_child = ls_cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning {}: {e}", engine_exe.display()))?;
+    let pid = ls_child.id();
+    let _ = fs::write(state_dir.join("llama-server.pid"), pid.to_string());
+    Ok(pid)
+}
+
 /// Stops running `jstack-router`, `llama-server`, and `ollama` processes cleanly.
 pub fn stop_engine_stack() -> EngineStopResult {
     let mut stopped = Vec::new();
@@ -920,61 +1069,14 @@ pub async fn start_engine_stack(
         ));
     }
 
-    let ls_args = build_llama_server_args(
+    let engine_pid = spawn_llama_server_configured(
+        state_dir,
+        &plan.engine_exe,
         &plan.engine_config,
         &plan.engine_host,
         plan.engine_port,
         &staged_model_path,
-    );
-    let ls_log_path = state_dir.join("llama-server-prod.log");
-    let ls_stdout = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ls_log_path)
-        .map_err(|e| format!("Failed opening {}: {e}", ls_log_path.display()))?;
-    let ls_stderr = ls_stdout
-        .try_clone()
-        .map_err(|e| format!("Failed cloning log handle: {e}"))?;
-
-    let mut ls_cmd = Command::new(&plan.engine_exe);
-    ls_cmd
-        .args(&ls_args)
-        .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(ls_stdout))
-        .stderr(Stdio::from(ls_stderr));
-
-    if let Some(lib_dir) = plan.engine_exe.parent() {
-        let cuda13 = lib_dir.join("cuda_v13");
-        let cuda12 = lib_dir.join("cuda_v12");
-        let use_dir = if cuda13.is_dir() {
-            cuda13
-        } else if cuda12.is_dir() {
-            cuda12
-        } else {
-            lib_dir.to_path_buf()
-        };
-        if let Ok(cur_path) = env::var("PATH") {
-            let sep = if cfg!(windows) { ";" } else { ":" };
-            ls_cmd.env(
-                "PATH",
-                format!(
-                    "{}{sep}{}{sep}{cur_path}",
-                    use_dir.display(),
-                    lib_dir.display()
-                ),
-            );
-        }
-        if use_dir.is_dir() {
-            ls_cmd.current_dir(&use_dir);
-        }
-    }
-    hide_window(&mut ls_cmd);
-
-    let ls_child = ls_cmd
-        .spawn()
-        .map_err(|e| format!("Failed spawning {}: {e}", plan.engine_exe.display()))?;
-    let engine_pid = ls_child.id();
+    )?;
 
     let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
     let engine_healthy =
@@ -1195,27 +1297,68 @@ pub struct RpcPoolReconfigureOutcome {
     pub error_detail: Option<String>,
 }
 
-/// Atomically reconfigures ServerPC `llama-server` between Solo and Wired `--rpc` pooling:
-/// 1. Notifies `jstack-router` (`rpcReconfiguring = true`) to hold incoming requests in its 15s queue.
-/// 2. Updates `engine-config.json` with `.bak` backup (writing or clearing `rpcEndpoints`/`splitMode`/`tensorSplit`).
-/// 3. Restarts `llama-server` on `127.0.0.1:11436` and waits for `/health`.
-/// 4. On success, clears `rpcReconfiguring = false`. On failure, restores `.bak` and restarts solo fallback.
-pub async fn reconfigure_rpc_pool_atomic(
+/// Options for atomic `llama-server`-only RPC pool reconfiguration.
+#[derive(Debug, Clone)]
+pub struct RpcPoolReconfigureOptions {
+    pub device_order: Vec<String>,
+    pub rpc_endpoints: Vec<String>,
+    pub tensor_split: Option<Vec<f64>>,
+    pub load_timeout: Duration,
+    pub hold_timeout_ms: u64,
+    pub router_reconfiguring_url: Option<String>,
+}
+
+impl Default for RpcPoolReconfigureOptions {
+    fn default() -> Self {
+        Self {
+            device_order: Vec::new(),
+            rpc_endpoints: Vec::new(),
+            tensor_split: None,
+            load_timeout: Duration::from_secs(60),
+            hold_timeout_ms: 45_000,
+            router_reconfiguring_url: None,
+        }
+    }
+}
+
+fn resolve_reconfiguring_endpoint(raw_url: &str) -> String {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/internal/cluster/backends") {
+        format!("{prefix}/internal/cluster/reconfiguring")
+    } else if trimmed.ends_with("/internal/cluster/reconfiguring") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/internal/cluster/reconfiguring")
+    }
+}
+
+/// Atomically reconfigures ServerPC `llama-server` between Solo and `--rpc` pipeline pooling
+/// WITHOUT killing `jstack-router` (`:11434`):
+/// 1. Arms `jstack-router` hold queue via `POST /internal/cluster/reconfiguring` (validating HTTP 2xx).
+/// 2. Updates `engine-config.json` with `.bak` backup (`deviceOrder`, `rpcEndpoints`, `splitMode`, `tensorSplit`).
+/// 3. Restarts ONLY `llama-server` via PID-targeted `stop_llama_server_only` + `spawn_llama_server_configured`.
+/// 4. Waits for `/health` up to `load_timeout` (fast-failing `<1s` if PID exits).
+/// 5. On failure, restores `.bak` AND restarts `llama-server` on the restored config, always clearing `rpcReconfiguring = false`.
+pub async fn reconfigure_rpc_pool_atomic_with_options(
     state_dir: &Path,
     engine_dir: &Path,
-    rpc_endpoints: &[String],
-    tensor_split: Option<&[f64]>,
-    router_backends_url: Option<&str>,
+    opts: &RpcPoolReconfigureOptions,
 ) -> Result<RpcPoolReconfigureOutcome, String> {
     let config_path = state_dir.join("engine-config.json");
     let sd = state_dir.to_path_buf();
     let ed = engine_dir.to_path_buf();
-    let router_url = router_backends_url.map(str::to_string);
+    let router_url = opts
+        .router_reconfiguring_url
+        .as_deref()
+        .map(resolve_reconfiguring_endpoint);
+    let hold_timeout_ms = opts.hold_timeout_ms.clamp(5_000, 60_000);
+    let load_timeout = opts.load_timeout.clamp(Duration::from_secs(15), Duration::from_secs(240));
 
-    reconfigure_rpc_pool_atomic_with_hooks(
+    reconfigure_rpc_pool_atomic_with_hooks_v2(
         &config_path,
-        rpc_endpoints,
-        tensor_split,
+        &opts.device_order,
+        &opts.rpc_endpoints,
+        opts.tensor_split.as_deref(),
         move |reconfiguring| {
             let url = router_url.clone();
             async move {
@@ -1226,7 +1369,10 @@ pub async fn reconfigure_rpc_pool_atomic(
                         .unwrap_or_else(|_| reqwest::Client::new());
                     let _ = client
                         .post(&u)
-                        .json(&json!({ "rpcReconfiguring": reconfiguring }))
+                        .json(&json!({
+                            "rpcReconfiguring": reconfiguring,
+                            "holdTimeoutMs": hold_timeout_ms
+                        }))
                         .send()
                         .await;
                 }
@@ -1245,19 +1391,20 @@ pub async fn reconfigure_rpc_pool_atomic(
                 if !llama_exe.is_file() {
                     return Err(format!("llama-server not found at {}", llama_exe.display()));
                 }
-                stop_engine_stack();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let args = build_llama_server_args(&cfg_val, DEFAULT_ENGINE_HOST, DEFAULT_ENGINE_PORT, &model_path);
-                let mut cmd = Command::new(&llama_exe);
-                cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
-                hide_window(&mut cmd);
-                let child = cmd.spawn().map_err(|e| format!("Failed spawning llama-server: {e}"))?;
-                let pid = child.id();
-                let _ = fs::write(sd.join("llama-server.pid"), pid.to_string());
+                let _ = stop_llama_server_only(&sd);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let pid = spawn_llama_server_configured(
+                    &sd,
+                    &llama_exe,
+                    &cfg_val,
+                    DEFAULT_ENGINE_HOST,
+                    DEFAULT_ENGINE_PORT,
+                    &model_path,
+                )?;
                 let healthy = wait_for_health_or_exit(
                     &format!("http://{DEFAULT_ENGINE_HOST}:{DEFAULT_ENGINE_PORT}/health"),
                     Some(pid),
-                    Duration::from_secs(14),
+                    load_timeout,
                 )
                 .await;
                 if matches!(healthy, Ok(true)) {
@@ -1272,9 +1419,68 @@ pub async fn reconfigure_rpc_pool_atomic(
     .await
 }
 
+/// Backward-compatible wrapper calling `reconfigure_rpc_pool_atomic_with_options`.
+pub async fn reconfigure_rpc_pool_atomic(
+    state_dir: &Path,
+    engine_dir: &Path,
+    rpc_endpoints: &[String],
+    tensor_split: Option<&[f64]>,
+    router_backends_url: Option<&str>,
+) -> Result<RpcPoolReconfigureOutcome, String> {
+    let mut device_order = Vec::new();
+    if !rpc_endpoints.is_empty() {
+        device_order.push("CUDA0".to_string());
+        for i in 0..rpc_endpoints.len() {
+            device_order.push(format!("RPC{i}"));
+        }
+    }
+    let opts = RpcPoolReconfigureOptions {
+        device_order,
+        rpc_endpoints: rpc_endpoints.to_vec(),
+        tensor_split: tensor_split.map(|s| s.to_vec()),
+        load_timeout: Duration::from_secs(60),
+        hold_timeout_ms: 45_000,
+        router_reconfiguring_url: router_backends_url.map(str::to_string),
+    };
+    reconfigure_rpc_pool_atomic_with_options(state_dir, engine_dir, &opts).await
+}
+
 /// Testable core of `reconfigure_rpc_pool_atomic` with injectable router notification & engine restart hooks.
 pub async fn reconfigure_rpc_pool_atomic_with_hooks<N, NFut, S, SFut>(
     engine_config_path: &Path,
+    rpc_endpoints: &[String],
+    tensor_split: Option<&[f64]>,
+    notify_router: N,
+    restart_engine: S,
+) -> Result<RpcPoolReconfigureOutcome, String>
+where
+    N: FnMut(bool) -> NFut,
+    NFut: Future<Output = ()>,
+    S: FnMut(Value) -> SFut,
+    SFut: Future<Output = Result<(), String>>,
+{
+    let mut device_order = Vec::new();
+    if !rpc_endpoints.is_empty() {
+        device_order.push("CUDA0".to_string());
+        for i in 0..rpc_endpoints.len() {
+            device_order.push(format!("RPC{i}"));
+        }
+    }
+    reconfigure_rpc_pool_atomic_with_hooks_v2(
+        engine_config_path,
+        &device_order,
+        rpc_endpoints,
+        tensor_split,
+        notify_router,
+        restart_engine,
+    )
+    .await
+}
+
+/// Extended testable core supporting explicit `--device` ordering and `.bak` restart-on-rollback.
+pub async fn reconfigure_rpc_pool_atomic_with_hooks_v2<N, NFut, S, SFut>(
+    engine_config_path: &Path,
+    device_order: &[String],
     rpc_endpoints: &[String],
     tensor_split: Option<&[f64]>,
     mut notify_router: N,
@@ -1300,10 +1506,24 @@ where
         .filter(|s| !s.is_empty())
         .collect();
     if cleaned.is_empty() {
+        obj.remove("deviceOrder");
         obj.remove("rpcEndpoints");
         obj.remove("splitMode");
         obj.remove("tensorSplit");
     } else {
+        let dev_cleaned: Vec<String> = device_order
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !dev_cleaned.is_empty() {
+            obj.insert(
+                "deviceOrder".to_string(),
+                Value::Array(dev_cleaned.into_iter().map(Value::String).collect()),
+            );
+        } else {
+            obj.remove("deviceOrder");
+        }
         obj.insert(
             "rpcEndpoints".to_string(),
             Value::Array(cleaned.iter().cloned().map(Value::String).collect()),
@@ -1318,8 +1538,10 @@ where
     }
 
     notify_router(true).await;
-    write_engine_config_with_backup(engine_config_path, &next_cfg)
-        .map_err(|e| format!("Failed writing engine-config.json backup: {e}"))?;
+    if let Err(e) = write_engine_config_with_backup(engine_config_path, &next_cfg) {
+        notify_router(false).await;
+        return Err(format!("Failed writing engine-config.json backup: {e}"));
+    }
 
     match restart_engine(next_cfg).await {
         Ok(()) => {
@@ -1341,13 +1563,23 @@ where
         }
         Err(err) => {
             let restored = restore_engine_config_backup(engine_config_path).unwrap_or(false);
+            let mut rollback_restart_note = String::new();
+            if restored {
+                if let Ok(restored_raw) = fs::read_to_string(engine_config_path) {
+                    if let Ok(restored_cfg) = serde_json::from_str::<Value>(&restored_raw) {
+                        if let Err(re_err) = restart_engine(restored_cfg).await {
+                            rollback_restart_note = format!(" (rollback restart warning: {re_err})");
+                        }
+                    }
+                }
+            }
             notify_router(false).await;
             Ok(RpcPoolReconfigureOutcome {
                 ok: false,
                 rolled_back: restored,
                 rpc_endpoints: Vec::new(),
                 message: if restored {
-                    format!("RPC pool reconfigure failed ({err}); restored prior engine-config.json.")
+                    format!("RPC pool reconfigure failed ({err}); restored prior engine-config.json and restarted fallback.{rollback_restart_note}")
                 } else {
                     format!("RPC pool reconfigure failed ({err}); no .bak available.")
                 },
@@ -2018,5 +2250,53 @@ mod cluster_engine_tests {
         let restored: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(restored["rpcEndpoints"][0], "192.168.137.2:50052");
         assert_eq!(*hold_events.lock().unwrap(), vec![true, false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn engine_device_order_timeout_scaling_and_bak_rollback_restart() {
+        let cfg = json!({
+            "deviceOrder": ["CUDA0", "RPC0"],
+            "rpcEndpoints": ["192.168.1.20:50052"],
+            "splitMode": "layer",
+            "tensorSplit": [0.62, 0.38]
+        });
+        let args = build_llama_server_args(&cfg, "127.0.0.1", 11436, "C:\\models\\test.gguf");
+        assert!(args.windows(2).any(|w| w[0] == "--device" && w[1] == "CUDA0,RPC0"));
+        assert!(args.windows(2).any(|w| w[0] == "--rpc" && w[1] == "192.168.1.20:50052"));
+
+        let eth_timeout = compute_rpc_load_timeout(12 * 1024 * 1024 * 1024, 250 * 1024 * 1024);
+        let wifi_timeout = compute_rpc_load_timeout(12 * 1024 * 1024 * 1024, 35 * 1024 * 1024);
+        assert!(eth_timeout >= Duration::from_secs(60));
+        assert!(wifi_timeout >= eth_timeout && wifi_timeout <= Duration::from_secs(240));
+
+        // Verify rollback restores .bak AND invokes restart_engine a 2nd time on the restored config!
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("engine-config.json");
+        fs::write(&cfg_path, r#"{"modelPath":"C:\\models\\solo.gguf","nParallel":4}"#).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = std::sync::Arc::clone(&calls);
+        let outcome = reconfigure_rpc_pool_atomic_with_hooks_v2(
+            &cfg_path,
+            &["CUDA0".into(), "RPC0".into()],
+            &["192.168.1.20:50052".into()],
+            Some(&[0.62, 0.38]),
+            |_| async {},
+            move |val| {
+                let n = calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        assert_eq!(val["deviceOrder"][0], "CUDA0");
+                        Err("rpc connect refused".to_string())
+                    } else {
+                        assert!(val.get("rpcEndpoints").is_none(), "rollback restart must use restored solo config");
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.ok && outcome.rolled_back);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

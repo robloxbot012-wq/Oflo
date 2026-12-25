@@ -238,7 +238,7 @@ impl TelemetryStore {
         let Ok(file) = File::open(&self.telemetry_path) else {
             return;
         };
-        for line in BufReader::new(file).lines().flatten() {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
             let trimmed = line.trim_start_matches('\u{feff}').trim();
             if trimmed.is_empty() {
                 continue;
@@ -402,7 +402,7 @@ impl TelemetryStore {
                 tokens_saved,
             })
             .collect();
-        mode_breakdown.sort_by(|a, b| b.count.cmp(&a.count));
+        mode_breakdown.sort_by_key(|a| std::cmp::Reverse(a.count));
         mode_breakdown.truncate(8);
 
         let recent_jobs: Vec<TelemetryEvent> =

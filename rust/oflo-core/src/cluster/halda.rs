@@ -206,7 +206,7 @@ fn solve_exact_dp_layer_split(
     let mut stage_cost = vec![vec![f64::INFINITY; total_layers + 1]; active_n];
     for (i, node) in backbone.iter().take(active_n).enumerate() {
         let is_remote = i > 0 && !node.is_coordinator && node.link_class != LinkClass::Loopback;
-        for count in 1..=total_layers {
+        for (count, cost_slot) in stage_cost[i].iter_mut().enumerate().take(total_layers + 1).skip(1) {
             let st = evaluate_stage(
                 model,
                 node,
@@ -215,7 +215,7 @@ fn solve_exact_dp_layer_split(
                 batch_m,
                 DEFAULT_LOCALITY_ETA,
             );
-            stage_cost[i][count] = st.mem_time_ms + st.comm_time_ms;
+            *cost_slot = st.mem_time_ms + st.comm_time_ms;
         }
     }
 
@@ -924,6 +924,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
+    #[allow(clippy::too_many_arguments)]
     fn make_test_node(
         id: &str,
         ip: &str,

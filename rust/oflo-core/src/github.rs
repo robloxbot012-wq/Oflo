@@ -488,7 +488,8 @@ pub fn parse_github_payloads(
         }
     }
 
-    let mut repo_commits: Vec<(String, DateTime<Utc>, i32, Option<DateTime<Utc>>)> = Vec::new();
+    type RepoCommitTuple = (String, DateTime<Utc>, i32, Option<DateTime<Utc>>);
+    let mut repo_commits: Vec<RepoCommitTuple> = Vec::new();
     if let Some(by_repo) = contrib
         .get("commitContributionsByRepository")
         .and_then(Value::as_array)
@@ -651,9 +652,9 @@ pub fn parse_github_payloads(
         .collect();
     let total_year_contributions: i32 = daily_cal.values().sum();
 
-    prs.sort_by(|a, b| b.created_utc.cmp(&a.created_utc));
+    prs.sort_by_key(|a| std::cmp::Reverse(a.created_utc));
     prs.truncate(25);
-    pushes.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc));
+    pushes.sort_by_key(|a| std::cmp::Reverse(a.timestamp_utc));
     pushes.truncate(25);
 
     Ok(GitHubSnapshot {
@@ -669,12 +670,14 @@ pub fn parse_github_payloads(
     })
 }
 
+type RepoCommitEntry = (String, DateTime<Utc>, i32, Option<DateTime<Utc>>);
+
 fn build_gh_window_stats(
     window: TimeWindow,
     today_local: NaiveDate,
     annual_commits: i32,
     calendar: &BTreeMap<NaiveDate, i32>,
-    repo_commits: &[(String, DateTime<Utc>, i32, Option<DateTime<Utc>>)],
+    repo_commits: &[RepoCommitEntry],
     prs: &[GitHubPrItem],
     pushes: &[GitHubPushItem],
 ) -> GitHubWindowStats {
@@ -684,7 +687,7 @@ fn build_gh_window_stats(
 
     let win_pushes: Vec<&GitHubPushItem> =
         pushes.iter().filter(|p| in_win(p.timestamp_utc)).collect();
-    let win_commits: Vec<&(String, DateTime<Utc>, i32, Option<DateTime<Utc>>)> =
+    let win_commits: Vec<&RepoCommitEntry> =
         repo_commits.iter().filter(|c| in_win(c.1)).collect();
     let win_prs_open: Vec<&GitHubPrItem> = prs.iter().filter(|p| in_win(p.created_utc)).collect();
     let win_prs_merged: Vec<&GitHubPrItem> = prs

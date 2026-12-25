@@ -517,6 +517,7 @@ pub fn rejection_step(
 /// - Bit-exact greedy argmax when `temperature <= 0.0`
 /// - Exact full-vocab Leviathan/Chen rejection + residual sampling when `temperature > 0.0`
 /// - Ordered left-to-right EOG and stop-string truncation with exact KV rollback count
+#[allow(clippy::too_many_arguments)]
 pub fn verify_speculative_batch<FEog, FPiece>(
     kv_pos: usize,
     batch_logits: &[Vec<f32>],
@@ -734,8 +735,8 @@ mod tests {
             tail_32_60_mass > 0.04,
             "tail tokens 32..60 must carry >4% mass to prove zero top-M truncation (got {tail_32_60_mass:.4})"
         );
-        for v in 60..VOCAB {
-            assert_eq!(target_p[v], 0.0);
+        for &prob in target_p.iter().take(VOCAB).skip(60) {
+            assert_eq!(prob, 0.0);
         }
 
         // Deliberately mismatched draft distribution q != p:
@@ -795,13 +796,13 @@ mod tests {
 
         // Confirm p_j == 0 tokens were proposed frequently by draft yet NEVER emitted!
         assert!(p_zero_proposed > 1_500, "draft should propose p==0 tokens often");
-        for v in 60..VOCAB {
-            assert_eq!(counts[v], 0, "p_j == 0 token {v} must NEVER be emitted");
+        for (v, &cnt) in counts.iter().enumerate().take(VOCAB).skip(60) {
+            assert_eq!(cnt, 0, "p_j == 0 token {v} must NEVER be emitted");
         }
         // Confirm q_j == 0 tokens (1 and 3..8) WERE recovered accurately via exact residual sampling!
         assert!(counts[1] > 3_500, "q_j == 0 head token 1 must be recovered via residual");
-        for v in 3..8 {
-            assert!(counts[v] > 15, "q_j == 0 tail token {v} must be recovered via residual");
+        for (v, &cnt) in counts.iter().enumerate().take(8).skip(3) {
+            assert!(cnt > 15, "q_j == 0 tail token {v} must be recovered via residual");
         }
         assert!(accepted_count > 5_000 && accepted_count < N as u64);
 

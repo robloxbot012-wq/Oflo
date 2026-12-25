@@ -128,6 +128,15 @@ pub fn resolve_cluster_bind_ips(
                 .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
                 .then_with(|| a.iface.address.cmp(&b.iface.address))
         });
+    } else if mode == ClusterTransportMode::WifiLan {
+        ordered.sort_by(|a, b| {
+            let a_wifi = a.iface.link_class == LinkClass::Wifi && !a.is_link_local;
+            let b_wifi = b.iface.link_class == LinkClass::Wifi && !b.is_link_local;
+            b_wifi
+                .cmp(&a_wifi)
+                .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+                .then_with(|| a.iface.address.cmp(&b.iface.address))
+        });
     }
     for cand in ordered {
         let ip = IpAddr::V4(cand.iface.address);
@@ -158,40 +167,107 @@ pub fn is_trusted_cluster_peer_ip(ip: IpAddr, allow_wired_link_local: bool) -> b
     is_trusted_cluster_lan_ip(ip, lc)
 }
 
+/// Pure helper that chooses the exact matching local `ClusterLanInterface` from a list of
+/// candidate interfaces to reach `remote_ip`:
+/// - Strict private LAN filter (RFC1918 + physical wired `169.254/16` only; never `100.64/10`
+///   Tailscale/CGNAT, Wi-Fi `169.254/16`, or public IPs).
+/// - Matching precedence: exact `/24` -> exact `/16` -> wired-first fallback.
+/// - Within any matched subnet tier, physical wired Ethernet ranks ahead of Wi-Fi.
+pub fn select_matching_local_cluster_iface_from(
+    ifaces: &[ClusterLanInterface],
+    remote_ip: Option<IpAddr>,
+    mode: ClusterTransportMode,
+) -> Option<ClusterLanInterface> {
+    if ifaces.is_empty() {
+        return None;
+    }
+    let norm_remote = remote_ip.map(normalize_ip);
+    if let Some(rip) = norm_remote {
+        if is_tailscale_cgnat(rip) {
+            return None;
+        }
+        if !is_loopback(rip) && !is_rfc1918_lan(rip) && !is_rfc3927_link_local(rip) {
+            return None;
+        }
+    }
+
+    let mut trusted: Vec<ClusterLanInterface> = ifaces
+        .iter()
+        .filter(|c| {
+            let ip = IpAddr::V4(c.iface.address);
+            is_trusted_cluster_lan_ip(ip, c.iface.link_class) && !is_loopback(ip)
+        })
+        .cloned()
+        .collect();
+    if trusted.is_empty() {
+        return None;
+    }
+
+    // Sort wired-first so any /24 or /16 tie naturally prefers physical wired Ethernet.
+    trusted.sort_by(|a, b| {
+        b.iface
+            .link_class
+            .priority_rank()
+            .cmp(&a.iface.link_class.priority_rank())
+            .then_with(|| b.iface.link_speed_mbps.cmp(&a.iface.link_speed_mbps))
+            .then_with(|| a.is_link_local.cmp(&b.is_link_local))
+            .then_with(|| a.iface.address.cmp(&b.iface.address))
+    });
+
+    if let Some(IpAddr::V4(remote_v4)) = norm_remote {
+        if !remote_v4.is_loopback() {
+            let rb = remote_v4.octets();
+            // 1. Exact /24 match (wired-first on ties)
+            if let Some(m) = trusted.iter().find(|c| {
+                let ab = c.iface.address.octets();
+                ab[0] == rb[0] && ab[1] == rb[1] && ab[2] == rb[2]
+            }) {
+                return Some(m.clone());
+            }
+            // 2. Exact /16 match (wired-first on ties)
+            if let Some(m) = trusted.iter().find(|c| {
+                let ab = c.iface.address.octets();
+                ab[0] == rb[0] && ab[1] == rb[1]
+            }) {
+                return Some(m.clone());
+            }
+        }
+    }
+
+    // 3. Wired-first fallback honoring ClusterTransportMode
+    let raw: Vec<LocalLanInterface> = trusted.iter().map(|c| c.iface).collect();
+    if let Some(selected) = select_ethernet_first_interface(&raw, mode, norm_remote) {
+        if let Some(found) = trusted
+            .iter()
+            .find(|c| c.iface.address == selected.address && c.iface.link_class == selected.link_class)
+        {
+            return Some(found.clone());
+        }
+    }
+    trusted.into_iter().next()
+}
+
+/// Selects the exact local trusted `ClusterLanInterface` matching `remote_ip`
+/// (`/24` -> `/16` -> wired-first, strictly RFC1918 + physical wired `169.254/16`, never `100.64/10`).
+pub fn select_matching_local_cluster_iface(
+    remote_ip: Option<IpAddr>,
+    mode: ClusterTransportMode,
+    preferred_nic_name: Option<&str>,
+) -> Option<ClusterLanInterface> {
+    let ifaces = get_local_cluster_interfaces(ClusterTransportMode::Auto, preferred_nic_name);
+    select_matching_local_cluster_iface_from(&ifaces, remote_ip, mode)
+}
+
 /// Pure helper that chooses the best local cluster IP from a list of candidate interfaces
-/// to reach `remote_ip`, matching exact `/24` subnet FIRST across all trusted interfaces so
-/// reply URLs and guard allowlists always stay routable on dual-homed PCs.
+/// to reach `remote_ip`, matching exact `/24` -> `/16` -> wired-first across all trusted interfaces
+/// so reply URLs and guard allowlists always stay routable on dual-homed PCs.
 pub fn select_matching_local_cluster_ip_from(
     ifaces: &[ClusterLanInterface],
     remote_ip: Option<IpAddr>,
     mode: ClusterTransportMode,
 ) -> Option<String> {
-    if ifaces.is_empty() {
-        return None;
-    }
-    if let Some(IpAddr::V4(remote_v4)) = remote_ip.map(normalize_ip) {
-        let rb = remote_v4.octets();
-        if let Some(m) = ifaces.iter().find(|c| {
-            let ab = c.iface.address.octets();
-            ab[0] == rb[0] && ab[1] == rb[1] && ab[2] == rb[2]
-        }) {
-            return Some(m.iface.address.to_string());
-        }
-    }
-    let raw: Vec<LocalLanInterface> = ifaces.iter().map(|c| c.iface).collect();
-    if let Some(selected) = select_ethernet_first_interface(&raw, mode, remote_ip) {
-        return Some(selected.address.to_string());
-    }
-    if let Some(IpAddr::V4(remote_v4)) = remote_ip.map(normalize_ip) {
-        let rb = remote_v4.octets();
-        if let Some(m) = ifaces.iter().find(|c| {
-            let ab = c.iface.address.octets();
-            ab[0] == rb[0] && ab[1] == rb[1]
-        }) {
-            return Some(m.iface.address.to_string());
-        }
-    }
-    ifaces.first().map(|c| c.iface.address.to_string())
+    select_matching_local_cluster_iface_from(ifaces, remote_ip, mode)
+        .map(|c| c.iface.address.to_string())
 }
 
 /// Selects the local trusted cluster IP matching `remote_ip` (RFC1918 + wired `169.254/16`).
@@ -200,8 +276,9 @@ pub fn select_matching_local_cluster_ip(
     mode: ClusterTransportMode,
     preferred_nic_name: Option<&str>,
 ) -> String {
-    let ifaces = get_local_cluster_interfaces(ClusterTransportMode::Auto, preferred_nic_name);
-    select_matching_local_cluster_ip_from(&ifaces, remote_ip, mode).unwrap_or_default()
+    select_matching_local_cluster_iface(remote_ip, mode, preferred_nic_name)
+        .map(|c| c.iface.address.to_string())
+        .unwrap_or_default()
 }
 
 /// Returns all trusted local cluster IPv4 addresses (wired Ethernet incl. 169.254/16 + Wi-Fi LAN).
@@ -437,6 +514,7 @@ pub fn select_ethernet_first_interface(
                 ClusterTransportMode::EthernetSwitch => {
                     i.link_class == LinkClass::WiredEthernet && !is_ll
                 }
+                ClusterTransportMode::WifiLan => i.link_class == LinkClass::Wifi && !is_ll,
                 ClusterTransportMode::MixedLan => !is_ll,
                 ClusterTransportMode::Auto => {
                     !is_ll || i.link_class == LinkClass::WiredEthernet
@@ -763,6 +841,7 @@ pub fn get_local_cluster_interfaces(
         ClusterTransportMode::EthernetSwitch => {
             c.iface.link_class == LinkClass::WiredEthernet && !c.is_link_local
         }
+        ClusterTransportMode::WifiLan => c.iface.link_class == LinkClass::Wifi && !c.is_link_local,
         ClusterTransportMode::MixedLan => !c.is_link_local,
         ClusterTransportMode::Auto => {
             !c.is_link_local || c.iface.link_class == LinkClass::WiredEthernet
@@ -1061,5 +1140,170 @@ mod tests {
         for ip in &bind_ips {
             assert!(!is_tailscale_cgnat(*ip));
         }
+    }
+
+    #[test]
+    fn select_matching_local_cluster_iface_matches_24_then_16_then_wired_and_rejects_untrusted() {
+        let wired_ics = ClusterLanInterface {
+            iface: LocalLanInterface {
+                address: Ipv4Addr::new(192, 168, 137, 1),
+                broadcast: Ipv4Addr::new(192, 168, 137, 255),
+                link_class: LinkClass::WiredEthernet,
+                link_speed_mbps: 2500,
+            },
+            adapter_name: "Ethernet".into(),
+            description: "Realtek 2.5GbE".into(),
+            is_link_local: false,
+        };
+        let wifi_home = ClusterLanInterface {
+            iface: LocalLanInterface {
+                address: Ipv4Addr::new(192, 168, 1, 10),
+                broadcast: Ipv4Addr::new(192, 168, 1, 255),
+                link_class: LinkClass::Wifi,
+                link_speed_mbps: 1200,
+            },
+            adapter_name: "Wi-Fi".into(),
+            description: "Intel Wi-Fi 6E".into(),
+            is_link_local: false,
+        };
+        let wired_slash16 = ClusterLanInterface {
+            iface: LocalLanInterface {
+                address: Ipv4Addr::new(10, 20, 1, 5),
+                broadcast: Ipv4Addr::new(10, 20, 1, 255),
+                link_class: LinkClass::WiredEthernet,
+                link_speed_mbps: 1000,
+            },
+            adapter_name: "Ethernet 2".into(),
+            description: "Intel 1GbE".into(),
+            is_link_local: false,
+        };
+        let wired_apipa = ClusterLanInterface {
+            iface: LocalLanInterface {
+                address: Ipv4Addr::new(169, 254, 42, 1),
+                broadcast: Ipv4Addr::new(169, 254, 255, 255),
+                link_class: LinkClass::WiredEthernet,
+                link_speed_mbps: 2500,
+            },
+            adapter_name: "DirectEth".into(),
+            description: "USB-C 2.5GbE".into(),
+            is_link_local: true,
+        };
+        let wifi_apipa_illegal = ClusterLanInterface {
+            iface: LocalLanInterface {
+                address: Ipv4Addr::new(169, 254, 42, 99),
+                broadcast: Ipv4Addr::new(169, 254, 255, 255),
+                link_class: LinkClass::Wifi,
+                link_speed_mbps: 866,
+            },
+            adapter_name: "Wi-Fi Bad".into(),
+            description: "Wi-Fi APIPA".into(),
+            is_link_local: true,
+        };
+        let tailscale_illegal = ClusterLanInterface {
+            iface: LocalLanInterface {
+                address: Ipv4Addr::new(100, 64, 5, 1),
+                broadcast: Ipv4Addr::new(100, 64, 5, 255),
+                link_class: LinkClass::Unknown,
+                link_speed_mbps: 1000,
+            },
+            adapter_name: "Tailscale".into(),
+            description: "Tailscale".into(),
+            is_link_local: false,
+        };
+
+        let all = vec![
+            wired_ics.clone(),
+            wifi_home.clone(),
+            wired_slash16.clone(),
+            wired_apipa.clone(),
+            wifi_apipa_illegal,
+            tailscale_illegal,
+        ];
+
+        // 1. Exact /24 match returns exact Wi-Fi NIC for Wi-Fi peer
+        let m_wifi = select_matching_local_cluster_iface_from(
+            &all,
+            Some("192.168.1.44".parse().unwrap()),
+            ClusterTransportMode::Auto,
+        )
+        .expect("wifi /24 match");
+        assert_eq!(m_wifi.iface.address, Ipv4Addr::new(192, 168, 1, 10));
+        assert_eq!(m_wifi.iface.link_class, LinkClass::Wifi);
+
+        // 2. Exact /24 match returns wired ICS NIC for wired peer
+        let m_ics = select_matching_local_cluster_iface_from(
+            &all,
+            Some("192.168.137.2".parse().unwrap()),
+            ClusterTransportMode::Auto,
+        )
+        .expect("ics /24 match");
+        assert_eq!(m_ics.iface.address, Ipv4Addr::new(192, 168, 137, 1));
+        assert_eq!(m_ics.iface.link_class, LinkClass::WiredEthernet);
+
+        // 3. /16 fallback matches 10.20.1.5 for 10.20.99.4
+        let m_16 = select_matching_local_cluster_iface_from(
+            &all,
+            Some("10.20.99.4".parse().unwrap()),
+            ClusterTransportMode::Auto,
+        )
+        .expect("/16 fallback match");
+        assert_eq!(m_16.iface.address, Ipv4Addr::new(10, 20, 1, 5));
+
+        // 4. Physical wired 169.254/16 matches in Auto; Wi-Fi 169.254/16 is strictly excluded
+        let m_apipa = select_matching_local_cluster_iface_from(
+            &all,
+            Some("169.254.42.99".parse().unwrap()),
+            ClusterTransportMode::Auto,
+        )
+        .expect("wired apipa match");
+        assert_eq!(m_apipa.iface.address, Ipv4Addr::new(169, 254, 42, 1));
+        assert_eq!(m_apipa.iface.link_class, LinkClass::WiredEthernet);
+
+        // 5. Tailscale 100.64/10 remote peer is strictly rejected (returns None, never matches any NIC)
+        assert!(select_matching_local_cluster_iface_from(
+            &all,
+            Some("100.64.5.9".parse().unwrap()),
+            ClusterTransportMode::Auto,
+        )
+        .is_none());
+        // Public IP remote peer is strictly rejected too
+        assert!(select_matching_local_cluster_iface_from(
+            &all,
+            Some("8.8.8.8".parse().unwrap()),
+            ClusterTransportMode::Auto,
+        )
+        .is_none());
+
+        // 6. If ONLY Tailscale and Wi-Fi 169.254 exist, selector returns None
+        let only_bad = vec![
+            ClusterLanInterface {
+                iface: LocalLanInterface {
+                    address: Ipv4Addr::new(100, 64, 5, 1),
+                    broadcast: Ipv4Addr::new(100, 64, 5, 255),
+                    link_class: LinkClass::WiredEthernet,
+                    link_speed_mbps: 1000,
+                },
+                adapter_name: "ts".into(),
+                description: "ts".into(),
+                is_link_local: false,
+            },
+            ClusterLanInterface {
+                iface: LocalLanInterface {
+                    address: Ipv4Addr::new(169, 254, 1, 2),
+                    broadcast: Ipv4Addr::new(169, 254, 255, 255),
+                    link_class: LinkClass::Wifi,
+                    link_speed_mbps: 866,
+                },
+                adapter_name: "wifi-ll".into(),
+                description: "wifi-ll".into(),
+                is_link_local: true,
+            },
+        ];
+        assert!(select_matching_local_cluster_iface_from(
+            &only_bad,
+            Some("100.64.5.2".parse().unwrap()),
+            ClusterTransportMode::Auto
+        )
+        .is_none());
     }
 }

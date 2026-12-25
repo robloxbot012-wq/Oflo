@@ -816,7 +816,8 @@ fn build_cache_key(
             hasher.update(normalize_ws(content).as_bytes());
             hasher.update(b"\n");
         }
-    } else if let Some(prompt) = body.get("prompt").and_then(Value::as_str) {
+    } else {
+        let prompt = body.get("prompt").and_then(Value::as_str)?;
         if prompt.trim().is_empty() {
             return None;
         }
@@ -824,8 +825,6 @@ fn build_cache_key(
         hasher.update(normalize_ws(sys).as_bytes());
         hasher.update(b"\n");
         hasher.update(normalize_ws(prompt).as_bytes());
-    } else {
-        return None;
     }
 
     let max_tok = body
@@ -1690,6 +1689,55 @@ async fn handle_internal_cluster_backends(
     }
 }
 
+async fn handle_internal_cluster_reconfiguring(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    if !is_loopback_peer(&req) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "ok": false, "error": "loopback_only" }),
+        );
+    }
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": e.to_string() }),
+            )
+        }
+    };
+    let parsed: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": format!("invalid json: {e}") }),
+            )
+        }
+    };
+    let Some(reconfiguring) = parsed.get("rpcReconfiguring").and_then(Value::as_bool) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "missing boolean field rpcReconfiguring" }),
+        );
+    };
+    let hold_timeout_ms = parsed.get("holdTimeoutMs").and_then(Value::as_u64);
+    let stats = state
+        .multi_node_pool
+        .set_reconfiguring(reconfiguring, hold_timeout_ms);
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "rpcReconfiguring": stats.rpc_reconfiguring,
+            "totalActiveSlots": stats.total_active_slots,
+            "poolMode": stats.pool_mode
+        }),
+    )
+}
+
 async fn handle_internal_cluster_pool_stats(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -1700,7 +1748,11 @@ async fn handle_internal_cluster_pool_stats(
             json!({ "ok": false, "error": "loopback_only" }),
         );
     }
-    let stats = state.multi_node_pool.stats();
+    let mut stats = state.multi_node_pool.stats();
+    let (_, _, sched_slots) = state.scheduler.snapshot();
+    let bridge_active = sched_slots.iter().filter(|s| s.busy).count();
+    stats.bridge_active_slots = bridge_active;
+    stats.total_active_slots = stats.total_active_slots.saturating_add(bridge_active);
     json_response(StatusCode::OK, json!(stats))
 }
 
@@ -1854,6 +1906,12 @@ async fn handle_ollama_common_inner(
     let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
 
     if state.cluster_bridge.is_active() {
+        if let Err(err) = state.multi_node_pool.wait_if_reconfiguring().await {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": err.code(), "message": err.to_string() }),
+            );
+        }
         let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
         let slot_id = slot_guard.slot_id();
         let cache_arc = Arc::clone(&state.response_cache);
@@ -2467,6 +2525,12 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
     let prefix_hash = compute_prefix_hash(&headers, body.get("messages").and_then(|m| m.as_array()).map(|v| v.as_slice()));
 
     if state.cluster_bridge.is_active() {
+        if let Err(err) = state.multi_node_pool.wait_if_reconfiguring().await {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": err.code(), "message": err.to_string() }),
+            );
+        }
         let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
         let slot_id = slot_guard.slot_id();
         let req_model = body
@@ -2577,6 +2641,12 @@ async fn handle_openai_completions_inner(
     let prefix_hash = compute_prefix_hash(&headers, None);
 
     if state.cluster_bridge.is_active() {
+        if let Err(err) = state.multi_node_pool.wait_if_reconfiguring().await {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": err.code(), "message": err.to_string() }),
+            );
+        }
         let slot_guard = state.scheduler.acquire(lane, prefix_hash).await;
         let slot_id = slot_guard.slot_id();
         let req_model = body
@@ -2828,6 +2898,7 @@ fn build_router_app(state: Arc<AppState>) -> Router {
         .route("/router/status", get(handle_router_status))
         .route("/router/cluster/config", post(handle_router_cluster_config))
         .route("/internal/cluster/backends", post(handle_internal_cluster_backends))
+        .route("/internal/cluster/reconfiguring", post(handle_internal_cluster_reconfiguring))
         .route("/internal/cluster/pool-stats", get(handle_internal_cluster_pool_stats))
         .fallback(any(handle_fallback))
         .with_state(state)
@@ -2994,8 +3065,10 @@ mod tests {
 
         // Save OfloConfig dynamically into isolated state dir
         let store = OfloConfigStore::new(&tmp, None);
-        let mut oflo_cfg = OfloConfig::default();
-        oflo_cfg.role = OfloRole::Host;
+        let mut oflo_cfg = OfloConfig {
+            role: OfloRole::Host,
+            ..OfloConfig::default()
+        };
         oflo_cfg.active_model.tag = "qwen2.5-coder:14b".into();
         oflo_cfg.active_model.family = "qwen2".into();
         oflo_cfg.active_model.param_size = "14B".into();
@@ -4142,9 +4215,11 @@ mod tests {
         fs::create_dir_all(training_dir.join("state")).unwrap();
 
         let store = OfloConfigStore::new(&tmp, None);
-        let mut oflo_cfg = OfloConfig::default();
-        oflo_cfg.role = OfloRole::Cluster;
-        oflo_cfg.training_dir = training_dir.to_string_lossy().to_string();
+        let oflo_cfg = OfloConfig {
+            role: OfloRole::Cluster,
+            training_dir: training_dir.to_string_lossy().to_string(),
+            ..OfloConfig::default()
+        };
         store.save(oflo_cfg, false).unwrap();
 
         let state = test_state_with_cluster(11436, tmp.clone(), bridge);

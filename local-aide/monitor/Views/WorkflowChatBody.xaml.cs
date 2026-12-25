@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using LocalAideMonitor.Models;
@@ -41,6 +42,11 @@ public partial class WorkflowChatBody : UserControl
     }
 
     public void SetExpandIdleSlots(bool expand) => WorkflowTree.SetExpandIdleSlots(expand);
+
+    public void UpdateClusterGpus(
+        IReadOnlyList<WorkflowClusterGpuCard> nodes,
+        string? modeBadge = null,
+        string? summaryText = null) => WorkflowTree.UpdateClusterGpus(nodes, modeBadge, summaryText);
 
     public void SetViewMode(WorkflowViewMode mode)
     {

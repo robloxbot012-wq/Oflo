@@ -1736,8 +1736,8 @@ mod tests {
 
         // Exercise Structured (SparseTokenDist), SparsePairs, Dense, and Scalar draft_probs over HTTP!
         let mut dense_q = vec![0.0_f32; 64];
-        for i in 4..64 {
-            dense_q[i] = 1.0 / 60.0;
+        for slot in dense_q.iter_mut().take(64).skip(4) {
+            *slot = 1.0 / 60.0;
         }
         let structured_q = json!({
             "entries": [[4, 0.5], [5, 0.5]],

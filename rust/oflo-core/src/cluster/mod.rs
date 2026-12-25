@@ -1,5 +1,6 @@
 pub mod compute_planner;
 pub mod halda;
+pub mod inference_orchestrator;
 pub mod lease;
 pub mod model_relay;
 pub mod models;
@@ -15,17 +16,26 @@ pub mod worker_agent;
 
 pub use compute_planner::{
     classify_node_training_fit, default_lora_target_modules, estimate_sku_free_throughput_weight,
-    estimate_training_memory_mb, plan_inference_pool, plan_training_round, update_ema_steps_per_sec,
-    InferencePoolPlan, ModelArchitectureSpec, NodeTrainingFit, PlannedInferenceNode,
-    PlannedRoundParticipant, TrainingMemoryBudget, TrainingRoundPlan, DEFAULT_THROUGHPUT_EMA_ALPHA,
+    estimate_training_memory_mb, is_local_coordinator_node, is_wired_core_eligible,
+    plan_inference_pool, plan_inference_pool_with_options, plan_training_round,
+    safe_usable_vram_mb, update_ema_steps_per_sec, InferencePoolOptions, InferencePoolPlan,
+    ModelArchitectureSpec, NodeTrainingFit, PlannedInferenceNode, PlannedRoundParticipant,
+    TrainingMemoryBudget, TrainingRoundPlan, WiredPipeline1F1B, DEFAULT_THROUGHPUT_EMA_ALPHA,
+};
+pub use inference_orchestrator::{
+    estimate_link_bytes_per_sec, requires_llama_server_restart, ActiveTopology,
+    InferenceOrchestratorActor, InferenceOrchestratorHandle, InferenceOrchestratorSnapshot,
+    LiveOrchestratorHooks, OrchestratorEvent, OrchestratorRuntimeHooks, OrchestratorState,
+    ReconcileInput, TransitionReason,
 };
 pub use halda::{
     plan_cluster_training_shards, rank_drives_fastest_first, rebalance_after_node_drop,
     select_coordinator_drive, solve_placement,
 };
 pub use lease::{
-    clamp_lease_ttl_sec, send_worker_wake, spawn_lease_reaper, ClusterLeaseRegistry,
-    LeaseFenceError, TopologyChangedEvent, REAPER_INTERVAL_MS,
+    clamp_lease_ttl_sec, grace_reconnect_window_for_link, resolve_lease_ttl_for_link,
+    send_worker_wake, spawn_lease_reaper, ClusterLeaseRegistry, LeaseFenceError,
+    TopologyChangedEvent, GRACE_RECONNECT_WINDOW_SEC, REAPER_INTERVAL_MS,
 };
 pub use model_relay::{
     download_file_resumable, extract_ustar_archive, parse_http_range, stream_file_response,
@@ -34,24 +44,26 @@ pub use model_relay::{
     STREAM_CHUNK_BYTES,
 };
 pub use models::{
-    ClusterConfig, ClusterConfigPatchRequest, ClusterErrorEntry, ClusterLeaseRecord,
-    ClusterMachineRole, ClusterNetworkLinkMode, ClusterNodeCapability, ClusterNodeRole,
-    ClusterPeerOverride, ClusterTrainCheckpointResponse, ClusterTrainDeltaUploadRequest,
-    ClusterTrainDeltaUploadResponse, ClusterTrainParticipant, ClusterTrainSyncStrategy,
-    ClusterTrainingActionResponse, ClusterTrainingConfig, ClusterTrainingPlan,
-    ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot, ClusterTransportMode,
-    ContributingGpuNode, DriveSelectionResult, ElasticCapability, FastestDrivePolicy,
-    GpuDeviceSpec, HeartbeatDirective, HeartbeatRequest, HostContributionReport,
-    HostContributionResponse, InferencePoolMode, InferenceRole, LeaseReleaseRequest, LeaseState,
-    LinkClass, MoEModelProfile, NetcodeTelemetry, NodeHardwareProfile, NodePlacementAssignment,
-    PeerLinkMetrics, PlacementPlan, RooflineEstimate, RouterBackendEntry,
-    RouterBackendsPushPayload, SessionPhase, StorageBusType, StorageDriveProfile,
-    TensorOverrideRule, TrainingTier, WireLinkClass, WorkUnitSpec, WorkerLease, WorkerPhase,
-    WorkerPhaseUpdateRequest, WorkerWakeRequest, DEFAULT_CLUSTER_DAEMON_PORT,
-    DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_HELPER_DRAFT_PORT,
-    DEFAULT_LEASE_TTL_SEC, DEFAULT_MODEL_CACHE_CAP_GB, DEFAULT_RPC_BACKEND_PORT,
-    DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT, DEFAULT_VERIFYD_PORT, MAX_LEASE_TTL_SEC,
-    MIN_LEASE_TTL_SEC,
+    BoundListenerMeta, ClusterConfig, ClusterConfigPatchRequest, ClusterErrorEntry,
+    ClusterLeaseRecord, ClusterMachineRole, ClusterNetworkLinkMode, ClusterNodeCapability,
+    ClusterNodeRole, ClusterPeerOverride, ClusterTrainCheckpointResponse,
+    ClusterTrainDeltaUploadRequest, ClusterTrainDeltaUploadResponse, ClusterTrainParticipant,
+    ClusterTrainSyncStrategy, ClusterTrainingActionResponse, ClusterTrainingConfig,
+    ClusterTrainingPlan, ClusterTrainingPlanRequest, ClusterTrainingStatusSnapshot,
+    ClusterTransportMode, ContributingGpuNode, DraftHelperAssignment, DraftModelDescriptor,
+    DriveSelectionResult, ElasticCapability, FastestDrivePolicy, GpuDeviceSpec,
+    HeartbeatDirective, HeartbeatRequest, HostContributionReport, HostContributionResponse,
+    InferencePoolMode, InferenceRole, LeaseReleaseRequest, LeaseState, LinkClass, MoEModelProfile,
+    NetcodeTelemetry, NodeActivitySummary, NodeHardwareProfile, NodePlacementAssignment,
+    PeerLinkMetrics, PipelineInferenceStage, PlacementPlan, RooflineEstimate, RouterBackendEntry, RouterBackendsPushPayload, SessionPhase, StorageBusType,
+    StorageDriveProfile, SyncCoupling, TensorOverrideRule, TrainingTier, WireLinkClass,
+    WorkUnitSpec, WorkerLease, WorkerPhase, WorkerPhaseUpdateRequest, WorkerWakeRequest,
+    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_HEARTBEAT_INTERVAL_SEC,
+    DEFAULT_HELPER_DRAFT_PORT, DEFAULT_LEASE_TTL_SEC, DEFAULT_MAX_ASYNC_STALENESS,
+    DEFAULT_MODEL_CACHE_CAP_GB, DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT,
+    DEFAULT_SLOT_GUARD_PORT, DEFAULT_VERIFYD_PORT, DEFAULT_WIFI_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC,
+    MAX_WIFI_LEASE_TTL_SEC, MIN_LEASE_TTL_SEC, MIN_WIFI_LEASE_TTL_SEC,
+    WIFI_GRACE_RECONNECT_WINDOW_SEC,
 };
 pub use netcode::controller::{adaptive_helper_timeout_ms, HelperCircuitBreaker, OnlineKController};
 pub use netcode::engram_prefetch::{EngramPrefetchHook, NoopEngramPrefetcher, OsEngramPrefetcher};
@@ -72,8 +84,9 @@ pub use netcode::{NetcodeCoordinator, NetcodeCoordinatorConfig, NetcodeGeneratio
 pub use profiler::{
     build_local_node_capability, estimate_sku_free_gpu_bw_gbps, micro_bench_ddr_read_gbps,
     micro_bench_directory_io, probe_fixed_storage_drives, probe_gpus, probe_live_gpu_telemetry,
-    probe_local_node_hardware, probe_peer_link, probe_ram_profile, select_fastest_drive_for_model,
-    summarize_rtt_samples, GOODPUT_PROBE_BYTES,
+    probe_local_node_hardware, probe_peer_link, probe_ram_profile,
+    resolve_gpu_memory_bandwidth_gbps, select_fastest_drive_for_model, summarize_rtt_samples,
+    GOODPUT_PROBE_BYTES,
 };
 pub use roofline::{
     engram_exposed_latency_ms, estimate_roofline_for_stages, evaluate_stage,
@@ -97,9 +110,11 @@ pub use supervisor::{
     WorkerLeaseResponse, ZeroZombieChildGuard,
 };
 pub use train_coordinator::{
-    BarrierStatusResponse, BeginRoundRequest, BeginRoundResponse, RoundDeltaResponse,
-    RoundDeltaSubmission, ShardAssignmentResponse, StoredRoundCheckpointMeta, Tier3WorkUnitRecord,
-    Tier3WorkUnitSpec, TrainRoundCoordinator, WorkUnitClaimRequest, WorkUnitCompleteRequest,
+    is_valid_zstd_magic, AsyncCommitTelemetry, BarrierStatusResponse, BeginRoundRequest,
+    BeginRoundResponse, GuardLadderLevel, MonotonicSpeedupGuard, MonotonicSpeedupSnapshot,
+    PeerMonotonicRecord, RoundDeltaResponse, RoundDeltaSubmission, ShardAssignmentResponse,
+    StoredRoundCheckpointMeta, Tier3WorkUnitRecord, Tier3WorkUnitSpec, TrainRoundCoordinator,
+    WorkUnitClaimRequest, WorkUnitCompleteRequest, ZSTD_FRAME_MAGIC,
 };
 pub use worker_agent::{
     probe_worker_venv, select_worker_workspace_root, spawn_worker_agent, WorkerAgent,

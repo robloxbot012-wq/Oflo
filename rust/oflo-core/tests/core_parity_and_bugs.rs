@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use oflo_core::auto_packs::resolve_auto_packs;
 use oflo_core::config::{

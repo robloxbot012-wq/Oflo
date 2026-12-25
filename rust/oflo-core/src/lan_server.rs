@@ -1327,6 +1327,7 @@ async fn handle_train_start(
         let net_mode = match cfg.cluster.network_link_mode {
             crate::cluster::models::ClusterNetworkLinkMode::Lan => "Lan",
             crate::cluster::models::ClusterNetworkLinkMode::Ethernet => "Ethernet",
+            crate::cluster::models::ClusterNetworkLinkMode::Wifi => "Wifi",
         };
         cmd.args([
             "-ClusterMode",

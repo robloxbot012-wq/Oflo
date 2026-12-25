@@ -291,7 +291,7 @@ pub async fn start_slot_guard(cfg: SlotGuardConfig) -> io::Result<SlotGuardHandl
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(16)
         .build()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let ttl = cfg.lease_ttl.min(Duration::from_millis(DEFAULT_CLUSTER_LEASE_TTL_MS));
     let state = Arc::new(SlotGuardState {
         backend_base_url: format!("http://{}", cfg.backend_addr),
@@ -454,7 +454,7 @@ async fn handle_slot_proxy(
             builder = builder.header("x-accel-buffering", "no");
         }
     }
-    let stream = upstream.bytes_stream().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()));
+    let stream = upstream.bytes_stream().map_err(|e| io::Error::other(e.to_string()));
     builder.body(Body::from_stream(stream)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 

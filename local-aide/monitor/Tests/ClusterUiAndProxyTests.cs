@@ -2953,6 +2953,73 @@ public sealed class ClusterUiAndProxyTests
         }
     }
 
+    [Fact]
+    public void ClusterPipelineParallelism_ForcePipelinePoolPush_SpeculativeModeAndWorkflowGpuCards()
+    {
+        var cfg = OfloConfig.Default with
+        {
+            Role = OfloRole.Cluster,
+            Cluster = ClusterConfigDto.Default with
+            {
+                Enabled = true,
+                NodeMode = ClusterMachineRole.Host,
+                ContributeHostHardware = true,
+                ForcePipelinePool = true,
+                DraftModelTag = "dflash-2:q4"
+            }
+        };
+
+        var push = ClusterDaemonService.BuildLocalConfigPushDto(cfg);
+        Assert.True(push.ContributeHostHardware);
+        Assert.True(push.ForcePipelinePool);
+        Assert.Equal("dflash-2:q4", push.DraftModelTag);
+
+        Assert.Equal("PIPELINE PARALLEL (RPC)", ClusterTelemetryFormatter.FormatInferencePoolMode(ClusterInferencePoolMode.WiredRpc));
+        Assert.Equal("SPECULATIVE DRAFT", ClusterTelemetryFormatter.FormatInferencePoolMode(ClusterInferencePoolMode.SpeculativeDraft));
+
+        const string statusJson = @"{
+            ""active"": true,
+            ""daemonOnline"": true,
+            ""clusterEpoch"": 9,
+            ""inferencePoolMode"": ""wired_rpc"",
+            ""forcePipelinePool"": true,
+            ""orchestratorPhase"": ""wired_rpc"",
+            ""measuredTokPerSec"": 41.6,
+            ""deviceOrder"": [""CUDA0"", ""RPC0""],
+            ""tensorSplit"": [0.62, 0.38],
+            ""pipelineStages"": [
+                { ""stageIndex"": 0, ""nodeId"": ""srv-1"", ""deviceLabel"": ""CUDA0"", ""layerStart"": 0, ""layerEnd"": 32, ""allocatedVramMb"": 21504, ""tensorSplitWeight"": 0.62, ""isRpc"": false },
+                { ""stageIndex"": 1, ""nodeId"": ""host-wifi"", ""deviceLabel"": ""RPC0"", ""layerStart"": 32, ""layerEnd"": 52, ""allocatedVramMb"": 13312, ""tensorSplitWeight"": 0.38, ""isRpc"": true, ""rpcEndpoint"": ""192.168.1.25:50052"" }
+            ],
+            ""nodeActivities"": [
+                { ""nodeId"": ""srv-1"", ""hostName"": ""SERVERPC"", ""gpuName"": ""GPU-24GB"", ""vramTotalMb"": 24576, ""linkClass"": ""ethernetSwitch"", ""preciseActivity"": ""Pipeline Stage 1/2 · Layers 0-31 (62% split, 21.0 GB) · Primary RPC Host (CUDA0)"", ""expectedVramLoadPct"": 87.5, ""expectedComputeLoadPct"": 85.0, ""allocatedVramMb"": 21504, ""stageIndex"": 0, ""totalStages"": 2 },
+                { ""nodeId"": ""host-wifi"", ""hostName"": ""LAPTOP-WIFI"", ""gpuName"": ""GPU-16GB"", ""vramTotalMb"": 16384, ""linkClass"": ""lanWifi"", ""preciseActivity"": ""Pipeline Stage 2/2 · Layers 32-51 (38% split, 13.0 GB) · RPC Worker (RPC0)"", ""expectedVramLoadPct"": 81.3, ""expectedComputeLoadPct"": 70.0, ""allocatedVramMb"": 13312, ""stageIndex"": 1, ""totalStages"": 2 }
+            ]
+        }";
+
+        var parsed = JsonSerializer.Deserialize<ClusterStatusSnapshot>(statusJson, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true
+        });
+        Assert.NotNull(parsed);
+        Assert.True(parsed!.ForcePipelinePool);
+        Assert.Equal("wired_rpc", parsed.OrchestratorPhase);
+        Assert.Equal(41.6, parsed.MeasuredTokPerSec);
+        Assert.Equal(2, parsed.PipelineStages.Count);
+        Assert.Equal(2, parsed.NodeActivities.Count);
+
+        var cards = WorkflowClusterGpuCard.BuildFromClusterStatus(parsed);
+        Assert.Equal(2, cards.Count);
+        Assert.Equal("SERVERPC", cards[0].ComputerName);
+        Assert.Equal("ETH", cards[0].LinkBadge);
+        Assert.Contains("Pipeline Stage 1/2", cards[0].PreciseActivity);
+        Assert.Equal(87.5, cards[0].ExpectedVramLoadPct);
+        Assert.Equal("LAPTOP-WIFI", cards[1].ComputerName);
+        Assert.Equal("WIFI", cards[1].LinkBadge);
+        Assert.Contains("Pipeline Stage 2/2", cards[1].PreciseActivity);
+        Assert.Equal(70.0, cards[1].ExpectedComputeLoadPct);
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

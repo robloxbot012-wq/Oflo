@@ -71,10 +71,13 @@ public partial class NodeMainWindow : Window
 
         string workerErr = NodeApplianceFormatting.FormatWorkerErrorText(status);
         bool hasWorkerErr = !string.IsNullOrEmpty(workerErr);
+        string mixedHeaderStrip = NodeApplianceFormatting.FormatMixedLinkHeaderStrip(status);
         HeaderBannerText.Text = NodeApplianceFormatting.FormatHeaderBanner(status);
         HeaderSubText.Text = hasWorkerErr
             ? $"{status.MachineName} · {workerErr}"
-            : $"{status.MachineName} · {status.StatusMessage}";
+            : (!string.IsNullOrEmpty(mixedHeaderStrip)
+                ? $"{status.MachineName} · {mixedHeaderStrip} · {status.StatusMessage}"
+                : $"{status.MachineName} · {status.StatusMessage}");
 
         bool isActive = status.DaemonOnline &&
             status.OperatingState is NodeOperatingState.Ready or NodeOperatingState.ActiveBackbone or NodeOperatingState.ElasticHelper;
@@ -90,10 +93,22 @@ public partial class NodeMainWindow : Window
         TransportBadgeText.Text = NodeApplianceFormatting.FormatTransportBadge(status.Network.TransportMode, status.Network);
         HighlightActiveTransportButton(status.Network.TransportMode);
         string ipText = string.IsNullOrWhiteSpace(status.Network.LocalIp) ? "--" : status.Network.LocalIp;
-        string rttText = status.Network.RttMs.HasValue ? $"{status.Network.RttMs.Value:0.0} ms" : "--";
+        double? effRtt = status.LastRttMs ?? status.ActiveLease?.LastRttMs ?? status.Network.RttMs;
+        string rttText = effRtt.HasValue ? $"{effRtt.Value:0.0} ms" : "--";
         string speedText = status.Network.LinkSpeedMbps > 0 ? $"{status.Network.LinkSpeedMbps:0.#} Mbps" : "detecting";
+        string routeSuffix = !string.IsNullOrWhiteSpace(status.CoordinatorRouteIp)
+            ? $" | Route: {status.CoordinatorRouteIp}"
+            : (!string.IsNullOrWhiteSpace(status.ActiveLease?.CoordinatorRouteIp)
+                ? $" | Route: {status.ActiveLease!.CoordinatorRouteIp}"
+                : string.Empty);
+        int effTtl = status.ActiveLease?.LeaseTtlSec is int lttl && lttl > 0
+            ? lttl
+            : (status.Network.LinkClass == NodeLinkClass.Wifi && status.LeaseTtlSec <= 12 ? 25 : status.LeaseTtlSec);
+        string linkNote = status.Network.LinkClass == NodeLinkClass.Wifi
+            ? $"Lease TTL: {effTtl}s (Wi-Fi bounded-async)"
+            : $"Lease TTL: {effTtl}s | Direct Ethernet cable supports 169.254.0.0/16";
         NetworkDetailsText.Text =
-            $"NIC: {status.Network.AdapterName} ({status.Network.LinkClass}) | IP: {ipText} | Link: {speedText} | RTT: {rttText} | Direct Ethernet cable supports 169.254.0.0/16";
+            $"NIC: {status.Network.AdapterName} ({status.Network.LinkClass}) | IP: {ipText} | Link: {speedText} | RTT: {rttText}{routeSuffix} | {linkNote}";
 
         // Pairing
         if (status.Coordinator.Paired && !string.IsNullOrWhiteSpace(status.Coordinator.Ip))
@@ -186,6 +201,7 @@ public partial class NodeMainWindow : Window
         TransportEthDirectBtn.Style = active == ClusterTransportMode.EthernetDirect ? primary : secondary;
         TransportEthSwitchBtn.Style = active == ClusterTransportMode.EthernetSwitch ? primary : secondary;
         TransportMixedBtn.Style = active == ClusterTransportMode.MixedLan ? primary : secondary;
+        TransportWifiBtn.Style = active == ClusterTransportMode.WifiLan ? primary : secondary;
     }
 
     private void AppendLog(string line)

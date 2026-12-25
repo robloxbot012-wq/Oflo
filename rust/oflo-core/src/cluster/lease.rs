@@ -1,7 +1,9 @@
 use crate::cluster::models::{
     ClusterErrorEntry, ClusterLeaseRecord, ClusterNodeCapability, HeartbeatDirective,
-    InferenceRole, LeaseState, TrainingTier, WorkUnitSpec, DEFAULT_HEARTBEAT_INTERVAL_SEC,
-    DEFAULT_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC, MIN_LEASE_TTL_SEC,
+    InferenceRole, LeaseState, SyncCoupling, TrainingTier, WireLinkClass, WorkUnitSpec,
+    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_LEASE_TTL_SEC,
+    DEFAULT_WIFI_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC, MAX_WIFI_LEASE_TTL_SEC, MIN_LEASE_TTL_SEC,
+    MIN_WIFI_LEASE_TTL_SEC, WIFI_GRACE_RECONNECT_WINDOW_SEC,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,13 +17,60 @@ use tokio::sync::broadcast;
 /// Background lease reaper tick interval (250 ms guarantees sub-second expiry detection).
 pub const REAPER_INTERVAL_MS: u64 = 250;
 
-/// Grace window during which a momentarily expired training lease can reconnect and retain
+/// Grace window during which a momentarily expired wired training lease can reconnect and retain
 /// its in-flight `TrainShard`/`TrainPipelineStage`/`TrainEvalOffload` without killing its worker.
 pub const GRACE_RECONNECT_WINDOW_SEC: i64 = 10;
 
-/// Clamps requested lease TTL into `[MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC]` (`6..=15s`).
+/// Clamps requested wired lease TTL into `[MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC]` (`6..=15s`).
+/// Preserved untouched for backward compatibility with wired Ethernet lease tests.
 pub fn clamp_lease_ttl_sec(raw: u64) -> u64 {
     raw.clamp(MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC)
+}
+
+/// Resolves link-class-aware lease TTL:
+/// - `WireLinkClass::LanWifi`: defaults to `25s` and clamps into `15..=30s` (auto-upgrading
+///   legacy/wired default `<= 12s` requests over Wi-Fi to `25s` so 2–3s wireless hiccups survive).
+/// - `WireLinkClass::EthernetDirect | EthernetSwitch`: preserves `6..=15s` (`12s` default).
+pub fn resolve_lease_ttl_for_link(
+    link_class: WireLinkClass,
+    requested: Option<u64>,
+    default_wired: u64,
+) -> u64 {
+    match link_class {
+        WireLinkClass::LanWifi => {
+            let target = match requested {
+                None => DEFAULT_WIFI_LEASE_TTL_SEC,
+                Some(v) if v <= DEFAULT_LEASE_TTL_SEC => DEFAULT_WIFI_LEASE_TTL_SEC,
+                Some(v) => v,
+            };
+            target.clamp(MIN_WIFI_LEASE_TTL_SEC, MAX_WIFI_LEASE_TTL_SEC)
+        }
+        WireLinkClass::EthernetDirect | WireLinkClass::EthernetSwitch => {
+            clamp_lease_ttl_sec(requested.unwrap_or(default_wired))
+        }
+    }
+}
+
+/// Returns the reconnect grace window for a given link class: `20s` for Wi-Fi, `10s` for wired.
+pub fn grace_reconnect_window_for_link(link_class: WireLinkClass) -> i64 {
+    match link_class {
+        WireLinkClass::LanWifi => WIFI_GRACE_RECONNECT_WINDOW_SEC,
+        WireLinkClass::EthernetDirect | WireLinkClass::EthernetSwitch => GRACE_RECONNECT_WINDOW_SEC,
+    }
+}
+
+fn infer_sync_coupling(link_class: WireLinkClass, spec: &WorkUnitSpec) -> SyncCoupling {
+    match spec {
+        WorkUnitSpec::TrainShard { sync_coupling, .. } => *sync_coupling,
+        WorkUnitSpec::TrainPipelineStage { .. } => SyncCoupling::SynchronousWired,
+        WorkUnitSpec::TrainEvalOffload { .. } => SyncCoupling::Tier3Offload,
+        _ => match link_class {
+            WireLinkClass::LanWifi => SyncCoupling::BoundedAsyncWifi,
+            WireLinkClass::EthernetDirect | WireLinkClass::EthernetSwitch => {
+                SyncCoupling::SynchronousWired
+            }
+        },
+    }
 }
 
 fn is_non_loopback_ip(raw: &str) -> bool {
@@ -155,14 +204,21 @@ pub enum TopologyChangedEvent {
     },
 }
 
+type GraceAssignmentEntry = (
+    DateTime<Utc>,
+    WireLinkClass,
+    TrainingTier,
+    InferenceRole,
+    Option<String>,
+    WorkUnitSpec,
+);
+
 /// Authoritative `:11438` Cluster Lease Registry.
-/// Tracks every node's live capability, lease TTL (`6..=15s`), `cluster_epoch` fencing,
-/// assigned `WorkUnitSpec`, and broadcasts `TopologyChangedEvent`s on every state transition.
+/// Tracks every node's live capability, link-aware lease TTL (`6..=15s` wired, `15..=30s` Wi-Fi),
+/// `cluster_epoch` fencing, assigned `WorkUnitSpec`, and broadcasts `TopologyChangedEvent`s on every state transition.
 pub struct ClusterLeaseRegistry {
     leases: Mutex<BTreeMap<String, ClusterLeaseRecord>>,
-    grace_assignments: Mutex<
-        BTreeMap<String, (DateTime<Utc>, TrainingTier, InferenceRole, Option<String>, WorkUnitSpec)>,
-    >,
+    grace_assignments: Mutex<BTreeMap<String, GraceAssignmentEntry>>,
     cluster_epoch: AtomicU64,
     default_lease_ttl_sec: AtomicU64,
     events_tx: broadcast::Sender<TopologyChangedEvent>,
@@ -267,8 +323,11 @@ impl ClusterLeaseRegistry {
             }
         }
 
-        let ttl_sec = clamp_lease_ttl_sec(
-            requested_ttl_sec.unwrap_or_else(|| self.default_lease_ttl_sec()),
+        let effective_link_class = cap.link_class;
+        let ttl_sec = resolve_lease_ttl_for_link(
+            effective_link_class,
+            requested_ttl_sec,
+            self.default_lease_ttl_sec(),
         );
         cap.last_heartbeat_utc = now;
         let device_slot_id = if !cap.device_slot_id.trim().is_empty() {
@@ -291,8 +350,8 @@ impl ClusterLeaseRegistry {
                 .grace_assignments
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            grace.retain(|_, (exp_at, _, _, _, _)| {
-                (now - *exp_at).num_seconds() <= GRACE_RECONNECT_WINDOW_SEC
+            grace.retain(|_, (exp_at, lc, _, _, _, _)| {
+                (now - *exp_at).num_seconds() <= grace_reconnect_window_for_link(*lc)
             });
 
             let pruned_ids: Vec<String> = map
@@ -318,6 +377,8 @@ impl ClusterLeaseRegistry {
                     issued_utc: now,
                     expires_utc: now,
                     lease_ttl_sec: ttl_sec,
+                    effective_link_class,
+                    sync_coupling: infer_sync_coupling(effective_link_class, &WorkUnitSpec::Standby),
                     assigned_training_tier: TrainingTier::SoloExcluded,
                     assigned_inference_role: InferenceRole::Offline,
                     active_work_unit_id: None,
@@ -365,7 +426,7 @@ impl ClusterLeaseRegistry {
                         p.assigned_work_unit.clone(),
                     ),
                     _ if grace_restore.is_some() => {
-                        let (_, gt, gi, gid, gw) = grace_restore.unwrap();
+                        let (_, _, gt, gi, gid, gw) = grace_restore.unwrap();
                         (gt, gi, gid, gw)
                     }
                     _ => (
@@ -380,6 +441,7 @@ impl ClusterLeaseRegistry {
                     ),
                 };
 
+                let sync_coupling = infer_sync_coupling(effective_link_class, &work_unit);
                 let rec = ClusterLeaseRecord {
                     node_id: cap.node_id.clone(),
                     lease_state: LeaseState::Active,
@@ -387,6 +449,8 @@ impl ClusterLeaseRegistry {
                     issued_utc: now,
                     expires_utc: now + ChronoDuration::seconds(ttl_sec as i64),
                     lease_ttl_sec: ttl_sec,
+                    effective_link_class,
+                    sync_coupling,
                     assigned_training_tier: tier,
                     assigned_inference_role: inf_role,
                     active_work_unit_id: work_id,
@@ -516,6 +580,7 @@ impl ClusterLeaseRegistry {
         rec.assigned_training_tier = tier;
         rec.assigned_inference_role = inference_role;
         rec.active_work_unit_id = work_unit_id;
+        rec.sync_coupling = infer_sync_coupling(rec.effective_link_class, &spec);
         rec.assigned_work_unit = spec;
         Some(rec.clone())
     }
@@ -531,8 +596,8 @@ impl ClusterLeaseRegistry {
                 .grace_assignments
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            grace.retain(|_, (exp_at, _, _, _, _)| {
-                (now - *exp_at).num_seconds() <= GRACE_RECONNECT_WINDOW_SEC
+            grace.retain(|_, (exp_at, lc, _, _, _, _)| {
+                (now - *exp_at).num_seconds() <= grace_reconnect_window_for_link(*lc)
             });
             for (node_id, rec) in map.iter_mut() {
                 if matches!(rec.lease_state, LeaseState::Active | LeaseState::Draining)
@@ -548,6 +613,7 @@ impl ClusterLeaseRegistry {
                             node_id.clone(),
                             (
                                 now,
+                                rec.effective_link_class,
                                 rec.assigned_training_tier,
                                 rec.assigned_inference_role,
                                 rec.active_work_unit_id.clone(),
@@ -617,6 +683,46 @@ impl ClusterLeaseRegistry {
         desired_model_digest: Option<String>,
         desired_model_tag: Option<String>,
     ) -> HeartbeatDirective {
+        self.build_directive_with_url(
+            rec,
+            training_bundle_version,
+            engine_bundle_version,
+            desired_model_digest,
+            desired_model_tag,
+            rec.coordinator_route_ip
+                .as_deref()
+                .filter(|ip| !ip.trim().is_empty())
+                .map(|ip| format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", ip.trim())),
+        )
+    }
+
+    pub fn build_directive_with_url(
+        &self,
+        rec: &ClusterLeaseRecord,
+        training_bundle_version: Option<String>,
+        engine_bundle_version: Option<String>,
+        desired_model_digest: Option<String>,
+        desired_model_tag: Option<String>,
+        coordinator_base_url: Option<String>,
+    ) -> HeartbeatDirective {
+        let preferred_delta_format = match rec.effective_link_class {
+            WireLinkClass::LanWifi => {
+                if rec.capability.supported_delta_formats.is_empty()
+                    || rec
+                        .capability
+                        .supported_delta_formats
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case("safetensors+zstd"))
+                {
+                    Some("safetensors+zstd".to_string())
+                } else {
+                    Some("safetensors".to_string())
+                }
+            }
+            WireLinkClass::EthernetDirect | WireLinkClass::EthernetSwitch => {
+                Some("safetensors".to_string())
+            }
+        };
         HeartbeatDirective {
             ok: true,
             cluster_epoch: rec.cluster_epoch,
@@ -632,6 +738,9 @@ impl ClusterLeaseRegistry {
             engine_bundle_version,
             desired_model_digest,
             desired_model_tag,
+            coordinator_base_url,
+            effective_link_class: Some(rec.effective_link_class),
+            preferred_delta_format,
             message: format!(
                 "Lease {:?} (epoch #{}, TTL {}s).",
                 rec.lease_state, rec.cluster_epoch, rec.lease_ttl_sec
@@ -921,5 +1030,93 @@ mod tests {
         assert_eq!(dir.training_bundle_version.as_deref(), Some("train-sha"));
         assert_eq!(dir.engine_bundle_version.as_deref(), Some("engine-sha"));
         assert_eq!(rec2.node_id, "node-desktop-ug77e1i");
+    }
+
+    #[test]
+    fn wifi_lease_ttl_25s_survives_18s_while_wired_12s_expires_at_13s_and_20s_wifi_grace() {
+        // v2.7 wired constants & clamp_lease_ttl_sec untouched
+        assert_eq!(MIN_LEASE_TTL_SEC, 6);
+        assert_eq!(DEFAULT_LEASE_TTL_SEC, 12);
+        assert_eq!(MAX_LEASE_TTL_SEC, 15);
+        assert_eq!(clamp_lease_ttl_sec(25), 15);
+
+        // Link-class TTL resolution: Wi-Fi 25s (15..=30s), Wired 6..=15s
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, None, 12), 25);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(12), 12), 25);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(18), 12), 18);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::LanWifi, Some(60), 12), 30);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetDirect, None, 12), 12);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetDirect, Some(30), 12), 15);
+        assert_eq!(resolve_lease_ttl_for_link(WireLinkClass::EthernetSwitch, Some(4), 12), 6);
+        assert_eq!(grace_reconnect_window_for_link(WireLinkClass::LanWifi), 20);
+        assert_eq!(grace_reconnect_window_for_link(WireLinkClass::EthernetDirect), 10);
+
+        let reg = ClusterLeaseRegistry::new(12);
+        let t0 = Utc::now();
+
+        let wired_cap = make_cap("wired-peer", true);
+        let mut wifi_cap = make_cap("wifi-peer", true);
+        wifi_cap.link_class = WireLinkClass::LanWifi;
+        wifi_cap.preferred_ip = "192.168.1.44".to_string();
+
+        let wired_rec = reg.upsert_heartbeat(t0, wired_cap.clone(), None, Some(12)).unwrap();
+        let wifi_rec = reg.upsert_heartbeat(t0, wifi_cap.clone(), None, Some(12)).unwrap();
+        assert_eq!(wired_rec.lease_ttl_sec, 12);
+        assert_eq!(wired_rec.effective_link_class, WireLinkClass::EthernetDirect);
+        assert_eq!(wired_rec.sync_coupling, SyncCoupling::SynchronousWired);
+        assert_eq!(wifi_rec.lease_ttl_sec, 25);
+        assert_eq!(wifi_rec.effective_link_class, WireLinkClass::LanWifi);
+        assert_eq!(wifi_rec.sync_coupling, SyncCoupling::BoundedAsyncWifi);
+
+        // Assign active work units to test grace reconnect restoration
+        let wu = WorkUnitSpec::TrainEvalOffload {
+            session_id: "s-grace".into(),
+            round: 1,
+            base_model_tag: "qwen:q4".into(),
+            base_model_digest: "d1".into(),
+            task_kinds: vec!["anchor_eval".into()],
+            checkpoint_round: None,
+            checkpoint_sha256: None,
+            gpu_device_index: None,
+            coordinator_base_url: Some("http://192.168.1.10:11438".into()),
+        };
+        reg.assign_work_unit("wired-peer", TrainingTier::FullGpu, InferenceRole::Offline, Some("w1".into()), wu.clone());
+        reg.assign_work_unit("wifi-peer", TrainingTier::FullGpu, InferenceRole::Offline, Some("w2".into()), wu.clone());
+
+        // At t0 + 13s: wired lease (12s) expires, Wi-Fi lease (25s) stays Active!
+        let exp_13 = reg.reap_expired(t0 + ChronoDuration::seconds(13));
+        assert_eq!(exp_13, vec!["wired-peer".to_string()]);
+        assert_eq!(reg.get_lease("wired-peer").unwrap().lease_state, LeaseState::Expired);
+        assert_eq!(reg.get_lease("wifi-peer").unwrap().lease_state, LeaseState::Active);
+
+        // At t0 + 18s: Wi-Fi lease still survives 18s silence!
+        assert!(reg.reap_expired(t0 + ChronoDuration::seconds(18)).is_empty());
+        assert_eq!(reg.active_leases(t0 + ChronoDuration::seconds(18)).len(), 1);
+
+        // At t0 + 25s: Wi-Fi lease expires into 20s grace window.
+        let exp_25 = reg.reap_expired(t0 + ChronoDuration::seconds(25));
+        assert_eq!(exp_25, vec!["wifi-peer".to_string()]);
+
+        // Wired reconnects at t0 + 25s (12s after its expiry at t0+13s > 10s wired grace) -> Standby
+        let wired_rejoined = reg.upsert_heartbeat(t0 + ChronoDuration::seconds(25), wired_cap, None, Some(12)).unwrap();
+        assert_eq!(wired_rejoined.assigned_work_unit, WorkUnitSpec::Standby);
+
+        // Wi-Fi reconnects at t0 + 40s (15s after its expiry at t0+25s <= 20s Wi-Fi grace) -> work unit preserved!
+        let wifi_rejoined = reg.upsert_heartbeat(t0 + ChronoDuration::seconds(40), wifi_cap, None, None).unwrap();
+        assert_eq!(wifi_rejoined.assigned_work_unit, wu);
+
+        // HeartbeatDirective emits coordinatorBaseUrl, effectiveLinkClass, and preferredDeltaFormat
+        let dir = reg.build_directive_with_url(
+            &wifi_rejoined,
+            None,
+            None,
+            None,
+            None,
+            Some("http://192.168.1.10:11438".into()),
+        );
+        assert_eq!(dir.coordinator_base_url.as_deref(), Some("http://192.168.1.10:11438"));
+        assert_eq!(dir.effective_link_class, Some(WireLinkClass::LanWifi));
+        assert_eq!(dir.preferred_delta_format.as_deref(), Some("safetensors+zstd"));
+        assert_eq!(dir.lease_ttl_sec, 25);
     }
 }

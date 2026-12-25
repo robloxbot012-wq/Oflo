@@ -86,6 +86,7 @@ impl NetcodeCoordinator {
         Self { cfg }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn generate(
         &self,
         session_id: &str,
@@ -157,11 +158,12 @@ impl NetcodeCoordinator {
         let mut step_counter = 0u64;
 
         // Track in-flight Saguaro background tasks from the previous verification step.
-        let mut inflight_prespec: Vec<(
+        type InflightPrespec = (
             PrefixCommitmentHash,
             String,
             tokio::task::JoinHandle<Result<DraftChain, NetcodeError>>,
-        )> = Vec::new();
+        );
+        let mut inflight_prespec: Vec<InflightPrespec> = Vec::new();
 
         // 2. Main strictly lossless speculative verification & rollback loop
         while !eog_hit && generated_tokens.len() < self.cfg.max_new_tokens {
@@ -456,14 +458,15 @@ impl NetcodeCoordinator {
             backbone_kv_len = verdict.new_kv_len;
             eog_hit = verdict.eog_hit;
 
-            if !eog_hit && generated_tokens.len() < self.cfg.max_new_tokens {
-                if committed_tokens.len() != backbone_kv_len + 1 {
-                    return Err(NetcodeError::InvariantViolation(format!(
-                        "loop invariant broken after step {step_counter}: committed={} != backbone_kv_len+1 ({})",
-                        committed_tokens.len(),
-                        backbone_kv_len + 1
-                    )));
-                }
+            if !eog_hit
+                && generated_tokens.len() < self.cfg.max_new_tokens
+                && committed_tokens.len() != backbone_kv_len + 1
+            {
+                return Err(NetcodeError::InvariantViolation(format!(
+                    "loop invariant broken after step {step_counter}: committed={} != backbone_kv_len+1 ({})",
+                    committed_tokens.len(),
+                    backbone_kv_len + 1
+                )));
             }
 
             // 5. Update online EWMA k* controller & telemetry
@@ -667,12 +670,14 @@ mod tests {
                 *slot = f32::NEG_INFINITY;
             }
         }
-        let mut cfg = SamplerConfig::default();
-        cfg.temperature = 0.85;
-        cfg.top_k = 0; // Unbounded full vocabulary!
+        let cfg = SamplerConfig {
+            temperature: 0.85,
+            top_k: 0, // Unbounded full vocabulary!
+            ..SamplerConfig::default()
+        };
         let p = compute_target_probs(&raw_logits, &ActiveSamplerState::default(), &cfg);
-        for v in 60..VOCAB {
-            assert_eq!(p[v], 0.0);
+        for &prob in p.iter().take(VOCAB).skip(60) {
+            assert_eq!(prob, 0.0);
         }
 
         // Mismatched draft distribution q != p INCLUDING q == 0 where p > 0 (bins 0, 2, 5, 9)
@@ -701,8 +706,8 @@ mod tests {
         }
 
         // Zero emissions on p == 0 support
-        for v in 60..VOCAB {
-            assert_eq!(counts[v], 0, "p[{v}]==0 must never be emitted");
+        for (v, &cnt) in counts.iter().enumerate().take(VOCAB).skip(60) {
+            assert_eq!(cnt, 0, "p[{v}]==0 must never be emitted");
         }
         // Bins where q == 0 and p > 0 MUST still be sampled via exact residual!
         for v in zero_q_bins {
@@ -898,7 +903,7 @@ mod tests {
     #[tokio::test]
     async fn mid_stream_dual_helper_kill_completes_http_200_with_zero_errors_and_exact_tokens() {
         let prompt = vec![2u32, 11, 17, 23, 29];
-        let model = SimTargetModel::new(64, 0xDEAD_BEEF_99);
+        let model = SimTargetModel::new(64, 0x00DE_ADBE_EF99);
         let sampler_cfg = SamplerConfig::greedy();
         let (ref_tokens, ref_kv) = model.generate_reference_greedy(&prompt, 48, &sampler_cfg);
 

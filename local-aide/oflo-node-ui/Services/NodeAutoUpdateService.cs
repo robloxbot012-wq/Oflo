@@ -52,7 +52,7 @@ public sealed class NodeAutoUpdateService : IDisposable
                 return $"{av.Major}.{av.Minor}.{Math.Max(0, av.Build)}";
         }
         catch { }
-        return "2.4.0";
+        return "2.8.0";
     }
 
     public static bool TryParseSemVer(string? raw, out Version parsed)

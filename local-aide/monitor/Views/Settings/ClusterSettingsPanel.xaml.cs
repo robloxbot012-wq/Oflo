@@ -301,6 +301,8 @@ public partial class ClusterSettingsPanel : UserControl
             AutoHaldaBox.IsChecked = cluster.AutoHaldaPlacement;
             AutoNetcodeBox.IsChecked = cluster.AutoSpeculativeNetcode;
             AutoBinaryRelayBox.IsChecked = cluster.AutoBinaryRelay;
+            if (ForcePipelinePoolBox != null)
+                ForcePipelinePoolBox.IsChecked = cluster.ForcePipelinePool;
             AutoFastestDriveBox.IsChecked = cluster.FastestDriveAuto;
             ManualDriveCombo.IsEnabled = !cluster.FastestDriveAuto;
             if (ModelCacheCapBox != null)
@@ -402,6 +404,7 @@ public partial class ClusterSettingsPanel : UserControl
             AutoHaldaPlacement = AutoHaldaBox.IsChecked != false,
             AutoSpeculativeNetcode = AutoNetcodeBox.IsChecked != false,
             AutoBinaryRelay = AutoBinaryRelayBox.IsChecked != false,
+            ForcePipelinePool = ForcePipelinePoolBox?.IsChecked == true,
             ModelCacheCapGb = parsedCacheCapGb,
             LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(parsedLeaseTtlSec)
         };
@@ -697,8 +700,19 @@ public partial class ClusterSettingsPanel : UserControl
             AssignedInferenceRole = mergedInfRole,
             ThroughputMetric = Math.Max(primary.ThroughputMetric, secondary.ThroughputMetric),
             PreferredIp = !string.IsNullOrEmpty(canonIp) ? canonIp : primary.PreferredIp,
+            ObservedPeerIp = !string.IsNullOrWhiteSpace(primary.ObservedPeerIp) ? primary.ObservedPeerIp : secondary.ObservedPeerIp,
+            CoordinatorRouteIp = !string.IsNullOrWhiteSpace(primary.CoordinatorRouteIp) ? primary.CoordinatorRouteIp : secondary.CoordinatorRouteIp,
+            LastRttMs = primary.LastRttMs ?? secondary.LastRttMs,
+            GoodputMbps = primary.GoodputMbps ?? secondary.GoodputMbps,
             EstimatedBandwidthMbps = Math.Max(primary.EstimatedBandwidthMbps, secondary.EstimatedBandwidthMbps),
-            FreeDiskGb = Math.Max(primary.FreeDiskGb, secondary.FreeDiskGb)
+            FreeDiskGb = Math.Max(primary.FreeDiskGb, secondary.FreeDiskGb),
+            ParallelismMode = !string.IsNullOrWhiteSpace(primary.ParallelismMode) ? primary.ParallelismMode : secondary.ParallelismMode,
+            SyncCoupling = !string.IsNullOrWhiteSpace(primary.SyncCoupling) ? primary.SyncCoupling : secondary.SyncCoupling,
+            AsyncReplica = primary.AsyncReplica ?? secondary.AsyncReplica,
+            LeaseTtlSec = primary.LeaseTtlSec ?? secondary.LeaseTtlSec,
+            LastStalenessTau = primary.LastStalenessTau ?? secondary.LastStalenessTau,
+            DeltaCompressionRatio = primary.DeltaCompressionRatio ?? secondary.DeltaCompressionRatio,
+            AutoReroutedReason = !string.IsNullOrWhiteSpace(primary.AutoReroutedReason) ? primary.AutoReroutedReason : secondary.AutoReroutedReason
         };
     }
 
@@ -995,7 +1009,9 @@ public partial class ClusterSettingsPanel : UserControl
             card.SetResourceReference(Border.BorderBrushProperty, borderTone);
 
             var stack = new StackPanel();
-            var topDock = new DockPanel();
+            var topGrid = new Grid();
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             string displayPhase = isPending
                 ? "waiting_for_lease"
@@ -1011,7 +1027,15 @@ public partial class ClusterSettingsPanel : UserControl
                         node.AssignedTrainingTier,
                         node.AssignedInferenceRole,
                         node.LinkClass,
-                        node.EstimatedBandwidthMbps));
+                        node.EstimatedBandwidthMbps,
+                        0,
+                        node.LastRttMs,
+                        node.GoodputMbps,
+                        node.SyncCoupling,
+                        node.AsyncReplica,
+                        node.LastStalenessTau,
+                        node.LeaseTtlSec,
+                        node.DeltaCompressionRatio));
             card.ToolTip = isFatalErr
                 ? $"{node.MachineName} · {node.GpuName}\nERROR: {conciseMsg}"
                 : (isTransitional
@@ -1024,11 +1048,13 @@ public partial class ClusterSettingsPanel : UserControl
                 FontFamily = (FontFamily)FindResource("MonoFontFamily"),
                 FontSize = 9.5,
                 FontWeight = FontWeights.SemiBold,
+                MaxWidth = 290,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center
             };
             rightBadges.SetResourceReference(TextBlock.ForegroundProperty, accentTone);
-            DockPanel.SetDock(rightBadges, Dock.Right);
-            topDock.Children.Add(rightBadges);
+            Grid.SetColumn(rightBadges, 1);
+            topGrid.Children.Add(rightBadges);
 
             string vramLabel = node.VramTotalMb > 0
                 ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.1}/{node.VramTotalMb / 1024.0:0.1} GB")
@@ -1039,12 +1065,15 @@ public partial class ClusterSettingsPanel : UserControl
             string rttLabel = node.LastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0
                 ? string.Create(CultureInfo.InvariantCulture, $" · {rtt:0.#}ms")
                 : "";
+            string routeLabel = !string.IsNullOrWhiteSpace(node.CoordinatorRouteIp)
+                ? $" · Route {node.CoordinatorRouteIp.Trim()}"
+                : "";
             string slotLabel = !string.IsNullOrWhiteSpace(node.DeviceSlotId) ? $" ({node.DeviceSlotId.Trim()})" : "";
             var title = new TextBlock
             {
                 Text = isPending
                     ? $"{node.MachineName}{slotLabel} [WAITING FOR LEASE] · {node.GpuName} · VRAM {vramLabel}"
-                    : $"{node.MachineName}{slotLabel} [{node.Role.ToUpperInvariant()}] · {node.GpuName} · GPU {node.UtilPct}% · VRAM {vramLabel}{rttLabel}{tpsLabel}",
+                    : $"{node.MachineName}{slotLabel} [{node.Role.ToUpperInvariant()}] · {node.GpuName} · GPU {node.UtilPct}% · VRAM {vramLabel}{routeLabel}{rttLabel}{tpsLabel}",
                 FontFamily = (FontFamily)FindResource("MonoFontFamily"),
                 FontSize = 10,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1052,8 +1081,9 @@ public partial class ClusterSettingsPanel : UserControl
                 Margin = new Thickness(0, 0, 8, 0)
             };
             title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
-            topDock.Children.Add(title);
-            stack.Children.Add(topDock);
+            Grid.SetColumn(title, 0);
+            topGrid.Children.Add(title);
+            stack.Children.Add(topGrid);
 
             double vramPct = node.VramTotalMb > 0 ? Math.Clamp(node.VramUsedMb * 100.0 / node.VramTotalMb, 0, 100) : 0;
             var bar = new ProgressBar
@@ -1167,10 +1197,16 @@ public partial class ClusterSettingsPanel : UserControl
         }
 
         bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        bool isWifi = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
+        bool isLan = !isEth && !isWifi;
         if (ClusterLinkLanBtn != null && ClusterLinkEthBtn != null)
         {
-            StyleChoiceCard(ClusterLinkLanBtn, ClusterLinkLanBadge, ClusterLinkLanBadgeText, ClusterLinkLanTitle, ClusterLinkLanTagline, !isEth);
+            StyleChoiceCard(ClusterLinkLanBtn, ClusterLinkLanBadge, ClusterLinkLanBadgeText, ClusterLinkLanTitle, ClusterLinkLanTagline, isLan);
             StyleChoiceCard(ClusterLinkEthBtn, ClusterLinkEthBadge, ClusterLinkEthBadgeText, ClusterLinkEthTitle, ClusterLinkEthTagline, isEth);
+        }
+        if (ClusterLinkWifiBtn != null)
+        {
+            StyleChoiceCard(ClusterLinkWifiBtn, ClusterLinkWifiBadge, ClusterLinkWifiBadgeText, ClusterLinkWifiTitle, ClusterLinkWifiTagline, isWifi);
         }
     }
 
@@ -1178,17 +1214,20 @@ public partial class ClusterSettingsPanel : UserControl
     {
         bool isServer = cluster.EffectiveIsServer();
         bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
+        bool isWifi = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
 
         if (ClusterPairHeaderText != null)
             ClusterPairHeaderText.Text = isEth
                 ? "[ 3. CONNECT & PAIR — ETHERNET ]"
-                : "[ 3. CONNECT & PAIR — LAN ]";
+                : (isWifi ? "[ 3. CONNECT & PAIR — WI-FI ]" : "[ 3. CONNECT & PAIR — LAN ]");
         if (ClusterPairSubtitleText != null)
             ClusterPairSubtitleText.Text = isEth
                 ? "Direct Ethernet-to-Ethernet cable (169.254.0.0/16) or wired Ethernet switch pairing. Keeps Wi-Fi free for internet."
-                : "Private RFC1918 LAN pairing across wired Ethernet & Wi-Fi (Auto prefers wired Ethernet Backbone).";
+                : (isWifi
+                    ? "Wireless private RFC1918 Wi-Fi LAN pairing with 25s jitter-tolerant lease, lossless zstd deltas & bounded-async training."
+                    : "Private RFC1918 LAN pairing across wired Ethernet & Wi-Fi (Hybrid wired 1F1B/DiLoCo + Wi-Fi async/offload).");
         if (ClusterPairModeBadgeText != null)
-            ClusterPairModeBadgeText.Text = isEth ? "ETHERNET MODE" : "LAN MODE";
+            ClusterPairModeBadgeText.Text = isEth ? "ETHERNET MODE" : (isWifi ? "WI-FI MODE" : "LAN MODE");
 
         if (ClusterServerPairPanel != null)
             ClusterServerPairPanel.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
@@ -1196,11 +1235,14 @@ public partial class ClusterSettingsPanel : UserControl
             ClusterHostPairPanel.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
 
         if (ClusterLocalIpsLabel != null)
-            ClusterLocalIpsLabel.Text = isEth ? "MAIN SERVER ETHERNET IPS" : "MAIN SERVER LAN IPS";
+            ClusterLocalIpsLabel.Text = isEth
+                ? "MAIN SERVER ETHERNET IPS"
+                : (isWifi ? "MAIN SERVER WI-FI IPS" : "MAIN SERVER LAN IPS");
 
         var discoveryIfaces = LanAddressPolicy.GetDiscoveryInterfaces(
             ethernetOnly: isEth,
-            includeWiredLinkLocal: isEth || cluster.TransportMode.AllowsWiredLinkLocal());
+            includeWiredLinkLocal: isEth || cluster.TransportMode.AllowsWiredLinkLocal(),
+            wifiOnly: isWifi);
 
         if (ClusterLocalIpsBox != null)
         {
@@ -1211,7 +1253,7 @@ public partial class ClusterSettingsPanel : UserControl
                     string spd = i.SpeedMbps >= 1000 ? $"{i.SpeedMbps / 1000.0:0.#} Gbps" : (i.SpeedMbps > 0 ? $"{i.SpeedMbps} Mbps" : (i.LinkClass == ClusterLinkClass.WiredEthernet ? "Wired" : "Wi-Fi"));
                     string tag = i.LinkClass == ClusterLinkClass.WiredEthernet
                         ? (i.IsLinkLocal ? $"{i.NicName} · {spd} · Direct Cable" : $"{i.NicName} · {spd}")
-                        : $"{i.NicName} · Wi-Fi";
+                        : $"{i.NicName} · {spd} · Wi-Fi";
                     return $"{i.Address}:11435 ({tag})";
                 }));
             }
@@ -1219,7 +1261,9 @@ public partial class ClusterSettingsPanel : UserControl
             {
                 ClusterLocalIpsBox.Text = isEth
                     ? "No active wired Ethernet NIC detected — plug in an Ethernet cable (direct PC-to-PC or switch)"
-                    : "No active LAN / Ethernet interface found (127.0.0.1 loopback only)";
+                    : (isWifi
+                        ? "No active Wi-Fi NIC detected — connect this PC to your private Wi-Fi LAN router"
+                        : "No active LAN / Ethernet interface found (127.0.0.1 loopback only)");
             }
         }
 
@@ -1254,7 +1298,7 @@ public partial class ClusterSettingsPanel : UserControl
 
         if (ClusterHostEthernetBanner != null && ClusterHostEthernetText != null)
         {
-            ClusterHostEthernetBanner.Visibility = (!isServer && isEth) ? Visibility.Visible : Visibility.Collapsed;
+            ClusterHostEthernetBanner.Visibility = (!isServer && (isEth || isWifi)) ? Visibility.Visible : Visibility.Collapsed;
             if (!isServer && isEth)
             {
                 if (discoveryIfaces.Count > 0)
@@ -1275,18 +1319,44 @@ public partial class ClusterSettingsPanel : UserControl
                     ClusterHostEthernetBanner.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
                 }
             }
+            else if (!isServer && isWifi)
+            {
+                if (discoveryIfaces.Count > 0)
+                {
+                    string summary = string.Join(" · ", discoveryIfaces.Select(i =>
+                    {
+                        string spd = i.SpeedMbps >= 1000 ? $"{i.SpeedMbps / 1000.0:0.#} Gbps" : (i.SpeedMbps > 0 ? $"{i.SpeedMbps} Mbps" : "Wi-Fi");
+                        return $"{i.NicName} ({spd}) {i.Address}";
+                    }));
+                    ClusterHostEthernetText.Text = $"WI-FI READY (25s LEASE · ZSTD ASYNC) · {summary}";
+                    ClusterHostEthernetText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+                    ClusterHostEthernetBanner.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+                }
+                else
+                {
+                    ClusterHostEthernetText.Text = "NO ACTIVE WI-FI NIC DETECTED — Connect to your private Wi-Fi LAN router to scan and pair over Wi-Fi.";
+                    ClusterHostEthernetText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
+                    ClusterHostEthernetBanner.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+                }
+            }
         }
 
         if (ClusterScanBtn != null)
-            ClusterScanBtn.Content = isEth ? "[ SCAN ETHERNET FOR MAIN SERVER ]" : "[ SCAN LAN FOR MAIN SERVER ]";
+            ClusterScanBtn.Content = isEth
+                ? "[ SCAN ETHERNET FOR MAIN SERVER ]"
+                : (isWifi ? "[ SCAN WI-FI FOR MAIN SERVER ]" : "[ SCAN LAN FOR MAIN SERVER ]");
         if (ClusterScanHeaderText != null)
             ClusterScanHeaderText.Text = isEth
                 ? "DISCOVER MAIN SERVER PC OVER ETHERNET (DIRECT CABLE 169.254.X.X OR SWITCH · UDP :11437)"
-                : "DISCOVER MAIN SERVER PC ON LAN (UDP :11437)";
+                : (isWifi
+                    ? "DISCOVER MAIN SERVER PC OVER WI-FI LAN (PRIVATE RFC1918 · UDP :11437)"
+                    : "DISCOVER MAIN SERVER PC ON LAN (UDP :11437)");
         if (ClusterManualIpLabel != null)
             ClusterManualIpLabel.Text = isEth
                 ? "Main Server Ethernet IP (169.254.x.x or wired IP)"
-                : "Main Server LAN IP (e.g. 192.168.1.50)";
+                : (isWifi
+                    ? "Main Server Wi-Fi LAN IP (e.g. 192.168.1.29)"
+                    : "Main Server LAN IP (e.g. 192.168.1.50)");
     }
 
     private void RefreshClusterActivePin()
@@ -1913,7 +1983,9 @@ public partial class ClusterSettingsPanel : UserControl
         if (_suppressUiEvents || _configStore == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
         var targetLink = string.Equals(tag, "Ethernet", StringComparison.OrdinalIgnoreCase)
             ? ClusterNetworkLinkMode.Ethernet
-            : ClusterNetworkLinkMode.Lan;
+            : (string.Equals(tag, "Wifi", StringComparison.OrdinalIgnoreCase)
+                ? ClusterNetworkLinkMode.Wifi
+                : ClusterNetworkLinkMode.Lan);
         var nextTransport = targetLink.ToTransportMode(ReadSelectedTransportMode());
         _suppressUiEvents = true;
         try
@@ -1985,17 +2057,20 @@ public partial class ClusterSettingsPanel : UserControl
             return;
         }
 
-        var preferred = ifaces[0];
+        var preferred = mode == ClusterTransportMode.WifiLan
+            ? (ifaces.FirstOrDefault(i => i.LinkClass == ClusterLinkClass.Wifi && !i.IsLinkLocal) ?? ifaces[0])
+            : ifaces[0];
         string linkTag = preferred.LinkClass == ClusterLinkClass.WiredEthernet
             ? (preferred.IsLinkLocal ? "DIRECT ETH" : "WIRED ETH")
             : "WI-FI";
         string speed = preferred.SpeedMbps >= 1000
             ? $"{preferred.SpeedMbps / 1000.0:0.#} Gbps"
             : (preferred.SpeedMbps > 0 ? $"{preferred.SpeedMbps} Mbps" : "LAN");
-        NicReadoutText.Text = $"{linkTag} · {preferred.NicName} ({speed}) · {preferred.Address}";
+        NicReadoutText.Text = $"{linkTag} · {speed} · {preferred.Address}";
+        NicReadoutText.ToolTip = $"{linkTag} · {preferred.NicName} ({speed}) · {preferred.Address}";
         NicReadoutText.SetResourceReference(
             TextBlock.ForegroundProperty,
-            preferred.LinkClass == ClusterLinkClass.WiredEthernet ? "SignalLocal" : "SignalWarning");
+            (preferred.LinkClass == ClusterLinkClass.WiredEthernet || mode == ClusterTransportMode.WifiLan) ? "SignalLocal" : "SignalWarning");
 
         TransportHintText.Text = mode switch
         {
@@ -2003,10 +2078,12 @@ public partial class ClusterSettingsPanel : UserControl
                 "Direct Ethernet cable mode: permits RFC 3927 169.254.0.0/16 strictly on physical wired Ethernet NICs while Wi-Fi continues serving internet.",
             ClusterTransportMode.EthernetSwitch =>
                 "Wired switch mode: binds cluster traffic exclusively to RFC1918 physical wired Ethernet interfaces (link-local 169.254.x.x disabled).",
+            ClusterTransportMode.WifiLan =>
+                "Wi-Fi LAN mode: pairs and trains over private RFC1918 Wi-Fi with 25s jitter-tolerant leases, lossless zstd delta compression, overlapped uploads & bounded-async (tau<=2). Public IPs & Tailscale are blocked.",
             ClusterTransportMode.MixedLan =>
-                "Mixed LAN mode: wired PCs hold stationary Backbone stages; Wi-Fi laptops join as hot-swappable Elastic Helpers.",
+                "Mixed LAN mode: wired PCs hold stationary 1F1B/DiLoCo core; Wi-Fi laptops join as bounded-async replicas & Tier-3 offload helpers without stalling wired GPUs.",
             _ =>
-                "Auto prefers physical wired Ethernet over Wi-Fi on dual-homed PCs and enables zero-config Direct Ethernet cables (169.254.x.x). Tailscale & public IPs always return 403."
+                "Auto binds both wired Ethernet (incl. 169.254.x.x Direct Cable) and Wi-Fi LAN simultaneously for Hierarchical Hybrid training. Tailscale & public IPs always return 403."
         };
     }
 
@@ -2168,12 +2245,32 @@ public partial class ClusterSettingsPanel : UserControl
             ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
         }
 
-        if (!string.IsNullOrWhiteSpace(status.ActiveNicIp))
+        string endpointsSummary = FormatBoundCoordinatorEndpoints(status.BoundCoordinatorEndpoints);
+        string compactNic = ClusterTelemetryFormatter.FormatCompactNicBadge(status.BoundCoordinatorEndpoints);
+        if (!string.IsNullOrEmpty(endpointsSummary))
         {
-            string spd = status.ActiveLinkSpeedMbps >= 1000
-                ? $"{status.ActiveLinkSpeedMbps / 1000.0:0.#} Gbps"
-                : $"{status.ActiveLinkSpeedMbps} Mbps";
-            NicReadoutText.Text = $"{status.ActiveNicName} ({spd}) · {status.ActiveNicIp}";
+            NicReadoutText.Text = !string.IsNullOrEmpty(compactNic) ? compactNic : endpointsSummary;
+            NicReadoutText.ToolTip = $"Bound Coordinator Endpoints ({status.BoundCoordinatorEndpoints!.Count}):\n{endpointsSummary}";
+            if (BoundEndpointsBanner != null && BoundEndpointsText != null)
+            {
+                BoundEndpointsText.Text = $"BOUND COORDINATOR ENDPOINTS ({status.BoundCoordinatorEndpoints.Count}): {endpointsSummary}";
+                BoundEndpointsBanner.Visibility = Visibility.Visible;
+            }
+        }
+        else
+        {
+            if (BoundEndpointsBanner != null && BoundEndpointsText != null)
+            {
+                BoundEndpointsText.Text = "";
+                BoundEndpointsBanner.Visibility = Visibility.Collapsed;
+            }
+            if (!string.IsNullOrWhiteSpace(status.ActiveNicIp))
+            {
+                string spd = status.ActiveLinkSpeedMbps >= 1000
+                    ? $"{status.ActiveLinkSpeedMbps / 1000.0:0.#} Gbps"
+                    : $"{status.ActiveLinkSpeedMbps} Mbps";
+                NicReadoutText.Text = $"{status.ActiveNicName} ({spd}) · {status.ActiveNicIp}";
+            }
         }
 
         var cfg = _configStore?.Load() ?? OfloConfig.Default;
@@ -2208,6 +2305,80 @@ public partial class ClusterSettingsPanel : UserControl
             RooflineBottleneckText.Text = $"Bottleneck: {roof.PrimaryBottleneck} · 1-Tok Sync {roof.Sync1tokRpcTps:0.0} -> Netcode Async {roof.NetcodeAsyncTps:0.0} tok/s";
             RooflineBottleneckText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
+    }
+
+    public static string FormatBoundCoordinatorEndpoints(IReadOnlyList<BoundEndpointDto>? endpoints)
+    {
+        return ClusterTelemetryFormatter.FormatBoundEndpointsSummary(endpoints);
+    }
+
+    private static string ResolvePeerEffectiveLinkClass(ClusterPeerDto peer)
+    {
+        if (!string.IsNullOrWhiteSpace(peer.EffectiveLinkClass))
+            return peer.EffectiveLinkClass!.Trim();
+        return peer.LinkClass switch
+        {
+            ClusterLinkClass.WiredEthernet =>
+                (peer.LanIp.StartsWith("169.254.", StringComparison.Ordinal)
+                    || peer.LanIp.StartsWith("192.168.137.", StringComparison.Ordinal))
+                    ? "ethernetDirect"
+                    : "ethernetSwitch",
+            ClusterLinkClass.Wifi => "lanWifi",
+            ClusterLinkClass.Loopback => "loopback",
+            _ => ""
+        };
+    }
+
+    public static string FormatPeerCardHeadline(ClusterPeerDto peer)
+    {
+        if (peer == null) return "";
+        string effLink = ResolvePeerEffectiveLinkClass(peer);
+        string linkLabel = ClusterTelemetryFormatter.FormatLinkClassBadge(effLink);
+        string linkBadge = !string.IsNullOrEmpty(linkLabel) ? $"[{linkLabel}]" : "[LAN]";
+        string coordTag = peer.IsEffectiveCoordinator
+            ? " [SERVER]"
+            : (peer.IsHostNode
+                ? (peer.ContributeHostHardware ? " [HOST · POOL ON]" : " [HOST · EXCLUDED]")
+                : " [OFLONODE]");
+        string coupling = ClusterTelemetryFormatter.FormatSyncCouplingBadge(peer.SyncCoupling, peer.AsyncReplica, peer.LastStalenessTau);
+        string couplingTag = !string.IsNullOrEmpty(coupling) ? $" [{coupling}]" : "";
+        return $"{linkBadge} {peer.HostName} ({peer.LanIp}){coordTag}{couplingTag}";
+    }
+
+    public static string FormatPeerCardDetail(ClusterPeerDto peer)
+    {
+        if (peer == null) return "";
+        string effLink = ResolvePeerEffectiveLinkClass(peer);
+        bool isWifi = ClusterTelemetryFormatter.IsWifiLinkClass(effLink) || peer.LinkClass == ClusterLinkClass.Wifi;
+        int leaseTtl = peer.LeaseTtlSec is int explicitTtl && explicitTtl > 0
+            ? explicitTtl
+            : ClusterConfigDto.ResolveLeaseTtlForLink(effLink);
+        string ttlClassLabel = isWifi ? "Wi-Fi" : "Wired";
+
+        double effRtt = peer.LastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0
+            ? rtt
+            : (double.IsFinite(peer.RttMsP50) && peer.RttMsP50 >= 0 ? peer.RttMsP50 : 0);
+
+        var parts = new List<string>(9)
+        {
+            string.Create(CultureInfo.InvariantCulture, $"VRAM {peer.EffectiveVramTotalMb / 1024.0:0.#} GB"),
+            string.Create(CultureInfo.InvariantCulture, $"RAM {peer.RamTotalMb / 1024.0:0.#} GB")
+        };
+        if (!string.IsNullOrWhiteSpace(peer.CoordinatorRouteIp))
+            parts.Add($"Route {peer.CoordinatorRouteIp.Trim()}");
+        parts.Add(string.Create(CultureInfo.InvariantCulture, $"RTT {effRtt:0.#} ms"));
+        parts.Add(string.Create(CultureInfo.InvariantCulture, $"{peer.GoodputMbps:0.#} Mbps"));
+        parts.Add(peer.LeaseRemainingSec > 0
+            ? $"Lease TTL {leaseTtl}s ({ttlClassLabel}, {peer.LeaseRemainingSec}s rem)"
+            : $"Lease TTL {leaseTtl}s ({ttlClassLabel})");
+        if (peer.DeltaCompressionRatio is double zstd && double.IsFinite(zstd) && zstd > 1.005)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"zstd {zstd:0.0}x"));
+        if (!string.IsNullOrWhiteSpace(peer.SelectedModelDrive))
+            parts.Add($"Drive {peer.SelectedModelDrive}");
+        if (!string.IsNullOrWhiteSpace(peer.AutoReroutedReason))
+            parts.Add($"Rerouted: {peer.AutoReroutedReason.Trim()}");
+
+        return string.Join(" · ", parts);
     }
 
     private void RenderPeers(List<ClusterPeerDto> peers)
@@ -2333,35 +2504,25 @@ public partial class ClusterSettingsPanel : UserControl
             dock.Children.Add(roleSelectorBorder);
 
             var left = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
-            string linkBadge = peer.LinkClass switch
-            {
-                ClusterLinkClass.WiredEthernet => "[WIRED]",
-                ClusterLinkClass.Wifi => "[WI-FI]",
-                ClusterLinkClass.Loopback => "[LOCAL]",
-                _ => "[LAN]"
-            };
-            string coordTag = peer.IsEffectiveCoordinator
-                ? " [SERVER]"
-                : (peer.IsHostNode
-                    ? (peer.ContributeHostHardware ? " [HOST · POOL ON]" : " [HOST · EXCLUDED]")
-                    : " [OFLONODE]");
+            bool isWifiPeer = peer.LinkClass == ClusterLinkClass.Wifi
+                || ClusterTelemetryFormatter.IsWifiLinkClass(peer.EffectiveLinkClass);
             var headline = new TextBlock
             {
-                Text = $"{linkBadge} {peer.HostName} ({peer.LanIp}){coordTag}",
-                FontSize = 11.5
+                Text = FormatPeerCardHeadline(peer),
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap
             };
             headline.SetResourceReference(StyleProperty, "TypeHeadline");
             headline.SetResourceReference(
                 TextBlock.ForegroundProperty,
-                peer.LinkClass == ClusterLinkClass.Wifi ? "SignalWarning" : "TextPrimary");
+                isWifiPeer ? "SignalWarning" : "TextPrimary");
             left.Children.Add(headline);
 
-            string driveInfo = !string.IsNullOrWhiteSpace(peer.SelectedModelDrive) ? $" · Drive {peer.SelectedModelDrive}" : "";
-            string leaseInfo = peer.LeaseRemainingSec > 0 ? $" · Lease {peer.LeaseRemainingSec}s" : "";
             var detail = new TextBlock
             {
-                Text = $"VRAM {peer.EffectiveVramTotalMb / 1024.0:0.#} GB · RAM {peer.RamTotalMb / 1024.0:0.#} GB · RTT {peer.RttMsP50:0.0} ms · {peer.GoodputMbps:0} Mbps{driveInfo}{leaseInfo}",
-                FontSize = 10
+                Text = FormatPeerCardDetail(peer),
+                FontSize = 10,
+                TextWrapping = TextWrapping.Wrap
             };
             detail.SetResourceReference(StyleProperty, "TypeCaption");
             left.Children.Add(detail);

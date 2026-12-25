@@ -1,10 +1,13 @@
 use crate::cluster::models::{
-    ClusterNodeCapability, InferencePoolMode, InferenceRole, MoEModelProfile, ParallelismMode,
+    ClusterNodeCapability, DraftHelperAssignment, DraftModelDescriptor, InferencePoolMode,
+    InferenceRole, MoEModelProfile, NodeActivitySummary, ParallelismMode, PipelineInferenceStage,
     PipelineStagePlan, RoundTrainingRecipe, RouterBackendEntry, RouterBackendsPushPayload,
-    TrainMethod, TrainingTier, WireLinkClass, WorkUnitSpec,
-    DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT,
+    SyncCoupling, TrainMethod, TrainingTier, WireLinkClass, WorkUnitSpec, WorkerPhase,
+    DEFAULT_HELPER_DRAFT_PORT, DEFAULT_MAX_ASYNC_STALENESS, DEFAULT_RPC_BACKEND_PORT,
+    DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT, DEFAULT_VERIFYD_PORT,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Default EMA smoothing factor for Round-1+ measured `samples/s` / `steps/s` shard re-weighting.
@@ -235,7 +238,7 @@ impl ModelArchitectureSpec {
                 }
             } else if let Some(num_s) = tok.strip_suffix('b') {
                 if let Ok(v) = num_s.parse::<f64>() {
-                    if v >= 0.1 && v <= 1000.0 && param_count_b <= 0.0 {
+                    if (0.1..=1000.0).contains(&v) && param_count_b <= 0.0 {
                         param_count_b = v;
                     }
                 }
@@ -281,7 +284,6 @@ impl ModelArchitectureSpec {
             num_experts = 64;
         }
         let num_layers = if param_count_b >= 60.0 { 80 }
-            else if param_count_b >= 25.0 { 40 }
             else if param_count_b >= 12.0 { 40 }
             else if param_count_b >= 6.0 { 32 }
             else { 24 };
@@ -1019,6 +1021,12 @@ pub struct PlannedRoundParticipant {
     pub weight_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_device_index: Option<u32>,
+    #[serde(default)]
+    pub sync_coupling: SyncCoupling,
+    #[serde(default)]
+    pub is_async_replica: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rerouted_reason: Option<String>,
     pub work_unit: WorkUnitSpec,
 }
 
@@ -1044,8 +1052,132 @@ pub struct TrainingRoundPlan {
     pub participants: Vec<PlannedRoundParticipant>,
 }
 
-/// Computes asymmetric VRAM-proportional `layers_per_stage` pipeline splits, accounting for
-/// `embed_tokens` on Stage 0 and `lm_head` on Stage `P-1`.
+/// Returns true iff `n` is the local coordinator machine (`role == "server"` or loopback IP).
+/// Replaces the v2.7 `gpu_device_index.is_some()` check that misclassified remote multi-GPU Wi-Fi nodes.
+pub fn is_local_coordinator_node(n: &ClusterNodeCapability) -> bool {
+    n.role.eq_ignore_ascii_case("server")
+        || matches!(n.preferred_ip.trim(), "127.0.0.1" | "::1" | "localhost")
+}
+
+/// Returns true iff `n` is eligible for tightly coupled wired synchronous compute (1F1B / Sync DiLoCo).
+/// Remote Wi-Fi nodes (even multi-GPU hosts with `gpu_device_index = Some(_)`) ALWAYS return `false`.
+pub fn is_wired_core_eligible(n: &ClusterNodeCapability) -> bool {
+    n.link_class.is_wired() || is_local_coordinator_node(n)
+}
+
+/// Returns true iff `n` is actively syncing/provisioning artifacts and must not join any active barrier/1F1B.
+pub fn is_artifact_syncing_node(n: &ClusterNodeCapability) -> bool {
+    !is_local_coordinator_node(n)
+        && matches!(
+            n.worker_phase,
+            WorkerPhase::Probing
+                | WorkerPhase::SyncingScripts
+                | WorkerPhase::ProvisioningVenv
+                | WorkerPhase::SyncingModel
+        )
+}
+
+/// Returns true iff `n` is cold-loading or not yet `warm_ready` (Invariant #0 Rule 1).
+pub fn is_cold_loading_node(n: &ClusterNodeCapability) -> bool {
+    is_artifact_syncing_node(n)
+        || (!is_local_coordinator_node(n) && n.warm_ready == Some(false))
+}
+
+/// Type-safe smart constructor guaranteeing Wi-Fi peers and cold-loading peers can NEVER enter
+/// the `1F1B` activation pipeline ring.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WiredPipeline1F1B {
+    pub replica_group: usize,
+    pub master_addr: String,
+    pub master_port: u16,
+    pub stages: Vec<PipelineStagePlan>,
+}
+
+impl WiredPipeline1F1B {
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new(
+        candidates: &[&ClusterNodeCapability],
+        model: &ModelArchitectureSpec,
+        master_addr: &str,
+        master_port: u16,
+        replica_group: usize,
+        warm_training_nodes: &BTreeSet<String>,
+        scoped_ema: &BTreeMap<ThroughputMetricKey, NodeThroughputEma>,
+        ema_steps_per_sec: &BTreeMap<String, f64>,
+    ) -> Result<Self, String> {
+        if candidates.len() < 2 {
+            return Err("WiredPipeline1F1B requires at least 2 wired GPU candidates".to_string());
+        }
+        for c in candidates {
+            if !is_wired_core_eligible(c) {
+                return Err(format!(
+                    "Wi-Fi peer '{}' ({:?}) is statically forbidden from entering 1F1B pipeline ring",
+                    c.node_id, c.link_class
+                ));
+            }
+            if is_cold_loading_node(c) {
+                return Err(format!(
+                    "Cold-loading peer '{}' ({:?}, warm_ready={:?}) is forbidden from entering 1F1B pipeline ring",
+                    c.node_id, c.worker_phase, c.warm_ready
+                ));
+            }
+        }
+        let stages = plan_pipeline_stages_with_warm_and_compute(
+            candidates,
+            model,
+            master_addr,
+            master_port,
+            replica_group,
+            warm_training_nodes,
+            scoped_ema,
+            ema_steps_per_sec,
+        );
+        Ok(Self {
+            replica_group,
+            master_addr: master_addr.to_string(),
+            master_port,
+            stages,
+        })
+    }
+}
+
+fn estimate_node_compute_speed(
+    node: &ClusterNodeCapability,
+    model: &ModelArchitectureSpec,
+    scoped_ema: &BTreeMap<ThroughputMetricKey, NodeThroughputEma>,
+    ema_steps_per_sec: &BTreeMap<String, f64>,
+) -> f64 {
+    for tier in [TrainingTier::FullGpu, TrainingTier::CpuOffload] {
+        let key = ThroughputMetricKey::new(&node.node_id, &model.model_digest, tier);
+        if let Some(ema) = scoped_ema.get(&key) {
+            if ema.ema_samples_per_sec.is_finite() && ema.ema_samples_per_sec > 0.0 {
+                return ema.ema_samples_per_sec;
+            }
+        }
+    }
+    if let Some(&s) = ema_steps_per_sec.get(&node.node_id) {
+        if s.is_finite() && s > 0.0 {
+            return s;
+        }
+    }
+    if let Some(obs) = node.observed_steps_per_sec.filter(|v| v.is_finite() && *v > 0.0) {
+        return obs;
+    }
+    if let Some(bw) = node.gpu_bw_gbps.filter(|v| v.is_finite() && *v > 20.0) {
+        return (bw / 500.0).clamp(0.15, 10.0);
+    }
+    if let Some(first_gpu) = node.gpus.first() {
+        if first_gpu.mem_bw_gbps.is_finite() && first_gpu.mem_bw_gbps > 20.0 {
+            return (first_gpu.mem_bw_gbps / 500.0).clamp(0.15, 10.0);
+        }
+    }
+    estimate_sku_free_throughput_weight(node, TrainingTier::FullGpu, 1.0).max(0.15)
+}
+
+/// Computes compute × VRAM balanced `layers_per_stage` pipeline splits, accounting for
+/// `embed_tokens` on Stage 0 and `lm_head` on Stage `P-1` so faster GPUs take proportionally
+/// more layers up to their safe VRAM ceiling instead of being bottlenecked by slower cards.
 pub fn plan_pipeline_stages(
     candidates: &[&ClusterNodeCapability],
     model: &ModelArchitectureSpec,
@@ -1071,6 +1203,29 @@ fn plan_pipeline_stages_with_warm(
     replica_group: usize,
     warm_training_nodes: &BTreeSet<String>,
 ) -> Vec<PipelineStagePlan> {
+    plan_pipeline_stages_with_warm_and_compute(
+        candidates,
+        model,
+        master_addr,
+        master_port,
+        replica_group,
+        warm_training_nodes,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_pipeline_stages_with_warm_and_compute(
+    candidates: &[&ClusterNodeCapability],
+    model: &ModelArchitectureSpec,
+    master_addr: &str,
+    master_port: u16,
+    replica_group: usize,
+    warm_training_nodes: &BTreeSet<String>,
+    scoped_ema: &BTreeMap<ThroughputMetricKey, NodeThroughputEma>,
+    ema_steps_per_sec: &BTreeMap<String, f64>,
+) -> Vec<PipelineStagePlan> {
     let p = candidates.len();
     let total_layers = model.num_layers.max(1);
     if p == 0 {
@@ -1086,7 +1241,11 @@ fn plan_pipeline_stages_with_warm(
     let est = estimate_training_memory_mb(model, 1, 1024, 16, true);
     let embed_mb = (est.embedding_mb * 0.5).max(256.0);
     let lm_head_mb = (est.embedding_mb * 0.5).max(256.0);
-    let eff_weights: Vec<f64> = usable_vram
+    let per_layer_mb = (est.per_layer_weights_mb
+        + (est.lora_optimizer_mb + est.moe_mlp_activation_mb * 0.4) / (total_layers as f64))
+        .max(32.0);
+
+    let net_vram: Vec<f64> = usable_vram
         .iter()
         .enumerate()
         .map(|(i, &v)| {
@@ -1100,7 +1259,63 @@ fn plan_pipeline_stages_with_warm(
             net.max(512.0)
         })
         .collect();
-    let counts = hamilton_apportion_steps(&eff_weights, total_layers);
+
+    // Compute per-stage VRAM upper bound in layers.
+    let mut vram_caps: Vec<u32> = net_vram
+        .iter()
+        .map(|&net| ((net / per_layer_mb).floor() as u32).max(1))
+        .collect();
+    let cap_sum: u32 = vram_caps.iter().copied().sum();
+    if cap_sum < total_layers {
+        // Fallback when total VRAM is tight: apportion strictly by net VRAM.
+        vram_caps = hamilton_apportion_steps(&net_vram, total_layers);
+    }
+
+    // Compute speed weights (measured EMA -> GPU bandwidth -> SKU-free fallback).
+    let speeds: Vec<f64> = candidates
+        .iter()
+        .map(|n| estimate_node_compute_speed(n, model, scoped_ema, ema_steps_per_sec).max(0.05))
+        .collect();
+
+    // Water-filling compute x VRAM allocation: minimize max_i (layers_i / speed_i) subject to
+    // 1 <= layers_i <= vram_caps[i] and sum(layers_i) == total_layers.
+    let mut counts = vec![1u32; p];
+    let mut remaining = total_layers.saturating_sub(p as u32);
+    if total_layers < p as u32 {
+        counts = hamilton_apportion_steps(&net_vram, total_layers);
+        remaining = 0;
+    }
+    while remaining > 0 {
+        // Pick the stage with capacity left that will have the smallest post-increment stage time
+        // (layers + 1) / speed, tie-breaking by larger net VRAM headroom.
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = f64::INFINITY;
+        for i in 0..p {
+            if counts[i] >= vram_caps[i] {
+                continue;
+            }
+            let next_time = ((counts[i] + 1) as f64) / speeds[i];
+            if next_time < best_score - 1e-9
+                || ((next_time - best_score).abs() <= 1e-9
+                    && best_idx.is_none_or(|b| net_vram[i] > net_vram[b]))
+            {
+                best_score = next_time;
+                best_idx = Some(i);
+            }
+        }
+        match best_idx {
+            Some(idx) => {
+                counts[idx] += 1;
+                remaining -= 1;
+            }
+            None => {
+                // Should not occur because cap_sum >= total_layers, but guard defensively.
+                counts[0] += remaining;
+                break;
+            }
+        }
+    }
+
     let mut cursor = 0u32;
     let mut stages = Vec::with_capacity(p);
     for (i, (&node, &layer_count)) in candidates.iter().zip(counts.iter()).enumerate() {
@@ -1130,6 +1345,29 @@ fn plan_pipeline_stages_with_warm(
         cursor = end;
     }
     stages
+}
+
+fn predicted_pipeline_bottleneck_time(
+    stages: &[PipelineStagePlan],
+    candidates: &[&ClusterNodeCapability],
+    model: &ModelArchitectureSpec,
+    scoped_ema: &BTreeMap<ThroughputMetricKey, NodeThroughputEma>,
+    ema_steps_per_sec: &BTreeMap<String, f64>,
+) -> f64 {
+    let mut max_stage_time = 0.0_f64;
+    for sp in stages {
+        let layers = sp.layer_end.saturating_sub(sp.layer_start).max(1) as f64;
+        let speed = candidates
+            .iter()
+            .find(|c| c.node_id == sp.node_id)
+            .map(|c| estimate_node_compute_speed(c, model, scoped_ema, ema_steps_per_sec))
+            .unwrap_or(1.0)
+            .max(0.05);
+        max_stage_time = max_stage_time.max(layers / speed);
+    }
+    // 1F1B pipeline bubble `(P-1)/M` (~12% at M=8 micro-batches) + inter-stage TCP activation overhead.
+    let comm_factor = 1.0 + 0.14 * (stages.len().saturating_sub(1) as f64);
+    max_stage_time * comm_factor
 }
 
 fn is_non_loopback_ip_str(ip: &str) -> bool {
@@ -1253,6 +1491,53 @@ pub struct RoundPlanOptions {
     pub demotions: BTreeMap<String, NodeDemotionRecord>,
     pub warm_training_nodes: BTreeSet<String>,
     pub pipeline_stage0_supported: bool,
+    /// Per-peer reachable Coordinator base URLs (`node_id -> "http://<matched-nic>:<port>"`).
+    pub peer_base_urls: BTreeMap<String, String>,
+    /// Optional MonotonicSpeedupGuard step-down coupling overrides (`node_id -> (coupling, reason)`).
+    pub guard_coupling_overrides: BTreeMap<String, (SyncCoupling, String)>,
+    /// Optional MonotonicSpeedupGuard standby exclusions (`node_id -> reason`).
+    pub guard_standby_nodes: BTreeMap<String, String>,
+}
+
+impl RoundPlanOptions {
+    pub fn coordinator_url_for(&self, node_id: &str, fallback: &str) -> String {
+        if let Some(url) = self.peer_base_urls.get(node_id).filter(|s| !s.trim().is_empty()) {
+            return url.trim_end_matches('/').to_string();
+        }
+        if let Some((base_id, _)) = node_id.rsplit_once(":gpu") {
+            if let Some(url) = self.peer_base_urls.get(base_id).filter(|s| !s.trim().is_empty()) {
+                return url.trim_end_matches('/').to_string();
+            }
+        }
+        fallback.trim_end_matches('/').to_string()
+    }
+}
+
+fn default_eval_offload_task_kinds() -> Vec<String> {
+    vec![
+        "anchor_eval".to_string(),
+        "fresh_eval".to_string(),
+        "blind_audit_eval".to_string(),
+        "grpo_rollout".to_string(),
+        "dpo_scoring".to_string(),
+        "dataset_scoring".to_string(),
+    ]
+}
+
+fn preferred_delta_format_for_node(node: &ClusterNodeCapability, async_replica: bool) -> String {
+    if !async_replica && node.link_class.is_wired() {
+        return "safetensors".to_string();
+    }
+    if node.supported_delta_formats.is_empty()
+        || node
+            .supported_delta_formats
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("safetensors+zstd"))
+    {
+        "safetensors+zstd".to_string()
+    } else {
+        "safetensors".to_string()
+    }
 }
 
 /// Backward-compatible wrapper around `plan_training_round_with_options`.
@@ -1328,7 +1613,7 @@ pub fn plan_training_round_with_options(
     let req_seq = max_seq_len.clamp(512, 8192);
     let eff_batch = target_effective_batch.max(1);
 
-    // Pass 1: classify each device to compute `min_i max_safe_lora_r_i`.
+    // Pass 1: classify each device to compute `max_safe_lora_r_i`.
     let pass1_fits: Vec<NodeTrainingFit> = expanded_nodes
         .iter()
         .map(|n| {
@@ -1343,13 +1628,70 @@ pub fn plan_training_round_with_options(
             )
         })
         .collect();
-    let min_safe_r = pass1_fits
+
+    // Existing-Core Rank Protection (Invariant #0 Rule 3):
+    // Compute wired core's minimum safe LoRA rank first so a tiny Wi-Fi/secondary GPU with
+    // `max_safe_lora_r < (wired_min_r / 2).max(4)` is demoted to Tier-3 EvalOffload instead
+    // of collapsing the existing wired core's `lora_r`.
+    let wired_min_r = expanded_nodes
         .iter()
-        .filter(|f| matches!(f.tier, TrainingTier::FullGpu | TrainingTier::CpuOffload))
-        .map(|f| f.max_safe_lora_r.max(4))
-        .min()
-        .unwrap_or(req_r);
-    let shared_r = req_r.min(min_safe_r).max(4);
+        .zip(pass1_fits.iter())
+        .filter(|(n, f)| {
+            is_wired_core_eligible(n)
+                && !is_cold_loading_node(n)
+                && !opts.guard_standby_nodes.contains_key(&n.node_id)
+                && matches!(f.tier, TrainingTier::FullGpu | TrainingTier::CpuOffload)
+        })
+        .map(|(_, f)| f.max_safe_lora_r.max(4))
+        .min();
+    let rank_protect_floor = wired_min_r.map(|r| (r / 2).max(4));
+    let mut rank_demoted_nodes: BTreeSet<String> = BTreeSet::new();
+    let mut auto_rerouted_reasons: BTreeMap<String, String> = BTreeMap::new();
+
+    for (n, f) in expanded_nodes.iter().zip(pass1_fits.iter()) {
+        if !is_local_coordinator_node(n) {
+            if let Some(reason) = opts.guard_standby_nodes.get(&n.node_id) {
+                auto_rerouted_reasons.insert(n.node_id.clone(), reason.clone());
+                continue;
+            }
+            if let Some((_, reason)) = opts.guard_coupling_overrides.get(&n.node_id) {
+                auto_rerouted_reasons.insert(n.node_id.clone(), reason.clone());
+            }
+        }
+        if let Some(floor_r) = rank_protect_floor {
+            if !is_local_coordinator_node(n)
+                && n.vram_total_mb >= 3500
+                && matches!(
+                    f.tier,
+                    TrainingTier::FullGpu | TrainingTier::CpuOffload | TrainingTier::EvalOffload
+                )
+                && f.max_safe_lora_r > 0
+                && f.max_safe_lora_r < floor_r
+            {
+                rank_demoted_nodes.insert(n.node_id.clone());
+                auto_rerouted_reasons.insert(
+                    n.node_id.clone(),
+                    format!(
+                        "rank_protection_demoted_to_eval_offload (max_safe_lora_r={} < floor={})",
+                        f.max_safe_lora_r, floor_r
+                    ),
+                );
+            }
+        }
+    }
+
+    let shared_r = if let Some(w_min_r) = wired_min_r {
+        // Protect wired core rank: adding a weaker extra GPU never lowers wired core lora_r.
+        req_r.min(w_min_r).max(4)
+    } else {
+        let min_safe_r = pass1_fits
+            .iter()
+            .filter(|f| matches!(f.tier, TrainingTier::FullGpu | TrainingTier::CpuOffload))
+            .map(|f| f.max_safe_lora_r.max(4))
+            .min()
+            .unwrap_or(req_r);
+        req_r.min(min_safe_r).max(4)
+    };
     let shared_alpha = if lora_alpha == 0 {
         shared_r.saturating_mul(2)
     } else if shared_r < req_r {
@@ -1360,11 +1702,11 @@ pub fn plan_training_round_with_options(
         lora_alpha
     };
 
-    // Pass 2: re-plan fits with the unified safe LoRA rank.
-    let fits: Vec<NodeTrainingFit> = expanded_nodes
+    // Pass 2: re-plan fits with the unified safe LoRA rank, applying rank-protection and guard demotions.
+    let mut fits: Vec<NodeTrainingFit> = expanded_nodes
         .iter()
         .map(|n| {
-            classify_node_training_fit_inner(
+            let mut fit = classify_node_training_fit_inner(
                 n,
                 model,
                 shared_r,
@@ -1372,11 +1714,41 @@ pub fn plan_training_round_with_options(
                 eff_batch,
                 opts.demotions.get(&n.node_id),
                 is_warm_training_node(&n.node_id, &opts.warm_training_nodes),
-            )
+            );
+            if !is_local_coordinator_node(n) && opts.guard_standby_nodes.contains_key(&n.node_id) {
+                fit.tier = TrainingTier::SoloExcluded;
+                fit.initial_throughput_weight = 0.0;
+                fit.reason = opts.guard_standby_nodes[&n.node_id].clone();
+            } else if !is_local_coordinator_node(n) && is_artifact_syncing_node(n) {
+                fit.tier = TrainingTier::SoloExcluded;
+                fit.initial_throughput_weight = 0.0;
+                fit.reason = format!("cold_sync_excluded_from_sync_barrier ({:?})", n.worker_phase);
+                auto_rerouted_reasons
+                    .entry(n.node_id.clone())
+                    .or_insert_with(|| fit.reason.clone());
+            } else if !is_local_coordinator_node(n)
+                && (rank_demoted_nodes.contains(&n.node_id)
+                    || opts
+                        .guard_coupling_overrides
+                        .get(&n.node_id)
+                        .is_some_and(|(c, _)| *c == SyncCoupling::Tier3Offload))
+            {
+                fit.tier = TrainingTier::EvalOffload;
+                fit.batch_size = 0;
+                fit.grad_accum_steps = 0;
+                fit.max_seq_len = 0;
+                fit.offload_layers = 0;
+                fit.offload_embedding = false;
+                fit.initial_throughput_weight = 0.0;
+                if let Some(r) = auto_rerouted_reasons.get(&n.node_id) {
+                    fit.reason = r.clone();
+                }
+            }
+            fit
         })
         .collect();
 
-    // Decide Data Parallel vs Pipeline Model Parallel (1F1B) for SFT.
+    // Partition active GPU candidates strictly into wired vs Wi-Fi cohorts (removing the L1407 bug).
     let train_method = opts
         .recipe
         .as_ref()
@@ -1390,83 +1762,360 @@ pub fn plan_training_round_with_options(
                 && n.online
                 && n.training_venv_ready
                 && n.vram_total_mb >= 3500
-                && !matches!(f.tier, TrainingTier::SoloExcluded)
+                && !matches!(f.tier, TrainingTier::SoloExcluded | TrainingTier::EvalOffload)
+                && (is_local_coordinator_node(n) || !is_artifact_syncing_node(n))
+                && (is_local_coordinator_node(n) || !opts.guard_standby_nodes.contains_key(&n.node_id))
                 && opts
                     .demotions
                     .get(&n.node_id)
                     .is_none_or(|d| d.stage != DemotionStage::EvalOffload)
         })
         .collect();
-    let any_offload_needed = gpu_candidates
+
+    let (wired_gpu_candidates, wifi_gpu_candidates): (Vec<_>, Vec<_>) = gpu_candidates
+        .iter()
+        .copied()
+        .partition(|(n, _)| {
+            is_local_coordinator_node(n)
+                || (is_wired_core_eligible(n)
+                    && !is_cold_loading_node(n)
+                    && !opts
+                        .guard_coupling_overrides
+                        .get(&n.node_id)
+                        .is_some_and(|(c, _)| *c != SyncCoupling::SynchronousWired))
+        });
+
+    let wired_any_offload_needed = wired_gpu_candidates
         .iter()
         .any(|(_, f)| !matches!(f.tier, TrainingTier::FullGpu));
-    let all_wired_or_local = gpu_candidates.iter().all(|(n, _)| {
-        matches!(
-            n.link_class,
-            WireLinkClass::EthernetDirect | WireLinkClass::EthernetSwitch
-        ) || n.gpu_device_index.is_some()
-            || n.role.eq_ignore_ascii_case("server")
-    });
     let est_full_b1 = estimate_training_memory_mb(model, 1, req_seq.min(1536), shared_r, true);
-    let pooled_vram_mb: f64 = gpu_candidates
+    let wired_pooled_vram_mb: f64 = wired_gpu_candidates
         .iter()
         .map(|(n, _)| {
             effective_usable_vram_mb(n, is_warm_training_node(&n.node_id, &opts.warm_training_nodes))
         })
         .sum();
-    let pipeline_eliminates_offload =
-        gpu_candidates.len() >= 2 && any_offload_needed && pooled_vram_mb >= est_full_b1.total_full_gpu_mb * 0.95;
+    let wired_pipeline_eliminates_offload = wired_gpu_candidates.len() >= 2
+        && wired_any_offload_needed
+        && wired_pooled_vram_mb >= est_full_b1.total_full_gpu_mb * 0.95;
 
-    let selected_parallelism = if train_method != TrainMethod::Sft || gpu_candidates.len() < 2 {
-        ParallelismMode::DataParallel
+    // Decide whether the wired core uses 1F1B Pipeline Model Parallelism (NEVER admitting Wi-Fi!).
+    let want_wired_pipeline = if train_method != TrainMethod::Sft || wired_gpu_candidates.len() < 2 {
+        false
     } else {
         match opts.parallelism_mode {
-            ParallelismMode::PipelineModelParallel => ParallelismMode::PipelineModelParallel,
-            ParallelismMode::Hybrid => {
-                if gpu_candidates.len() >= 4 {
-                    ParallelismMode::Hybrid
-                } else {
-                    ParallelismMode::PipelineModelParallel
-                }
-            }
-            ParallelismMode::DataParallel => ParallelismMode::DataParallel,
+            ParallelismMode::PipelineModelParallel => true,
+            ParallelismMode::Hybrid => opts.pipeline_stage0_supported || wired_pipeline_eliminates_offload || wired_gpu_candidates.len() >= 2,
+            ParallelismMode::DataParallel => false,
             ParallelismMode::Auto => {
-                if opts.pipeline_stage0_supported && pipeline_eliminates_offload && all_wired_or_local {
-                    ParallelismMode::PipelineModelParallel
-                } else {
-                    ParallelismMode::DataParallel
-                }
+                opts.pipeline_stage0_supported && wired_pipeline_eliminates_offload
             }
         }
     };
 
-    if matches!(
-        selected_parallelism,
-        ParallelismMode::PipelineModelParallel | ParallelismMode::Hybrid
-    ) {
+    // Monotonic 1F1B Admission Shield (Invariant #0):
+    // Select the optimal wired 1F1B ring subset so adding a slow/tiny wired GPU never reduces
+    // pipeline throughput below S(H). Any excluded slow wired GPU routes to non-blocking BoundedAsync!
+    let mut wired_1f1b_ring: Vec<(&ClusterNodeCapability, &NodeTrainingFit)> = Vec::new();
+    let mut decoupled_from_1f1b: BTreeSet<String> = BTreeSet::new();
+    let mut pipeline_plan: Option<WiredPipeline1F1B> = None;
+
+    if want_wired_pipeline {
+        let mut ordered_wired = wired_gpu_candidates.clone();
+        ordered_wired.sort_by(|(a, _), (b, _)| {
+            is_local_coordinator_node(b)
+                .cmp(&is_local_coordinator_node(a))
+                .then_with(|| {
+                    let sa = estimate_node_compute_speed(a, model, &opts.scoped_ema, ema_steps_per_sec);
+                    let sb = estimate_node_compute_speed(b, model, &opts.scoped_ema, ema_steps_per_sec);
+                    sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let coord_solo_fits = ordered_wired
+            .first()
+            .is_some_and(|(_, f)| f.tier == TrainingTier::FullGpu);
         let master_addr = resolve_pipeline_master_addr(
             opts.master_addr.as_deref(),
-            &gpu_candidates,
+            &ordered_wired,
             coordinator_base_url,
         );
         let master_port = opts.master_port.unwrap_or(DEFAULT_PIPELINE_MASTER_PORT);
-        let stage_caps: Vec<&ClusterNodeCapability> = gpu_candidates.iter().map(|(n, _)| *n).collect();
-        let stages = plan_pipeline_stages_with_warm(
-            &stage_caps,
-            model,
-            &master_addr,
-            master_port,
-            0,
-            &opts.warm_training_nodes,
-        );
+
+        if ordered_wired.len() == 2 && coord_solo_fits {
+            // Check if splitting into 2-stage 1F1B would actually slow down the solo-capable coordinator.
+            let c0 = ordered_wired[0].0;
+            let c1 = ordered_wired[1].0;
+            let s0 = estimate_node_compute_speed(c0, model, &opts.scoped_ema, ema_steps_per_sec).max(0.05);
+            let solo_time = (model.num_layers.max(1) as f64) / s0;
+            let cand_caps = [c0, c1];
+            if let Ok(cand_pp) = WiredPipeline1F1B::try_new(
+                &cand_caps,
+                model,
+                &master_addr,
+                master_port,
+                0,
+                &opts.warm_training_nodes,
+                &opts.scoped_ema,
+                ema_steps_per_sec,
+            ) {
+                let pp_time = predicted_pipeline_bottleneck_time(
+                    &cand_pp.stages,
+                    &cand_caps,
+                    model,
+                    &opts.scoped_ema,
+                    ema_steps_per_sec,
+                );
+                if pp_time >= solo_time {
+                    // Adding slow wired peer c1 into 1F1B would slow training below solo!
+                    // Keep c0 at 100% speed and decouple c1 to non-blocking BoundedAsync!
+                    decoupled_from_1f1b.insert(c1.node_id.clone());
+                    auto_rerouted_reasons.insert(
+                        c1.node_id.clone(),
+                        "monotonic_1f1b_slow_peer_decoupled_async (2-stage 1F1B slower than solo core)".to_string(),
+                    );
+                } else {
+                    wired_1f1b_ring = ordered_wired;
+                    pipeline_plan = Some(cand_pp);
+                }
+            }
+        } else if ordered_wired.len() >= 2 {
+            // Build minimal VRAM-sufficient fast wired ring, then only admit extra wired peers
+            // if they strictly reduce pipeline bottleneck time.
+            let mut ring: Vec<(&ClusterNodeCapability, &NodeTrainingFit)> = Vec::new();
+            let mut ring_vram = 0.0_f64;
+            let mut current_time = f64::INFINITY;
+            for (cand_n, cand_f) in ordered_wired {
+                let cand_vram = effective_usable_vram_mb(
+                    cand_n,
+                    is_warm_training_node(&cand_n.node_id, &opts.warm_training_nodes),
+                );
+                if ring.len() < 2 || ring_vram < est_full_b1.total_full_gpu_mb * 0.95 {
+                    ring.push((cand_n, cand_f));
+                    ring_vram += cand_vram;
+                    if ring.len() >= 2 {
+                        let caps: Vec<&ClusterNodeCapability> = ring.iter().map(|(n, _)| *n).collect();
+                        if let Ok(pp) = WiredPipeline1F1B::try_new(
+                            &caps,
+                            model,
+                            &master_addr,
+                            master_port,
+                            0,
+                            &opts.warm_training_nodes,
+                            &opts.scoped_ema,
+                            ema_steps_per_sec,
+                        ) {
+                            current_time = predicted_pipeline_bottleneck_time(
+                                &pp.stages,
+                                &caps,
+                                model,
+                                &opts.scoped_ema,
+                                ema_steps_per_sec,
+                            );
+                        }
+                    }
+                } else {
+                    let mut trial = ring.clone();
+                    trial.push((cand_n, cand_f));
+                    let caps: Vec<&ClusterNodeCapability> = trial.iter().map(|(n, _)| *n).collect();
+                    let trial_time = WiredPipeline1F1B::try_new(
+                        &caps,
+                        model,
+                        &master_addr,
+                        master_port,
+                        0,
+                        &opts.warm_training_nodes,
+                        &opts.scoped_ema,
+                        ema_steps_per_sec,
+                    )
+                    .map(|pp| {
+                        predicted_pipeline_bottleneck_time(
+                            &pp.stages,
+                            &caps,
+                            model,
+                            &opts.scoped_ema,
+                            ema_steps_per_sec,
+                        )
+                    })
+                    .unwrap_or(f64::INFINITY);
+                    if trial_time < current_time {
+                        ring = trial;
+                        ring_vram += cand_vram;
+                        current_time = trial_time;
+                    } else {
+                        decoupled_from_1f1b.insert(cand_n.node_id.clone());
+                        auto_rerouted_reasons.insert(
+                            cand_n.node_id.clone(),
+                            "monotonic_1f1b_bottleneck_decoupled_async (would bottleneck wired 1F1B ring)".to_string(),
+                        );
+                    }
+                }
+            }
+            let ring_caps: Vec<&ClusterNodeCapability> = ring.iter().map(|(n, _)| *n).collect();
+            if let Ok(pp) = WiredPipeline1F1B::try_new(
+                &ring_caps,
+                model,
+                &master_addr,
+                master_port,
+                0,
+                &opts.warm_training_nodes,
+                &opts.scoped_ema,
+                ema_steps_per_sec,
+            ) {
+                wired_1f1b_ring = ring;
+                pipeline_plan = Some(pp);
+            }
+        }
+    }
+
+    // --- Branch 1: Wired 1F1B Pipeline Core (optionally Hybrid with Wi-Fi / decoupled Async Replicas) ---
+    if let Some(wired_pp) = pipeline_plan {
+        let stages = wired_pp.stages;
+        let stage_node_ids: BTreeSet<String> = stages.iter().map(|s| s.node_id.clone()).collect();
+        let stage0_node_id = stages
+            .first()
+            .map(|s| s.node_id.clone())
+            .unwrap_or_default();
+
+        // Extract immutable metrics from wired/wifi candidate slices before mutating `fits`.
+        let had_wifi_gpu_candidates = !wifi_gpu_candidates.is_empty();
+        let mut wired_island_weight: f64 = wired_1f1b_ring
+            .iter()
+            .map(|(n, f)| {
+                let key = ThroughputMetricKey::new(&n.node_id, &model.model_digest, f.tier);
+                opts.scoped_ema
+                    .get(&key)
+                    .map(|e| e.ema_samples_per_sec)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| ema_steps_per_sec.get(&n.node_id).copied().filter(|v| v.is_finite() && *v > 0.0))
+                    .unwrap_or_else(|| f.initial_throughput_weight.max(0.25))
+            })
+            .sum();
+        if wired_island_weight <= 0.0 {
+            wired_island_weight = 1.0;
+        }
+        let wired_measured = wired_1f1b_ring.first().is_some_and(|(s0_node, s0_fit)| {
+            let k0 = ThroughputMetricKey::new(&s0_node.node_id, &model.model_digest, s0_fit.tier);
+            opts.scoped_ema.contains_key(&k0) || ema_steps_per_sec.contains_key(&s0_node.node_id)
+        });
+
+        // Collect eligible async replicas alongside the wired 1F1B ring (Wi-Fi GPUs + decoupled wired GPUs).
+        let mut async_replica_indices: Vec<usize> = Vec::new();
+        for (idx, (node, fit)) in expanded_nodes.iter().zip(fits.iter_mut()).enumerate() {
+            if stage_node_ids.contains(&node.node_id) {
+                continue;
+            }
+            if !matches!(fit.tier, TrainingTier::FullGpu | TrainingTier::CpuOffload) {
+                continue;
+            }
+            let eff_bw = node
+                .measured_goodput_mbps
+                .unwrap_or(node.estimated_bandwidth_mbps);
+            let wifi_link_too_slow = !is_wired_core_eligible(node) && eff_bw > 0.0 && eff_bw < 15.0;
+            if wifi_link_too_slow {
+                fit.tier = TrainingTier::EvalOffload;
+                fit.batch_size = 0;
+                fit.grad_accum_steps = 0;
+                fit.max_seq_len = 0;
+                fit.offload_layers = 0;
+                fit.offload_embedding = false;
+                fit.initial_throughput_weight = 0.0;
+                let reason = format!(
+                    "wifi_goodput_under_15mbps_tier3_offload ({eff_bw:.1} Mbps)"
+                );
+                fit.reason = reason.clone();
+                auto_rerouted_reasons.insert(node.node_id.clone(), reason);
+            } else {
+                async_replica_indices.push(idx);
+                if is_cold_loading_node(node) {
+                    auto_rerouted_reasons.entry(node.node_id.clone()).or_insert_with(|| {
+                        "cold_warmup_non_blocking_async_until_warm_ready".to_string()
+                    });
+                }
+            }
+        }
+
+        let has_async_replicas = !async_replica_indices.is_empty();
+        let has_eval_offload = fits.iter().any(|f| f.tier == TrainingTier::EvalOffload);
+        let effective_mode = if has_async_replicas
+            || (opts.parallelism_mode == ParallelismMode::Hybrid && (has_eval_offload || had_wifi_gpu_candidates))
+        {
+            ParallelismMode::Hybrid
+        } else {
+            ParallelismMode::PipelineModelParallel
+        };
+
+        // Compute disjoint sample budgets across Stage-0 (wired 1F1B island) + all async replicas.
+        let mut data_consumer_weights: Vec<f64> = vec![wired_island_weight];
+        let mut async_weight_sources: Vec<&'static str> = Vec::with_capacity(async_replica_indices.len());
+        for &a_idx in &async_replica_indices {
+            let a_node = &expanded_nodes[a_idx];
+            let a_fit = &fits[a_idx];
+            let key = ThroughputMetricKey::new(&a_node.node_id, &model.model_digest, a_fit.tier);
+            if let Some(e) = opts.scoped_ema.get(&key).filter(|e| e.ema_samples_per_sec > 0.0) {
+                data_consumer_weights.push(e.ema_samples_per_sec);
+                async_weight_sources.push("ema");
+            } else if let Some(&s) = ema_steps_per_sec.get(&a_node.node_id).filter(|&&v| v > 0.0) {
+                data_consumer_weights.push(s);
+                async_weight_sources.push("ema");
+            } else {
+                let mut w = a_fit.initial_throughput_weight.max(0.15);
+                if wired_measured {
+                    // Apply 35% cold-join share cap for uncalibrated async peers
+                    let cap_w = wired_island_weight * (COLD_JOIN_MAX_SHARE / (1.0 - COLD_JOIN_MAX_SHARE));
+                    w = w.min(cap_w);
+                    async_weight_sources.push("cold_cap");
+                } else {
+                    async_weight_sources.push("prior");
+                }
+                data_consumer_weights.push(w);
+            }
+        }
+
+        let consumer_count = data_consumer_weights.len();
+        let total_consumer_weight: f64 = data_consumer_weights.iter().sum::<f64>().max(1e-6);
+        let raw_target_steps = ((total_samples as f64) / (eff_batch as f64)).round() as u32;
+        let target_steps = raw_target_steps.max(consumer_count as u32);
+        let consumer_steps = if has_async_replicas {
+            hamilton_apportion_steps(&data_consumer_weights, target_steps)
+        } else {
+            vec![(total_samples.div_ceil(eff_batch as u64)).max(1) as u32]
+        };
+
+        let mut sample_cursor: u64 = 0;
+        let stage0_steps = consumer_steps[0];
+        let stage0_samples = if has_async_replicas {
+            (stage0_steps as u64).saturating_mul(eff_batch as u64)
+        } else {
+            total_samples
+        };
+        let stage0_ratio = if has_async_replicas {
+            data_consumer_weights[0] / total_consumer_weight
+        } else {
+            1.0
+        };
+        sample_cursor = sample_cursor.saturating_add(stage0_samples);
+
+        let mut async_alloc_by_idx: BTreeMap<usize, (u64, u64, u32, f64, f64, &'static str)> = BTreeMap::new();
+        for (pos, &a_idx) in async_replica_indices.iter().enumerate() {
+            let steps = consumer_steps[pos + 1].max(1);
+            let count = (steps as u64).saturating_mul(eff_batch as u64);
+            let start = sample_cursor;
+            sample_cursor = sample_cursor.saturating_add(count);
+            let w = data_consumer_weights[pos + 1];
+            let ratio = w / total_consumer_weight;
+            async_alloc_by_idx.insert(a_idx, (start, count, steps, w, ratio, async_weight_sources[pos]));
+        }
+
         let mut participants = Vec::with_capacity(expanded_nodes.len());
-        for (i, (node, fit)) in expanded_nodes.iter().zip(fits.into_iter()).enumerate() {
+        for (idx, (node, fit)) in expanded_nodes.iter().zip(fits).enumerate() {
+            let peer_coord_url = opts.coordinator_url_for(&node.node_id, coordinator_base_url);
+            let reroute_reason = auto_rerouted_reasons.get(&node.node_id).cloned();
             if let Some(sp) = stages.iter().find(|s| s.node_id == node.node_id).cloned() {
+                let is_stage0 = node.node_id == stage0_node_id;
                 let shard_url = format!(
                     "{}/oflo/cluster/train/rounds/{}/shard/{}",
-                    coordinator_base_url.trim_end_matches('/'),
-                    round,
-                    node.node_id
+                    peer_coord_url, round, node.node_id
                 );
                 let work_unit = WorkUnitSpec::TrainPipelineStage {
                     session_id: session_id.to_string(),
@@ -1484,6 +2133,7 @@ pub fn plan_training_round_with_options(
                     base_checkpoint_round: opts.base_checkpoint_round,
                     base_checkpoint_sha256: opts.base_checkpoint_sha256.clone(),
                     shard_url: Some(shard_url),
+                    coordinator_base_url: Some(peer_coord_url),
                 };
                 participants.push(PlannedRoundParticipant {
                     node_id: node.node_id.clone(),
@@ -1491,16 +2141,77 @@ pub fn plan_training_round_with_options(
                         max_safe_lora_r: shared_r,
                         ..fit
                     },
-                    throughput_weight: 1.0,
-                    shard_ratio: if i == 0 { 1.0 } else { 0.0 },
+                    throughput_weight: if is_stage0 { wired_island_weight } else { 1.0 },
+                    shard_ratio: if is_stage0 { stage0_ratio } else { 0.0 },
                     sample_start: 0,
-                    sample_count: if i == 0 { total_samples } else { 0 },
-                    assigned_steps: (total_samples.div_ceil(eff_batch as u64)).max(1) as u32,
+                    sample_count: if is_stage0 { stage0_samples } else { 0 },
+                    assigned_steps: stage0_steps,
                     max_safe_lora_r: shared_r,
                     allow_disk_offload: node.disk_offload_allowed || node.free_disk_gb >= 20.0,
-                    effective_samples_per_sec: 1.0,
+                    effective_samples_per_sec: if is_stage0 { wired_island_weight } else { 1.0 },
                     weight_source: "pipeline_stage".to_string(),
                     gpu_device_index: node.gpu_device_index,
+                    sync_coupling: SyncCoupling::SynchronousWired,
+                    is_async_replica: false,
+                    auto_rerouted_reason: None,
+                    work_unit,
+                });
+            } else if let Some(&(start, count, steps, w, ratio, src)) = async_alloc_by_idx.get(&idx) {
+                let shard_url = format!(
+                    "{}/oflo/cluster/train/rounds/{}/shard/{}",
+                    peer_coord_url, round, node.node_id
+                );
+                let delta_fmt = preferred_delta_format_for_node(node, true);
+                let work_unit = WorkUnitSpec::TrainShard {
+                    session_id: session_id.to_string(),
+                    round,
+                    tier: fit.tier,
+                    base_model_tag: model.model_tag.clone(),
+                    base_model_digest: model.model_digest.clone(),
+                    lora_r: shared_r,
+                    lora_alpha: shared_alpha,
+                    target_modules: shared_modules.clone(),
+                    batch_size: fit.batch_size.max(1),
+                    grad_accum_steps: fit.grad_accum_steps.max(1),
+                    max_seq_len: fit.max_seq_len.max(512),
+                    offload_layers: fit.offload_layers,
+                    offload_embedding: fit.offload_embedding,
+                    sync_every_steps: sync_every_steps.max(1),
+                    shard_url,
+                    recipe: opts.recipe.clone(),
+                    base_checkpoint_round: opts.base_checkpoint_round,
+                    base_checkpoint_sha256: opts.base_checkpoint_sha256.clone(),
+                    assigned_steps: Some(steps),
+                    allow_disk_offload: fit.allow_disk_offload,
+                    gpu_device_index: fit.gpu_device_index,
+                    max_seq_len_cap: fit.max_seq_len_cap,
+                    weight_source: Some(src.to_string()),
+                    sync_coupling: SyncCoupling::BoundedAsyncWifi,
+                    async_replica: true,
+                    max_staleness: Some(DEFAULT_MAX_ASYNC_STALENESS),
+                    preferred_delta_format: Some(delta_fmt),
+                    overlap_upload: true,
+                    coordinator_base_url: Some(peer_coord_url),
+                };
+                participants.push(PlannedRoundParticipant {
+                    node_id: node.node_id.clone(),
+                    fit: NodeTrainingFit {
+                        max_safe_lora_r: shared_r,
+                        ..fit
+                    },
+                    throughput_weight: w,
+                    shard_ratio: ratio,
+                    sample_start: start,
+                    sample_count: count,
+                    assigned_steps: steps,
+                    max_safe_lora_r: shared_r,
+                    allow_disk_offload: node.disk_offload_allowed || node.free_disk_gb >= 20.0,
+                    effective_samples_per_sec: w,
+                    weight_source: src.to_string(),
+                    gpu_device_index: node.gpu_device_index,
+                    sync_coupling: SyncCoupling::BoundedAsyncWifi,
+                    is_async_replica: true,
+                    auto_rerouted_reason: reroute_reason,
                     work_unit,
                 });
             } else if fit.tier == TrainingTier::EvalOffload {
@@ -1509,15 +2220,11 @@ pub fn plan_training_round_with_options(
                     round,
                     base_model_tag: model.model_tag.clone(),
                     base_model_digest: model.model_digest.clone(),
-                    task_kinds: vec![
-                        "anchor_eval".to_string(),
-                        "fresh_eval".to_string(),
-                        "blind_audit_eval".to_string(),
-                        "dataset_scoring".to_string(),
-                    ],
+                    task_kinds: default_eval_offload_task_kinds(),
                     checkpoint_round: opts.base_checkpoint_round,
                     checkpoint_sha256: opts.base_checkpoint_sha256.clone(),
                     gpu_device_index: node.gpu_device_index,
+                    coordinator_base_url: Some(peer_coord_url),
                 };
                 participants.push(PlannedRoundParticipant {
                     node_id: node.node_id.clone(),
@@ -1532,6 +2239,9 @@ pub fn plan_training_round_with_options(
                     effective_samples_per_sec: 0.0,
                     weight_source: "eval_offload".to_string(),
                     gpu_device_index: node.gpu_device_index,
+                    sync_coupling: SyncCoupling::Tier3Offload,
+                    is_async_replica: false,
+                    auto_rerouted_reason: reroute_reason,
                     work_unit,
                 });
             } else {
@@ -1548,6 +2258,9 @@ pub fn plan_training_round_with_options(
                     effective_samples_per_sec: 0.0,
                     weight_source: "excluded".to_string(),
                     gpu_device_index: node.gpu_device_index,
+                    sync_coupling: SyncCoupling::Tier3Offload,
+                    is_async_replica: false,
+                    auto_rerouted_reason: reroute_reason,
                     work_unit: WorkUnitSpec::Standby,
                 });
             }
@@ -1560,15 +2273,15 @@ pub fn plan_training_round_with_options(
             lora_alpha: shared_alpha,
             target_modules: shared_modules,
             sync_every_steps: sync_every_steps.max(1),
-            total_samples,
-            parallelism_mode: selected_parallelism,
+            total_samples: sample_cursor.max(total_samples),
+            parallelism_mode: effective_mode,
             pipeline_stages: stages,
             recipe: opts.recipe.clone(),
             participants,
         };
     }
 
-    // --- Data Parallelism (DiLoCo) with Cohort-Calibrated Prior & Hamilton Alignment ---
+    // --- Branch 2: Data Parallelism (DiLoCo) / Hybrid DiLoCo + Monotonic Straggler Shield ---
     let mut ratios_for_kappa: Vec<f64> = Vec::new();
     let mut measured_per_idx: Vec<Option<f64>> = Vec::with_capacity(fits.len());
     let any_scoped_ema = fits.iter().any(|fit| {
@@ -1667,6 +2380,112 @@ pub fn plan_training_round_with_options(
         }
     }
 
+    // Determine initial SyncCoupling per active node & apply Mode-Agnostic Monotonic Straggler Shield:
+    // Any Wi-Fi peer, cold-warmup peer, guard-stepped-down peer, OR slower wired peer whose minimum
+    // viable step time exceeds 1.05 * T_core is automatically decoupled to non-blocking BoundedAsync
+    // (or Tier3Offload if it cannot finish even 1 step within tau <= 2).
+    let mut node_couplings: Vec<SyncCoupling> = vec![SyncCoupling::Tier3Offload; fits.len()];
+    let mut core_speed_sum = 0.0_f64;
+    let mut fastest_core_speed = 0.0_f64;
+    for &idx in &active_indices {
+        let n = &expanded_nodes[idx];
+        if is_local_coordinator_node(n)
+            || (is_wired_core_eligible(n)
+                && !is_cold_loading_node(n)
+                && !decoupled_from_1f1b.contains(&n.node_id)
+                && !opts
+                    .guard_coupling_overrides
+                    .get(&n.node_id)
+                    .is_some_and(|(c, _)| *c != SyncCoupling::SynchronousWired))
+        {
+            node_couplings[idx] = SyncCoupling::SynchronousWired;
+            if is_local_coordinator_node(n) || weights[idx] >= fastest_core_speed * 0.25 {
+                core_speed_sum += weights[idx];
+                fastest_core_speed = fastest_core_speed.max(weights[idx]);
+            }
+        } else {
+            node_couplings[idx] = SyncCoupling::BoundedAsyncWifi;
+            if is_cold_loading_node(n) {
+                auto_rerouted_reasons.entry(n.node_id.clone()).or_insert_with(|| {
+                    "cold_warmup_non_blocking_async_until_warm_ready".to_string()
+                });
+            }
+        }
+    }
+
+    // Evaluate T_peer_min vs T_core_round for straggler decoupling.
+    let target_round_steps_est = ((total_samples as f64) / (eff_batch as f64)).max(1.0);
+    let est_core_round_time = if core_speed_sum > 0.0 {
+        (target_round_steps_est * (eff_batch as f64)) / core_speed_sum
+    } else {
+        0.0
+    };
+    let mut tier3_promoted_indices: BTreeSet<usize> = BTreeSet::new();
+    if est_core_round_time > 0.0 && active_indices.len() >= 2 {
+        for &idx in &active_indices {
+            let n = &expanded_nodes[idx];
+            if is_local_coordinator_node(n) {
+                continue;
+            }
+            let s_peer = weights[idx].max(MIN_EMA_SAMPLES_PER_SEC);
+            let t_peer_min = (eff_batch as f64) / s_peer;
+            // Core time excluding this peer's 1 step
+            let core_samples_without = total_samples.saturating_sub(eff_batch as u64).max(eff_batch as u64) as f64;
+            let other_core_speed = (core_speed_sum - if node_couplings[idx] == SyncCoupling::SynchronousWired { s_peer } else { 0.0 })
+                .max(fastest_core_speed)
+                .max(MIN_EMA_SAMPLES_PER_SEC);
+            let t_core_without = core_samples_without / other_core_speed;
+
+            let eff_bw = n.measured_goodput_mbps.unwrap_or(n.estimated_bandwidth_mbps);
+            let wifi_bw_too_low = !is_wired_core_eligible(n) && eff_bw > 0.0 && eff_bw < 15.0;
+
+            if wifi_bw_too_low || t_peer_min > ((DEFAULT_MAX_ASYNC_STALENESS + 1) as f64) * t_core_without * 1.05 {
+                // Too slow to finish even 1 step within tau <= 2 (or Wi-Fi < 15 Mbps) -> Tier3Offload!
+                tier3_promoted_indices.insert(idx);
+                node_couplings[idx] = SyncCoupling::Tier3Offload;
+                auto_rerouted_reasons.insert(
+                    n.node_id.clone(),
+                    if wifi_bw_too_low {
+                        format!("wifi_goodput_under_15mbps_tier3_offload ({eff_bw:.1} Mbps)")
+                    } else {
+                        format!(
+                            "monotonic_straggler_shield_tier3_offload (min_step_time={t_peer_min:.2}s > tau<=2 budget)"
+                        )
+                    },
+                );
+            } else if node_couplings[idx] == SyncCoupling::SynchronousWired
+                && t_peer_min > 1.05 * t_core_without
+            {
+                // Slower wired peer would make sync barrier wait -> decouple to non-blocking BoundedAsync!
+                node_couplings[idx] = SyncCoupling::BoundedAsyncWifi;
+                auto_rerouted_reasons.insert(
+                    n.node_id.clone(),
+                    format!(
+                        "monotonic_straggler_shield_decoupled_async (min_step_time={t_peer_min:.2}s > 1.05 * core={t_core_without:.2}s)"
+                    ),
+                );
+            }
+        }
+    }
+
+    if !tier3_promoted_indices.is_empty() {
+        for &idx in &tier3_promoted_indices {
+            fits[idx].tier = TrainingTier::EvalOffload;
+            fits[idx].batch_size = 0;
+            fits[idx].grad_accum_steps = 0;
+            fits[idx].max_seq_len = 0;
+            fits[idx].offload_layers = 0;
+            fits[idx].offload_embedding = false;
+            fits[idx].initial_throughput_weight = 0.0;
+            if let Some(r) = auto_rerouted_reasons.get(&fits[idx].node_id) {
+                fits[idx].reason = r.clone();
+            }
+            weights[idx] = 0.0;
+            weight_sources[idx] = "eval_offload";
+        }
+        active_indices.retain(|idx| !tier3_promoted_indices.contains(idx));
+    }
+
     let active_trainers = active_indices.len();
     let total_weight: f64 = weights.iter().sum();
     let raw_target_steps = ((total_samples as f64) / (eff_batch as f64)).round() as u32;
@@ -1678,15 +2497,30 @@ pub fn plan_training_round_with_options(
         steps_per_idx[idx] = h_i;
     }
 
+    let any_async_dp = active_indices
+        .iter()
+        .any(|&idx| node_couplings[idx] == SyncCoupling::BoundedAsyncWifi);
+    let dp_parallelism_mode = if opts.parallelism_mode == ParallelismMode::Hybrid
+        || (any_async_dp && opts.parallelism_mode == ParallelismMode::Auto && !decoupled_from_1f1b.is_empty())
+    {
+        ParallelismMode::Hybrid
+    } else {
+        ParallelismMode::DataParallel
+    };
+
     let mut participants = Vec::with_capacity(fits.len());
     let mut cursor = 0u64;
 
     for (idx, fit) in fits.into_iter().enumerate() {
+        let node = &expanded_nodes[idx];
+        let peer_coord_url = opts.coordinator_url_for(&fit.node_id, coordinator_base_url);
+        let reroute_reason = auto_rerouted_reasons.get(&fit.node_id).cloned();
         let w = weights[idx];
         let src = weight_sources[idx].to_string();
         let node_disk_ok = fit.allow_disk_offload;
         let gpu_idx = fit.gpu_device_index;
         let seq_cap = fit.max_seq_len_cap;
+        let coupling = node_couplings[idx];
         match fit.tier {
             TrainingTier::FullGpu | TrainingTier::CpuOffload => {
                 let h_i = steps_per_idx[idx].max(1);
@@ -1698,12 +2532,12 @@ pub fn plan_training_round_with_options(
                 let count = (h_i as u64).saturating_mul(eff_batch as u64);
                 let start = cursor;
                 cursor = cursor.saturating_add(count);
+                let is_async = coupling == SyncCoupling::BoundedAsyncWifi;
                 let shard_url = format!(
                     "{}/oflo/cluster/train/rounds/{}/shard/{}",
-                    coordinator_base_url.trim_end_matches('/'),
-                    round,
-                    fit.node_id
+                    peer_coord_url, round, fit.node_id
                 );
+                let delta_fmt = preferred_delta_format_for_node(node, is_async);
                 let work_unit = WorkUnitSpec::TrainShard {
                     session_id: session_id.to_string(),
                     round,
@@ -1728,6 +2562,12 @@ pub fn plan_training_round_with_options(
                     gpu_device_index: gpu_idx,
                     max_seq_len_cap: seq_cap,
                     weight_source: Some(src.clone()),
+                    sync_coupling: coupling,
+                    async_replica: is_async,
+                    max_staleness: is_async.then_some(DEFAULT_MAX_ASYNC_STALENESS),
+                    preferred_delta_format: Some(delta_fmt),
+                    overlap_upload: is_async,
+                    coordinator_base_url: Some(peer_coord_url),
                 };
                 participants.push(PlannedRoundParticipant {
                     node_id: fit.node_id.clone(),
@@ -1742,6 +2582,9 @@ pub fn plan_training_round_with_options(
                     effective_samples_per_sec: w,
                     weight_source: src,
                     gpu_device_index: gpu_idx,
+                    sync_coupling: coupling,
+                    is_async_replica: is_async,
+                    auto_rerouted_reason: reroute_reason,
                     work_unit,
                 });
             }
@@ -1751,16 +2594,11 @@ pub fn plan_training_round_with_options(
                     round,
                     base_model_tag: model.model_tag.clone(),
                     base_model_digest: model.model_digest.clone(),
-                    task_kinds: vec![
-                        "anchor_eval".to_string(),
-                        "fresh_eval".to_string(),
-                        "blind_audit_eval".to_string(),
-                        "grpo_rollout".to_string(),
-                        "dataset_scoring".to_string(),
-                    ],
+                    task_kinds: default_eval_offload_task_kinds(),
                     checkpoint_round: opts.base_checkpoint_round,
                     checkpoint_sha256: opts.base_checkpoint_sha256.clone(),
                     gpu_device_index: gpu_idx,
+                    coordinator_base_url: Some(peer_coord_url),
                 };
                 participants.push(PlannedRoundParticipant {
                     node_id: fit.node_id.clone(),
@@ -1775,6 +2613,9 @@ pub fn plan_training_round_with_options(
                     effective_samples_per_sec: 0.0,
                     weight_source: src,
                     gpu_device_index: gpu_idx,
+                    sync_coupling: SyncCoupling::Tier3Offload,
+                    is_async_replica: false,
+                    auto_rerouted_reason: reroute_reason,
                     work_unit,
                 });
             }
@@ -1792,6 +2633,9 @@ pub fn plan_training_round_with_options(
                     effective_samples_per_sec: 0.0,
                     weight_source: src,
                     gpu_device_index: gpu_idx,
+                    sync_coupling: SyncCoupling::Tier3Offload,
+                    is_async_replica: false,
+                    auto_rerouted_reason: reroute_reason,
                     work_unit: WorkUnitSpec::Standby,
                 });
             }
@@ -1810,7 +2654,7 @@ pub fn plan_training_round_with_options(
         target_modules: shared_modules,
         sync_every_steps: sync_every_steps.max(1),
         total_samples: cursor.max(total_samples),
-        parallelism_mode: ParallelismMode::DataParallel,
+        parallelism_mode: dp_parallelism_mode,
         pipeline_stages: Vec::new(),
         recipe: opts.recipe.clone(),
         participants,
@@ -1829,23 +2673,156 @@ pub struct PlannedInferenceNode {
     pub work_unit: WorkUnitSpec,
 }
 
-/// Result of `plan_inference_pool` driving both `WorkUnitSpec` dispatch and `jstack-router` backend pushes.
+/// Safe usable VRAM (MiB) reserving OS/CUDA/WDDM display headroom:
+/// - Server/headless nodes reserve `max(1024 MiB, 8% of total VRAM)`.
+/// - Host/display-attached nodes reserve `max(1536 MiB, 14% of total VRAM)` to prevent Windows TDR freezes.
+pub fn safe_usable_vram_mb(node: &ClusterNodeCapability) -> u64 {
+    if node.vram_total_mb == 0 {
+        return 0;
+    }
+    let is_server = node.role.eq_ignore_ascii_case("server")
+        || node.role.eq_ignore_ascii_case("coordinator");
+    let reserve = if is_server {
+        ((node.vram_total_mb as f64) * 0.08).floor().max(1024.0) as u64
+    } else {
+        ((node.vram_total_mb as f64) * 0.14).floor().max(1536.0) as u64
+    };
+    node.vram_total_mb.saturating_sub(reserve)
+}
+
+/// Optional tuning knobs for `plan_inference_pool_with_options`.
+#[derive(Debug, Clone, Default)]
+pub struct InferencePoolOptions {
+    /// Forces cross-PC pipeline parallelism (`--rpc --split-mode layer --tensor-split`) even
+    /// when the model fits solo on the primary GPU, provided at least one RPC worker is ready.
+    pub force_pipeline_pool: bool,
+    /// Optional explicit draft model tag or file path hint configured by the user.
+    pub draft_model_hint: Option<String>,
+    /// True when closed-loop telemetry demoted speculative drafting due to low acceptance (< 0.25).
+    pub draft_demoted: bool,
+    /// Total transformer decoder layers for contiguous pipeline stage display (defaults to 48).
+    pub model_layers: Option<u32>,
+}
+
+/// Result of `plan_inference_pool` driving `WorkUnitSpec` dispatch, `llama-server` RPC flags,
+/// `jstack-router` backend/bridge pushes, and Workflow GPU activity cards.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InferencePoolPlan {
     pub pool_mode: InferencePoolMode,
     pub rpc_endpoints: Vec<String>,
+    /// Explicit `llama-server --device` ordering (`["CUDA0", "RPC0", ...]`) so index 0 is ALWAYS
+    /// local primary CUDA0 and indices 1..N match `rpc_endpoints` in exact CLI order.
+    #[serde(default)]
+    pub device_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_mode: Option<String>,
+    /// Normalized `--tensor-split` proportions aligned 1-to-1 with `device_order`.
+    #[serde(default)]
+    pub tensor_split: Vec<f64>,
+    #[serde(default)]
+    pub per_node_layers: Vec<PipelineInferenceStage>,
+    #[serde(default)]
+    pub node_activities: Vec<NodeActivitySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_assignment: Option<DraftHelperAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastest_primary_node_id: Option<String>,
+    #[serde(default)]
+    pub remote_rpc_bytes_estimate: u64,
+    #[serde(default)]
+    pub slowest_rpc_link_class: WireLinkClass,
+    #[serde(default)]
+    pub desired_topology_fingerprint: String,
     pub assignments: Vec<PlannedInferenceNode>,
     pub router_payload: RouterBackendsPushPayload,
     pub reason: String,
 }
 
-/// Dual-mode Cluster Inference planner:
-/// - `Solo`: No eligible remote workers.
-/// - `WiredRpc`: Model + KV exceeds primary solo VRAM and wired Ethernet workers unlock pooling.
-/// - `ParallelSlots`: Model fits primary solo AND remote workers can serve local `slot_guard :11442` copies
-///   with zero per-token network RTT, saturating ALL GPUs under concurrent load.
-/// - `Hybrid`: Wired RPC backbone for oversized model + additional worker(s) serving parallel slots.
+fn find_compatible_draft_model<'a>(
+    worker: &'a ClusterNodeCapability,
+    target_model_tag: &str,
+    hint: Option<&str>,
+) -> Option<&'a DraftModelDescriptor> {
+    if worker.available_draft_models.is_empty() {
+        return None;
+    }
+    if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let hl = h.to_ascii_lowercase();
+        if let Some(m) = worker.available_draft_models.iter().find(|d| {
+            d.tag.eq_ignore_ascii_case(h)
+                || d.path.eq_ignore_ascii_case(h)
+                || d.tag.to_ascii_lowercase().contains(&hl)
+                || d.path.to_ascii_lowercase().contains(&hl)
+        }) {
+            return Some(m);
+        }
+    }
+    let target_lower = target_model_tag.to_ascii_lowercase();
+    let target_family = target_lower
+        .split([':', '-', '_', '/'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    worker
+        .available_draft_models
+        .iter()
+        .find(|d| {
+            let fam = d.family.to_ascii_lowercase();
+            let tag = d.tag.to_ascii_lowercase();
+            (!target_family.is_empty()
+                && (fam == target_family
+                    || tag.contains(&target_family)
+                    || (target_lower.contains("glimmer") && tag.contains("dflash"))))
+                || (fam == "universal_draft" && !d.path.is_empty())
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_topology_fingerprint(
+    pool_mode: InferencePoolMode,
+    model_digest: &str,
+    ctx_size: u32,
+    device_order: &[String],
+    rpc_endpoints: &[String],
+    tensor_split: &[f64],
+    draft_assignment: Option<&DraftHelperAssignment>,
+    router_workers: &[RouterBackendEntry],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(format!("{pool_mode:?}|{model_digest}|{ctx_size}|"));
+    h.update(device_order.join(","));
+    h.update("|");
+    h.update(rpc_endpoints.join(","));
+    h.update("|");
+    for w in tensor_split {
+        h.update(format!("{w:.2},"));
+    }
+    h.update("|");
+    if let Some(d) = draft_assignment {
+        h.update(format!("draft:{}:{}:{}", d.node_id, d.draft_model_tag, d.helper_url));
+    }
+    h.update("|");
+    for rw in router_workers {
+        h.update(format!("{}:{}:{}:{:.2};", rw.node_id, rw.base_url, rw.max_slots, rw.weight));
+    }
+    let digest = h.finalize();
+    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+fn format_gb(mb: u64) -> String {
+    format!("{:.1} GB", (mb as f64) / 1024.0)
+}
+
+/// Hardware- and network-agnostic Cluster Inference planner supporting all 5 modes:
+/// - `Solo`: Single GPU runs the model.
+/// - `WiredRpc` (Pipeline Parallelism): Model + KV exceeds primary solo VRAM (or `force_pipeline_pool` is ON)
+///   and contributing RPC workers (Ethernet, Wi-Fi, or any mix; wired prioritized first) pool VRAM via
+///   `--rpc --device CUDA0,RPC0,... --split-mode layer --tensor-split`.
+/// - `SpeculativeDraft`: Model fits solo AND a contributing helper GPU has a compatible draft GGUF.
+/// - `ParallelSlots`: Model fits solo AND contributing workers serve local `slot_guard :11442` copies
+///   with bandwidth-weighted Fastest-GPU single-stream routing + concurrent fan-out.
+/// - `Hybrid`: Pipeline RPC backbone plus additional slot or draft helper workers.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_inference_pool(
     cluster_epoch: u64,
@@ -1860,9 +2837,43 @@ pub fn plan_inference_pool(
     primary_max_slots: u32,
     ctx_size: u32,
 ) -> InferencePoolPlan {
-    let primary_usable = (primary_node.vram_total_mb as f64) * 0.90;
-    let needed_mb = (model_gguf_mb + kv_cache_mb + 1024) as f64;
+    plan_inference_pool_with_options(
+        cluster_epoch,
+        coordinator_ip,
+        auth_token,
+        primary_node,
+        remote_workers,
+        model_tag,
+        model_digest,
+        model_gguf_mb,
+        kv_cache_mb,
+        primary_max_slots,
+        ctx_size,
+        &InferencePoolOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_inference_pool_with_options(
+    cluster_epoch: u64,
+    coordinator_ip: &str,
+    auth_token: &str,
+    primary_node: &ClusterNodeCapability,
+    remote_workers: &[ClusterNodeCapability],
+    model_tag: &str,
+    model_digest: &str,
+    model_gguf_mb: u64,
+    kv_cache_mb: u64,
+    primary_max_slots: u32,
+    ctx_size: u32,
+    opts: &InferencePoolOptions,
+) -> InferencePoolPlan {
+    let primary_usable_mb = safe_usable_vram_mb(primary_node);
+    let primary_usable = primary_usable_mb as f64;
+    let needed_mb_u64 = model_gguf_mb.saturating_add(kv_cache_mb).saturating_add(512);
+    let needed_mb = needed_mb_u64 as f64;
     let fits_primary_solo = primary_usable >= needed_mb;
+    let total_layers = opts.model_layers.unwrap_or(48).max(1);
 
     let eligible_workers: Vec<&ClusterNodeCapability> = remote_workers
         .iter()
@@ -1880,10 +2891,88 @@ pub fn plan_inference_pool(
         link_class: primary_node.link_class,
     };
 
+    let build_standby_activity = |w: &ClusterNodeCapability, reason_text: String| -> NodeActivitySummary {
+        NodeActivitySummary {
+            node_id: w.node_id.clone(),
+            host_name: if w.host_name.is_empty() { w.node_id.clone() } else { w.host_name.clone() },
+            gpu_name: if w.gpu_name.is_empty() { "GPU".to_string() } else { w.gpu_name.clone() },
+            vram_total_mb: w.vram_total_mb,
+            link_class: w.link_class,
+            precise_activity: reason_text,
+            expected_vram_load_pct: 0.0,
+            expected_compute_load_pct: 0.0,
+            allocated_vram_mb: 0,
+            stage_index: None,
+            total_stages: None,
+        }
+    };
+
     if eligible_workers.is_empty() {
+        let primary_vram_alloc = needed_mb_u64.min(primary_node.vram_total_mb);
+        let primary_vram_pct = if primary_node.vram_total_mb > 0 {
+            ((primary_vram_alloc as f64 / primary_node.vram_total_mb as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let mut node_activities = vec![NodeActivitySummary {
+            node_id: primary_node.node_id.clone(),
+            host_name: if primary_node.host_name.is_empty() {
+                primary_node.node_id.clone()
+            } else {
+                primary_node.host_name.clone()
+            },
+            gpu_name: if primary_node.gpu_name.is_empty() {
+                "Primary GPU".to_string()
+            } else {
+                primary_node.gpu_name.clone()
+            },
+            vram_total_mb: primary_node.vram_total_mb,
+            link_class: primary_node.link_class,
+            precise_activity: format!(
+                "Solo Host · {} ({} allocated, up to {} slots)",
+                model_tag,
+                format_gb(primary_vram_alloc),
+                primary_max_slots.max(1)
+            ),
+            expected_vram_load_pct: (primary_vram_pct * 10.0).round() / 10.0,
+            expected_compute_load_pct: if fits_primary_solo { 85.0 } else { 45.0 },
+            allocated_vram_mb: primary_vram_alloc,
+            stage_index: None,
+            total_stages: None,
+        }];
+        for w in remote_workers {
+            let reason = if !w.online {
+                "Offline".to_string()
+            } else if !w.contribute_hardware {
+                "Standby · Contribute OFF".to_string()
+            } else {
+                "Standby · VRAM below 4 GB minimum".to_string()
+            };
+            node_activities.push(build_standby_activity(w, reason));
+        }
+        let fp = compute_topology_fingerprint(
+            InferencePoolMode::Solo,
+            model_digest,
+            ctx_size,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+        );
         return InferencePoolPlan {
             pool_mode: InferencePoolMode::Solo,
             rpc_endpoints: Vec::new(),
+            device_order: Vec::new(),
+            split_mode: None,
+            tensor_split: Vec::new(),
+            per_node_layers: Vec::new(),
+            node_activities,
+            draft_assignment: None,
+            fastest_primary_node_id: Some(primary_node.node_id.clone()),
+            remote_rpc_bytes_estimate: 0,
+            slowest_rpc_link_class: primary_node.link_class,
+            desired_topology_fingerprint: fp,
             assignments: vec![PlannedInferenceNode {
                 node_id: primary_node.node_id.clone(),
                 role: InferenceRole::Primary,
@@ -1912,23 +3001,30 @@ pub fn plan_inference_pool(
         work_unit: WorkUnitSpec::Standby,
     }];
     let mut rpc_endpoints = Vec::new();
+    let mut rpc_workers: Vec<&ClusterNodeCapability> = Vec::new();
     let mut router_workers = Vec::new();
+    let mut draft_assignment: Option<DraftHelperAssignment> = None;
+    let mut worker_activities: BTreeMap<String, NodeActivitySummary> = BTreeMap::new();
 
-    if !fits_primary_solo {
-        // Model exceeds ServerPC solo VRAM -> assign wired Ethernet workers as RPC backbone until VRAM covers model,
-        // and any leftover workers that can fit the model (or partial offload) become parallel slot workers -> Hybrid!
+    let want_pipeline_rpc = !fits_primary_solo || opts.force_pipeline_pool;
+
+    if want_pipeline_rpc {
+        // Pool ALL contributing RPC-ready workers (Ethernet, Wi-Fi, or any mix; wired prioritized first).
         let mut pooled_vram = primary_usable;
         let mut sorted = eligible_workers.clone();
         sorted.sort_by(|a, b| {
             b.link_class
                 .priority_rank()
                 .cmp(&a.link_class.priority_rank())
-                .then_with(|| b.vram_total_mb.cmp(&a.vram_total_mb))
+                .then_with(|| safe_usable_vram_mb(b).cmp(&safe_usable_vram_mb(a)))
+                .then_with(|| a.node_id.cmp(&b.node_id))
         });
 
         for w in sorted {
-            let w_usable = (w.vram_total_mb as f64) * 0.90;
-            if w.link_class.is_wired() && w.rpc_server_ready && pooled_vram < needed_mb {
+            let w_usable_mb = safe_usable_vram_mb(w);
+            let w_usable = w_usable_mb as f64;
+            let need_more_rpc = opts.force_pipeline_pool || pooled_vram < needed_mb;
+            if w.rpc_server_ready && need_more_rpc && w_usable_mb >= 2048 {
                 let rpc_port = if w.rpc_server_port > 0 {
                     w.rpc_server_port
                 } else {
@@ -1936,6 +3032,7 @@ pub fn plan_inference_pool(
                 };
                 pooled_vram += w_usable;
                 rpc_endpoints.push(format!("{}:{rpc_port}", w.preferred_ip));
+                rpc_workers.push(w);
                 assignments.push(PlannedInferenceNode {
                     node_id: w.node_id.clone(),
                     role: InferenceRole::RpcBackend,
@@ -1949,15 +3046,82 @@ pub fn plan_inference_pool(
                         coordinator_ip: coordinator_ip.to_string(),
                     },
                 });
+            } else if draft_assignment.is_none()
+                && !opts.draft_demoted
+                && w.llama_cpp_ready
+                && find_compatible_draft_model(w, model_tag, opts.draft_model_hint.as_deref())
+                    .is_some()
+            {
+                let draft = find_compatible_draft_model(
+                    w,
+                    model_tag,
+                    opts.draft_model_hint.as_deref(),
+                )
+                .unwrap();
+                let draft_port = DEFAULT_HELPER_DRAFT_PORT;
+                let helper_url = format!("http://{}:{draft_port}", w.preferred_ip);
+                draft_assignment = Some(DraftHelperAssignment {
+                    node_id: w.node_id.clone(),
+                    draft_model_tag: draft.tag.clone(),
+                    draft_model_path: draft.path.clone(),
+                    helper_url,
+                    link_class: w.link_class,
+                });
+                assignments.push(PlannedInferenceNode {
+                    node_id: w.node_id.clone(),
+                    role: InferenceRole::DraftHelper,
+                    max_slots: 1,
+                    weight: 0.0,
+                    gpu_layers: 99,
+                    work_unit: WorkUnitSpec::DraftHelper {
+                        target_model_digest: model_digest.to_string(),
+                        draft_model_tag: draft.tag.clone(),
+                        draft_model_path: draft.path.clone(),
+                        draft_port,
+                        verifyd_port: DEFAULT_VERIFYD_PORT,
+                        coordinator_ip: coordinator_ip.to_string(),
+                    },
+                });
+                let alloc = draft.size_mb.max(1024).min(w.vram_total_mb);
+                let vram_pct = if w.vram_total_mb > 0 {
+                    ((alloc as f64 / w.vram_total_mb as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                worker_activities.insert(
+                    w.node_id.clone(),
+                    NodeActivitySummary {
+                        node_id: w.node_id.clone(),
+                        host_name: if w.host_name.is_empty() { w.node_id.clone() } else { w.host_name.clone() },
+                        gpu_name: if w.gpu_name.is_empty() { "GPU".to_string() } else { w.gpu_name.clone() },
+                        vram_total_mb: w.vram_total_mb,
+                        link_class: w.link_class,
+                        precise_activity: format!(
+                            "Speculative Drafter · {} (:{draft_port})",
+                            draft.tag
+                        ),
+                        expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
+                        expected_compute_load_pct: 55.0,
+                        allocated_vram_mb: alloc,
+                        stage_index: None,
+                        total_stages: None,
+                    },
+                );
             } else if w.llama_cpp_ready && w_usable >= (model_gguf_mb as f64 * 0.65) {
+                let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
                 let slot_port = if w.local_inference_port > 0 {
                     w.local_inference_port
                 } else {
                     DEFAULT_SLOT_GUARD_PORT
                 };
                 let slots = ((w_usable / 4096.0).floor() as u32).clamp(1, primary_max_slots.max(2));
-                let weight = estimate_sku_free_throughput_weight(w, TrainingTier::FullGpu, 1.0);
-                let gpu_layers = if w_usable >= needed_mb { 99 } else { 32 };
+                let link_mult = if w.link_class.is_wired() { 1.0 } else { 0.85 };
+                let weight = if can_full_gpu {
+                    estimate_sku_free_throughput_weight(w, TrainingTier::FullGpu, 1.0) * link_mult
+                } else {
+                    (0.12 * link_mult).min(0.14)
+                };
+                let gpu_layers = if can_full_gpu { 99 } else { 32 };
                 router_workers.push(RouterBackendEntry {
                     node_id: w.node_id.clone(),
                     base_url: format!("http://{}:{slot_port}", w.preferred_ip),
@@ -1983,6 +3147,30 @@ pub fn plan_inference_pool(
                         coordinator_ip: coordinator_ip.to_string(),
                     },
                 });
+                let alloc = needed_mb_u64.min(w.vram_total_mb);
+                let vram_pct = if w.vram_total_mb > 0 {
+                    ((alloc as f64 / w.vram_total_mb as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                worker_activities.insert(
+                    w.node_id.clone(),
+                    NodeActivitySummary {
+                        node_id: w.node_id.clone(),
+                        host_name: if w.host_name.is_empty() { w.node_id.clone() } else { w.host_name.clone() },
+                        gpu_name: if w.gpu_name.is_empty() { "GPU".to_string() } else { w.gpu_name.clone() },
+                        vram_total_mb: w.vram_total_mb,
+                        link_class: w.link_class,
+                        precise_activity: format!(
+                            "Slot Worker · Full-VRAM replica ({slots} slots, :{slot_port})"
+                        ),
+                        expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
+                        expected_compute_load_pct: 75.0,
+                        allocated_vram_mb: alloc,
+                        stage_index: None,
+                        total_stages: None,
+                    },
+                );
             } else {
                 assignments.push(PlannedInferenceNode {
                     node_id: w.node_id.clone(),
@@ -1992,18 +3180,97 @@ pub fn plan_inference_pool(
                     gpu_layers: 0,
                     work_unit: WorkUnitSpec::Standby,
                 });
+                worker_activities.insert(
+                    w.node_id.clone(),
+                    build_standby_activity(w, "Standby · Waiting for RPC/llama runtime".to_string()),
+                );
             }
         }
     } else {
-        // Model fits solo on primary -> ParallelSlots across all workers able to run local llama-server
-        // (full GPU or partial CPU offload when host RAM covers spillover) so zero per-token RPC RTT is added!
-        for w in eligible_workers {
-            let w_usable = (w.vram_total_mb as f64) * 0.90;
+        // Solo-fit acceleration:
+        // 1) Prefer Automatic Lossless Speculative Drafting when a contributing peer has a compatible draft GGUF.
+        // 2) Otherwise (and for remaining peers), assign bandwidth-weighted Parallel Replica Slots
+        //    with strict Full-GPU gating so CPU-spilling workers NEVER outrank a 100%-VRAM GPU.
+        let mut sorted = eligible_workers.clone();
+        sorted.sort_by(|a, b| {
+            let bw_a = a.gpu_bw_gbps.unwrap_or(0.0);
+            let bw_b = b.gpu_bw_gbps.unwrap_or(0.0);
+            bw_b.partial_cmp(&bw_a)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.link_class.priority_rank().cmp(&a.link_class.priority_rank()))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        for w in sorted {
+            let w_usable_mb = safe_usable_vram_mb(w);
+            let w_usable = w_usable_mb as f64;
             let w_ram_usable = (w.ram_total_mb as f64) * 0.65;
             let can_full_gpu = w_usable >= (model_gguf_mb as f64 + 1024.0);
             let can_partial_offload =
                 w_usable >= 6144.0 && (w_usable + w_ram_usable) >= (model_gguf_mb as f64 + 4096.0);
-            if w.llama_cpp_ready && (can_full_gpu || can_partial_offload) {
+
+            if draft_assignment.is_none()
+                && !opts.draft_demoted
+                && w.llama_cpp_ready
+                && find_compatible_draft_model(w, model_tag, opts.draft_model_hint.as_deref())
+                    .is_some()
+            {
+                let draft = find_compatible_draft_model(
+                    w,
+                    model_tag,
+                    opts.draft_model_hint.as_deref(),
+                )
+                .unwrap();
+                let draft_port = DEFAULT_HELPER_DRAFT_PORT;
+                let helper_url = format!("http://{}:{draft_port}", w.preferred_ip);
+                draft_assignment = Some(DraftHelperAssignment {
+                    node_id: w.node_id.clone(),
+                    draft_model_tag: draft.tag.clone(),
+                    draft_model_path: draft.path.clone(),
+                    helper_url,
+                    link_class: w.link_class,
+                });
+                assignments.push(PlannedInferenceNode {
+                    node_id: w.node_id.clone(),
+                    role: InferenceRole::DraftHelper,
+                    max_slots: 1,
+                    weight: 0.0,
+                    gpu_layers: 99,
+                    work_unit: WorkUnitSpec::DraftHelper {
+                        target_model_digest: model_digest.to_string(),
+                        draft_model_tag: draft.tag.clone(),
+                        draft_model_path: draft.path.clone(),
+                        draft_port,
+                        verifyd_port: DEFAULT_VERIFYD_PORT,
+                        coordinator_ip: coordinator_ip.to_string(),
+                    },
+                });
+                let alloc = draft.size_mb.max(1024).min(w.vram_total_mb);
+                let vram_pct = if w.vram_total_mb > 0 {
+                    ((alloc as f64 / w.vram_total_mb as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                worker_activities.insert(
+                    w.node_id.clone(),
+                    NodeActivitySummary {
+                        node_id: w.node_id.clone(),
+                        host_name: if w.host_name.is_empty() { w.node_id.clone() } else { w.host_name.clone() },
+                        gpu_name: if w.gpu_name.is_empty() { "GPU".to_string() } else { w.gpu_name.clone() },
+                        vram_total_mb: w.vram_total_mb,
+                        link_class: w.link_class,
+                        precise_activity: format!(
+                            "Speculative Drafter · {} (:{draft_port})",
+                            draft.tag
+                        ),
+                        expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
+                        expected_compute_load_pct: 60.0,
+                        allocated_vram_mb: alloc,
+                        stage_index: None,
+                        total_stages: None,
+                    },
+                );
+            } else if w.llama_cpp_ready && (can_full_gpu || can_partial_offload) {
                 let slot_port = if w.local_inference_port > 0 {
                     w.local_inference_port
                 } else {
@@ -2012,7 +3279,7 @@ pub fn plan_inference_pool(
                 let slots = if can_full_gpu {
                     ((w_usable / 4096.0).floor() as u32).clamp(1, primary_max_slots.max(4))
                 } else {
-                    ((w_usable / 8192.0).floor() as u32).clamp(1, 2)
+                    1
                 };
                 let gpu_layers = if can_full_gpu {
                     99
@@ -2021,13 +3288,14 @@ pub fn plan_inference_pool(
                         .round()
                         .clamp(8.0, 99.0) as i32
                 };
-                let tier_proxy = if can_full_gpu {
-                    TrainingTier::FullGpu
+                let link_mult = if w.link_class.is_wired() { 1.0 } else { 0.85 };
+                // Strict Full-GPU gating: partial CPU-offload workers are capped strictly below 0.15
+                // so they NEVER beat a 100%-VRAM GPU on single-stream tie-break, only absorbing overflow.
+                let weight = if can_full_gpu {
+                    estimate_sku_free_throughput_weight(w, TrainingTier::FullGpu, 1.0) * link_mult
                 } else {
-                    TrainingTier::CpuOffload
+                    (0.12 * link_mult).min(0.14)
                 };
-                let ratio = if can_full_gpu { 1.0 } else { (gpu_layers as f64 / 40.0).min(0.9) };
-                let weight = estimate_sku_free_throughput_weight(w, tier_proxy, ratio);
                 router_workers.push(RouterBackendEntry {
                     node_id: w.node_id.clone(),
                     base_url: format!("http://{}:{slot_port}", w.preferred_ip),
@@ -2053,6 +3321,41 @@ pub fn plan_inference_pool(
                         coordinator_ip: coordinator_ip.to_string(),
                     },
                 });
+                let alloc = if can_full_gpu {
+                    needed_mb_u64.min(w.vram_total_mb)
+                } else {
+                    w_usable_mb
+                };
+                let vram_pct = if w.vram_total_mb > 0 {
+                    ((alloc as f64 / w.vram_total_mb as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let desc = if can_full_gpu {
+                    if weight > primary_weight {
+                        format!("Slot Worker · Fastest-GPU primary ({slots} slots, :{slot_port})")
+                    } else {
+                        format!("Slot Worker · Full-VRAM replica ({slots} slots, :{slot_port})")
+                    }
+                } else {
+                    format!("Slot Worker · Overflow partial offload ({gpu_layers}L GPU, :{slot_port})")
+                };
+                worker_activities.insert(
+                    w.node_id.clone(),
+                    NodeActivitySummary {
+                        node_id: w.node_id.clone(),
+                        host_name: if w.host_name.is_empty() { w.node_id.clone() } else { w.host_name.clone() },
+                        gpu_name: if w.gpu_name.is_empty() { "GPU".to_string() } else { w.gpu_name.clone() },
+                        vram_total_mb: w.vram_total_mb,
+                        link_class: w.link_class,
+                        precise_activity: desc,
+                        expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
+                        expected_compute_load_pct: if can_full_gpu { 80.0 } else { 35.0 },
+                        allocated_vram_mb: alloc,
+                        stage_index: None,
+                        total_stages: None,
+                    },
+                );
             } else {
                 assignments.push(PlannedInferenceNode {
                     node_id: w.node_id.clone(),
@@ -2062,38 +3365,312 @@ pub fn plan_inference_pool(
                     gpu_layers: 0,
                     work_unit: WorkUnitSpec::Standby,
                 });
+                worker_activities.insert(
+                    w.node_id.clone(),
+                    build_standby_activity(w, "Standby · Insufficient VRAM/RAM for replica".to_string()),
+                );
             }
         }
     }
 
-    let pool_mode = match (!rpc_endpoints.is_empty(), !router_workers.is_empty()) {
-        (false, false) => InferencePoolMode::Solo,
-        (true, false) => InferencePoolMode::WiredRpc,
-        (false, true) => InferencePoolMode::ParallelSlots,
-        (true, true) => InferencePoolMode::Hybrid,
+    let pool_mode = match (!rpc_endpoints.is_empty(), !router_workers.is_empty(), draft_assignment.is_some()) {
+        (false, false, false) => InferencePoolMode::Solo,
+        (true, false, false) => InferencePoolMode::WiredRpc,
+        (false, false, true) => InferencePoolMode::SpeculativeDraft,
+        (false, true, false) => InferencePoolMode::ParallelSlots,
+        (true, true, _) | (true, _, true) | (false, true, true) => InferencePoolMode::Hybrid,
     };
+
+    // Build exact device_order, tensor_split, per_node_layers, and remote byte estimates when RPC is active.
+    let mut device_order = Vec::new();
+    let mut split_mode = None;
+    let mut tensor_split = Vec::new();
+    let mut per_node_layers = Vec::new();
+    let mut remote_rpc_bytes_estimate = 0u64;
+    let mut slowest_rpc_link_class = primary_node.link_class;
+
+    if !rpc_endpoints.is_empty() {
+        split_mode = Some("layer".to_string());
+        device_order.push("CUDA0".to_string());
+        for idx in 0..rpc_endpoints.len() {
+            device_order.push(format!("RPC{idx}"));
+        }
+
+        let mut usable_list: Vec<u64> = Vec::with_capacity(1 + rpc_workers.len());
+        usable_list.push(primary_usable_mb.max(1024));
+        for w in &rpc_workers {
+            usable_list.push(safe_usable_vram_mb(w).max(1024));
+            if w.link_class.priority_rank() < slowest_rpc_link_class.priority_rank() {
+                slowest_rpc_link_class = w.link_class;
+            }
+        }
+        let total_usable: f64 = usable_list.iter().sum::<u64>().max(1) as f64;
+        for &u in &usable_list {
+            let frac = ((u as f64 / total_usable) * 100.0).round() / 100.0;
+            tensor_split.push(frac.max(0.05));
+        }
+
+        // Map contiguous layer ranges [layer_start..layer_end) across primary + RPC stages
+        let total_stages = (1 + rpc_workers.len()) as u32;
+        let mut cursor = 0u32;
+        for stage_idx in 0..total_stages {
+            let is_rpc = stage_idx > 0;
+            let frac = usable_list[stage_idx as usize] as f64 / total_usable;
+            let layer_count = if stage_idx + 1 == total_stages {
+                total_layers.saturating_sub(cursor)
+            } else {
+                ((total_layers as f64) * frac).round().max(1.0) as u32
+            };
+            let layer_start = cursor;
+            let layer_end = (cursor + layer_count).min(total_layers);
+            cursor = layer_end;
+
+            let allocated_mb = ((needed_mb * frac).round() as u64).min(if is_rpc {
+                rpc_workers[(stage_idx - 1) as usize].vram_total_mb
+            } else {
+                primary_node.vram_total_mb
+            });
+            if is_rpc {
+                remote_rpc_bytes_estimate = remote_rpc_bytes_estimate
+                    .saturating_add(((model_gguf_mb as f64 * frac).round() as u64) * 1024 * 1024);
+            }
+
+            let node_ref = if is_rpc {
+                rpc_workers[(stage_idx - 1) as usize]
+            } else {
+                primary_node
+            };
+            let dev_label = device_order[stage_idx as usize].clone();
+            let ep = if is_rpc {
+                Some(rpc_endpoints[(stage_idx - 1) as usize].clone())
+            } else {
+                None
+            };
+            let weight_val = tensor_split[stage_idx as usize];
+            per_node_layers.push(PipelineInferenceStage {
+                stage_index: stage_idx,
+                node_id: node_ref.node_id.clone(),
+                device_label: dev_label.clone(),
+                layer_start,
+                layer_end,
+                allocated_vram_mb: allocated_mb,
+                tensor_split_weight: weight_val,
+                is_rpc,
+                rpc_endpoint: ep,
+            });
+
+            if is_rpc {
+                let vram_pct = if node_ref.vram_total_mb > 0 {
+                    ((allocated_mb as f64 / node_ref.vram_total_mb as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let pct_split = (weight_val * 100.0).round();
+                worker_activities.insert(
+                    node_ref.node_id.clone(),
+                    NodeActivitySummary {
+                        node_id: node_ref.node_id.clone(),
+                        host_name: if node_ref.host_name.is_empty() {
+                            node_ref.node_id.clone()
+                        } else {
+                            node_ref.host_name.clone()
+                        },
+                        gpu_name: if node_ref.gpu_name.is_empty() {
+                            "GPU".to_string()
+                        } else {
+                            node_ref.gpu_name.clone()
+                        },
+                        vram_total_mb: node_ref.vram_total_mb,
+                        link_class: node_ref.link_class,
+                        precise_activity: format!(
+                            "Pipeline Stage {}/{total_stages} · Layers {layer_start}-{} ({pct_split:.0}% split, {}) · RPC Worker ({dev_label})",
+                            stage_idx + 1,
+                            layer_end.saturating_sub(1),
+                            format_gb(allocated_mb),
+                        ),
+                        expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
+                        expected_compute_load_pct: 70.0,
+                        allocated_vram_mb: allocated_mb,
+                        stage_index: Some(stage_idx),
+                        total_stages: Some(total_stages),
+                    },
+                );
+            }
+        }
+    }
+
+    // Determine fastest GPU backend for single-stream routing
+    let mut fastest_node = (primary_node.node_id.clone(), primary_weight);
+    for rw in &router_workers {
+        if rw.weight > fastest_node.1 {
+            fastest_node = (rw.node_id.clone(), rw.weight);
+        }
+    }
+    let fastest_primary_node_id = Some(fastest_node.0.clone());
+
+    // Build complete ordered node_activities (primary first, then all remote workers)
+    let mut node_activities = Vec::with_capacity(1 + remote_workers.len());
+    let primary_activity = if let Some(stage0) = per_node_layers.first() {
+        let total_stages = per_node_layers.len() as u32;
+        let vram_pct = if primary_node.vram_total_mb > 0 {
+            ((stage0.allocated_vram_mb as f64 / primary_node.vram_total_mb as f64) * 100.0)
+                .clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let pct_split = (stage0.tensor_split_weight * 100.0).round();
+        NodeActivitySummary {
+            node_id: primary_node.node_id.clone(),
+            host_name: if primary_node.host_name.is_empty() {
+                primary_node.node_id.clone()
+            } else {
+                primary_node.host_name.clone()
+            },
+            gpu_name: if primary_node.gpu_name.is_empty() {
+                "Primary GPU".to_string()
+            } else {
+                primary_node.gpu_name.clone()
+            },
+            vram_total_mb: primary_node.vram_total_mb,
+            link_class: primary_node.link_class,
+            precise_activity: format!(
+                "Pipeline Stage 1/{total_stages} · Layers {}-{} ({pct_split:.0}% split, {}) · Primary RPC Host (CUDA0)",
+                stage0.layer_start,
+                stage0.layer_end.saturating_sub(1),
+                format_gb(stage0.allocated_vram_mb),
+            ),
+            expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
+            expected_compute_load_pct: 85.0,
+            allocated_vram_mb: stage0.allocated_vram_mb,
+            stage_index: Some(0),
+            total_stages: Some(total_stages),
+        }
+    } else {
+        let alloc = needed_mb_u64.min(primary_node.vram_total_mb);
+        let vram_pct = if primary_node.vram_total_mb > 0 {
+            ((alloc as f64 / primary_node.vram_total_mb as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let desc = if let Some(ref d) = draft_assignment {
+            format!(
+                "Speculative Target · Verifying {} drafts from {}",
+                d.draft_model_tag, d.node_id
+            )
+        } else if !router_workers.is_empty() {
+            if fastest_node.0 == primary_node.node_id {
+                format!(
+                    "Slot Host · Fastest-GPU primary (up to {} slots)",
+                    primary_max_slots.max(1)
+                )
+            } else {
+                format!(
+                    "Slot Host · Secondary parallel slots (up to {} slots)",
+                    primary_max_slots.max(1)
+                )
+            }
+        } else {
+            format!(
+                "Solo Host · {} ({} allocated)",
+                model_tag,
+                format_gb(alloc)
+            )
+        };
+        NodeActivitySummary {
+            node_id: primary_node.node_id.clone(),
+            host_name: if primary_node.host_name.is_empty() {
+                primary_node.node_id.clone()
+            } else {
+                primary_node.host_name.clone()
+            },
+            gpu_name: if primary_node.gpu_name.is_empty() {
+                "Primary GPU".to_string()
+            } else {
+                primary_node.gpu_name.clone()
+            },
+            vram_total_mb: primary_node.vram_total_mb,
+            link_class: primary_node.link_class,
+            precise_activity: desc,
+            expected_vram_load_pct: (vram_pct * 10.0).round() / 10.0,
+            expected_compute_load_pct: 85.0,
+            allocated_vram_mb: alloc,
+            stage_index: None,
+            total_stages: None,
+        }
+    };
+    node_activities.push(primary_activity);
+    for w in remote_workers {
+        if let Some(act) = worker_activities.remove(&w.node_id) {
+            node_activities.push(act);
+        } else {
+            let reason = if !w.online {
+                "Offline".to_string()
+            } else if !w.contribute_hardware {
+                "Standby · Contribute OFF".to_string()
+            } else {
+                "Standby".to_string()
+            };
+            node_activities.push(build_standby_activity(w, reason));
+        }
+    }
 
     let reason = match pool_mode {
         InferencePoolMode::Solo => "solo_workers_insufficient_for_model".to_string(),
         InferencePoolMode::WiredRpc => format!(
-            "wired_rpc_pool ({} RPC endpoints unlocked oversized model {:.0} MiB)",
+            "pipeline_rpc_pool ({} RPC endpoints, device_order={}, split={:?}, needed={:.0} MiB)",
             rpc_endpoints.len(),
+            device_order.join(","),
+            tensor_split,
             needed_mb
         ),
+        InferencePoolMode::SpeculativeDraft => format!(
+            "speculative_draft_pool (draft helper {} serving {})",
+            draft_assignment
+                .as_ref()
+                .map(|d| d.node_id.as_str())
+                .unwrap_or("unknown"),
+            draft_assignment
+                .as_ref()
+                .map(|d| d.draft_model_tag.as_str())
+                .unwrap_or("draft"),
+        ),
         InferencePoolMode::ParallelSlots => format!(
-            "parallel_slot_pool (primary + {} worker slot backends)",
-            router_workers.len()
+            "parallel_slot_pool (primary + {} worker slot backends, fastest={})",
+            router_workers.len(),
+            fastest_node.0
         ),
         InferencePoolMode::Hybrid => format!(
-            "hybrid_pool ({} RPC endpoints + {} parallel slot workers)",
+            "hybrid_pool ({} RPC endpoints + {} slot workers + draft={})",
             rpc_endpoints.len(),
-            router_workers.len()
+            router_workers.len(),
+            draft_assignment.is_some()
         ),
     };
+
+    let desired_topology_fingerprint = compute_topology_fingerprint(
+        pool_mode,
+        model_digest,
+        ctx_size,
+        &device_order,
+        &rpc_endpoints,
+        &tensor_split,
+        draft_assignment.as_ref(),
+        &router_workers,
+    );
 
     InferencePoolPlan {
         pool_mode,
         rpc_endpoints,
+        device_order,
+        split_mode,
+        tensor_split,
+        per_node_layers,
+        node_activities,
+        draft_assignment,
+        fastest_primary_node_id,
+        remote_rpc_bytes_estimate,
+        slowest_rpc_link_class,
+        desired_topology_fingerprint,
         assignments,
         router_payload: RouterBackendsPushPayload {
             cluster_epoch,
@@ -2490,7 +4067,7 @@ mod tests {
             "192.168.137.1",
             "secret-token-12345678901234567890",
             &primary,
-            &[unready_worker.clone()],
+            std::slice::from_ref(&unready_worker),
             "big-model",
             "digest-big",
             32_000,
@@ -2515,7 +4092,7 @@ mod tests {
             "192.168.137.1",
             "secret-token-12345678901234567890",
             &primary,
-            &[unready_worker.clone()],
+            std::slice::from_ref(&unready_worker),
             "small-model",
             "digest-small",
             19_400,
@@ -3085,5 +4662,586 @@ mod tests {
         );
         assert_eq!(plan_loopback.parallelism_mode, ParallelismMode::PipelineModelParallel);
         assert_eq!(plan_loopback.pipeline_stages[0].master_addr, "127.0.0.1");
+    }
+
+    #[test]
+    fn wired_pipeline_1f1b_statically_blocks_wifi_including_multigpu_wifi_and_cold_peers() {
+        let model = ModelArchitectureSpec::infer_from_tag_and_bytes(
+            "qwen4-35b-a3b:iq4xs",
+            "d35b",
+            20 * 1024 * 1024 * 1024,
+        );
+        let server_wired = ClusterNodeCapability {
+            node_id: "node-serverpc".into(),
+            role: "server".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            unsloth_available: true,
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_800,
+            ram_total_mb: 65_536,
+            ram_free_mb: 50_000,
+            link_class: WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.1".into(),
+            ..ClusterNodeCapability::default()
+        };
+        // Remote multi-GPU Wi-Fi peer with gpu_device_index = Some(0) (regression test for L1407 bug!)
+        let remote_multigpu_wifi = ClusterNodeCapability {
+            node_id: "wifi-multigpu#gpu0".into(),
+            role: "host".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            unsloth_available: true,
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_500,
+            ram_total_mb: 65_536,
+            ram_free_mb: 48_000,
+            gpu_device_index: Some(0),
+            link_class: WireLinkClass::LanWifi,
+            preferred_ip: "192.168.1.44".into(),
+            estimated_bandwidth_mbps: 300.0,
+            ..ClusterNodeCapability::default()
+        };
+        let mut cold_wired = server_wired.clone();
+        cold_wired.node_id = "wired-cold".into();
+        cold_wired.role = "host".into();
+        cold_wired.preferred_ip = "192.168.137.2".into();
+        cold_wired.warm_ready = Some(false);
+
+        assert!(!is_local_coordinator_node(&remote_multigpu_wifi));
+        assert!(!is_wired_core_eligible(&remote_multigpu_wifi));
+
+        // Smart constructor rejects Wi-Fi even with gpu_device_index == Some(0)
+        assert!(WiredPipeline1F1B::try_new(
+            &[&server_wired, &remote_multigpu_wifi],
+            &model,
+            "192.168.137.1",
+            29500,
+            0,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .is_err());
+
+        // Smart constructor rejects cold-loading wired peer until warm_ready
+        assert!(WiredPipeline1F1B::try_new(
+            &[&server_wired, &cold_wired],
+            &model,
+            "192.168.137.1",
+            29500,
+            0,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .is_err());
+
+        // Forced PipelineModelParallel with 1 wired + 1 multi-GPU Wi-Fi MUST NEVER put Wi-Fi in 1F1B
+        let plan = plan_training_round_with_options(
+            "sess-no-wifi-pp",
+            1,
+            "http://192.168.137.1:11438",
+            &[server_wired, remote_multigpu_wifi],
+            &model,
+            16,
+            32,
+            Vec::new(),
+            2048,
+            8,
+            20,
+            80,
+            &BTreeMap::new(),
+            &RoundPlanOptions {
+                parallelism_mode: ParallelismMode::PipelineModelParallel,
+                pipeline_stage0_supported: true,
+                ..RoundPlanOptions::default()
+            },
+        );
+        assert!(plan.pipeline_stages.is_empty(), "Wi-Fi must never enter 1F1B pipeline_stages");
+        let wifi_p = plan.participants.iter().find(|p| p.node_id == "wifi-multigpu#gpu0").unwrap();
+        assert_eq!(wifi_p.sync_coupling, SyncCoupling::BoundedAsyncWifi);
+        assert!(wifi_p.is_async_replica);
+    }
+
+    #[test]
+    fn hybrid_2_wired_plus_wifi_keeps_1f1b_routes_per_peer_urls_protects_rank_and_dpo_offload() {
+        let model = ModelArchitectureSpec::infer_from_tag_and_bytes(
+            "qwen4-35b-a3b:iq4xs",
+            "d35b",
+            20 * 1024 * 1024 * 1024,
+        );
+        let server_wired = ClusterNodeCapability {
+            node_id: "node-serverpc".into(),
+            role: "server".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            unsloth_available: true,
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_800,
+            ram_total_mb: 65_536,
+            ram_free_mb: 50_000,
+            link_class: WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.1".into(),
+            ..ClusterNodeCapability::default()
+        };
+        let host_wired = ClusterNodeCapability {
+            node_id: "node-wired-2".into(),
+            role: "host".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            unsloth_available: true,
+            vram_total_mb: 16_384,
+            vram_free_mb: 15_600,
+            ram_total_mb: 32_768,
+            ram_free_mb: 24_000,
+            link_class: WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.2".into(),
+            ..ClusterNodeCapability::default()
+        };
+        let wifi_gpu = ClusterNodeCapability {
+            node_id: "node-wifi-rtx".into(),
+            role: "host".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            unsloth_available: true,
+            vram_total_mb: 16_384,
+            vram_free_mb: 15_600,
+            ram_total_mb: 65_536,
+            ram_free_mb: 50_000,
+            link_class: WireLinkClass::LanWifi,
+            preferred_ip: "192.168.1.44".into(),
+            estimated_bandwidth_mbps: 250.0,
+            supported_delta_formats: vec!["safetensors+zstd".into(), "safetensors".into()],
+            ..ClusterNodeCapability::default()
+        };
+        let wifi_cpu_eval = ClusterNodeCapability {
+            node_id: "node-wifi-cpu".into(),
+            role: "host".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            unsloth_available: false,
+            vram_total_mb: 0,
+            vram_free_mb: 0,
+            ram_total_mb: 32_768,
+            ram_free_mb: 24_000,
+            link_class: WireLinkClass::LanWifi,
+            preferred_ip: "192.168.1.55".into(),
+            estimated_bandwidth_mbps: 150.0,
+            ..ClusterNodeCapability::default()
+        };
+
+        let mut peer_base_urls = BTreeMap::new();
+        peer_base_urls.insert("node-wired-2".into(), "http://192.168.137.1:11438".into());
+        peer_base_urls.insert("node-wifi-rtx".into(), "http://192.168.1.10:11438".into());
+        peer_base_urls.insert("node-wifi-cpu".into(), "http://192.168.1.10:11438".into());
+
+        for mode in [ParallelismMode::Auto, ParallelismMode::Hybrid] {
+            let plan = plan_training_round_with_options(
+                "sess-hybrid",
+                1,
+                "http://192.168.137.1:11438",
+                &[
+                    server_wired.clone(),
+                    host_wired.clone(),
+                    wifi_gpu.clone(),
+                    wifi_cpu_eval.clone(),
+                ],
+                &model,
+                32,
+                64,
+                Vec::new(),
+                2048,
+                8,
+                20,
+                160,
+                &BTreeMap::new(),
+                &RoundPlanOptions {
+                    parallelism_mode: mode,
+                    pipeline_stage0_supported: true,
+                    peer_base_urls: peer_base_urls.clone(),
+                    ..RoundPlanOptions::default()
+                },
+            );
+            assert_eq!(plan.parallelism_mode, ParallelismMode::Hybrid);
+            assert_eq!(plan.pipeline_stages.len(), 2);
+            assert!(plan.pipeline_stages.iter().all(|s| s.node_id != "node-wifi-rtx"));
+            assert_eq!(plan.lora_r, 32, "wired core lora_r must stay protected at 32");
+
+            let p_wifi = plan.participants.iter().find(|p| p.node_id == "node-wifi-rtx").unwrap();
+            assert_eq!(p_wifi.sync_coupling, SyncCoupling::BoundedAsyncWifi);
+            assert!(p_wifi.is_async_replica);
+            match &p_wifi.work_unit {
+                WorkUnitSpec::TrainShard {
+                    sync_coupling,
+                    async_replica,
+                    max_staleness,
+                    preferred_delta_format,
+                    overlap_upload,
+                    coordinator_base_url,
+                    shard_url,
+                    ..
+                } => {
+                    assert_eq!(*sync_coupling, SyncCoupling::BoundedAsyncWifi);
+                    assert!(*async_replica);
+                    assert_eq!(*max_staleness, Some(DEFAULT_MAX_ASYNC_STALENESS));
+                    assert_eq!(preferred_delta_format.as_deref(), Some("safetensors+zstd"));
+                    assert!(*overlap_upload);
+                    assert_eq!(coordinator_base_url.as_deref(), Some("http://192.168.1.10:11438"));
+                    assert!(shard_url.starts_with("http://192.168.1.10:11438/"));
+                }
+                other => panic!("expected TrainShard for Wi-Fi GPU, got {other:?}"),
+            }
+
+            let p_eval = plan.participants.iter().find(|p| p.node_id == "node-wifi-cpu").unwrap();
+            match &p_eval.work_unit {
+                WorkUnitSpec::TrainEvalOffload {
+                    task_kinds,
+                    coordinator_base_url,
+                    ..
+                } => {
+                    assert!(task_kinds.iter().any(|k| k == "dpo_scoring"));
+                    assert!(task_kinds.iter().any(|k| k == "anchor_eval"));
+                    assert!(task_kinds.iter().any(|k| k == "grpo_rollout"));
+                    assert_eq!(coordinator_base_url.as_deref(), Some("http://192.168.1.10:11438"));
+                }
+                other => panic!("expected TrainEvalOffload, got {other:?}"),
+            }
+        }
+
+        // Existing-core rank protection: tiny GPU with max_safe_lora_r < (wired_min_r/2).max(4)
+        // must demote to EvalOffload so wired core keeps full lora_r=64!
+        let mut big_model = model.clone();
+        big_model.hidden_size = 8192;
+        big_model.num_layers = 64;
+        big_model.param_count_b = 35.0;
+        let mut big_wired = server_wired;
+        big_wired.vram_total_mb = 49_152;
+        big_wired.vram_free_mb = 46_000;
+        let mut tiny_wifi = wifi_gpu;
+        tiny_wifi.node_id = "node-wifi-tiny".into();
+        tiny_wifi.vram_total_mb = 4_096;
+        tiny_wifi.vram_free_mb = 3_600;
+        tiny_wifi.ram_total_mb = 131_072;
+        tiny_wifi.ram_free_mb = 110_000;
+        tiny_wifi.unsloth_available = false;
+        let tiny_r = compute_max_safe_lora_r(&tiny_wifi, &big_model, 64, 2048);
+        let wired_r = compute_max_safe_lora_r(&big_wired, &big_model, 64, 2048);
+        assert!(
+            tiny_r < (wired_r / 2).max(4),
+            "test setup invariant: tiny_r={tiny_r} must be < floor={}",
+            (wired_r / 2).max(4)
+        );
+        let rank_plan = plan_training_round_with_options(
+            "sess-rank-protect",
+            1,
+            "http://192.168.137.1:11438",
+            &[big_wired, tiny_wifi],
+            &big_model,
+            64,
+            128,
+            Vec::new(),
+            2048,
+            8,
+            20,
+            100,
+            &BTreeMap::new(),
+            &RoundPlanOptions::default(),
+        );
+        assert_eq!(rank_plan.lora_r, wired_r, "tiny Wi-Fi GPU must never collapse wired core lora_r");
+        let tiny_p = rank_plan.participants.iter().find(|p| p.node_id == "node-wifi-tiny").unwrap();
+        assert_eq!(tiny_p.fit.tier, TrainingTier::EvalOffload);
+        assert!(
+            tiny_p.auto_rerouted_reason.as_deref().unwrap_or("").contains("rank_protection"),
+            "expected rank_protection reason, got {:?}",
+            tiny_p.auto_rerouted_reason
+        );
+    }
+
+    #[test]
+    fn compute_x_vram_pipeline_split_balances_fast_16gb_vs_slow_24gb() {
+        let model = ModelArchitectureSpec::infer_from_tag_and_bytes(
+            "qwen4-35b-a3b:iq4xs",
+            "d35b",
+            20 * 1024 * 1024 * 1024,
+        );
+        let slow_24g = ClusterNodeCapability {
+            node_id: "slow-24g".into(),
+            role: "server".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_800,
+            ram_total_mb: 65_536,
+            ram_free_mb: 50_000,
+            gpu_bw_gbps: Some(360.0),
+            link_class: WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.1".into(),
+            ..ClusterNodeCapability::default()
+        };
+        let fast_16g = ClusterNodeCapability {
+            node_id: "fast-16g".into(),
+            role: "host".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            vram_total_mb: 16_384,
+            vram_free_mb: 15_600,
+            ram_total_mb: 32_768,
+            ram_free_mb: 24_000,
+            gpu_bw_gbps: Some(1008.0),
+            link_class: WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.2".into(),
+            ..ClusterNodeCapability::default()
+        };
+        let mut ema = BTreeMap::new();
+        ema.insert("slow-24g".to_string(), 1.0);
+        ema.insert("fast-16g".to_string(), 3.0);
+
+        let pp = WiredPipeline1F1B::try_new(
+            &[&slow_24g, &fast_16g],
+            &model,
+            "192.168.137.1",
+            29500,
+            0,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &ema,
+        )
+        .expect("wired 1F1B plan");
+        let s0_layers = pp.stages[0].layer_end - pp.stages[0].layer_start;
+        let s1_layers = pp.stages[1].layer_end - pp.stages[1].layer_start;
+        assert_eq!(s0_layers + s1_layers, model.num_layers);
+        // Under VRAM-only split (24:16), fast-16g would only get ~40% of layers; under compute x VRAM
+        // split (3:1 compute speed up to VRAM ceiling), fast-16g gets strictly more than 45% of layers!
+        assert!(
+            s1_layers as f64 > (model.num_layers as f64) * 0.45,
+            "expected compute-balanced fast-16g to get >45% of {} layers, got s0={s0_layers}, s1={s1_layers}",
+            model.num_layers
+        );
+    }
+
+    #[test]
+    fn invariant_0_monotonic_speedup_admission_across_all_4_modes() {
+        let model = ModelArchitectureSpec::infer_from_tag_and_bytes(
+            "qwen2.5:7b",
+            "d7b",
+            5 * 1024 * 1024 * 1024,
+        );
+        let fast_coord = ClusterNodeCapability {
+            node_id: "coord-fast".into(),
+            role: "server".into(),
+            online: true,
+            contribute_hardware: true,
+            training_venv_ready: true,
+            unsloth_available: true,
+            vram_total_mb: 24_576,
+            vram_free_mb: 23_800,
+            ram_total_mb: 65_536,
+            ram_free_mb: 50_000,
+            gpu_bw_gbps: Some(1008.0),
+            link_class: WireLinkClass::EthernetDirect,
+            preferred_ip: "192.168.137.1".into(),
+            ..ClusterNodeCapability::default()
+        };
+        let mut cold_syncing = fast_coord.clone();
+        cold_syncing.node_id = "peer-syncing".into();
+        cold_syncing.role = "host".into();
+        cold_syncing.preferred_ip = "192.168.137.2".into();
+        cold_syncing.worker_phase = WorkerPhase::SyncingModel;
+
+        let mut cold_loading = fast_coord.clone();
+        cold_loading.node_id = "peer-warming".into();
+        cold_loading.role = "host".into();
+        cold_loading.preferred_ip = "192.168.137.3".into();
+        cold_loading.warm_ready = Some(false);
+
+        let mut slow_wired = fast_coord.clone();
+        slow_wired.node_id = "peer-slow-wired".into();
+        slow_wired.role = "host".into();
+        slow_wired.preferred_ip = "192.168.137.4".into();
+        slow_wired.gpu_bw_gbps = Some(160.0);
+
+        let mut slow_wifi = fast_coord.clone();
+        slow_wifi.node_id = "peer-slow-wifi".into();
+        slow_wifi.role = "host".into();
+        slow_wifi.link_class = WireLinkClass::LanWifi;
+        slow_wifi.preferred_ip = "192.168.1.90".into();
+        slow_wifi.measured_goodput_mbps = Some(8.0); // < 15 Mbps -> Tier3Offload
+
+        let mut ema = BTreeMap::new();
+        ema.insert("coord-fast".into(), 10.0);
+        ema.insert("peer-slow-wired".into(), 0.7); // t_peer_min = 8/0.7 = 11.4s > 1.05 * (56/10 = 5.6s), <= 3*5.6*1.05 = 17.6s -> BoundedAsync
+
+        for mode in [
+            ParallelismMode::Auto,
+            ParallelismMode::DataParallel,
+            ParallelismMode::PipelineModelParallel,
+            ParallelismMode::Hybrid,
+        ] {
+            let plan = plan_training_round_with_options(
+                "sess-mono",
+                1,
+                "http://192.168.137.1:11438",
+                &[
+                    fast_coord.clone(),
+                    cold_syncing.clone(),
+                    cold_loading.clone(),
+                    slow_wired.clone(),
+                    slow_wifi.clone(),
+                ],
+                &model,
+                16,
+                32,
+                Vec::new(),
+                2048,
+                8,
+                8,
+                64,
+                &ema,
+                &RoundPlanOptions {
+                    parallelism_mode: mode,
+                    pipeline_stage0_supported: true,
+                    ..RoundPlanOptions::default()
+                },
+            );
+
+            // (a) SyncingModel peer is excluded from sync barrier & 1F1B in ALL 4 modes
+            let p_sync = plan.participants.iter().find(|p| p.node_id == "peer-syncing").unwrap();
+            assert_eq!(p_sync.fit.tier, TrainingTier::SoloExcluded, "mode={mode:?}");
+            assert_ne!(p_sync.sync_coupling, SyncCoupling::SynchronousWired, "mode={mode:?}");
+
+            // (b) Cold warm_ready==Some(false) peer NEVER enters SynchronousWired or 1F1B in ALL 4 modes
+            let p_warm = plan.participants.iter().find(|p| p.node_id == "peer-warming").unwrap();
+            assert_ne!(p_warm.sync_coupling, SyncCoupling::SynchronousWired, "mode={mode:?}");
+            assert!(plan.pipeline_stages.iter().all(|s| s.node_id != "peer-warming"), "mode={mode:?}");
+
+            // (c) Slow wired straggler auto-decouples out of SynchronousWired & 1F1B in ALL 4 modes
+            let p_slow = plan.participants.iter().find(|p| p.node_id == "peer-slow-wired").unwrap();
+            assert_eq!(p_slow.sync_coupling, SyncCoupling::BoundedAsyncWifi, "mode={mode:?}");
+            assert!(p_slow.is_async_replica, "mode={mode:?}");
+            assert!(p_slow.auto_rerouted_reason.is_some(), "mode={mode:?}");
+            assert!(plan.pipeline_stages.iter().all(|s| s.node_id != "peer-slow-wired"), "mode={mode:?}");
+
+            // (d) Low-goodput (<15 Mbps) Wi-Fi peer routes cleanly to Tier3Offload in ALL 4 modes
+            let p_wifi_low = plan.participants.iter().find(|p| p.node_id == "peer-slow-wifi").unwrap();
+            assert_eq!(p_wifi_low.fit.tier, TrainingTier::EvalOffload, "mode={mode:?}");
+            assert_eq!(p_wifi_low.sync_coupling, SyncCoupling::Tier3Offload, "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn inference_pool_supports_wifi_and_lan_pipeline_device_order_and_full_gpu_gating() {
+        let primary = ClusterNodeCapability {
+            node_id: "server-1".into(),
+            host_name: "SERVERPC".into(),
+            role: "server".into(),
+            contribute_hardware: true,
+            online: true,
+            gpu_name: "GPU-24GB".into(),
+            vram_total_mb: 24576,
+            vram_free_mb: 23000,
+            gpu_bw_gbps: Some(672.0),
+            link_class: WireLinkClass::LanWifi,
+            preferred_ip: "192.168.1.10".into(),
+            llama_cpp_ready: true,
+            rpc_server_ready: true,
+            ..Default::default()
+        };
+        let wifi_host = ClusterNodeCapability {
+            node_id: "host-1".into(),
+            host_name: "HOSTPC".into(),
+            role: "host".into(),
+            contribute_hardware: true,
+            online: true,
+            gpu_name: "GPU-16GB-Fast".into(),
+            vram_total_mb: 16384,
+            vram_free_mb: 14500,
+            gpu_bw_gbps: Some(960.0),
+            ram_total_mb: 65536,
+            link_class: WireLinkClass::LanWifi,
+            preferred_ip: "192.168.1.20".into(),
+            llama_cpp_ready: true,
+            rpc_server_ready: true,
+            ..Default::default()
+        };
+
+        // 1. Oversized 31 GB model over Wi-Fi+Wi-Fi -> pools via WiredRpc with explicit CUDA0,RPC0 order
+        let pp = plan_inference_pool_with_options(
+            1,
+            "192.168.1.10",
+            "tok",
+            &primary,
+            std::slice::from_ref(&wifi_host),
+            "muse-glimmer-1.5:q8_0",
+            "sha256-glimmer",
+            31_000,
+            2048,
+            4,
+            16384,
+            &InferencePoolOptions {
+                model_layers: Some(52),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pp.pool_mode, InferencePoolMode::WiredRpc);
+        assert_eq!(pp.device_order, vec!["CUDA0", "RPC0"]);
+        assert_eq!(pp.split_mode.as_deref(), Some("layer"));
+        assert_eq!(pp.tensor_split.len(), 2);
+        assert!(pp.tensor_split[0] > pp.tensor_split[1], "24GB ServerPC gets larger share than 16GB Display Host");
+        assert_eq!(pp.per_node_layers.len(), 2);
+        assert_eq!(pp.per_node_layers[0].layer_start, 0);
+        assert_eq!(pp.per_node_layers[1].layer_end, 52);
+        assert_eq!(pp.node_activities.len(), 2);
+        assert!(pp.node_activities[0].precise_activity.contains("Pipeline Stage 1/2"));
+        assert!(pp.node_activities[1].precise_activity.contains("Pipeline Stage 2/2"));
+
+        // 2. 18 GB model fits 24GB ServerPC solo, overflows 16GB Host -> partial offload Host MUST NOT outrank ServerPC!
+        let partial_gate = plan_inference_pool_with_options(
+            2,
+            "192.168.1.10",
+            "tok",
+            &primary,
+            std::slice::from_ref(&wifi_host),
+            "model-18gb:q6_k",
+            "sha256-18gb",
+            18_000,
+            2048,
+            4,
+            16384,
+            &InferencePoolOptions::default(),
+        );
+        assert_eq!(partial_gate.pool_mode, InferencePoolMode::ParallelSlots);
+        assert_eq!(partial_gate.fastest_primary_node_id.as_deref(), Some("server-1"));
+        assert!(partial_gate.router_payload.workers[0].weight < 0.15);
+
+        // 3. Force Pipeline Pool ON forces WiredRpc even on a small 8 GB solo-fit model
+        let forced = plan_inference_pool_with_options(
+            3,
+            "192.168.1.10",
+            "tok",
+            &primary,
+            &[wifi_host],
+            "small-8gb:q8_0",
+            "sha256-8gb",
+            8_000,
+            2048,
+            4,
+            16384,
+            &InferencePoolOptions {
+                force_pipeline_pool: true,
+                model_layers: Some(32),
+                ..Default::default()
+            },
+        );
+        assert_eq!(forced.pool_mode, InferencePoolMode::WiredRpc);
+        assert_eq!(forced.device_order, vec!["CUDA0", "RPC0"]);
     }
 }

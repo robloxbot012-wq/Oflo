@@ -68,6 +68,16 @@ try:
 except Exception:
     _status_writer = None  # type: ignore
 
+try:
+    import wire_codec as _wire_codec  # type: ignore
+except Exception:
+    _wire_codec = None  # type: ignore
+
+try:
+    import async_diloco_merge as _async_diloco_merge  # type: ignore
+except Exception:
+    _async_diloco_merge = None  # type: ignore
+
 # ---------------------------------------------------------------------------
 # Cross-layer camelCase schema constants (parity with Rust & C#)
 # ---------------------------------------------------------------------------
@@ -1177,14 +1187,43 @@ def serialize_weights_payload(
     adapter_config: Optional[Mapping[str, Any]] = None,
     fmt: str = "safetensors",
     metadata: Optional[Dict[str, str]] = None,
+    wire_dtype: Optional[str] = None,
+    payload_kind: str = "weights",
+    zstd_level: int = 3,
 ) -> Tuple[bytes, str, str]:
-    """Serialize LoRA weights to bytes and compute SHA-256 hex digest."""
+    """Serialize LoRA weights to bytes and compute SHA-256 hex digest.
+
+    Preserves v2.7 default ``fmt="safetensors"`` and supports lossless ``"safetensors+zstd"``
+    via ``wire_codec`` (gracefully falling back to ``"safetensors"`` if zstd is absent).
+    """
     norm_fmt = (fmt or "safetensors").strip().lower()
+    if norm_fmt in ("safetensors+zstd", "zstd"):
+        if _wire_codec is not None:
+            encoded = _wire_codec.encode_lora_wire_payload(
+                weights,
+                adapter_config=adapter_config,
+                metadata=metadata,
+                fmt="safetensors+zstd",
+                wire_dtype=wire_dtype,
+                payload_kind=payload_kind,
+                zstd_level=int(zstd_level),
+            )
+            return encoded.wire_bytes, encoded.wire_sha256, encoded.fmt
+        norm_fmt = "safetensors"
+
     if norm_fmt == "safetensors":
+        prepared = weights
+        if wire_dtype is not None and _wire_codec is not None:
+            prepared = _wire_codec.cast_weights_for_wire(weights, wire_dtype=wire_dtype)
         meta = dict(metadata or {})
         if adapter_config is not None:
-            meta["oflo_adapter_config_json"] = json.dumps(dict(adapter_config), separators=(",", ":"))
-        raw = _encode_safetensors_bytes(weights, metadata=meta)
+            meta["oflo_adapter_config_json"] = json.dumps(
+                dict(adapter_config), separators=(",", ":"), sort_keys=True
+            )
+        if _wire_codec is not None:
+            raw = _wire_codec.encode_safetensors_canonical(prepared, metadata=meta or None)
+        else:
+            raw = _encode_safetensors_bytes(prepared, metadata=meta)
     elif norm_fmt == "npz" and np is not None:
         buf = io.BytesIO()
         np.savez(
@@ -1218,8 +1257,33 @@ def deserialize_weights_payload(
     raw: bytes,
     expected_sha256: Optional[str] = None,
     fmt: str = "safetensors",
+    *,
+    expected_raw_sha256: Optional[str] = None,
+    max_decompressed_bytes: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-    """Verify SHA-256 (if provided) and decode serialized LoRA payload bytes."""
+    """Verify SHA-256 (if provided) and decode serialized LoRA payload bytes (incl. ``safetensors+zstd``)."""
+    norm_fmt = (fmt or "safetensors").strip().lower()
+    has_zstd_magic = (
+        _wire_codec is not None
+        and len(raw) >= 4
+        and raw[:4] == _wire_codec.ZSTD_MAGIC
+    )
+    if norm_fmt in ("safetensors+zstd", "zstd") or has_zstd_magic:
+        if _wire_codec is None:
+            raise RuntimeError("wire_codec module is required to decode safetensors+zstd payloads")
+        cap = (
+            int(max_decompressed_bytes)
+            if max_decompressed_bytes is not None
+            else _wire_codec.MAX_DECOMPRESSED_BYTES
+        )
+        return _wire_codec.decode_lora_wire_payload(
+            raw,
+            expected_wire_sha256=expected_sha256,
+            expected_raw_sha256=expected_raw_sha256,
+            fmt="safetensors+zstd" if (norm_fmt in ("safetensors+zstd", "zstd") or has_zstd_magic) else norm_fmt,
+            max_decompressed_bytes=cap,
+        )
+
     actual = hashlib.sha256(raw).hexdigest()
     if expected_sha256 is not None:
         clean_expected = str(expected_sha256).strip().lower()
@@ -1227,8 +1291,13 @@ def deserialize_weights_payload(
             clean_expected = clean_expected[len("sha256:") :]
         if not hmac.compare_digest(actual, clean_expected):
             raise ValueError(f"SHA-256 mismatch: expected {clean_expected}, got {actual}")
+    if expected_raw_sha256 is not None:
+        clean_raw = str(expected_raw_sha256).strip().lower()
+        if clean_raw.startswith("sha256:"):
+            clean_raw = clean_raw[len("sha256:") :]
+        if clean_raw and not hmac.compare_digest(actual, clean_raw):
+            raise ValueError(f"Raw SHA-256 mismatch: expected {clean_raw}, got {actual}")
 
-    norm_fmt = (fmt or "safetensors").strip().lower()
     if norm_fmt == "safetensors":
         weights, meta = _decode_safetensors_bytes(raw)
         acfg: Optional[Dict[str, Any]] = None
@@ -1252,6 +1321,58 @@ def deserialize_weights_payload(
         raw_t = obj
     weights = {k: (np.asarray(v, dtype=np.float32) if np is not None else v) for k, v in raw_t.items()}
     return weights, acfg
+
+
+def aggregate_hybrid_async_round(
+    base_weights: Union[Mapping[str, Any], str, Path],
+    wired_updates: Sequence[Mapping[str, Any]],
+    async_candidates: Sequence[Any] = (),
+    *,
+    anchor_ring: Any = None,
+    prev_momentum: Optional[Union[Mapping[str, Any], str, Path]] = None,
+    round_num: int = 1,
+    outer_lr: float = DEFAULT_OUTER_LR,
+    outer_momentum: float = DEFAULT_OUTER_MOMENTUM,
+    max_staleness: int = 2,
+    method: str = "sft",
+    cos_min: Optional[float] = None,
+    norm_clip_ratio: float = 2.0,
+    norm_explosion_ratio: float = 10.0,
+    max_async_weight_share: float = 0.50,
+    staleness_beta_lambda: float = 0.25,
+    has_active_async_cohort: bool = False,
+    quiet_momentum_decay: float = 0.5,
+) -> Any:
+    """Delegate hybrid wired + bounded-async Wi-Fi merge to ``async_diloco_merge.aggregate_bounded_async_diloco``."""
+    if _async_diloco_merge is None:
+        raise RuntimeError("async_diloco_merge module is not available")
+    base_w, _, _ = load_lora_weights(base_weights)
+    prev_v: Optional[Mapping[str, Any]] = None
+    if prev_momentum is not None:
+        if isinstance(prev_momentum, (str, Path)):
+            if Path(prev_momentum).exists():
+                prev_v, _, _ = load_lora_weights(prev_momentum)
+        elif isinstance(prev_momentum, Mapping):
+            prev_v = prev_momentum
+    return _async_diloco_merge.aggregate_bounded_async_diloco(
+        base_w,
+        wired_updates,
+        async_candidates,
+        anchor_ring=anchor_ring,
+        prev_momentum=prev_v,
+        round_num=round_num,
+        outer_lr=outer_lr,
+        outer_momentum=outer_momentum,
+        max_staleness=max_staleness,
+        method=method,
+        cos_min=cos_min,
+        norm_clip_ratio=norm_clip_ratio,
+        norm_explosion_ratio=norm_explosion_ratio,
+        max_async_weight_share=max_async_weight_share,
+        staleness_beta_lambda=staleness_beta_lambda,
+        has_active_async_cohort=has_active_async_cohort,
+        quiet_momentum_decay=quiet_momentum_decay,
+    )
 
 
 # ---------------------------------------------------------------------------

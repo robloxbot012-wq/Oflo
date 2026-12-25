@@ -50,6 +50,11 @@ except Exception:
     _requests = None  # type: ignore
     _HTTPAdapter = None  # type: ignore
 
+try:
+    import wire_codec as _wire_codec  # type: ignore
+except Exception:
+    _wire_codec = None  # type: ignore
+
 DEFAULT_COORDINATOR_URL = "http://127.0.0.1:11438"
 DEFAULT_LOCAL_WORKER_URL = "http://127.0.0.1:11438"
 
@@ -488,6 +493,41 @@ class ClusterControlClient:
             for x in (resp.get("expectedTrainerNodeIds") or plan_obj.get("expectedTrainerNodeIds") or [])
             if str(x).strip()
         ]
+        raw_async_ids = (
+            resp.get("asyncTrainerNodeIds")
+            or resp.get("async_trainer_node_ids")
+            or resp.get("asyncNodeIds")
+            or resp.get("async_node_ids")
+            or resp.get("asyncNodes")
+            or plan_obj.get("asyncTrainerNodeIds")
+            or plan_obj.get("async_trainer_node_ids")
+            or plan_obj.get("asyncNodeIds")
+            or plan_obj.get("asyncNodes")
+            or []
+        )
+        async_trainer_ids = [str(x).strip() for x in raw_async_ids if str(x).strip()]
+        if not async_trainer_ids:
+            for p in participants:
+                if not isinstance(p, Mapping):
+                    continue
+                p_wu = p.get("workUnit") if isinstance(p.get("workUnit"), Mapping) else {}
+                is_async_p = bool(
+                    p.get("asyncReplica")
+                    or p.get("async_replica")
+                    or p_wu.get("asyncReplica")
+                    or p_wu.get("async_replica")
+                )
+                coupling = str(
+                    p.get("syncCoupling")
+                    or p.get("sync_coupling")
+                    or p_wu.get("syncCoupling")
+                    or p_wu.get("sync_coupling")
+                    or ""
+                ).strip().lower().replace("_", "")
+                if is_async_p or coupling == "boundedasyncwifi":
+                    pid = str(p.get("nodeId") or p.get("node_id") or "").strip()
+                    if pid and pid not in async_trainer_ids:
+                        async_trainer_ids.append(pid)
         tier3_nodes = list(resp.get("tier3Nodes") or plan_obj.get("tier3Nodes") or [])
         if not tier3_nodes:
             for p in participants:
@@ -553,8 +593,11 @@ class ClusterControlClient:
             is_solo = bool(resp["soloMode"])
         elif "soloMode" in plan_obj:
             is_solo = bool(plan_obj["soloMode"])
-        elif expected_trainer_ids:
-            is_solo = len(expected_trainer_ids) <= 1
+        elif expected_trainer_ids or async_trainer_ids:
+            combined_trainers = {nid.lower() for nid in expected_trainer_ids} | {
+                nid.lower() for nid in async_trainer_ids
+            }
+            is_solo = len(combined_trainers) <= 1 and len(pipeline_stages) <= 1
         else:
             trainer_count = sum(
                 1
@@ -580,6 +623,9 @@ class ClusterControlClient:
             "serverProfile": server_profile,
             "participants": participants,
             "expectedTrainerNodeIds": expected_trainer_ids,
+            "asyncTrainerNodeIds": async_trainer_ids,
+            "asyncNodeIds": list(async_trainer_ids),
+            "asyncNodes": list(async_trainer_ids),
             "tier3Nodes": tier3_nodes,
             "loraR": int(resp_lora_r) if resp_lora_r is not None else lora_r,
             "loraAlpha": int(resp_lora_alpha) if resp_lora_alpha is not None else lora_alpha,
@@ -707,14 +753,27 @@ class ClusterControlClient:
         steps_per_sec: float = 0.0,
         tokens_per_sec: Optional[float] = None,
         base_checkpoint_sha256: Optional[str] = None,
+        base_checkpoint_round: Optional[int] = None,
         fmt: str = "safetensors",
+        payload_kind: str = "weights",
+        wire_dtype: str = "bf16",
+        raw_sha256: Optional[str] = None,
+        raw_bytes: Optional[int] = None,
+        sync_mode: str = "sync_barrier",
+        shard_sha256: Optional[str] = None,
         sha256_hex: Optional[str] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         digest = sha256_hex or sha256_bytes(payload_bytes)
-        norm_fmt = str(fmt or "safetensors")
+        norm_fmt = str(fmt or "safetensors").strip().lower()
+        norm_kind = str(payload_kind or "weights").strip().lower()
+        norm_dtype = str(wire_dtype or "bf16").strip().lower()
+        norm_sync_mode = str(sync_mode or "sync_barrier").strip().lower()
+        eff_raw_sha = str(raw_sha256).strip() if raw_sha256 else (digest if norm_fmt == "safetensors" else "")
+        eff_raw_bytes = int(raw_bytes) if raw_bytes is not None else len(payload_bytes)
         eff_actual_samples = int(actual_trained_samples) if actual_trained_samples is not None else int(sample_count)
+        # Explicit wire framing ONLY — NEVER set Content-Encoding: zstd (urllib3 auto-decompresses it).
         headers: Dict[str, str] = {
             "Content-Type": "application/octet-stream",
             "X-Oflo-Sha256": digest,
@@ -725,20 +784,33 @@ class ClusterControlClient:
             "X-Oflo-Steps-Per-Sec": f"{float(steps_per_sec):.6f}",
             "X-Oflo-Delta-Format": norm_fmt,
             "X-Oflo-Format": norm_fmt,
+            "X-Oflo-Payload-Kind": norm_kind,
+            "X-Oflo-Wire-Dtype": norm_dtype,
+            "X-Oflo-Raw-Bytes": str(max(0, eff_raw_bytes)),
+            "X-Oflo-Sync-Mode": norm_sync_mode,
         }
+        if eff_raw_sha:
+            headers["X-Oflo-Raw-Sha256"] = eff_raw_sha
+        if base_checkpoint_round is not None:
+            headers["X-Oflo-Base-Checkpoint-Round"] = str(int(base_checkpoint_round))
         if samples_per_sec is not None and math.isfinite(float(samples_per_sec)):
             headers["X-Oflo-Samples-Per-Sec"] = f"{float(samples_per_sec):.6f}"
         if base_checkpoint_sha256:
             headers["X-Oflo-Base-Checkpoint-Sha256"] = str(base_checkpoint_sha256).strip()
+        if shard_sha256:
+            headers["X-Oflo-Shard-Sha256"] = str(shard_sha256).strip()
         if tokens_per_sec is not None and math.isfinite(float(tokens_per_sec)):
             headers["X-Oflo-Tokens-Per-Sec"] = f"{float(tokens_per_sec):.3f}"
         if extra_headers:
-            headers.update({str(k): str(v) for k, v in extra_headers.items()})
+            for k, v in extra_headers.items():
+                if str(k).strip().lower() == "content-encoding":
+                    continue
+                headers[str(k)] = str(v)
         path = f"/oflo/cluster/train/rounds/{int(round_num)}/delta"
         size_mib = len(payload_bytes) / (1024.0 * 1024.0)
         _log(
             f"Uploading round {int(round_num)} delta ({size_mib:.2f} MiB) "
-            f"for node={node_id} (fmt={fmt or 'safetensors'}, sha256={digest[:12]})"
+            f"for node={node_id} (fmt={norm_fmt}, kind={norm_kind}, mode={norm_sync_mode}, sha256={digest[:12]})"
         )
         t_up0 = time.monotonic()
         status, _, raw = self._request_raw(
@@ -785,6 +857,8 @@ class ClusterControlClient:
             "completedNodes": list(resp.get("completedNodes") or resp.get("receivedNodeIds") or []),
             "droppedNodes": list(resp.get("droppedNodes") or resp.get("droppedNodeIds") or resp.get("evictedNodeIds") or []),
             "deltas": list(resp.get("deltas") or []),
+            "asyncDeltas": list(resp.get("asyncDeltas") or resp.get("async_deltas") or []),
+            "asyncNodeIds": list(resp.get("asyncNodeIds") or resp.get("async_node_ids") or []),
             "raw": resp,
         }
 
@@ -805,6 +879,8 @@ class ClusterControlClient:
             "completedNodes": [],
             "droppedNodes": [],
             "deltas": [],
+            "asyncDeltas": [],
+            "asyncNodeIds": [],
         }
         while True:
             last = self.poll_barrier(round_num, wait_sec=wait_sec)
@@ -817,9 +893,9 @@ class ClusterControlClient:
             time.sleep(max(0.05, float(poll_interval_sec)))
 
     def resolve_delta_payload_bytes(self, delta_entry: Mapping[str, Any]) -> Tuple[bytes, str, str]:
-        """Return (raw_bytes, sha256_hex, fmt) from a barrier delta descriptor with SHA-256 verification."""
-        fmt = str(delta_entry.get("format") or "safetensors").strip().lower()
-        expected_sha = delta_entry.get("sha256")
+        """Return (wire_bytes, sha256_hex, fmt) from a barrier delta descriptor with SHA-256 verification."""
+        fmt = str(delta_entry.get("format") or delta_entry.get("deltaFormat") or "safetensors").strip().lower()
+        expected_sha = delta_entry.get("wireSha256") or delta_entry.get("sha256")
         raw: Optional[bytes] = None
         if delta_entry.get("payloadBase64"):
             raw = base64.b64decode(str(delta_entry["payloadBase64"]).encode("ascii"))
@@ -828,10 +904,10 @@ class ClusterControlClient:
             raw = p.read_bytes()
         elif delta_entry.get("deltaUrl") or delta_entry.get("url"):
             url = str(delta_entry.get("deltaUrl") or delta_entry.get("url"))
-            _, resp_hdrs, raw = self._request_raw("GET", url)
+            _, resp_hdrs, raw = self._request_raw("GET", url, headers={"Accept-Encoding": "identity"})
             if not expected_sha:
                 expected_sha = _header_ci(resp_hdrs, "X-Oflo-Sha256")
-            hdr_fmt = _header_ci(resp_hdrs, "X-Oflo-Format")
+            hdr_fmt = _header_ci(resp_hdrs, "X-Oflo-Format") or _header_ci(resp_hdrs, "X-Oflo-Delta-Format")
             if hdr_fmt:
                 fmt = hdr_fmt.strip().lower()
         if raw is None:
@@ -856,42 +932,96 @@ class ClusterControlClient:
         payload_bytes: bytes,
         *,
         sha256_hex: Optional[str] = None,
+        raw_sha256: Optional[str] = None,
         fmt: str = "safetensors",
         adapter_version: str = "",
+        consumed_async_keys: Optional[Sequence[str]] = None,
+        async_telemetry: Optional[Mapping[str, Any]] = None,
+        sidecar_zstd_bytes: Optional[bytes] = None,
+        sidecar_zstd_sha256: Optional[str] = None,
         extra_headers: Optional[Mapping[str, str]] = None,
         timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         digest = sha256_hex or sha256_bytes(payload_bytes)
+        canonical_raw_sha = str(raw_sha256 or digest).strip()
         headers: Dict[str, str] = {
             "Content-Type": "application/octet-stream",
             "X-Oflo-Sha256": digest,
+            "X-Oflo-Raw-Sha256": canonical_raw_sha,
             "X-Oflo-Format": str(fmt or "safetensors"),
         }
         if adapter_version:
             headers["X-Oflo-Adapter-Version"] = str(adapter_version)
+        if consumed_async_keys:
+            clean_keys = [str(k).strip() for k in consumed_async_keys if str(k).strip()]
+            if clean_keys:
+                headers["X-Oflo-Consumed-Async-Keys"] = ",".join(clean_keys)
+        if async_telemetry is not None:
+            headers["X-Oflo-Async-Telemetry"] = json.dumps(
+                dict(async_telemetry), separators=(",", ":"), sort_keys=True
+            )
         if extra_headers:
-            headers.update({str(k): str(v) for k, v in extra_headers.items()})
+            for k, v in extra_headers.items():
+                if str(k).strip().lower() == "content-encoding":
+                    continue
+                headers[str(k)] = str(v)
+
+        req_timeout = timeout_sec if timeout_sec is not None else max(self.timeout_sec, 120.0)
         path = f"/oflo/cluster/train/rounds/{int(round_num)}/checkpoint"
         status, _, raw = self._request_raw(
             "POST",
             path,
             body=payload_bytes,
             headers=headers,
-            timeout_sec=timeout_sec if timeout_sec is not None else max(self.timeout_sec, 120.0),
+            timeout_sec=req_timeout,
         )
-        if status == 204 or not raw.strip():
-            return {"ok": True, "round": int(round_num), "sha256": digest, "bytes": len(payload_bytes)}
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-            if isinstance(parsed, Mapping):
-                out = dict(parsed)
-                out.setdefault("ok", True)
-                out.setdefault("sha256", digest)
-                out.setdefault("bytes", len(payload_bytes))
-                return out
-        except Exception:
-            pass
-        return {"ok": True, "round": int(round_num), "sha256": digest, "bytes": len(payload_bytes)}
+        out: Dict[str, Any] = {
+            "ok": True,
+            "round": int(round_num),
+            "sha256": digest,
+            "rawSha256": canonical_raw_sha,
+            "bytes": len(payload_bytes),
+        }
+        if status != 204 and raw.strip():
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, Mapping):
+                    out = dict(parsed)
+                    out.setdefault("ok", True)
+                    out.setdefault("round", int(round_num))
+                    out.setdefault("sha256", digest)
+                    out.setdefault("rawSha256", canonical_raw_sha)
+                    out.setdefault("bytes", len(payload_bytes))
+            except Exception:
+                pass
+
+        # Optional lossless zstd sidecar commit (`POST /checkpoint?sidecar=zstd`)
+        if sidecar_zstd_bytes:
+            sc_sha = sidecar_zstd_sha256 or sha256_bytes(sidecar_zstd_bytes)
+            sc_headers: Dict[str, str] = {
+                "Content-Type": "application/octet-stream",
+                "X-Oflo-Sha256": sc_sha,
+                "X-Oflo-Raw-Sha256": canonical_raw_sha,
+                "X-Oflo-Raw-Bytes": str(len(payload_bytes)),
+                "X-Oflo-Format": "safetensors+zstd",
+            }
+            if adapter_version:
+                sc_headers["X-Oflo-Adapter-Version"] = str(adapter_version)
+            try:
+                self._request_raw(
+                    "POST",
+                    f"{path}?sidecar=zstd",
+                    body=sidecar_zstd_bytes,
+                    headers=sc_headers,
+                    timeout_sec=req_timeout,
+                )
+                out["sidecarUploaded"] = True
+                out["sidecarSha256"] = sc_sha
+                out["sidecarBytes"] = len(sidecar_zstd_bytes)
+            except Exception as exc:
+                _log(f"WARN: optional zstd checkpoint sidecar upload failed for round {round_num}: {exc}")
+                out["sidecarUploaded"] = False
+        return out
 
     def download_checkpoint(
         self,
@@ -900,51 +1030,128 @@ class ClusterControlClient:
         dest_path: Optional[Union[str, Path]] = None,
         expected_sha256: Optional[str] = None,
         if_none_match: Optional[str] = None,
+        accept_formats: Optional[Union[str, Sequence[str]]] = None,
+        decode_zstd: bool = True,
         timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         path = f"/oflo/cluster/train/rounds/{int(round_num)}/checkpoint"
-        req_headers: Dict[str, str] = {}
+        if accept_formats is not None:
+            if isinstance(accept_formats, str):
+                accept_hdr = accept_formats.strip()
+            else:
+                accept_hdr = ",".join(str(x).strip() for x in accept_formats if str(x).strip())
+        elif _wire_codec is not None and _wire_codec.supports_zstd():
+            accept_hdr = "safetensors+zstd,safetensors"
+        else:
+            accept_hdr = "safetensors"
+
+        # Use explicit X-Oflo-Accept-Formats and identity HTTP encoding so urllib3 never auto-decodes
+        req_headers: Dict[str, str] = {
+            "X-Oflo-Accept-Formats": accept_hdr,
+            "Accept-Encoding": "identity",
+        }
         if if_none_match:
             clean_etag = str(if_none_match).strip()
             req_headers["If-None-Match"] = clean_etag
-        status, resp_headers, raw = self._request_raw(
+        status, resp_headers, wire_raw = self._request_raw(
             "GET",
             path,
-            headers=req_headers or None,
+            headers=req_headers,
             timeout_sec=timeout_sec if timeout_sec is not None else max(self.timeout_sec, 120.0),
         )
         if status == 304:
-            hdr_sha = (_header_ci(resp_headers, "X-Oflo-Sha256") or str(if_none_match or "")).strip().strip('"')
+            hdr_sha = (
+                _header_ci(resp_headers, "X-Oflo-Raw-Sha256")
+                or _header_ci(resp_headers, "X-Oflo-Sha256")
+                or str(if_none_match or "")
+            ).strip().strip('"')
             return {
                 "round": int(round_num),
                 "notModified": True,
                 "bytes": b"",
                 "sizeBytes": 0,
+                "wireSizeBytes": 0,
                 "sha256": hdr_sha,
+                "rawSha256": hdr_sha,
+                "wireSha256": hdr_sha,
                 "format": "safetensors",
+                "wireFormat": "safetensors",
+                "compressionRatio": 1.0,
                 "adapterVersion": "",
                 "path": None,
             }
-        hdr_sha = _header_ci(resp_headers, "X-Oflo-Sha256")
-        if hdr_sha:
-            actual_sha = verify_sha256(raw, hdr_sha, context=f"round {round_num} checkpoint (header)")
-        else:
-            actual_sha = sha256_bytes(raw)
-        if expected_sha256:
-            verify_sha256(raw, expected_sha256, context=f"round {round_num} checkpoint (expected)")
 
-        fmt = (_header_ci(resp_headers, "X-Oflo-Format") or _header_ci(resp_headers, "X-Oflo-Delta-Format") or "safetensors").strip().lower()
+        hdr_wire_sha = _header_ci(resp_headers, "X-Oflo-Sha256")
+        hdr_raw_sha = _header_ci(resp_headers, "X-Oflo-Raw-Sha256")
+        if hdr_wire_sha:
+            wire_sha = verify_sha256(wire_raw, hdr_wire_sha, context=f"round {round_num} checkpoint (wire header)")
+        else:
+            wire_sha = sha256_bytes(wire_raw)
+
+        wire_fmt = (
+            _header_ci(resp_headers, "X-Oflo-Format")
+            or _header_ci(resp_headers, "X-Oflo-Delta-Format")
+            or "safetensors"
+        ).strip().lower()
+        is_zstd_wire = (
+            wire_fmt in ("safetensors+zstd", "zstd")
+            or (_wire_codec is not None and len(wire_raw) >= 4 and wire_raw[:4] == _wire_codec.ZSTD_MAGIC)
+        )
+
+        if is_zstd_wire and decode_zstd:
+            if _wire_codec is None:
+                raise ClusterClientError("Received safetensors+zstd checkpoint but wire_codec is unavailable")
+            try:
+                raw_bytes = _wire_codec.decompress_zstd(wire_raw)
+            except Exception as exc:
+                raise ClusterIntegrityError(f"Failed to decode zstd checkpoint for round {round_num}: {exc}") from exc
+            if hdr_raw_sha:
+                canonical_sha = verify_sha256(
+                    raw_bytes, hdr_raw_sha, context=f"round {round_num} checkpoint (raw header)"
+                )
+            else:
+                canonical_sha = sha256_bytes(raw_bytes)
+            if expected_sha256:
+                clean_exp = str(expected_sha256).strip().lower()
+                if clean_exp.startswith("sha256:"):
+                    clean_exp = clean_exp[len("sha256:") :]
+                if clean_exp and not (
+                    hmac.compare_digest(canonical_sha, clean_exp)
+                    or hmac.compare_digest(wire_sha, clean_exp)
+                ):
+                    raise ClusterIntegrityError(
+                        f"SHA-256 mismatch for round {round_num} checkpoint (expected): "
+                        f"expected {clean_exp}, got raw={canonical_sha}, wire={wire_sha}"
+                    )
+            out_bytes = raw_bytes
+            out_fmt = "safetensors"
+            comp_ratio = round(float(len(raw_bytes)) / float(max(1, len(wire_raw))), 4)
+        else:
+            if hdr_raw_sha and not is_zstd_wire:
+                verify_sha256(wire_raw, hdr_raw_sha, context=f"round {round_num} checkpoint (raw header)")
+            if expected_sha256:
+                verify_sha256(wire_raw, expected_sha256, context=f"round {round_num} checkpoint (expected)")
+            canonical_sha = wire_sha
+            out_bytes = wire_raw
+            out_fmt = wire_fmt
+            comp_ratio = 1.0
+
         adapter_version = (_header_ci(resp_headers, "X-Oflo-Adapter-Version") or "").strip()
         saved_path: Optional[str] = None
         if dest_path is not None:
-            saved_path = str(_atomic_write_bytes(dest_path, raw))
+            saved_path = str(_atomic_write_bytes(dest_path, out_bytes))
         return {
             "round": int(round_num),
             "notModified": False,
-            "bytes": raw,
-            "sizeBytes": len(raw),
-            "sha256": actual_sha,
-            "format": fmt,
+            "bytes": out_bytes,
+            "sizeBytes": len(out_bytes),
+            "wireSizeBytes": len(wire_raw),
+            "sha256": canonical_sha,
+            "rawSha256": canonical_sha,
+            "wireSha256": wire_sha,
+            "format": out_fmt,
+            "wireFormat": wire_fmt,
+            "compressionRatio": comp_ratio,
             "adapterVersion": adapter_version,
             "path": saved_path,
         }

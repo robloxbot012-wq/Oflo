@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use chrono::{Duration, Utc};
 use oflo_core::config::OfloConfigStore;
 use oflo_core::connectors::contrast_ratio;

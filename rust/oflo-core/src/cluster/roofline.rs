@@ -142,17 +142,17 @@ pub fn lookup_gpu_bandwidth_gbps(gpu_name: &str) -> f64 {
         1792.0
     } else if lower.contains("5080") {
         960.0
-    } else if lower.contains("5070 ti") || lower.contains("pro 4000") || lower.contains("rtx 4000") {
-        672.0
-    } else if lower.contains("5070") {
+    } else if lower.contains("5070 ti")
+        || lower.contains("pro 4000")
+        || lower.contains("rtx 4000")
+        || lower.contains("5070")
+    {
         672.0
     } else if lower.contains("4090") {
         1008.0
     } else if lower.contains("4080") {
         717.0
-    } else if lower.contains("4070 ti") || lower.contains("4070 super") {
-        504.0
-    } else if lower.contains("4070") {
+    } else if lower.contains("4070 ti") || lower.contains("4070 super") || lower.contains("4070") {
         504.0
     } else if lower.contains("4060") {
         272.0
@@ -160,9 +160,7 @@ pub fn lookup_gpu_bandwidth_gbps(gpu_name: &str) -> f64 {
         936.0
     } else if lower.contains("3080") {
         760.0
-    } else if lower.contains("3070") {
-        448.0
-    } else if lower.contains("3060 ti") {
+    } else if lower.contains("3070") || lower.contains("3060 ti") {
         448.0
     } else if lower.contains("3060") && lower.contains("8") {
         240.0
@@ -798,6 +796,7 @@ mod tests {
         GpuDeviceSpec, PeerLinkMetrics, StorageBusType, StorageDriveProfile,
     };
 
+    #[allow(clippy::too_many_arguments)]
     fn make_node(
         id: &str,
         is_coord: bool,

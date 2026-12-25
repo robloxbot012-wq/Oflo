@@ -37,7 +37,7 @@ pub fn micro_bench_ddr_read_gbps(buffer_mb: usize) -> f64 {
     let t0 = Instant::now();
     for _ in 0..passes {
         let mut acc: u64 = 0;
-        for chunk in buf.chunks_exact(8) {
+        for chunk in buf.as_chunks::<8>().0 {
             acc = acc
                 .wrapping_add(chunk[0])
                 .wrapping_add(chunk[1])
@@ -611,7 +611,7 @@ pub async fn probe_peer_link(
 pub fn probe_live_gpus_telemetry() -> (Vec<GpuDeviceSpec>, u64, u64, f64, String) {
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args([
-        "--query-gpu=index,name,utilization.gpu,memory.total,memory.free",
+        "--query-gpu=index,name,utilization.gpu,memory.total,memory.free,clocks.max.memory",
         "--format=csv,noheader,nounits",
     ]);
     #[cfg(windows)]
@@ -636,6 +636,12 @@ pub fn probe_live_gpus_telemetry() -> (Vec<GpuDeviceSpec>, u64, u64, f64, String
                         cols[3].parse::<u64>(),
                         cols[4].parse::<u64>(),
                     ) {
+                        let max_mem_clock_mhz = cols
+                            .get(5)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|&v| v > 100.0);
+                        let (bw_gbps, prov) =
+                            resolve_gpu_memory_bandwidth_gbps(&gname, t, max_mem_clock_mhz, None);
                         util_sum += u.clamp(0.0, 100.0);
                         smi_total += t;
                         smi_free += f;
@@ -644,11 +650,11 @@ pub fn probe_live_gpus_telemetry() -> (Vec<GpuDeviceSpec>, u64, u64, f64, String
                             name: gname,
                             vram_total_mb: t,
                             vram_free_mb: f,
-                            mem_bw_gbps: estimate_sku_free_gpu_bw_gbps(t),
+                            mem_bw_gbps: bw_gbps,
                             compute_tflops_fp16: 0.0,
                             pcie_gen: 0,
                             pcie_lanes: 0,
-                            bw_provenance: "estimated".to_string(),
+                            bw_provenance: prov.to_string(),
                         });
                     }
                 }
@@ -673,7 +679,105 @@ pub fn probe_live_gpu_telemetry() -> (u64, u64, f64, String) {
     (total_mb, free_mb, util_pct, name)
 }
 
-/// SKU-free GPU bandwidth estimation based purely on VRAM tier when a live microbench isn't supplied.
+/// Resolves real GPU memory bandwidth (GB/s) dynamically for any CUDA GPU without assuming
+/// that larger VRAM implies higher bandwidth. Uses explicit `bus_width_bits` + `mem_clock_mhz`
+/// when provided, then architecture/GDDR-generation table matched against `gpu_name`, falling
+/// back to a conservative VRAM-tier proxy only when GPU identity is unknown.
+pub fn resolve_gpu_memory_bandwidth_gbps(
+    gpu_name: &str,
+    vram_total_mb: u64,
+    mem_clock_mhz: Option<f64>,
+    bus_width_bits: Option<u32>,
+) -> (f64, &'static str) {
+    if let (Some(clk), Some(bus)) = (mem_clock_mhz, bus_width_bits) {
+        if clk > 100.0 && bus >= 64 {
+            let bw = ((clk * 2.0 * (bus as f64)) / 8.0 / 1000.0 * 10.0).round() / 10.0;
+            return (bw.clamp(64.0, 8000.0), "measured_clock_bus");
+        }
+    }
+
+    let lower = gpu_name.to_ascii_lowercase();
+    // Known architectural memory bandwidths (GB/s) across consumer & workstation GPUs so
+    // smaller-VRAM high-bandwidth GPUs are never inverted behind larger-VRAM lower-bandwidth GPUs.
+    let known: Option<f64> = if lower.contains("5090") {
+        Some(1792.0)
+    } else if lower.contains("5080") {
+        Some(960.0)
+    } else if lower.contains("5070 ti") {
+        Some(896.0)
+    } else if lower.contains("5070") {
+        Some(672.0)
+    } else if lower.contains("5060 ti") || lower.contains("5060") {
+        Some(448.0)
+    } else if lower.contains("pro 6000") || lower.contains("6000 blackwell") {
+        Some(1792.0)
+    } else if lower.contains("pro 5000") || lower.contains("5000 blackwell") {
+        Some(1344.0)
+    } else if lower.contains("pro 4500") || lower.contains("4500 blackwell") {
+        Some(896.0)
+    } else if lower.contains("4000") && lower.contains("blackwell") {
+        Some(672.0)
+    } else if lower.contains("4090") {
+        Some(1008.0)
+    } else if lower.contains("4080") {
+        Some(736.0)
+    } else if lower.contains("4070 ti super") {
+        Some(672.0)
+    } else if lower.contains("4070") {
+        Some(504.0)
+    } else if lower.contains("4060") {
+        Some(272.0)
+    } else if lower.contains("3090") {
+        Some(936.0)
+    } else if lower.contains("3080") {
+        Some(760.0)
+    } else if lower.contains("3070") {
+        Some(448.0)
+    } else if lower.contains("3060") {
+        Some(360.0)
+    } else if lower.contains("6000 ada") || lower.contains("a6000") {
+        Some(960.0)
+    } else if lower.contains("5000 ada") || lower.contains("a5000") {
+        Some(576.0)
+    } else if lower.contains("4000 ada") || lower.contains("a4000") {
+        Some(360.0)
+    } else if lower.contains("h100") || lower.contains("h200") {
+        Some(3350.0)
+    } else if lower.contains("a100") {
+        Some(1935.0)
+    } else if lower.contains("l40") {
+        Some(864.0)
+    } else if lower.contains("l4") {
+        Some(300.0)
+    } else {
+        None
+    };
+
+    if let Some(bw) = known {
+        return (bw, "arch_spec");
+    }
+
+    if let Some(clk) = mem_clock_mhz.filter(|&v| v > 100.0) {
+        // Infer plausible bus width from VRAM tier (e.g., <=8GB -> 128b, <=16GB -> 256b, <=24GB -> 192-384b)
+        let inferred_bus: f64 = if vram_total_mb <= 8_400 {
+            128.0
+        } else if vram_total_mb <= 12_600 {
+            192.0
+        } else if vram_total_mb <= 17_000 {
+            256.0
+        } else if vram_total_mb <= 26_000 {
+            320.0
+        } else {
+            384.0
+        };
+        let bw = ((clk * 2.0 * inferred_bus) / 8.0 / 1000.0 * 10.0).round() / 10.0;
+        return (bw.clamp(128.0, 4000.0), "estimated_clock");
+    }
+
+    (estimate_sku_free_gpu_bw_gbps(vram_total_mb), "estimated")
+}
+
+/// SKU-free GPU bandwidth fallback based purely on VRAM tier when neither clock/bus nor SKU spec is known.
 pub fn estimate_sku_free_gpu_bw_gbps(vram_total_mb: u64) -> f64 {
     let vram_gb = (vram_total_mb as f64 / 1024.0).clamp(4.0, 96.0);
     ((180.0 + vram_gb * 26.0) * 10.0).round() / 10.0
@@ -760,10 +864,16 @@ pub fn build_local_node_capability(
         worker_error: None,
         sync_progress_pct: None,
         observed_steps_per_sec: None,
-        gpu_bw_gbps: if vram_total_mb > 0 {
-            Some(estimate_sku_free_gpu_bw_gbps(vram_total_mb))
-        } else {
-            None
+        gpu_bw_gbps: {
+            let bw_from_gpu = gpus.first().and_then(|g| (g.mem_bw_gbps > 20.0).then_some(g.mem_bw_gbps));
+            if bw_from_gpu.is_some() {
+                bw_from_gpu
+            } else if vram_total_mb > 0 {
+                let name_ref = gpus.first().map(|g| g.name.as_str()).unwrap_or("");
+                Some(resolve_gpu_memory_bandwidth_gbps(name_ref, vram_total_mb, None, None).0)
+            } else {
+                None
+            }
         },
         all_cluster_ips,
         disk_offload_allowed,
@@ -771,6 +881,13 @@ pub fn build_local_node_capability(
         gpu_device_index: None,
         gpus,
         device_slot_id: String::new(),
+        supported_delta_formats: vec![
+            "safetensors+zstd".to_string(),
+            "safetensors".to_string(),
+        ],
+        measured_goodput_mbps: None,
+        warm_ready: None,
+        available_draft_models: Vec::new(),
         last_heartbeat_utc: Utc::now(),
     }
 }
@@ -823,6 +940,29 @@ mod tests {
         assert!((p50 - 1.0).abs() < 1e-6);
         assert!((p95 - 2.5).abs() < 1e-6);
         assert!(jitter > 0.5);
+    }
+
+    #[test]
+    fn profiler_bandwidth_resolution_never_inverts_faster_smaller_vram_gpu() {
+        let (bw_5080, prov_5080) =
+            resolve_gpu_memory_bandwidth_gbps("NVIDIA GeForce RTX 5080", 16384, Some(15000.0), None);
+        let (bw_4000, prov_4000) = resolve_gpu_memory_bandwidth_gbps(
+            "NVIDIA RTX PRO 4000 Blackwell",
+            24576,
+            Some(14000.0),
+            None,
+        );
+        assert_eq!(prov_5080, "arch_spec");
+        assert_eq!(prov_4000, "arch_spec");
+        assert!(
+            bw_5080 > bw_4000,
+            "16GB RTX 5080 ({bw_5080} GB/s) must outrank 24GB RTX PRO 4000 Blackwell ({bw_4000} GB/s)"
+        );
+
+        let (bw_measured, prov_measured) =
+            resolve_gpu_memory_bandwidth_gbps("Custom GPU", 16384, Some(15000.0), Some(256));
+        assert_eq!(prov_measured, "measured_clock_bus");
+        assert!((bw_measured - 960.0).abs() < 0.5);
     }
 
     #[tokio::test]

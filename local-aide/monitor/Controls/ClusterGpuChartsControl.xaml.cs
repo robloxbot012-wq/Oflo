@@ -35,6 +35,13 @@ public sealed class NodeGpuChartCardState
     public string LinkClass { get; set; } = "";
     public double ThroughputMetric { get; set; }
     public double EstimatedBandwidthMbps { get; set; }
+    public double? LastRttMs { get; set; }
+    public double? GoodputMbps { get; set; }
+    public string? SyncCoupling { get; set; }
+    public bool? AsyncReplica { get; set; }
+    public int? LastStalenessTau { get; set; }
+    public int? LeaseTtlSec { get; set; }
+    public double? DeltaCompressionRatio { get; set; }
     public List<double> GpuHistory { get; } = new(128);
     public List<double> VramHistory { get; } = new(128);
 
@@ -190,6 +197,13 @@ public partial class ClusterGpuChartsControl : UserControl
             series.LinkClass = n.LinkClass ?? "";
             series.ThroughputMetric = n.ThroughputMetric;
             series.EstimatedBandwidthMbps = n.EstimatedBandwidthMbps;
+            series.LastRttMs = n.LastRttMs;
+            series.GoodputMbps = n.GoodputMbps;
+            series.SyncCoupling = n.SyncCoupling;
+            series.AsyncReplica = n.AsyncReplica;
+            series.LastStalenessTau = n.LastStalenessTau;
+            series.LeaseTtlSec = n.LeaseTtlSec;
+            series.DeltaCompressionRatio = n.DeltaCompressionRatio;
 
             series.GpuHistory.Add(series.UtilPct);
             if (series.GpuHistory.Count > MaxSamples) series.GpuHistory.RemoveAt(0);
@@ -449,7 +463,14 @@ public partial class ClusterGpuChartsControl : UserControl
             st.AssignedInferenceRole,
             st.LinkClass,
             st.EstimatedBandwidthMbps,
-            st.ThroughputMetric);
+            st.ThroughputMetric,
+            st.LastRttMs,
+            st.GoodputMbps,
+            st.SyncCoupling,
+            st.AsyncReplica,
+            st.LastStalenessTau,
+            st.LeaseTtlSec,
+            st.DeltaCompressionRatio);
     }
 
     private void UpdateCardHeaders()

@@ -1082,7 +1082,7 @@ impl SessionUsageScanner {
                 let Ok(file) = File::open(p) else {
                     return (Vec::new(), out);
                 };
-                for line in BufReader::new(file).lines().flatten() {
+                for line in BufReader::new(file).lines().map_while(Result::ok) {
                     let clean = line.trim_start_matches('\u{feff}').trim();
                     if clean.is_empty() {
                         continue;
@@ -1209,7 +1209,7 @@ fn parse_antigravity_transcript(
     };
     let mut records = Vec::new();
     let mut last_model = String::new();
-    for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
+    for (idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         if !line.contains("input_tokens")
             && !line.contains("output_tokens")
             && !line.contains("cache_read_tokens")
@@ -1277,7 +1277,7 @@ fn parse_claude_jsonl_file(
     let mut last_ts = file_mtime_utc(path);
     let mut steps = 0i32;
 
-    for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
+    for (idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1381,7 +1381,7 @@ fn parse_codex_jsonl_file(
     let mut last_ts = file_mtime_utc(path);
     let mut steps = 0i32;
 
-    for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
+    for (idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1868,7 +1868,7 @@ fn parse_aider_analytics_jsonl(
         return Vec::new();
     };
     let mut records = Vec::new();
-    for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
+    for (idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -2376,7 +2376,7 @@ fn scan_brain_subagent_links(
         let Ok(file) = File::open(&transcript) else {
             continue;
         };
-        for (line_idx, line) in BufReader::new(file).lines().flatten().enumerate() {
+        for (line_idx, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
             // Check opening lines for subagent self-reminder marker
             if line_idx < 10
                 && (line.contains("running as a subagent") || line.contains("subagent_reminder"))

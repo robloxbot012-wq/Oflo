@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use axum::http::{HeaderMap, HeaderValue};
 use axum::{routing::get, Json, Router};
 use chrono::{Duration, Utc};

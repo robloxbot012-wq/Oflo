@@ -41,6 +41,7 @@ pub enum PoolMode {
     #[default]
     Solo,
     WiredRpc,
+    SpeculativeDraft,
     ParallelSlots,
     Hybrid,
 }
@@ -75,6 +76,8 @@ pub struct ClusterBackendsUpdate {
     pub pool_mode: PoolMode,
     #[serde(default)]
     pub rpc_reconfiguring: bool,
+    #[serde(default)]
+    pub rpc_reconfig_hold_timeout_ms: Option<u64>,
     pub primary: BackendSpec,
     #[serde(default)]
     pub workers: Vec<BackendSpec>,
@@ -106,6 +109,12 @@ pub struct PoolStatsDto {
     pub cluster_epoch: u64,
     pub pool_mode: PoolMode,
     pub rpc_reconfiguring: bool,
+    #[serde(default)]
+    pub total_active_slots: usize,
+    #[serde(default)]
+    pub bridge_active_slots: usize,
+    #[serde(default)]
+    pub measured_tok_per_sec: f64,
     pub backends: Vec<BackendStatsDto>,
 }
 
@@ -584,6 +593,12 @@ impl PoolDispatchError {
     }
 }
 
+impl std::fmt::Display for PoolDispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail())
+    }
+}
+
 pub type UpstreamByteStream =
     Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>;
 
@@ -609,7 +624,7 @@ pub struct MultiNodeSlotPool {
     inner: Mutex<PoolInner>,
     pool_notify: Arc<Notify>,
     reconfig_tx: watch::Sender<bool>,
-    reconfig_hold_timeout: Duration,
+    reconfig_hold_timeout_ms: AtomicU64,
     held_requests: AtomicUsize,
     circuit_cooldown: Duration,
     worker_first_byte_timeout: Duration,
@@ -649,7 +664,7 @@ impl MultiNodeSlotPool {
             }),
             pool_notify,
             reconfig_tx,
-            reconfig_hold_timeout: DEFAULT_RECONFIG_HOLD_TIMEOUT,
+            reconfig_hold_timeout_ms: AtomicU64::new(DEFAULT_RECONFIG_HOLD_TIMEOUT.as_millis() as u64),
             held_requests: AtomicUsize::new(0),
             circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
             worker_first_byte_timeout: DEFAULT_WORKER_FIRST_BYTE_TIMEOUT,
@@ -720,11 +735,31 @@ impl MultiNodeSlotPool {
             Self::build_stats(&inner)
         };
 
+        if let Some(ms) = update.rpc_reconfig_hold_timeout_ms {
+            self.reconfig_hold_timeout_ms
+                .store(ms.clamp(1_000, 60_000), Ordering::Release);
+        }
+
         // Atomically publish new rpc_reconfiguring state; true -> false wakes all held requests immediately.
         self.reconfig_tx.send_replace(update.rpc_reconfiguring);
         self.pool_notify.notify_waiters();
 
         Ok(stats)
+    }
+
+    pub fn set_reconfiguring(&self, reconfiguring: bool, hold_timeout_ms: Option<u64>) -> PoolStatsDto {
+        if let Some(ms) = hold_timeout_ms {
+            self.reconfig_hold_timeout_ms
+                .store(ms.clamp(1_000, 60_000), Ordering::Release);
+        }
+        let stats = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.rpc_reconfiguring = reconfiguring;
+            Self::build_stats(&inner)
+        };
+        self.reconfig_tx.send_replace(reconfiguring);
+        self.pool_notify.notify_waiters();
+        stats
     }
 
     pub fn stats(&self) -> PoolStatsDto {
@@ -746,10 +781,19 @@ impl MultiNodeSlotPool {
         for w in &inner.workers {
             backends.push(w.stats(inner.pool_mode));
         }
+        let total_active_slots: usize = backends.iter().map(|b| b.active_slots).sum();
+        let measured_tok_per_sec: f64 = backends
+            .iter()
+            .filter(|b| b.rolling_tok_per_sec > 0.0)
+            .map(|b| b.rolling_tok_per_sec)
+            .sum();
         PoolStatsDto {
             cluster_epoch: inner.cluster_epoch,
             pool_mode: inner.pool_mode,
             rpc_reconfiguring: inner.rpc_reconfiguring,
+            total_active_slots,
+            bridge_active_slots: 0,
+            measured_tok_per_sec: (measured_tok_per_sec * 100.0).round() / 100.0,
             backends,
         }
     }
@@ -782,7 +826,12 @@ impl MultiNodeSlotPool {
             return Ok(());
         }
         let _hold_guard = self.try_enter_hold_queue()?;
-        let res = tokio::time::timeout(self.reconfig_hold_timeout, async {
+        let hold_timeout = Duration::from_millis(
+            self.reconfig_hold_timeout_ms
+                .load(Ordering::Acquire)
+                .clamp(1_000, 60_000),
+        );
+        let res = tokio::time::timeout(hold_timeout, async {
             rx.wait_for(|reconfiguring| !*reconfiguring)
                 .await
                 .map(|_| ())
@@ -1332,6 +1381,7 @@ mod tests {
                 cluster_epoch: 1,
                 pool_mode: PoolMode::ParallelSlots,
                 rpc_reconfiguring: false,
+                rpc_reconfig_hold_timeout_ms: None,
                 primary: BackendSpec {
                     node_id: "server-1".into(),
                     base_url: format!("http://{p_addr}"),
@@ -1405,6 +1455,7 @@ mod tests {
                 cluster_epoch: 2,
                 pool_mode: PoolMode::Solo,
                 rpc_reconfiguring: false,
+                rpc_reconfig_hold_timeout_ms: None,
                 primary: BackendSpec {
                     node_id: "server-1".into(),
                     base_url: format!("http://{p_addr}"),
@@ -1461,6 +1512,7 @@ mod tests {
             cluster_epoch: 3,
             pool_mode: PoolMode::ParallelSlots,
             rpc_reconfiguring: false,
+            rpc_reconfig_hold_timeout_ms: None,
             primary: BackendSpec {
                 node_id: "server-1".into(),
                 base_url: format!("http://{p_addr}"),
@@ -1514,6 +1566,7 @@ mod tests {
             cluster_epoch: 4,
             pool_mode: PoolMode::ParallelSlots,
             rpc_reconfiguring: false,
+            rpc_reconfig_hold_timeout_ms: None,
             primary: BackendSpec {
                 node_id: "server-1".into(),
                 base_url: format!("http://{p_addr}"),
@@ -1578,5 +1631,49 @@ mod tests {
         assert_eq!(worker_hits.load(Ordering::SeqCst), 1);
 
         p_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn set_reconfiguring_holds_and_releases_and_fastest_gpu_wins_idle_tiebreak() {
+        let pool = MultiNodeSlotPool::new_solo("127.0.0.1", 11436, 4);
+        pool.update_backends(ClusterBackendsUpdate {
+            cluster_epoch: 1,
+            pool_mode: PoolMode::ParallelSlots,
+            rpc_reconfiguring: false,
+            rpc_reconfig_hold_timeout_ms: Some(10_000),
+            primary: BackendSpec {
+                node_id: "server-672".into(),
+                base_url: "http://127.0.0.1:11436".into(),
+                max_slots: 4,
+                weight: 1.34,
+                auth_token: None,
+                link_class: "lan".into(),
+            },
+            workers: vec![BackendSpec {
+                node_id: "host-960".into(),
+                base_url: "http://192.168.1.20:11442".into(),
+                max_slots: 4,
+                weight: 1.92,
+                auth_token: Some("tok".into()),
+                link_class: "lan".into(),
+            }],
+        })
+        .unwrap();
+
+        // Idle single-stream tie-break must pick higher-bandwidth GPU (host-960) first!
+        let g1 = pool.acquire("interactive", None).await;
+        assert_eq!(g1.node_id(), "host-960");
+        drop(g1);
+
+        // set_reconfiguring(true) holds wait_if_reconfiguring until set_reconfiguring(false)
+        let armed = pool.set_reconfiguring(true, Some(5_000));
+        assert!(armed.rpc_reconfiguring);
+        let pool_c = Arc::clone(&pool);
+        let waiter = tokio::spawn(async move { pool_c.wait_if_reconfiguring().await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!waiter.is_finished());
+        let released = pool.set_reconfiguring(false, None);
+        assert!(!released.rpc_reconfiguring);
+        waiter.await.unwrap().expect("wait_if_reconfiguring should wake cleanly");
     }
 }

@@ -958,7 +958,12 @@ public sealed class OfloConfigStore
                     {
                         ["enabled"] = clusterTrainEnabled,
                         ["contributeHostHardware"] = clusterCfg.ContributeHostHardware,
-                        ["networkLinkMode"] = clusterCfg.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet ? "ethernet" : "lan",
+                        ["networkLinkMode"] = clusterCfg.NetworkLinkMode switch
+                        {
+                            ClusterNetworkLinkMode.Ethernet => "ethernet",
+                            ClusterNetworkLinkMode.Wifi => "wifi",
+                            _ => "lan"
+                        },
                         ["syncStrategy"] = clusterTrain.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "syncDdpGloo" : "diLoCo",
                         ["parallelismMode"] = clusterTrain.ParallelismMode.ToCliArg(),
                         ["requireCluster"] = clusterTrain.RequireCluster,

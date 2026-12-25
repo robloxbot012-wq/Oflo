@@ -1011,6 +1011,7 @@ fn extract_error_msg(raw: &str, fallback: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use crate::cluster::models::ClusterTransportMode;

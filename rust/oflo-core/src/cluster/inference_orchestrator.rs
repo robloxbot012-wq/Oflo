@@ -1,0 +1,1228 @@
+//! Dedicated typed state-machine actor for live Cluster Mode inference orchestration.
+//!
+//! Isolates all inference topology reconciliation, draining, PID-only `llama-server` reload,
+//! out-of-band RPC peer monitoring, speculative draft auto-demotion, and training preemption
+//! out of `supervisor.rs` into a single-writer actor whose state transitions are enforced by
+//! the Rust type system.
+
+use crate::cluster::compute_planner::{
+    plan_inference_pool_with_options, InferencePoolOptions, InferencePoolPlan,
+};
+use crate::cluster::models::{
+    DraftHelperAssignment, InferencePoolMode, NodeActivitySummary, PipelineInferenceStage,
+    RouterBackendsPushPayload, WireLinkClass, WorkUnitSpec,
+};
+use crate::engine::{
+    compute_rpc_load_timeout, reconfigure_rpc_pool_atomic_with_options, RpcPoolReconfigureOptions,
+    RpcPoolReconfigureOutcome,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+/// Bounded auto-drain grace window while waiting for in-flight inference streams to finish.
+pub const DEFAULT_DRAIN_GRACE_MS: u64 = 6_000;
+/// Polling cadence against `GET /internal/cluster/pool-stats` during `Draining`.
+pub const DRAIN_POLL_INTERVAL_MS: u64 = 150;
+/// Maximum wait for remote workers to transition into `WorkerPhase::RpcServing` after assignment.
+pub const DEFAULT_RPC_WORKER_READY_TIMEOUT_MS: u64 = 8_000;
+/// Minimum speculative tokens before closed-loop acceptance-rate demotion can trigger.
+pub const SPECULATIVE_DEMOTE_MIN_TOKENS: u64 = 200;
+/// Acceptance rate floor below which `SpeculativeDraft` demotes to `ParallelSlots` without restart.
+pub const SPECULATIVE_DEMOTE_ACCEPT_FLOOR: f64 = 0.25;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveTopology {
+    pub pool_mode: InferencePoolMode,
+    pub applied_fingerprint: String,
+    pub device_order: Vec<String>,
+    pub rpc_endpoints: Vec<String>,
+    pub tensor_split: Vec<f64>,
+    pub pipeline_stages: Vec<PipelineInferenceStage>,
+    pub node_activities: Vec<NodeActivitySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_assignment: Option<DraftHelperAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_tok_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_accept_rate: Option<f64>,
+}
+
+impl Default for ActiveTopology {
+    fn default() -> Self {
+        Self {
+            pool_mode: InferencePoolMode::Solo,
+            applied_fingerprint: String::new(),
+            device_order: Vec::new(),
+            rpc_endpoints: Vec::new(),
+            tensor_split: Vec::new(),
+            pipeline_stages: Vec::new(),
+            node_activities: Vec::new(),
+            draft_assignment: None,
+            measured_tok_per_sec: None,
+            speculative_accept_rate: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionReason {
+    Startup,
+    LeaseChanged,
+    ConfigChanged,
+    ModelChanged,
+    PeerUnhealthy,
+    DraftDemoted,
+    TrainingResumed,
+}
+
+/// Explicit typed state machine preventing illegal combinations (e.g., running RPC reload
+/// during active training, or losing the previous known-good rollback topology).
+#[derive(Debug, Clone)]
+pub enum OrchestratorState {
+    Solo(ActiveTopology),
+    WiredRpc(ActiveTopology),
+    SpeculativeDraft(ActiveTopology),
+    ParallelSlots(ActiveTopology),
+    Hybrid(ActiveTopology),
+    Draining {
+        previous: Box<ActiveTopology>,
+        target: Box<InferencePoolPlan>,
+        started_at: Instant,
+        deadline: Instant,
+        reason: TransitionReason,
+    },
+    Reconfiguring {
+        previous: Box<ActiveTopology>,
+        target: Box<InferencePoolPlan>,
+        started_at: Instant,
+        reason: TransitionReason,
+    },
+    TrainingPaused {
+        resume_hint_fingerprint: Option<String>,
+        paused_at: DateTime<Utc>,
+    },
+}
+
+impl OrchestratorState {
+    pub fn phase_label(&self) -> &'static str {
+        match self {
+            Self::Solo(_) => "solo",
+            Self::WiredRpc(_) => "wired_rpc",
+            Self::SpeculativeDraft(_) => "speculative_draft",
+            Self::ParallelSlots(_) => "parallel_slots",
+            Self::Hybrid(_) => "hybrid",
+            Self::Draining { .. } => "draining",
+            Self::Reconfiguring { .. } => "reconfiguring",
+            Self::TrainingPaused { .. } => "training_paused",
+        }
+    }
+
+    pub fn pool_mode(&self) -> InferencePoolMode {
+        match self {
+            Self::Solo(_) => InferencePoolMode::Solo,
+            Self::WiredRpc(_) => InferencePoolMode::WiredRpc,
+            Self::SpeculativeDraft(_) => InferencePoolMode::SpeculativeDraft,
+            Self::ParallelSlots(_) => InferencePoolMode::ParallelSlots,
+            Self::Hybrid(_) => InferencePoolMode::Hybrid,
+            Self::Draining { previous, .. } | Self::Reconfiguring { previous, .. } => {
+                previous.pool_mode
+            }
+            Self::TrainingPaused { .. } => InferencePoolMode::Solo,
+        }
+    }
+
+    pub fn active_topology(&self) -> Option<&ActiveTopology> {
+        match self {
+            Self::Solo(t)
+            | Self::WiredRpc(t)
+            | Self::SpeculativeDraft(t)
+            | Self::ParallelSlots(t)
+            | Self::Hybrid(t) => Some(t),
+            Self::Draining { previous, .. } | Self::Reconfiguring { previous, .. } => {
+                Some(previous)
+            }
+            Self::TrainingPaused { .. } => None,
+        }
+    }
+
+    pub fn from_active(topo: ActiveTopology) -> Self {
+        match topo.pool_mode {
+            InferencePoolMode::Solo => Self::Solo(topo),
+            InferencePoolMode::WiredRpc => Self::WiredRpc(topo),
+            InferencePoolMode::SpeculativeDraft => Self::SpeculativeDraft(topo),
+            InferencePoolMode::ParallelSlots => Self::ParallelSlots(topo),
+            InferencePoolMode::Hybrid => Self::Hybrid(topo),
+        }
+    }
+}
+
+/// Read-only snapshot exposed on `GET /oflo/cluster/status` and consumed by WPF & CLI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InferenceOrchestratorSnapshot {
+    pub orchestrator_phase: String,
+    pub pool_mode: InferencePoolMode,
+    #[serde(default)]
+    pub force_pipeline_pool: bool,
+    #[serde(default)]
+    pub device_order: Vec<String>,
+    #[serde(default)]
+    pub tensor_split: Vec<f64>,
+    #[serde(default)]
+    pub pipeline_stages: Vec<PipelineInferenceStage>,
+    #[serde(default)]
+    pub node_activities: Vec<NodeActivitySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_tok_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_accept_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_topology_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Events pushed from `ClusterSupervisorState` into the single-writer orchestrator actor.
+#[derive(Debug, Clone)]
+pub enum OrchestratorEvent {
+    ReconcileRequested(TransitionReason),
+    TrainingStarted,
+    TrainingEnded,
+    TelemetrySample {
+        measured_tok_per_sec: Option<f64>,
+        accepted_draft_tokens: u64,
+        total_draft_tokens: u64,
+    },
+    Shutdown,
+}
+
+/// Returns `true` iff transitioning from `prev` to `next` requires reloading ServerPC `llama-server`
+/// (i.e. `--rpc`, `--device`, `--split-mode`, or `--tensor-split` changed).
+/// Transitions between `Solo <-> ParallelSlots <-> SpeculativeDraft` return `false` for zero downtime.
+pub fn requires_llama_server_restart(prev: &ActiveTopology, next: &InferencePoolPlan) -> bool {
+    if prev.rpc_endpoints != next.rpc_endpoints {
+        return true;
+    }
+    if prev.device_order != next.device_order {
+        return true;
+    }
+    if prev.tensor_split.len() != next.tensor_split.len() {
+        return true;
+    }
+    for (a, b) in prev.tensor_split.iter().zip(next.tensor_split.iter()) {
+        if (a - b).abs() > 0.015 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Estimates link throughput (bytes/sec) from `WireLinkClass` for physics-scaled RPC load timeouts.
+pub fn estimate_link_bytes_per_sec(link: WireLinkClass) -> u64 {
+    match link {
+        WireLinkClass::EthernetDirect => 250 * 1024 * 1024, // ~2.0–2.5 Gbps effective
+        WireLinkClass::EthernetSwitch => 110 * 1024 * 1024, // ~1.0 Gbps effective
+        WireLinkClass::LanWifi => 35 * 1024 * 1024,         // ~280–350 Mbps Wi-Fi effective
+    }
+}
+
+/// Pure planning inputs collected from `ClusterSupervisorState` on each reconcile tick.
+#[derive(Debug, Clone)]
+pub struct ReconcileInput {
+    pub cluster_epoch: u64,
+    pub coordinator_ip: String,
+    pub auth_token: String,
+    pub primary_node: crate::cluster::models::ClusterNodeCapability,
+    pub remote_workers: Vec<crate::cluster::models::ClusterNodeCapability>,
+    pub model_tag: String,
+    pub model_digest: String,
+    pub model_gguf_mb: u64,
+    pub kv_cache_mb: u64,
+    pub primary_max_slots: u32,
+    pub ctx_size: u32,
+    pub options: InferencePoolOptions,
+    pub training_active: bool,
+    pub router_base_url: String,
+    pub state_dir: PathBuf,
+    pub engine_dir: PathBuf,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Injectable I/O boundary so the entire state machine can be exhaustively verified in unit tests
+/// without requiring live GPUs or spawning real OS processes.
+pub trait OrchestratorRuntimeHooks: Send + Sync {
+    fn collect_input(&self) -> ReconcileInput;
+    fn is_training_active(&self) -> bool;
+    fn assign_worker_units(&self, plan: &InferencePoolPlan);
+    fn clear_inference_work_units(&self);
+    fn workers_rpc_ready(&self, node_ids: &[String]) -> bool;
+    fn set_router_reconfiguring(
+        &self,
+        router_base_url: String,
+        reconfiguring: bool,
+        hold_timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), String>>;
+    fn query_router_active_slots(
+        &self,
+        router_base_url: String,
+    ) -> BoxFuture<'_, Result<(usize, Option<f64>), String>>;
+    fn push_router_backends(
+        &self,
+        router_base_url: String,
+        payload: RouterBackendsPushPayload,
+    ) -> BoxFuture<'_, Result<(), String>>;
+    fn push_router_bridge_config(
+        &self,
+        router_base_url: String,
+        draft: Option<DraftHelperAssignment>,
+        cluster_epoch: u64,
+    ) -> BoxFuture<'_, Result<(), String>>;
+    fn reload_llama_server(
+        &self,
+        state_dir: PathBuf,
+        engine_dir: PathBuf,
+        opts: RpcPoolReconfigureOptions,
+    ) -> BoxFuture<'_, Result<RpcPoolReconfigureOutcome, String>>;
+    fn verify_engine_props_healthy(&self) -> BoxFuture<'_, Result<(), String>>;
+}
+
+/// Live HTTP + process implementation of `OrchestratorRuntimeHooks` used by `ClusterSupervisorState`.
+pub struct LiveOrchestratorHooks<FCollect, FTrain, FAssign, FClear, FReady> {
+    pub collect_fn: FCollect,
+    pub training_fn: FTrain,
+    pub assign_fn: FAssign,
+    pub clear_fn: FClear,
+    pub rpc_ready_fn: FReady,
+    pub http: reqwest::Client,
+}
+
+impl<FCollect, FTrain, FAssign, FClear, FReady> OrchestratorRuntimeHooks
+    for LiveOrchestratorHooks<FCollect, FTrain, FAssign, FClear, FReady>
+where
+    FCollect: Fn() -> ReconcileInput + Send + Sync,
+    FTrain: Fn() -> bool + Send + Sync,
+    FAssign: Fn(&InferencePoolPlan) + Send + Sync,
+    FClear: Fn() + Send + Sync,
+    FReady: Fn(&[String]) -> bool + Send + Sync,
+{
+    fn collect_input(&self) -> ReconcileInput {
+        (self.collect_fn)()
+    }
+
+    fn is_training_active(&self) -> bool {
+        (self.training_fn)()
+    }
+
+    fn assign_worker_units(&self, plan: &InferencePoolPlan) {
+        (self.assign_fn)(plan)
+    }
+
+    fn clear_inference_work_units(&self) {
+        (self.clear_fn)()
+    }
+
+    fn workers_rpc_ready(&self, node_ids: &[String]) -> bool {
+        (self.rpc_ready_fn)(node_ids)
+    }
+
+    fn set_router_reconfiguring(
+        &self,
+        router_base_url: String,
+        reconfiguring: bool,
+        hold_timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        let client = self.http.clone();
+        Box::pin(async move {
+            let base = router_base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return Ok(());
+            }
+            let url = format!("{base}/internal/cluster/reconfiguring");
+            let resp = client
+                .post(&url)
+                .json(&json!({
+                    "rpcReconfiguring": reconfiguring,
+                    "holdTimeoutMs": hold_timeout_ms
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("POST {url} failed: {e}"))?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("POST {url} returned HTTP {}", resp.status()))
+            }
+        })
+    }
+
+    fn query_router_active_slots(
+        &self,
+        router_base_url: String,
+    ) -> BoxFuture<'_, Result<(usize, Option<f64>), String>> {
+        let client = self.http.clone();
+        Box::pin(async move {
+            let base = router_base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return Ok((0, None));
+            }
+            let url = format!("{base}/internal/cluster/pool-stats");
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("GET {url} failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("GET {url} returned HTTP {}", resp.status()));
+            }
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("GET {url} invalid JSON: {e}"))?;
+            let active = val
+                .get("totalActiveSlots")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| {
+                    val.get("backends")
+                        .and_then(|b| b.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.get("activeSlots").and_then(|v| v.as_u64()))
+                                .sum()
+                        })
+                        .unwrap_or(0)
+                }) as usize;
+            let tps = val
+                .get("measuredTokPerSec")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0);
+            Ok((active, tps))
+        })
+    }
+
+    fn push_router_backends(
+        &self,
+        router_base_url: String,
+        payload: RouterBackendsPushPayload,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        let client = self.http.clone();
+        Box::pin(async move {
+            let base = router_base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return Ok(());
+            }
+            let url = format!("{base}/internal/cluster/backends");
+            let resp = client
+                .post(&url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("POST {url} failed: {e}"))?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("POST {url} returned HTTP {}", resp.status()))
+            }
+        })
+    }
+
+    fn push_router_bridge_config(
+        &self,
+        router_base_url: String,
+        draft: Option<DraftHelperAssignment>,
+        cluster_epoch: u64,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        let client = self.http.clone();
+        Box::pin(async move {
+            let base = router_base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return Ok(());
+            }
+            let url = format!("{base}/router/cluster/config");
+            let body = if let Some(d) = draft {
+                json!({
+                    "active": true,
+                    "clusterEpoch": cluster_epoch,
+                    "stockLlamaPort": 11436,
+                    "helpers": [{
+                        "nodeId": d.node_id,
+                        "url": d.helper_url,
+                        "linkClass": if d.link_class.is_wired() { "wiredEthernet" } else { "wifi" }
+                    }]
+                })
+            } else {
+                json!({
+                    "active": false,
+                    "clusterEpoch": cluster_epoch,
+                    "helpers": []
+                })
+            };
+            let resp = client
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("POST {url} failed: {e}"))?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("POST {url} returned HTTP {}", resp.status()))
+            }
+        })
+    }
+
+    fn reload_llama_server(
+        &self,
+        state_dir: PathBuf,
+        engine_dir: PathBuf,
+        opts: RpcPoolReconfigureOptions,
+    ) -> BoxFuture<'_, Result<RpcPoolReconfigureOutcome, String>> {
+        Box::pin(async move {
+            reconfigure_rpc_pool_atomic_with_options(&state_dir, &engine_dir, &opts).await
+        })
+    }
+
+    fn verify_engine_props_healthy(&self) -> BoxFuture<'_, Result<(), String>> {
+        let client = self.http.clone();
+        Box::pin(async move {
+            let resp = client
+                .get("http://127.0.0.1:11436/props")
+                .send()
+                .await
+                .map_err(|e| format!("GET /props failed: {e}"))?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("GET /props returned HTTP {}", resp.status()))
+            }
+        })
+    }
+}
+
+/// Cloneable handle held by `ClusterSupervisorState` to send events and read snapshots lock-free.
+#[derive(Clone)]
+pub struct InferenceOrchestratorHandle {
+    tx: mpsc::UnboundedSender<OrchestratorEvent>,
+    snapshot: Arc<Mutex<InferenceOrchestratorSnapshot>>,
+}
+
+impl InferenceOrchestratorHandle {
+    pub fn request_reconcile(&self, reason: TransitionReason) {
+        let _ = self.tx.send(OrchestratorEvent::ReconcileRequested(reason));
+    }
+
+    pub fn notify_training_started(&self) {
+        let _ = self.tx.send(OrchestratorEvent::TrainingStarted);
+    }
+
+    pub fn notify_training_ended(&self) {
+        let _ = self.tx.send(OrchestratorEvent::TrainingEnded);
+    }
+
+    pub fn record_telemetry(
+        &self,
+        measured_tok_per_sec: Option<f64>,
+        accepted_draft_tokens: u64,
+        total_draft_tokens: u64,
+    ) {
+        let _ = self.tx.send(OrchestratorEvent::TelemetrySample {
+            measured_tok_per_sec,
+            accepted_draft_tokens,
+            total_draft_tokens,
+        });
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(OrchestratorEvent::Shutdown);
+    }
+
+    pub fn snapshot(&self) -> InferenceOrchestratorSnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// Core single-writer actor driving `OrchestratorState`.
+pub struct InferenceOrchestratorActor {
+    state: OrchestratorState,
+    hooks: Arc<dyn OrchestratorRuntimeHooks>,
+    snapshot: Arc<Mutex<InferenceOrchestratorSnapshot>>,
+    drain_grace: Duration,
+    worker_ready_timeout: Duration,
+    draft_demoted: bool,
+    force_pipeline_pool: bool,
+    last_error: Option<String>,
+}
+
+impl InferenceOrchestratorActor {
+    pub fn spawn(
+        hooks: Arc<dyn OrchestratorRuntimeHooks>,
+        drain_grace: Duration,
+        worker_ready_timeout: Duration,
+    ) -> (InferenceOrchestratorHandle, tokio::task::JoinHandle<()>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let snapshot = Arc::new(Mutex::new(InferenceOrchestratorSnapshot {
+            orchestrator_phase: "solo".to_string(),
+            pool_mode: InferencePoolMode::Solo,
+            ..InferenceOrchestratorSnapshot::default()
+        }));
+        let handle = InferenceOrchestratorHandle {
+            tx,
+            snapshot: Arc::clone(&snapshot),
+        };
+        let mut actor = Self {
+            state: OrchestratorState::Solo(ActiveTopology::default()),
+            hooks,
+            snapshot,
+            drain_grace,
+            worker_ready_timeout,
+            draft_demoted: false,
+            force_pipeline_pool: false,
+            last_error: None,
+        };
+        let join = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    OrchestratorEvent::Shutdown => break,
+                    other => actor.handle_event(other).await,
+                }
+            }
+        });
+        (handle, join)
+    }
+
+    fn publish_snapshot(&self) {
+        let topo = self.state.active_topology();
+        let snap = InferenceOrchestratorSnapshot {
+            orchestrator_phase: self.state.phase_label().to_string(),
+            pool_mode: self.state.pool_mode(),
+            force_pipeline_pool: self.force_pipeline_pool,
+            device_order: topo.map(|t| t.device_order.clone()).unwrap_or_default(),
+            tensor_split: topo.map(|t| t.tensor_split.clone()).unwrap_or_default(),
+            pipeline_stages: topo.map(|t| t.pipeline_stages.clone()).unwrap_or_default(),
+            node_activities: topo.map(|t| t.node_activities.clone()).unwrap_or_default(),
+            measured_tok_per_sec: topo.and_then(|t| t.measured_tok_per_sec),
+            speculative_accept_rate: topo.and_then(|t| t.speculative_accept_rate),
+            applied_topology_fingerprint: topo
+                .map(|t| t.applied_fingerprint.clone())
+                .filter(|s| !s.is_empty()),
+            last_error: self.last_error.clone(),
+        };
+        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
+    async fn handle_event(&mut self, event: OrchestratorEvent) {
+        match event {
+            OrchestratorEvent::TrainingStarted => {
+                let hint = self
+                    .state
+                    .active_topology()
+                    .map(|t| t.applied_fingerprint.clone())
+                    .filter(|s| !s.is_empty());
+                self.hooks.clear_inference_work_units();
+                self.state = OrchestratorState::TrainingPaused {
+                    resume_hint_fingerprint: hint,
+                    paused_at: Utc::now(),
+                };
+                self.last_error = None;
+                self.publish_snapshot();
+            }
+            OrchestratorEvent::TrainingEnded => {
+                if !self.hooks.is_training_active()
+                    && matches!(self.state, OrchestratorState::TrainingPaused { .. })
+                {
+                    self.state = OrchestratorState::Solo(ActiveTopology::default());
+                    self.publish_snapshot();
+                    self.reconcile(TransitionReason::TrainingResumed).await;
+                }
+            }
+            OrchestratorEvent::TelemetrySample {
+                measured_tok_per_sec,
+                accepted_draft_tokens,
+                total_draft_tokens,
+            } => {
+                let mut should_demote = false;
+                if let Some(prev) = self.state.active_topology().cloned() {
+                    let mut next = prev;
+                    if let Some(tps) = measured_tok_per_sec.filter(|v| v.is_finite() && *v > 0.0) {
+                        next.measured_tok_per_sec = Some(match next.measured_tok_per_sec {
+                            Some(old) => ((0.35 * tps + 0.65 * old) * 100.0).round() / 100.0,
+                            None => (tps * 100.0).round() / 100.0,
+                        });
+                    }
+                    if total_draft_tokens > 0 {
+                        let rate = (accepted_draft_tokens as f64) / (total_draft_tokens as f64);
+                        next.speculative_accept_rate = Some((rate * 1000.0).round() / 1000.0);
+                        if total_draft_tokens >= SPECULATIVE_DEMOTE_MIN_TOKENS
+                            && rate < SPECULATIVE_DEMOTE_ACCEPT_FLOOR
+                            && matches!(
+                                next.pool_mode,
+                                InferencePoolMode::SpeculativeDraft | InferencePoolMode::Hybrid
+                            )
+                            && next.draft_assignment.is_some()
+                        {
+                            should_demote = true;
+                        }
+                    }
+                    self.state = OrchestratorState::from_active(next);
+                    self.publish_snapshot();
+                }
+                if should_demote && !self.draft_demoted {
+                    self.draft_demoted = true;
+                    self.reconcile(TransitionReason::DraftDemoted).await;
+                }
+            }
+            OrchestratorEvent::ReconcileRequested(reason) => {
+                self.reconcile(reason).await;
+            }
+            OrchestratorEvent::Shutdown => {}
+        }
+    }
+
+    async fn reconcile(&mut self, reason: TransitionReason) {
+        if self.hooks.is_training_active() {
+            if !matches!(self.state, OrchestratorState::TrainingPaused { .. }) {
+                let hint = self
+                    .state
+                    .active_topology()
+                    .map(|t| t.applied_fingerprint.clone())
+                    .filter(|s| !s.is_empty());
+                self.hooks.clear_inference_work_units();
+                self.state = OrchestratorState::TrainingPaused {
+                    resume_hint_fingerprint: hint,
+                    paused_at: Utc::now(),
+                };
+                self.publish_snapshot();
+            }
+            return;
+        }
+
+        if matches!(self.state, OrchestratorState::TrainingPaused { .. }) {
+            self.state = OrchestratorState::Solo(ActiveTopology::default());
+        }
+
+        let input = self.hooks.collect_input();
+        if input.training_active {
+            self.state = OrchestratorState::TrainingPaused {
+                resume_hint_fingerprint: None,
+                paused_at: Utc::now(),
+            };
+            self.publish_snapshot();
+            return;
+        }
+
+        // Reset draft demotion when model or config explicitly changes.
+        if matches!(reason, TransitionReason::ModelChanged | TransitionReason::ConfigChanged) {
+            self.draft_demoted = false;
+        }
+        self.force_pipeline_pool = input.options.force_pipeline_pool;
+
+        let mut opts = input.options.clone();
+        opts.draft_demoted = opts.draft_demoted || self.draft_demoted;
+
+        let plan = plan_inference_pool_with_options(
+            input.cluster_epoch,
+            &input.coordinator_ip,
+            &input.auth_token,
+            &input.primary_node,
+            &input.remote_workers,
+            &input.model_tag,
+            &input.model_digest,
+            input.model_gguf_mb,
+            input.kv_cache_mb,
+            input.primary_max_slots,
+            input.ctx_size,
+            &opts,
+        );
+
+        let previous = self
+            .state
+            .active_topology()
+            .cloned()
+            .unwrap_or_default();
+
+        // Idempotency check: identical topology fingerprint never triggers redundant reloads.
+        if !previous.applied_fingerprint.is_empty()
+            && previous.applied_fingerprint == plan.desired_topology_fingerprint
+        {
+            let mut updated = previous;
+            updated.node_activities = plan.node_activities.clone();
+            updated.pipeline_stages = plan.per_node_layers.clone();
+            self.state = OrchestratorState::from_active(updated);
+            self.publish_snapshot();
+            return;
+        }
+
+        let need_restart = requires_llama_server_restart(&previous, &plan);
+
+        // Zero-restart fast path for Solo <-> ParallelSlots <-> SpeculativeDraft transitions.
+        if !need_restart {
+            self.hooks.assign_worker_units(&plan);
+            let _ = self
+                .hooks
+                .push_router_backends(input.router_base_url.clone(), plan.router_payload.clone())
+                .await;
+            let _ = self
+                .hooks
+                .push_router_bridge_config(
+                    input.router_base_url.clone(),
+                    plan.draft_assignment.clone(),
+                    input.cluster_epoch,
+                )
+                .await;
+            let next_topo = ActiveTopology {
+                pool_mode: plan.pool_mode,
+                applied_fingerprint: plan.desired_topology_fingerprint.clone(),
+                device_order: plan.device_order.clone(),
+                rpc_endpoints: plan.rpc_endpoints.clone(),
+                tensor_split: plan.tensor_split.clone(),
+                pipeline_stages: plan.per_node_layers.clone(),
+                node_activities: plan.node_activities.clone(),
+                draft_assignment: plan.draft_assignment.clone(),
+                measured_tok_per_sec: previous.measured_tok_per_sec,
+                speculative_accept_rate: if plan.draft_assignment.is_some() {
+                    previous.speculative_accept_rate
+                } else {
+                    None
+                },
+            };
+            self.last_error = None;
+            self.state = OrchestratorState::from_active(next_topo);
+            self.publish_snapshot();
+            return;
+        }
+
+        // Full reload path:
+        // 1) Arm hold queue BEFORE draining (so continuous traffic cannot starve drain).
+        let load_timeout = compute_rpc_load_timeout(
+            plan.remote_rpc_bytes_estimate,
+            estimate_link_bytes_per_sec(plan.slowest_rpc_link_class),
+        );
+        let hold_timeout_ms = (load_timeout.as_millis() as u64).clamp(15_000, 60_000);
+        if let Err(e) = self
+            .hooks
+            .set_router_reconfiguring(input.router_base_url.clone(), true, hold_timeout_ms)
+            .await
+        {
+            self.last_error = Some(format!("Hold queue arm warning: {e}"));
+        }
+
+        // 2) Enter Draining state and poll GET /internal/cluster/pool-stats up to drain_grace.
+        let started_at = Instant::now();
+        let deadline = started_at + self.drain_grace;
+        self.state = OrchestratorState::Draining {
+            previous: Box::new(previous.clone()),
+            target: Box::new(plan.clone()),
+            started_at,
+            deadline,
+            reason: reason.clone(),
+        };
+        self.publish_snapshot();
+
+        while Instant::now() < deadline {
+            if self.hooks.is_training_active() {
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                    .await;
+                self.hooks.clear_inference_work_units();
+                self.state = OrchestratorState::TrainingPaused {
+                    resume_hint_fingerprint: None,
+                    paused_at: Utc::now(),
+                };
+                self.publish_snapshot();
+                return;
+            }
+            match self
+                .hooks
+                .query_router_active_slots(input.router_base_url.clone())
+                .await
+            {
+                Ok((0, _)) => break,
+                Ok((_, _)) => {
+                    tokio::time::sleep(Duration::from_millis(DRAIN_POLL_INTERVAL_MS)).await;
+                }
+                Err(_) => break,
+            }
+        }
+
+        // 3) Dispatch WorkUnitSpec::RpcBackbone to target workers and await WorkerPhase::RpcServing.
+        self.hooks.assign_worker_units(&plan);
+        let rpc_node_ids: Vec<String> = plan
+            .assignments
+            .iter()
+            .filter(|a| matches!(a.work_unit, WorkUnitSpec::RpcBackbone { .. }))
+            .map(|a| a.node_id.clone())
+            .collect();
+        if !rpc_node_ids.is_empty() {
+            let ready_deadline = Instant::now() + self.worker_ready_timeout;
+            while Instant::now() < ready_deadline {
+                if self.hooks.workers_rpc_ready(&rpc_node_ids) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+
+        // 4) Enter Reconfiguring and reload ONLY llama-server (jstack-router stays alive on :11434).
+        self.state = OrchestratorState::Reconfiguring {
+            previous: Box::new(previous.clone()),
+            target: Box::new(plan.clone()),
+            started_at: Instant::now(),
+            reason,
+        };
+        self.publish_snapshot();
+
+        let reconf_opts = RpcPoolReconfigureOptions {
+            device_order: plan.device_order.clone(),
+            rpc_endpoints: plan.rpc_endpoints.clone(),
+            tensor_split: if plan.tensor_split.is_empty() {
+                None
+            } else {
+                Some(plan.tensor_split.clone())
+            },
+            load_timeout,
+            hold_timeout_ms,
+            router_reconfiguring_url: Some(input.router_base_url.clone()),
+        };
+
+        let reload_res = self
+            .hooks
+            .reload_llama_server(input.state_dir.clone(), input.engine_dir.clone(), reconf_opts)
+            .await;
+
+        match reload_res {
+            Ok(outcome) if outcome.ok => {
+                let _ = self.hooks.verify_engine_props_healthy().await;
+                let _ = self
+                    .hooks
+                    .push_router_backends(input.router_base_url.clone(), plan.router_payload.clone())
+                    .await;
+                let _ = self
+                    .hooks
+                    .push_router_bridge_config(
+                        input.router_base_url.clone(),
+                        plan.draft_assignment.clone(),
+                        input.cluster_epoch,
+                    )
+                    .await;
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                    .await;
+
+                let next_topo = ActiveTopology {
+                    pool_mode: plan.pool_mode,
+                    applied_fingerprint: plan.desired_topology_fingerprint.clone(),
+                    device_order: plan.device_order.clone(),
+                    rpc_endpoints: plan.rpc_endpoints.clone(),
+                    tensor_split: plan.tensor_split.clone(),
+                    pipeline_stages: plan.per_node_layers.clone(),
+                    node_activities: plan.node_activities.clone(),
+                    draft_assignment: plan.draft_assignment.clone(),
+                    measured_tok_per_sec: previous.measured_tok_per_sec,
+                    speculative_accept_rate: if plan.draft_assignment.is_some() {
+                        previous.speculative_accept_rate
+                    } else {
+                        None
+                    },
+                };
+                self.last_error = None;
+                self.state = OrchestratorState::from_active(next_topo);
+            }
+            Ok(outcome) => {
+                // Reload returned ok=false (already rolled back .bak + restarted fallback).
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                    .await;
+                self.last_error = outcome.error_detail.or(Some(outcome.message));
+                self.state = OrchestratorState::from_active(previous);
+            }
+            Err(err) => {
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                    .await;
+                self.last_error = Some(err);
+                self.state = OrchestratorState::from_active(previous);
+            }
+        }
+        self.publish_snapshot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::models::{ClusterNodeCapability, DraftModelDescriptor, WorkerPhase};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockHooks {
+        input: Mutex<ReconcileInput>,
+        training: AtomicBool,
+        active_slots: AtomicUsize,
+        rpc_ready: AtomicBool,
+        reload_should_fail: AtomicBool,
+        reload_calls: AtomicUsize,
+        reconfig_log: Mutex<Vec<bool>>,
+        assigned_modes: Mutex<Vec<InferencePoolMode>>,
+        bridge_active_log: Mutex<Vec<bool>>,
+    }
+
+    impl MockHooks {
+        fn new(input: ReconcileInput) -> Arc<Self> {
+            Arc::new(Self {
+                input: Mutex::new(input),
+                training: AtomicBool::new(false),
+                active_slots: AtomicUsize::new(0),
+                rpc_ready: AtomicBool::new(true),
+                reload_should_fail: AtomicBool::new(false),
+                reload_calls: AtomicUsize::new(0),
+                reconfig_log: Mutex::new(Vec::new()),
+                assigned_modes: Mutex::new(Vec::new()),
+                bridge_active_log: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl OrchestratorRuntimeHooks for MockHooks {
+        fn collect_input(&self) -> ReconcileInput {
+            self.input.lock().unwrap().clone()
+        }
+        fn is_training_active(&self) -> bool {
+            self.training.load(Ordering::Acquire)
+        }
+        fn assign_worker_units(&self, plan: &InferencePoolPlan) {
+            self.assigned_modes.lock().unwrap().push(plan.pool_mode);
+        }
+        fn clear_inference_work_units(&self) {}
+        fn workers_rpc_ready(&self, _node_ids: &[String]) -> bool {
+            self.rpc_ready.load(Ordering::Acquire)
+        }
+        fn set_router_reconfiguring(
+            &self,
+            _url: String,
+            reconfiguring: bool,
+            _hold_ms: u64,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            self.reconfig_log.lock().unwrap().push(reconfiguring);
+            Box::pin(async { Ok(()) })
+        }
+        fn query_router_active_slots(
+            &self,
+            _url: String,
+        ) -> BoxFuture<'_, Result<(usize, Option<f64>), String>> {
+            let n = self.active_slots.load(Ordering::Acquire);
+            Box::pin(async move { Ok((n, Some(42.5))) })
+        }
+        fn push_router_backends(
+            &self,
+            _url: String,
+            _payload: RouterBackendsPushPayload,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn push_router_bridge_config(
+            &self,
+            _url: String,
+            draft: Option<DraftHelperAssignment>,
+            _epoch: u64,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            self.bridge_active_log.lock().unwrap().push(draft.is_some());
+            Box::pin(async { Ok(()) })
+        }
+        fn reload_llama_server(
+            &self,
+            _sd: PathBuf,
+            _ed: PathBuf,
+            opts: RpcPoolReconfigureOptions,
+        ) -> BoxFuture<'_, Result<RpcPoolReconfigureOutcome, String>> {
+            self.reload_calls.fetch_add(1, Ordering::AcqRel);
+            let fail = self.reload_should_fail.load(Ordering::Acquire);
+            Box::pin(async move {
+                if fail {
+                    Ok(RpcPoolReconfigureOutcome {
+                        ok: false,
+                        rolled_back: true,
+                        rpc_endpoints: Vec::new(),
+                        message: "simulated reload failure".to_string(),
+                        error_detail: Some("health check failed".to_string()),
+                    })
+                } else {
+                    Ok(RpcPoolReconfigureOutcome {
+                        ok: true,
+                        rolled_back: false,
+                        rpc_endpoints: opts.rpc_endpoints,
+                        message: "ok".to_string(),
+                        error_detail: None,
+                    })
+                }
+            })
+        }
+        fn verify_engine_props_healthy(&self) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn sample_input(model_gguf_mb: u64, worker_contribute: bool, wifi_worker: bool) -> ReconcileInput {
+        let primary = ClusterNodeCapability {
+            node_id: "server-1".into(),
+            host_name: "SERVERPC".into(),
+            role: "server".into(),
+            contribute_hardware: true,
+            online: true,
+            gpu_name: "RTX PRO 4000 Blackwell".into(),
+            vram_total_mb: 24576,
+            vram_free_mb: 23000,
+            gpu_bw_gbps: Some(672.0),
+            link_class: WireLinkClass::EthernetSwitch,
+            preferred_ip: "192.168.1.10".into(),
+            llama_cpp_ready: true,
+            rpc_server_ready: true,
+            ..Default::default()
+        };
+        let worker = ClusterNodeCapability {
+            node_id: "host-1".into(),
+            host_name: "HOSTPC".into(),
+            role: "host".into(),
+            contribute_hardware: worker_contribute,
+            online: true,
+            gpu_name: "NVIDIA GeForce RTX 5080".into(),
+            vram_total_mb: 16384,
+            vram_free_mb: 14500,
+            gpu_bw_gbps: Some(960.0),
+            link_class: if wifi_worker {
+                WireLinkClass::LanWifi
+            } else {
+                WireLinkClass::EthernetSwitch
+            },
+            preferred_ip: "192.168.1.20".into(),
+            llama_cpp_ready: true,
+            rpc_server_ready: true,
+            worker_phase: WorkerPhase::RpcServing,
+            ..Default::default()
+        };
+        ReconcileInput {
+            cluster_epoch: 1,
+            coordinator_ip: "192.168.1.10".into(),
+            auth_token: "tok".into(),
+            primary_node: primary,
+            remote_workers: vec![worker],
+            model_tag: "muse-glimmer-1.5:q8_0".into(),
+            model_digest: "sha256-glimmer".into(),
+            model_gguf_mb,
+            kv_cache_mb: 2048,
+            primary_max_slots: 4,
+            ctx_size: 16384,
+            options: InferencePoolOptions {
+                model_layers: Some(52),
+                ..Default::default()
+            },
+            training_active: false,
+            router_base_url: "http://127.0.0.1:11434".into(),
+            state_dir: PathBuf::from("."),
+            engine_dir: PathBuf::from("."),
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_handles_oversized_wifi_pipeline_idempotency_contribute_toggle_and_training() {
+        let hooks = MockHooks::new(sample_input(31_000, true, true));
+        let (handle, join) = InferenceOrchestratorActor::spawn(
+            hooks.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+
+        // 1. Oversized model with Wi-Fi contributing worker -> transitions to WiredRpc (1 reload).
+        handle.request_reconcile(TransitionReason::Startup);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = handle.snapshot();
+        assert_eq!(snap.orchestrator_phase, "wired_rpc");
+        assert_eq!(snap.pool_mode, InferencePoolMode::WiredRpc);
+        assert_eq!(snap.device_order, vec!["CUDA0", "RPC0"]);
+        assert_eq!(snap.pipeline_stages.len(), 2);
+        assert_eq!(snap.node_activities.len(), 2);
+        assert_eq!(hooks.reload_calls.load(Ordering::Acquire), 1);
+
+        // 2. Identical reconcile is idempotent (still 1 reload).
+        handle.request_reconcile(TransitionReason::LeaseChanged);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hooks.reload_calls.load(Ordering::Acquire), 1);
+
+        // 3. Flip Contribute OFF -> reloads back to Solo cleanly.
+        hooks.input.lock().unwrap().remote_workers[0].contribute_hardware = false;
+        handle.request_reconcile(TransitionReason::ConfigChanged);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap_off = handle.snapshot();
+        assert_eq!(snap_off.orchestrator_phase, "solo");
+        assert_eq!(snap_off.pool_mode, InferencePoolMode::Solo);
+        assert_eq!(hooks.reload_calls.load(Ordering::Acquire), 2);
+        assert!(hooks.reconfig_log.lock().unwrap().ends_with(&[false]));
+
+        // 4. Training preemption enters TrainingPaused and ignores reconciles until TrainingEnded.
+        hooks.training.store(true, Ordering::Release);
+        handle.notify_training_started();
+        handle.request_reconcile(TransitionReason::LeaseChanged);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(handle.snapshot().orchestrator_phase, "training_paused");
+        assert_eq!(hooks.reload_calls.load(Ordering::Acquire), 2);
+
+        // 5. Training ends + Contribute ON -> automatically resumes WiredRpc.
+        hooks.input.lock().unwrap().remote_workers[0].contribute_hardware = true;
+        hooks.training.store(false, Ordering::Release);
+        handle.notify_training_ended();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(handle.snapshot().orchestrator_phase, "wired_rpc");
+        assert_eq!(hooks.reload_calls.load(Ordering::Acquire), 3);
+
+        handle.shutdown();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn orchestrator_zero_restart_speculative_draft_and_low_accept_auto_demotion() {
+        let mut inp = sample_input(10_000, true, false);
+        inp.remote_workers[0].available_draft_models.push(DraftModelDescriptor {
+            tag: "dflash-2:q4".into(),
+            digest: "sha256-draft".into(),
+            path: "C:\\models\\dflash-2.gguf".into(),
+            family: "muse".into(),
+            size_mb: 1900,
+        });
+        let hooks = MockHooks::new(inp);
+        let (handle, join) = InferenceOrchestratorActor::spawn(
+            hooks.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+
+        handle.request_reconcile(TransitionReason::Startup);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(handle.snapshot().pool_mode, InferencePoolMode::SpeculativeDraft);
+        assert_eq!(hooks.reload_calls.load(Ordering::Acquire), 0);
+
+        // Low acceptance rate (< 0.25 over >= 200 tokens) auto-demotes to ParallelSlots with 0 restarts!
+        handle.record_telemetry(Some(52.0), 30, 220);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = handle.snapshot();
+        assert_eq!(snap.pool_mode, InferencePoolMode::ParallelSlots);
+        assert_eq!(hooks.reload_calls.load(Ordering::Acquire), 0);
+        assert!(snap.measured_tok_per_sec.is_some());
+
+        handle.shutdown();
+        let _ = join.await;
+    }
+}

@@ -25,6 +25,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace as dc_replace
 import faulthandler
 import gc
+import importlib
 import inspect
 import ipaddress
 import json
@@ -76,6 +77,107 @@ import grpo_rewards
 import method_runners
 import pipeline_parallel_runner
 from status_writer import normalize_dataset_ids, read_status, update_status
+
+try:
+    import wire_codec  # type: ignore
+except ImportError:
+    wire_codec = None  # type: ignore
+
+try:
+    import async_diloco_merge  # type: ignore
+except ImportError:
+    async_diloco_merge = None  # type: ignore
+
+
+def _get_wire_codec() -> Any:
+    """Resolve `wire_codec` defensively (supports parallel module creation during staging)."""
+    global wire_codec
+    if wire_codec is None:
+        try:
+            wire_codec = importlib.import_module("wire_codec")
+        except Exception:
+            return None
+    return wire_codec
+
+
+def _get_async_diloco_merge() -> Any:
+    """Resolve `async_diloco_merge` defensively (supports parallel module creation during staging)."""
+    global async_diloco_merge
+    if async_diloco_merge is None:
+        try:
+            async_diloco_merge = importlib.import_module("async_diloco_merge")
+        except Exception:
+            return None
+    return async_diloco_merge
+
+
+def _clone_weights_cpu_light(weights: Mapping[str, Any]) -> Dict[str, Any]:
+    """Detach and copy tensor state onto CPU without retaining autograd graphs."""
+    out: Dict[str, Any] = {}
+    torch_mod = sys.modules.get("torch")
+    for k, v in weights.items():
+        if torch_mod is not None and isinstance(v, torch_mod.Tensor):
+            t = v.detach().cpu()
+            if t.is_floating_point() and t.dtype not in (torch_mod.bfloat16, torch_mod.float16, torch_mod.float32):
+                t = t.to(dtype=torch_mod.float32)
+            out[str(k)] = t.clone()
+        elif hasattr(v, "copy") and callable(v.copy):
+            out[str(k)] = v.copy()
+        elif isinstance(v, list):
+            out[str(k)] = json.loads(json.dumps(v))
+        else:
+            out[str(k)] = v
+    return out
+
+
+class _FallbackAnchorCheckpointRing:
+    """Minimal LRU anchor ring used only if `async_diloco_merge` is not yet importable."""
+
+    def __init__(self, max_entries: int = 4) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self._entries: Dict[int, Dict[str, Any]] = {}
+        self._order: List[int] = []
+
+    def put(
+        self,
+        round_num: int,
+        raw_sha256: str,
+        weights: Mapping[str, Any],
+        *,
+        disk_path: Optional[Path] = None,
+    ) -> None:
+        r = int(round_num)
+        self._entries[r] = {
+            "round_num": r,
+            "raw_sha256": str(raw_sha256 or "").strip().lower(),
+            "weights": _clone_weights_cpu_light(weights),
+            "disk_path": Path(disk_path) if disk_path is not None else None,
+        }
+        if r in self._order:
+            self._order.remove(r)
+        self._order.append(r)
+        while len(self._order) > self.max_entries:
+            evicted = self._order.pop(0)
+            self._entries.pop(evicted, None)
+
+    def get(self, round_num: int) -> Optional[Dict[str, Any]]:
+        return self._entries.get(int(round_num))
+
+    def get_weights(self, round_num: int) -> Optional[Dict[str, Any]]:
+        ent = self._entries.get(int(round_num))
+        return dict(ent["weights"]) if ent is not None else None
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._order.clear()
+
+    def record_rollback(self, round_num: int, raw_sha256: str = "", weights: Optional[Mapping[str, Any]] = None) -> None:
+        self.clear()
+        if weights is not None:
+            self.put(round_num, raw_sha256, weights)
+
+    def __len__(self) -> int:
+        return len(self._entries)
 from train_lora import (
     EXIT_OOM_STEPDOWN,
     _is_finite,
@@ -1088,7 +1190,9 @@ def evaluate_testing_loss(
     was_training = bool(getattr(model, "training", False))
     cuda_avail = bool(getattr(torch, "cuda", None) is not None and torch.cuda.is_available())
     default_dev = torch.device("cuda:0") if cuda_avail else torch.device("cpu")
-    device = next((p.device for p in model.parameters() if getattr(p.device, "type", "") == "cuda"), default_dev)
+    first_param_dev = next((p.device for p in model.parameters()), None)
+    cuda_param_dev = next((p.device for p in model.parameters() if getattr(p.device, "type", "") == "cuda"), None)
+    device = cuda_param_dev if cuda_param_dev is not None else (first_param_dev if first_param_dev is not None else default_dev)
     amp_dtype = resolve_amp_dtype(torch) if getattr(device, "type", "") == "cuda" else None
     model.eval()
     loss_fct = torch.nn.CrossEntropyLoss(reduction="none", ignore_index=-100)
@@ -1418,6 +1522,31 @@ def compute_cluster_round_metrics(
         "clusterSpeedupRatio": speedup,
         "totalSamplesAcrossNodes": tot_samples,
         "roundWallSec": round(wall_s, 3),
+    }
+
+
+def compute_monotonic_speedup_telemetry(
+    *,
+    baseline_stack_sps: Optional[float],
+    current_stack_sps: Optional[float],
+    solo_baseline_sps: Optional[float] = None,
+) -> Dict[str, Optional[float]]:
+    """Compute Invariant #0 monotonic speedup fields (`baselineStackSps`, `currentStackSps`, `monotonicSpeedupPct`)."""
+    base_val: Optional[float] = None
+    for cand in (baseline_stack_sps, solo_baseline_sps):
+        if _is_finite(cand) and float(cand) > 0.0:  # type: ignore[arg-type]
+            base_val = round(float(cand), 4)  # type: ignore[arg-type]
+            break
+    cur_val: Optional[float] = None
+    if _is_finite(current_stack_sps) and float(current_stack_sps) > 0.0:  # type: ignore[arg-type]
+        cur_val = round(float(current_stack_sps), 4)  # type: ignore[arg-type]
+    pct_val: Optional[float] = None
+    if base_val is not None and base_val > 0.0 and cur_val is not None and cur_val > 0.0:
+        pct_val = round(((cur_val - base_val) / base_val) * 100.0, 2)
+    return {
+        "baselineStackSps": base_val,
+        "currentStackSps": cur_val,
+        "monotonicSpeedupPct": pct_val,
     }
 
 
@@ -1946,6 +2075,8 @@ class DynamicClusterRoundSession:
         pipeline_stage0_supported: bool = False,
         master_addr: Optional[str] = None,
         master_port: Optional[int] = None,
+        max_async_staleness: int = 2,
+        anchor_ring_max_entries: int = 4,
     ) -> None:
         self.client = cluster_client.ClusterControlClient(
             coordinator_url=coordinator_url,
@@ -1973,6 +2104,9 @@ class DynamicClusterRoundSession:
         self.pipeline_stage0_supported = bool(pipeline_stage0_supported)
         self.master_addr: Optional[str] = str(master_addr).strip() if master_addr else None
         self.master_port: Optional[int] = int(master_port) if master_port is not None else None
+        self.max_async_staleness: int = max(0, int(max_async_staleness))
+        self.anchor_ring_max_entries: int = max(4, int(anchor_ring_max_entries))
+        self.anchor_ring: Any = self._create_anchor_ring(self.anchor_ring_max_entries)
         self.outer_momentum_state: Optional[Dict[str, Any]] = None
         self.round_history: List[Dict[str, Any]] = []
         self._warm_remote_nodes: set[str] = set()
@@ -1980,6 +2114,727 @@ class DynamicClusterRoundSession:
         self.last_degraded_solo_reason: Optional[str] = None
         self.last_checkpoint_round: int = 0
         self.last_checkpoint_sha256: str = ""
+        # Bounded-async & Invariant #0 monotonic speedup runtime telemetry
+        self.active_async_node_ids: List[str] = []
+        self.async_accepted_count: int = 0
+        self.async_rejected_stale_count: int = 0
+        self.async_rejected_cosine_count: int = 0
+        self.async_quarantined_count: int = 0
+        self.async_pending_count: int = 0
+        self.last_staleness_tau: Optional[int] = None
+        self.last_delta_compression_ratio: Optional[float] = None
+        self.last_async_telemetry: Dict[str, Any] = {}
+        self.baseline_stack_sps: Optional[float] = None
+        self.current_stack_sps: Optional[float] = None
+        self.monotonic_speedup_pct: Optional[float] = None
+        self.auto_rerouted_reason: Optional[str] = None
+        self._pending_tier3_grpo_round: Optional[int] = None
+        self._pending_tier3_dpo_round: Optional[int] = None
+
+    @staticmethod
+    def _create_anchor_ring(max_entries: int) -> Any:
+        adm = _get_async_diloco_merge()
+        if adm is not None and hasattr(adm, "AnchorCheckpointRing"):
+            try:
+                return adm.AnchorCheckpointRing(max_entries=max(1, int(max_entries)))
+            except TypeError:
+                return adm.AnchorCheckpointRing(max(1, int(max_entries)))
+        return _FallbackAnchorCheckpointRing(max_entries=max(1, int(max_entries)))
+
+    def _ensure_native_anchor_ring(self) -> Any:
+        """Upgrade fallback anchor ring to `async_diloco_merge.AnchorCheckpointRing` if loaded later."""
+        adm = _get_async_diloco_merge()
+        if (
+            adm is not None
+            and hasattr(adm, "AnchorCheckpointRing")
+            and isinstance(self.anchor_ring, _FallbackAnchorCheckpointRing)
+        ):
+            new_ring = self._create_anchor_ring(self.anchor_ring_max_entries)
+            for r in list(self.anchor_ring._order):
+                ent = self.anchor_ring._entries.get(r)
+                if ent is not None:
+                    self._ring_put(new_ring, r, ent["raw_sha256"], ent["weights"], disk_path=ent.get("disk_path"))
+            self.anchor_ring = new_ring
+        return self.anchor_ring
+
+    @staticmethod
+    def _ring_put(
+        ring: Any,
+        round_num: int,
+        raw_sha256: str,
+        weights: Mapping[str, Any],
+        *,
+        disk_path: Optional[Path] = None,
+    ) -> None:
+        for method_name in ("put", "record", "add", "push", "store"):
+            fn = getattr(ring, method_name, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = inspect.signature(fn)
+                params = sig.parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                kwargs: Dict[str, Any] = {}
+                for k, v in (
+                    ("round_num", int(round_num)),
+                    ("round", int(round_num)),
+                    ("raw_sha256", str(raw_sha256 or "")),
+                    ("sha256", str(raw_sha256 or "")),
+                    ("weights", weights),
+                    ("weights_bf16_cpu", weights),
+                    ("state_dict", weights),
+                    ("disk_path", disk_path),
+                ):
+                    if k in params and k not in kwargs:
+                        kwargs[k] = v
+                if kwargs:
+                    fn(**kwargs)
+                    return
+                if has_var_kw:
+                    fn(round_num=int(round_num), raw_sha256=str(raw_sha256 or ""), weights=weights, disk_path=disk_path)
+                    return
+                fn(int(round_num), str(raw_sha256 or ""), weights)
+                return
+            except TypeError:
+                try:
+                    fn(int(round_num), str(raw_sha256 or ""), weights)
+                    return
+                except Exception:
+                    continue
+            except Exception:
+                continue
+
+    def _record_anchor_checkpoint(
+        self,
+        round_num: int,
+        raw_sha256: str,
+        weights: Mapping[str, Any],
+        *,
+        disk_path: Optional[Path] = None,
+    ) -> None:
+        ring = self._ensure_native_anchor_ring()
+        self._ring_put(ring, int(round_num), str(raw_sha256 or ""), weights, disk_path=disk_path)
+
+    def _get_anchor_weights(self, round_num: int) -> Optional[Dict[str, Any]]:
+        ring = self._ensure_native_anchor_ring()
+        for attr in ("get_weights", "load_weights"):
+            fn = getattr(ring, attr, None)
+            if callable(fn):
+                try:
+                    w = fn(int(round_num))
+                    if isinstance(w, Mapping) and w:
+                        return dict(w)
+                except Exception:
+                    pass
+        fn_get = getattr(ring, "get", None)
+        if callable(fn_get):
+            try:
+                ent = fn_get(int(round_num))
+                if ent is None:
+                    return None
+                if isinstance(ent, Mapping):
+                    w = ent.get("weights") or ent.get("weights_bf16_cpu")
+                    return dict(w) if isinstance(w, Mapping) else None
+                for field_name in ("weights", "weights_bf16_cpu"):
+                    w = getattr(ent, field_name, None)
+                    if isinstance(w, Mapping):
+                        return dict(w)
+            except Exception:
+                return None
+        return None
+
+    def _encode_checkpoint_and_sidecar(
+        self,
+        weights: Mapping[str, Any],
+        *,
+        adapter_config: Mapping[str, Any],
+        fmt: str = "safetensors",
+        metadata: Optional[Dict[str, str]] = None,
+    ) -> Tuple[bytes, str, str, Optional[bytes], Optional[float]]:
+        """Encode canonical uncompressed `.bin` checkpoint + optional lossless `.bin.zst` sidecar."""
+        norm_in = str(fmt or "safetensors").strip().lower()
+        canonical_req = "safetensors" if norm_in in ("safetensors", "safetensors+zstd", "auto", "") else norm_in
+        ckpt_bytes, ckpt_sha, ckpt_fmt = cluster_trainer.serialize_weights_payload(
+            weights,
+            adapter_config=adapter_config,
+            fmt=canonical_req,
+            metadata=metadata,
+        )
+        sidecar_bytes: Optional[bytes] = None
+        comp_ratio: Optional[float] = None
+        if ckpt_fmt == "safetensors" and ckpt_bytes:
+            wc = _get_wire_codec()
+            if wc is not None and callable(getattr(wc, "supports_zstd", None)):
+                try:
+                    if wc.supports_zstd():
+                        # Compress exact canonical safetensors bytes so raw_sha256 matches 100% byte-for-byte
+                        compress_fn = getattr(wc, "compress_zstd", None) or getattr(wc, "compress_zstd_bytes", None)
+                        if callable(compress_fn):
+                            cand = bytes(compress_fn(ckpt_bytes))
+                            if cand and cand.startswith(b"\x28\xb5\x2f\xfd"):
+                                sidecar_bytes = cand
+                        else:
+                            try:
+                                import compression.zstd as _py_zstd  # type: ignore
+
+                                cand = bytes(_py_zstd.compress(ckpt_bytes, level=3))
+                                if cand.startswith(b"\x28\xb5\x2f\xfd"):
+                                    sidecar_bytes = cand
+                            except Exception:
+                                try:
+                                    import zstandard as _zstd  # type: ignore
+
+                                    cand = bytes(_zstd.ZstdCompressor(level=3).compress(ckpt_bytes))
+                                    if cand.startswith(b"\x28\xb5\x2f\xfd"):
+                                        sidecar_bytes = cand
+                                except Exception:
+                                    sidecar_bytes = None
+                        if sidecar_bytes and len(sidecar_bytes) > 0:
+                            comp_ratio = round(float(len(ckpt_bytes)) / float(len(sidecar_bytes)), 3)
+                except Exception:
+                    sidecar_bytes = None
+        return ckpt_bytes, ckpt_sha, ckpt_fmt, sidecar_bytes, comp_ratio
+
+    def _upload_checkpoint_with_async_meta(
+        self,
+        round_num: int,
+        ckpt_bytes: bytes,
+        *,
+        sha256_hex: str,
+        fmt: str,
+        adapter_version: str,
+        consumed_async_keys: Optional[Sequence[str]] = None,
+        async_telemetry: Optional[Mapping[str, Any]] = None,
+        sidecar_zstd_bytes: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        """Publish canonical checkpoint + optional `.bin.zst` sidecar + crash-safe async drain metadata."""
+        upload_fn = self.client.upload_checkpoint
+        kwargs: Dict[str, Any] = {
+            "sha256_hex": sha256_hex,
+            "fmt": fmt,
+            "adapter_version": adapter_version,
+        }
+        extra_hdrs: Dict[str, str] = {}
+        keys_clean = [str(k).strip() for k in (consumed_async_keys or []) if str(k).strip()]
+        telem_clean = dict(async_telemetry) if async_telemetry else None
+
+        try:
+            sig = inspect.signature(upload_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params = {}
+            has_var_kw = False
+
+        if keys_clean:
+            if "consumed_async_keys" in params or has_var_kw:
+                kwargs["consumed_async_keys"] = keys_clean
+            else:
+                extra_hdrs["X-Oflo-Consumed-Async-Keys"] = ",".join(keys_clean)
+        if telem_clean:
+            if "async_telemetry" in params or has_var_kw:
+                kwargs["async_telemetry"] = telem_clean
+            else:
+                extra_hdrs["X-Oflo-Async-Telemetry"] = json.dumps(telem_clean, separators=(",", ":"))
+        if sidecar_zstd_bytes and ("sidecar_zstd_bytes" in params or has_var_kw):
+            kwargs["sidecar_zstd_bytes"] = sidecar_zstd_bytes
+        if extra_hdrs:
+            kwargs["extra_headers"] = extra_hdrs
+
+        return upload_fn(int(round_num), ckpt_bytes, **kwargs)
+
+    def _decode_delta_entry(
+        self,
+        d_entry: Mapping[str, Any],
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], str, int, int]:
+        """Resolve & decode a sync or async delta entry (supports lossless `safetensors+zstd`).
+
+        Returns `(weights, adapter_cfg, fmt, wire_bytes, raw_bytes)`.
+        """
+        raw_b, verified_sha, d_fmt = self.client.resolve_delta_payload_bytes(d_entry)
+        wire_bytes = len(raw_b)
+        norm_fmt = str(d_fmt or d_entry.get("format") or d_entry.get("deltaFormat") or "safetensors").strip().lower()
+        is_zstd = norm_fmt == "safetensors+zstd" or raw_b[:4] == b"\x28\xb5\x2f\xfd"
+        raw_sha_expected = str(d_entry.get("rawSha256") or d_entry.get("raw_sha256") or "").strip() or None
+        raw_bytes = int(d_entry.get("rawBytes") or d_entry.get("raw_bytes") or wire_bytes)
+
+        wc = _get_wire_codec()
+        if wc is not None and (is_zstd or norm_fmt == "safetensors") and callable(getattr(wc, "decode_lora_wire_payload", None)):
+            try:
+                dec_fn = wc.decode_lora_wire_payload
+                sig = inspect.signature(dec_fn)
+                params = sig.parameters
+                dec_kwargs: Dict[str, Any] = {}
+                if "expected_wire_sha256" in params:
+                    dec_kwargs["expected_wire_sha256"] = verified_sha
+                elif "expected_sha256" in params:
+                    dec_kwargs["expected_sha256"] = verified_sha
+                if raw_sha_expected and "expected_raw_sha256" in params:
+                    dec_kwargs["expected_raw_sha256"] = raw_sha_expected
+                if "fmt" in params:
+                    dec_kwargs["fmt"] = "safetensors+zstd" if is_zstd else norm_fmt
+                decoded = dec_fn(raw_b, **dec_kwargs)
+                if isinstance(decoded, tuple):
+                    weights = decoded[0]
+                    meta = decoded[1] if len(decoded) > 1 else None
+                    acfg: Optional[Dict[str, Any]] = None
+                    if isinstance(meta, Mapping):
+                        if "oflo_adapter_config_json" in meta:
+                            try:
+                                acfg = json.loads(str(meta["oflo_adapter_config_json"]))
+                            except Exception:
+                                acfg = None
+                        elif "r" in meta or "lora_alpha" in meta:
+                            acfg = dict(meta)
+                    return dict(weights), acfg, ("safetensors+zstd" if is_zstd else norm_fmt), wire_bytes, raw_bytes
+                if isinstance(decoded, Mapping):
+                    w_map = decoded.get("weights") or decoded.get("tensors") or decoded
+                    acfg_map = decoded.get("adapter_config") or decoded.get("adapterConfig")
+                    rb = int(decoded.get("raw_bytes") or raw_bytes)
+                    return dict(w_map), (dict(acfg_map) if isinstance(acfg_map, Mapping) else None), ("safetensors+zstd" if is_zstd else norm_fmt), wire_bytes, rb
+            except Exception as wc_exc:
+                if is_zstd:
+                    raise ValueError(f"Failed decoding safetensors+zstd delta via wire_codec: {wc_exc}") from wc_exc
+
+        remote_w, remote_acfg = cluster_trainer.deserialize_weights_payload(
+            raw_b,
+            expected_sha256=verified_sha,
+            fmt="safetensors+zstd" if is_zstd else norm_fmt,
+        )
+        return dict(remote_w), remote_acfg, ("safetensors+zstd" if is_zstd else norm_fmt), wire_bytes, raw_bytes
+
+    @staticmethod
+    def _extract_async_deltas_from_barrier(barrier: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+        raw_obj = barrier.get("raw") if isinstance(barrier.get("raw"), Mapping) else {}
+        entries = (
+            barrier.get("asyncDeltas")
+            or barrier.get("async_deltas")
+            or raw_obj.get("asyncDeltas")
+            or raw_obj.get("async_deltas")
+            or []
+        )
+        return [e for e in entries if isinstance(e, Mapping)]
+
+    @staticmethod
+    def _extract_async_node_ids(
+        round_info: Optional[Mapping[str, Any]] = None,
+        barrier: Optional[Mapping[str, Any]] = None,
+    ) -> List[str]:
+        out: List[str] = []
+        seen: set[str] = set()
+
+        def _add(val: Any) -> None:
+            s = str(val or "").strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                out.append(s)
+
+        for container in (round_info, barrier):
+            if not isinstance(container, Mapping):
+                continue
+            raw_obj = container.get("raw") if isinstance(container.get("raw"), Mapping) else {}
+            plan_obj = raw_obj.get("plan") if isinstance(raw_obj.get("plan"), Mapping) else {}
+            for src in (container, raw_obj, plan_obj):
+                for key in ("asyncNodeIds", "async_node_ids", "asyncNodes", "async_nodes", "asyncTrainerNodeIds"):
+                    vals = src.get(key)
+                    if isinstance(vals, (list, tuple)):
+                        for item in vals:
+                            if isinstance(item, Mapping):
+                                _add(item.get("nodeId") or item.get("node_id"))
+                            else:
+                                _add(item)
+                for p in src.get("participants") or []:
+                    if not isinstance(p, Mapping):
+                        continue
+                    wu = p.get("workUnit") if isinstance(p.get("workUnit"), Mapping) else {}
+                    coupling = str(
+                        p.get("syncCoupling")
+                        or p.get("sync_coupling")
+                        or wu.get("syncCoupling")
+                        or wu.get("sync_coupling")
+                        or ""
+                    ).strip().lower()
+                    is_async = bool(
+                        p.get("asyncReplica")
+                        or p.get("async_replica")
+                        or wu.get("asyncReplica")
+                        or wu.get("async_replica")
+                        or coupling in ("bounded_async_wifi", "boundedasyncwifi", "async_bounded", "bounded_async")
+                    )
+                    if is_async:
+                        _add(p.get("nodeId") or p.get("node_id"))
+        return out
+
+    @staticmethod
+    def _async_delta_key(entry: Mapping[str, Any], default_round: int) -> str:
+        for k in ("asyncKey", "async_key", "key", "submissionId", "submission_id"):
+            val = str(entry.get(k) or "").strip()
+            if val:
+                return val
+        nid = str(entry.get("nodeId") or entry.get("node_id") or "").strip()
+        src_r = entry.get("sourceRound", entry.get("workerRound", entry.get("worker_round", entry.get("round", default_round))))
+        try:
+            r_int = int(src_r)
+        except (TypeError, ValueError):
+            r_int = int(default_round)
+        return f"{nid}:{r_int}"
+
+    def _build_async_candidates(
+        self,
+        async_deltas_raw: Sequence[Mapping[str, Any]],
+        round_num: int,
+    ) -> Tuple[List[Any], Dict[Tuple[str, int], str], List[str], List[float]]:
+        """Decode eligible barrier `asyncDeltas` into `AsyncDeltaCandidate` objects."""
+        adm = _get_async_diloco_merge()
+        cand_cls = getattr(adm, "AsyncDeltaCandidate", None) if adm is not None else None
+        candidates: List[Any] = []
+        key_map: Dict[Tuple[str, int], str] = {}
+        corrupt_consumed_keys: List[str] = []
+        comp_ratios: List[float] = []
+
+        for ad in async_deltas_raw:
+            nid = str(ad.get("nodeId") or ad.get("node_id") or "").strip()
+            if not nid:
+                continue
+            akey = self._async_delta_key(ad, round_num)
+            raw_w_round = ad.get("workerRound", ad.get("sourceRound", ad.get("worker_round", ad.get("round", round_num))))
+            try:
+                worker_round = int(raw_w_round)
+            except (TypeError, ValueError):
+                worker_round = int(round_num)
+            raw_b_round = ad.get("baseCheckpointRound", ad.get("base_checkpoint_round", max(0, int(round_num) - 1)))
+            try:
+                base_ckpt_round = int(raw_b_round)
+            except (TypeError, ValueError):
+                base_ckpt_round = max(0, int(round_num) - 1)
+            base_ckpt_sha = str(ad.get("baseCheckpointSha256") or ad.get("base_checkpoint_sha256") or "").strip()
+            payload_kind = str(ad.get("payloadKind") or ad.get("payload_kind") or "weights").strip().lower()
+            if payload_kind not in ("delta", "weights"):
+                payload_kind = "weights"
+            wire_dtype = str(ad.get("wireDtype") or ad.get("wire_dtype") or "bf16").strip().lower()
+            if wire_dtype not in ("bf16", "fp16", "fp32"):
+                wire_dtype = "bf16"
+            sample_cnt = max(1, int(ad.get("actualTrainedSamples") or ad.get("sampleCount") or ad.get("sample_count") or 1))
+            steps_done = max(0, int(ad.get("stepsCompleted") or ad.get("steps_completed") or 0))
+            link_cls = str(ad.get("linkClass") or ad.get("wireLinkClass") or ad.get("link_class") or "lanWifi").strip()
+
+            try:
+                tensors, _, _, w_bytes, r_bytes = self._decode_delta_entry(ad)
+            except Exception as exc:
+                log(f"WARN: Dropping undecodable async delta {akey} (node={nid}, r={worker_round}): {exc}")
+                corrupt_consumed_keys.append(akey)
+                self.async_quarantined_count += 1
+                continue
+
+            if w_bytes > 0 and r_bytes > 0:
+                comp_ratios.append(float(r_bytes) / float(w_bytes))
+
+            key_map[(nid, worker_round)] = akey
+            if cand_cls is not None:
+                try:
+                    candidates.append(
+                        cand_cls(
+                            node_id=nid,
+                            worker_round=worker_round,
+                            base_checkpoint_round=base_ckpt_round,
+                            base_checkpoint_sha256=base_ckpt_sha,
+                            payload_kind=payload_kind,
+                            wire_dtype=wire_dtype,
+                            sample_count=sample_cnt,
+                            steps_completed=steps_done,
+                            tensors=tensors,
+                            link_class=link_cls,
+                            wire_bytes=w_bytes,
+                            raw_bytes=r_bytes,
+                            submission_key=akey,
+                        )
+                    )
+                    continue
+                except TypeError:
+                    try:
+                        candidates.append(
+                            cand_cls(
+                                node_id=nid,
+                                worker_round=worker_round,
+                                base_checkpoint_round=base_ckpt_round,
+                                base_checkpoint_sha256=base_ckpt_sha,
+                                payload_kind=payload_kind,
+                                wire_dtype=wire_dtype,
+                                sample_count=sample_cnt,
+                                steps_completed=steps_done,
+                                tensors=tensors,
+                                link_class=link_cls,
+                                wire_bytes=w_bytes,
+                                raw_bytes=r_bytes,
+                            )
+                        )
+                        continue
+                    except TypeError:
+                        pass
+            candidates.append(
+                {
+                    "node_id": nid,
+                    "worker_round": worker_round,
+                    "base_checkpoint_round": base_ckpt_round,
+                    "base_checkpoint_sha256": base_ckpt_sha,
+                    "payload_kind": payload_kind,
+                    "wire_dtype": wire_dtype,
+                    "sample_count": sample_cnt,
+                    "steps_completed": steps_done,
+                    "tensors": tensors,
+                    "link_class": link_cls,
+                    "wire_bytes": w_bytes,
+                    "raw_bytes": r_bytes,
+                }
+            )
+        return candidates, key_map, corrupt_consumed_keys, comp_ratios
+
+    def _run_bounded_async_merge(
+        self,
+        round_num: int,
+        *,
+        base_weights: Mapping[str, Any],
+        wired_updates: Sequence[Mapping[str, Any]],
+        async_candidates: Sequence[Any],
+        key_map: Mapping[Tuple[str, int], str],
+        corrupt_consumed_keys: Sequence[str],
+        comp_ratios: Sequence[float],
+        train_method: str = "sft",
+        has_active_async_cohort: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Execute `async_diloco_merge.aggregate_bounded_async_diloco` cleanly and collect telemetry."""
+        adm = _get_async_diloco_merge()
+        if adm is None or not callable(getattr(adm, "aggregate_bounded_async_diloco", None)):
+            return None
+        ring = self._ensure_native_anchor_ring()
+        if self._get_anchor_weights(max(0, int(round_num) - 1)) is None and base_weights:
+            self._record_anchor_checkpoint(
+                max(0, int(round_num) - 1),
+                self.last_checkpoint_sha256,
+                base_weights,
+            )
+        fn = adm.aggregate_bounded_async_diloco
+        method_norm = str(train_method or "sft").strip().lower()
+        cos_min = -0.05 if method_norm in ("grpo", "dpo") else 0.0
+        desired: Dict[str, Any] = {
+            "round_num": int(round_num),
+            "base_weights": base_weights,
+            "wired_updates": list(wired_updates),
+            "sync_updates": list(wired_updates),
+            "async_candidates": list(async_candidates),
+            "anchor_ring": ring,
+            "prev_momentum": self.outer_momentum_state,
+            "outer_lr": float(self.outer_lr),
+            "outer_momentum": float(self.outer_momentum),
+            "max_staleness": int(self.max_async_staleness),
+            "method": method_norm,
+            "train_method": method_norm,
+            "cos_min": cos_min,
+            "cosine_min": cos_min,
+            "async_cosine_min": cos_min,
+            "has_active_async_cohort": bool(has_active_async_cohort),
+            "max_async_weight_share": 0.50,
+            "max_async_share": 0.50,
+        }
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            call_kw: Dict[str, Any] = {}
+            for k, v in desired.items():
+                if k in params:
+                    call_kw[k] = v
+            if not call_kw and has_var_kw:
+                call_kw = desired
+            res = fn(**call_kw)
+        except Exception as exc:
+            log(f"WARN: aggregate_bounded_async_diloco(round={round_num}) failed ({type(exc).__name__}: {exc}); falling back to wired-only weights.")
+            return None
+
+        def _g(obj: Any, *names: str, default: Any = None) -> Any:
+            for nm in names:
+                if isinstance(obj, Mapping) and nm in obj:
+                    return obj[nm]
+                if hasattr(obj, nm):
+                    return getattr(obj, nm)
+            return default
+
+        merged_weights = dict(_g(res, "merged_weights", "newWeights", default={}) or {})
+        new_momentum = _g(res, "new_momentum", "momentum", default=self.outer_momentum_state)
+        delta_l2 = float(_g(res, "delta_l2_norm", "deltaL2Norm", default=0.0) or 0.0)
+        eff_beta = float(_g(res, "effective_beta", "effectiveBeta", default=self.outer_momentum) or self.outer_momentum)
+        mean_tau = float(_g(res, "mean_staleness_tau", "meanStalenessTau", default=0.0) or 0.0)
+        m_eff = float(_g(res, "effective_participants_m", "effectiveParticipantsM", default=1.0) or 1.0)
+        verdicts = list(_g(res, "verdicts", default=[]) or [])
+        merged_async_cnt = int(_g(res, "merged_async_count", default=0) or 0)
+        rej_stale_cnt = int(_g(res, "rejected_stale_count", default=0) or 0)
+        rej_div_cnt = int(_g(res, "rejected_divergent_count", default=0) or 0)
+        quar_cnt = int(_g(res, "quarantined_non_finite_count", default=0) or 0)
+
+        consumed_keys: List[str] = list(corrupt_consumed_keys)
+        accepted_async_nodes: List[str] = []
+        rejected_async_nodes: List[str] = []
+        accepted_async_samples = 0
+        accepted_async_steps = 0
+        per_node_async_samples: Dict[str, int] = {}
+        per_node_async_steps: Dict[str, int] = {}
+        max_tau_round: Optional[int] = None
+
+        cand_by_pair: Dict[Tuple[str, int], Any] = {}
+        for c in async_candidates:
+            c_nid = str(_g(c, "node_id", "nodeId", default=""))
+            c_wr = int(_g(c, "worker_round", "workerRound", default=round_num) or round_num)
+            cand_by_pair[(c_nid, c_wr)] = c
+
+        for vd in verdicts:
+            v_nid = str(_g(vd, "node_id", "nodeId", default=""))
+            v_wr = int(_g(vd, "worker_round", "workerRound", default=round_num) or round_num)
+            v_acc = bool(_g(vd, "accepted", default=False))
+            v_reason = str(_g(vd, "reason", default=""))
+            v_tau = int(_g(vd, "staleness_tau", "stalenessTau", default=0) or 0)
+            akey = key_map.get((v_nid, v_wr))
+            if akey and v_reason != "future_anchor" and akey not in consumed_keys:
+                consumed_keys.append(akey)
+            if v_acc:
+                if v_nid and v_nid not in accepted_async_nodes:
+                    accepted_async_nodes.append(v_nid)
+                max_tau_round = v_tau if max_tau_round is None else max(max_tau_round, v_tau)
+                c_obj = cand_by_pair.get((v_nid, v_wr))
+                if c_obj is not None:
+                    sc = max(1, int(_g(c_obj, "sample_count", "sampleCount", default=1) or 1))
+                    st = max(0, int(_g(c_obj, "steps_completed", "stepsCompleted", default=0) or 0))
+                    accepted_async_samples += sc
+                    accepted_async_steps += st
+                    if v_nid:
+                        per_node_async_samples[v_nid] = per_node_async_samples.get(v_nid, 0) + sc
+                        per_node_async_steps[v_nid] = per_node_async_steps.get(v_nid, 0) + st
+            else:
+                if v_nid and v_nid not in rejected_async_nodes:
+                    rejected_async_nodes.append(v_nid)
+                log(
+                    f"Cluster round {round_num} async candidate rejected: node={v_nid}, "
+                    f"worker_round={v_wr}, tau={v_tau}, reason={v_reason}"
+                )
+
+        # Update cumulative session counters
+        self.async_accepted_count += merged_async_cnt
+        self.async_rejected_stale_count += rej_stale_cnt
+        self.async_rejected_cosine_count += rej_div_cnt
+        self.async_quarantined_count += quar_cnt
+        if max_tau_round is not None:
+            self.last_staleness_tau = int(max_tau_round)
+        if comp_ratios:
+            self.last_delta_compression_ratio = round(sum(comp_ratios) / len(comp_ratios), 3)
+
+        async_telemetry: Dict[str, Any] = {
+            "round": int(round_num),
+            "mergedAsyncCount": merged_async_cnt,
+            "rejectedStaleCount": rej_stale_cnt,
+            "rejectedCosineCount": rej_div_cnt,
+            "quarantinedNonFiniteCount": quar_cnt,
+            "asyncAcceptedCount": self.async_accepted_count,
+            "asyncRejectedStaleCount": self.async_rejected_stale_count,
+            "asyncRejectedCosineCount": self.async_rejected_cosine_count,
+            "asyncPendingCount": self.async_pending_count,
+            "effectiveBeta": round(eff_beta, 5),
+            "meanStalenessTau": round(mean_tau, 4),
+            "lastStalenessTau": self.last_staleness_tau,
+            "effectiveParticipantsM": round(m_eff, 4),
+            "deltaCompressionRatio": self.last_delta_compression_ratio,
+        }
+        self.last_async_telemetry = dict(async_telemetry)
+
+        return {
+            "mergedWeights": merged_weights,
+            "newMomentum": new_momentum,
+            "deltaL2Norm": round(delta_l2, 6),
+            "effectiveBeta": eff_beta,
+            "meanStalenessTau": mean_tau,
+            "effectiveParticipantsM": m_eff,
+            "mergedAsyncCount": merged_async_cnt,
+            "rejectedStaleCount": rej_stale_cnt,
+            "rejectedCosineCount": rej_div_cnt,
+            "quarantinedCount": quar_cnt,
+            "acceptedAsyncNodes": accepted_async_nodes,
+            "rejectedAsyncNodes": rejected_async_nodes,
+            "acceptedAsyncSamples": accepted_async_samples,
+            "acceptedAsyncSteps": accepted_async_steps,
+            "perNodeAsyncSamples": per_node_async_samples,
+            "perNodeAsyncSteps": per_node_async_steps,
+            "consumedAsyncKeys": consumed_keys,
+            "asyncTelemetry": async_telemetry,
+            "verdicts": verdicts,
+        }
+
+    def update_monotonic_speedup(
+        self,
+        *,
+        current_sps: Optional[float],
+        baseline_sps: Optional[float] = None,
+        coord_snapshot: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Track & compute monotonic speedup telemetry (`baselineStackSps`, `currentStackSps`, `monotonicSpeedupPct`)."""
+        snap = coord_snapshot if isinstance(coord_snapshot, Mapping) else {}
+        raw_snap = snap.get("raw") if isinstance(snap.get("raw"), Mapping) else {}
+        for src in (snap, raw_snap):
+            b_srv = src.get("baselineStackSps", src.get("baseline_stack_sps"))
+            if _is_finite(b_srv) and float(b_srv) > 0.0:
+                self.baseline_stack_sps = round(float(b_srv), 4)
+            c_srv = src.get("currentStackSps", src.get("current_stack_sps"))
+            if _is_finite(c_srv) and float(c_srv) > 0.0:
+                self.current_stack_sps = round(float(c_srv), 4)
+            reroute = src.get("autoReroutedReason", src.get("auto_rerouted_reason"))
+            if isinstance(reroute, str) and reroute.strip():
+                self.auto_rerouted_reason = reroute.strip()
+
+        if baseline_sps is not None and _is_finite(baseline_sps) and float(baseline_sps) > 0.0:
+            if self.baseline_stack_sps is None or self.baseline_stack_sps <= 0.0:
+                self.baseline_stack_sps = round(float(baseline_sps), 4)
+        if current_sps is not None and _is_finite(current_sps) and float(current_sps) > 0.0:
+            self.current_stack_sps = round(float(current_sps), 4)
+
+        mono = compute_monotonic_speedup_telemetry(
+            baseline_stack_sps=self.baseline_stack_sps,
+            current_stack_sps=self.current_stack_sps,
+            solo_baseline_sps=baseline_sps,
+        )
+        self.baseline_stack_sps = mono["baselineStackSps"]
+        self.current_stack_sps = mono["currentStackSps"]
+        self.monotonic_speedup_pct = mono["monotonicSpeedupPct"]
+        return {
+            "baselineStackSps": self.baseline_stack_sps,
+            "currentStackSps": self.current_stack_sps,
+            "monotonicSpeedupPct": self.monotonic_speedup_pct,
+            "autoReroutedReason": self.auto_rerouted_reason,
+        }
+
+    def get_status_telemetry_patch(self) -> Dict[str, Any]:
+        """Return non-null async + monotonic speedup fields suitable for `_emit_status`."""
+        patch: Dict[str, Any] = {}
+        if self.baseline_stack_sps is not None:
+            patch["baselineStackSps"] = self.baseline_stack_sps
+        if self.current_stack_sps is not None:
+            patch["currentStackSps"] = self.current_stack_sps
+        if self.monotonic_speedup_pct is not None:
+            patch["monotonicSpeedupPct"] = self.monotonic_speedup_pct
+        if self.auto_rerouted_reason:
+            patch["autoReroutedReason"] = self.auto_rerouted_reason
+        if (
+            self.active_async_node_ids
+            or self.async_accepted_count > 0
+            or self.async_rejected_stale_count > 0
+            or self.async_rejected_cosine_count > 0
+            or self.last_async_telemetry
+        ):
+            patch["asyncAcceptedCount"] = self.async_accepted_count
+            patch["asyncRejectedStaleCount"] = self.async_rejected_stale_count
+            patch["asyncRejectedCosineCount"] = self.async_rejected_cosine_count
+            patch["asyncPendingCount"] = self.async_pending_count
+            if self.last_staleness_tau is not None:
+                patch["lastStalenessTau"] = self.last_staleness_tau
+            if self.last_delta_compression_ratio is not None:
+                patch["deltaCompressionRatio"] = self.last_delta_compression_ratio
+        return patch
 
     def _record_round_history(self, entry: Dict[str, Any]) -> None:
         self.round_history.append(entry)
@@ -1996,24 +2851,29 @@ class DynamicClusterRoundSession:
         delta_format: str = "safetensors",
         reason: str = "base_sync",
     ) -> Optional[str]:
-        """Publish Round-0 or post-rollback checkpoint `round_num` to `:11438`."""
+        """Publish Round-0 or post-rollback checkpoint `round_num` to `:11438` and record in `AnchorCheckpointRing`."""
         try:
-            ckpt_bytes, ckpt_sha, ckpt_fmt = cluster_trainer.serialize_weights_payload(
+            ckpt_bytes, ckpt_sha, ckpt_fmt, sidecar_bytes, comp_ratio = self._encode_checkpoint_and_sidecar(
                 weights,
                 adapter_config=adapter_config,
                 fmt=delta_format,
                 metadata={"round": str(int(round_num)), "reason": str(reason)},
             )
-            self.client.upload_checkpoint(
+            self._upload_checkpoint_with_async_meta(
                 int(round_num),
                 ckpt_bytes,
                 sha256_hex=ckpt_sha,
                 fmt=ckpt_fmt,
                 adapter_version=adapter_version or f"sync-r{int(round_num)}",
+                sidecar_zstd_bytes=sidecar_bytes,
             )
             self.last_checkpoint_round = int(round_num)
             self.last_checkpoint_sha256 = ckpt_sha
-            log(f"Published checkpoint round={round_num} ({reason}, sha256={ckpt_sha[:12]})")
+            if comp_ratio is not None:
+                self.last_delta_compression_ratio = comp_ratio
+            self._record_anchor_checkpoint(int(round_num), ckpt_sha, weights)
+            zst_note = f", zstd={comp_ratio:.2f}x" if comp_ratio is not None else ""
+            log(f"Published checkpoint round={round_num} ({reason}, sha256={ckpt_sha[:12]}{zst_note})")
             return ckpt_sha
         except Exception as exc:
             err_txt = f"publish_checkpoint_r{round_num}_failed: {type(exc).__name__}: {exc}"
@@ -2029,8 +2889,25 @@ class DynamicClusterRoundSession:
         adapter_config: Mapping[str, Any],
         delta_format: str = "safetensors",
     ) -> Optional[str]:
-        """Zero outer DiLoCo momentum and overwrite `:11438` checkpoint `round_num` after rollback."""
+        """Zero outer DiLoCo momentum, reset `AnchorCheckpointRing`, and overwrite `:11438` checkpoint `round_num`."""
         self.outer_momentum_state = None
+        ring = self._ensure_native_anchor_ring()
+        rb_fn = getattr(ring, "record_rollback", None)
+        if callable(rb_fn):
+            try:
+                rb_fn(int(round_num))
+            except TypeError:
+                try:
+                    rb_fn()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        elif callable(getattr(ring, "clear", None)):
+            try:
+                ring.clear()
+            except Exception:
+                pass
         return self.publish_base_checkpoint(
             int(round_num),
             restored_weights,
@@ -2050,11 +2927,19 @@ class DynamicClusterRoundSession:
         checkpoint_round: Optional[int] = None,
         checkpoint_sha256: Optional[str] = None,
         timeout_sec: int = 120,
+        extra_payload: Optional[Mapping[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Enqueue a Tier-3 (`eval_offload`) work unit batch on `:11438`."""
         if not items:
             return None
         wu_id = f"r{int(round_num)}-{task_kind}-{uuid.uuid4().hex[:8]}"
+        payload_obj: Dict[str, Any] = {
+            "kind": str(task_kind),
+            "items": list(items),
+            "checkpointSha256": str(checkpoint_sha256 or self.last_checkpoint_sha256 or ""),
+        }
+        if extra_payload:
+            payload_obj.update(dict(extra_payload))
         wu = {
             "id": wu_id,
             "taskKind": str(task_kind),
@@ -2062,13 +2947,273 @@ class DynamicClusterRoundSession:
             "checkpointSha256": str(checkpoint_sha256 or self.last_checkpoint_sha256 or ""),
             "baseModelDigest": str(base_model_digest or ""),
             "timeoutSec": int(timeout_sec),
-            "payload": {
-                "kind": str(task_kind),
-                "items": list(items),
-                "checkpointSha256": str(checkpoint_sha256 or self.last_checkpoint_sha256 or ""),
-            },
+            "payload": payload_obj,
         }
-        return self.client.enqueue_workunits(int(round_num), [wu], raise_on_error=False)
+        resp = self.client.enqueue_workunits(int(round_num), [wu], raise_on_error=False)
+        if resp is not None:
+            out = dict(resp)
+            out.setdefault("workUnitId", wu_id)
+            return out
+        return None
+
+    def dispatch_tier3_eval(
+        self,
+        round_num: int,
+        *,
+        anchor_rows: Sequence[Mapping[str, Any]],
+        fresh_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+        base_model_digest: str = "",
+        checkpoint_round: Optional[int] = None,
+        checkpoint_sha256: Optional[str] = None,
+        eval_max_seq_len: int = 1024,
+        timeout_sec: float = 45.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Dispatch non-blocking Tier-3 `anchor_eval` (+ optional `fresh_eval`) work units for real NLL eval."""
+        ckpt_r = int(checkpoint_round) if checkpoint_round is not None else self.last_checkpoint_round
+        ckpt_sha = str(checkpoint_sha256 or self.last_checkpoint_sha256 or "").strip()
+        anchor_wu_id: Optional[str] = None
+        fresh_wu_id: Optional[str] = None
+        if anchor_rows:
+            a_resp = self.enqueue_tier3_tasks(
+                int(round_num),
+                task_kind="anchor_eval",
+                items=list(anchor_rows),
+                base_model_digest=base_model_digest,
+                checkpoint_round=ckpt_r,
+                checkpoint_sha256=ckpt_sha,
+                timeout_sec=max(15, int(math.ceil(timeout_sec))),
+                extra_payload={"evalMaxSeqLen": int(eval_max_seq_len)},
+            )
+            if isinstance(a_resp, Mapping) and a_resp.get("workUnitId"):
+                anchor_wu_id = str(a_resp["workUnitId"])
+        if fresh_rows:
+            f_resp = self.enqueue_tier3_tasks(
+                int(round_num),
+                task_kind="fresh_eval",
+                items=list(fresh_rows),
+                base_model_digest=base_model_digest,
+                checkpoint_round=ckpt_r,
+                checkpoint_sha256=ckpt_sha,
+                timeout_sec=max(15, int(math.ceil(timeout_sec))),
+                extra_payload={"evalMaxSeqLen": int(eval_max_seq_len)},
+            )
+            if isinstance(f_resp, Mapping) and f_resp.get("workUnitId"):
+                fresh_wu_id = str(f_resp["workUnitId"])
+        if not anchor_wu_id and not fresh_wu_id:
+            return None
+        return {
+            "round": int(round_num),
+            "anchorWuId": anchor_wu_id,
+            "freshWuId": fresh_wu_id,
+            "checkpointRound": ckpt_r,
+            "checkpointSha256": ckpt_sha,
+            "dispatchedAt": time.monotonic(),
+            "timeoutSec": max(1.0, float(timeout_sec)),
+        }
+
+    @staticmethod
+    def _eval_summary_from_tier3_result(
+        result_obj: Mapping[str, Any],
+        *,
+        expected_checkpoint_sha256: str = "",
+        category_weights: Optional[Dict[str, float]] = None,
+        ref_task_losses: Optional[Dict[str, float]] = None,
+    ) -> Optional[eval_metrics.EvalSummary]:
+        """Validate & convert a Tier-3 real-NLL `anchor_eval`/`fresh_eval` result into an `EvalSummary`."""
+        nll_mode = str(result_obj.get("nllMode") or result_obj.get("nll_mode") or "").strip().lower()
+        if nll_mode and nll_mode != "real_nll":
+            return None
+        res_sha = str(result_obj.get("checkpointSha256") or result_obj.get("checkpoint_sha256") or "").strip()
+        if expected_checkpoint_sha256 and res_sha and res_sha.lower() != expected_checkpoint_sha256.lower():
+            return None
+        raw_items = result_obj.get("results")
+        if not isinstance(raw_items, list) or not raw_items:
+            return None
+        task_results: List[eval_metrics.TaskEvalResult] = []
+        for idx, item in enumerate(raw_items):
+            if not isinstance(item, Mapping):
+                continue
+            tid = str(item.get("id") or item.get("task_id") or f"t3_{idx}")
+            cat = str(item.get("category") or "general").strip().lower()
+            tok_cnt_raw = item.get("tokenCount", item.get("token_count"))
+            nll_sum_raw = item.get("nllSum", item.get("nll_sum"))
+            loss_raw = item.get("loss")
+            if tok_cnt_raw is None:
+                # Reject stubbed results that lack real token counts when nllMode was not explicitly real_nll
+                if nll_mode != "real_nll":
+                    return None
+                continue
+            try:
+                tok_cnt = int(tok_cnt_raw)
+            except (TypeError, ValueError):
+                continue
+            if tok_cnt <= 0:
+                continue
+            if nll_sum_raw is not None and _is_finite(nll_sum_raw):
+                nll_val = float(nll_sum_raw)
+            elif loss_raw is not None and _is_finite(loss_raw):
+                nll_val = float(loss_raw) * float(tok_cnt)
+            else:
+                continue
+            if math.isfinite(nll_val):
+                task_results.append(
+                    eval_metrics.TaskEvalResult(
+                        task_id=tid,
+                        category=cat,
+                        nll_sum=nll_val,
+                        token_count=tok_cnt,
+                    )
+                )
+        if not task_results:
+            return None
+        return eval_metrics.summarize_eval(
+            task_results,
+            category_weights=category_weights,
+            ref_task_losses=ref_task_losses,
+        )
+
+    def collect_tier3_eval(
+        self,
+        dispatch_handle: Optional[Mapping[str, Any]],
+        *,
+        category_weights: Optional[Dict[str, float]] = None,
+        ref_task_losses: Optional[Dict[str, float]] = None,
+        wait_timeout_sec: Optional[float] = None,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> Tuple[Optional[eval_metrics.EvalSummary], Optional[eval_metrics.EvalSummary], float]:
+        """Wait up to `wait_timeout_sec` for Tier-3 real-NLL eval; returns `(anchor, fresh, elapsed)` or `(None, None, elapsed)` for inline fallback."""
+        if not isinstance(dispatch_handle, Mapping):
+            return None, None, 0.0
+        t0 = time.monotonic()
+        r_num = int(dispatch_handle.get("round") or 0)
+        anchor_id = dispatch_handle.get("anchorWuId")
+        fresh_id = dispatch_handle.get("freshWuId")
+        expected_sha = str(dispatch_handle.get("checkpointSha256") or "")
+        budget = float(wait_timeout_sec if wait_timeout_sec is not None else dispatch_handle.get("timeoutSec", 45.0))
+        deadline = t0 + max(0.1, budget)
+
+        anchor_summary: Optional[eval_metrics.EvalSummary] = None
+        fresh_summary: Optional[eval_metrics.EvalSummary] = None
+        anchor_done = anchor_id is None
+        fresh_done = fresh_id is None
+
+        while not (anchor_done and fresh_done):
+            if stop_check is not None and stop_check():
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            poll_wait = min(5, max(0, int(math.floor(rem))))
+            polled = self.client.poll_round_workunits(r_num, wait_sec=poll_wait, raise_on_error=False)
+            if not polled.get("ok") and polled.get("notFound"):
+                break
+            for wu in polled.get("workunits") or []:
+                if not isinstance(wu, Mapping):
+                    continue
+                wid = str(wu.get("id") or wu.get("workUnitId") or "").strip()
+                status = str(wu.get("status") or "").strip().lower()
+                is_failed = (wu.get("ok") is False) or status in ("failed", "error", "expired", "stale")
+                is_completed = (wu.get("ok") is True and isinstance(wu.get("result"), Mapping)) or (
+                    status in ("completed", "done") and isinstance(wu.get("result"), Mapping)
+                )
+                if anchor_id and wid == str(anchor_id) and not anchor_done:
+                    if is_completed:
+                        anchor_summary = self._eval_summary_from_tier3_result(
+                            wu["result"],
+                            expected_checkpoint_sha256=expected_sha,
+                            category_weights=category_weights,
+                            ref_task_losses=ref_task_losses,
+                        )
+                        anchor_done = True
+                    elif is_failed:
+                        anchor_done = True
+                elif fresh_id and wid == str(fresh_id) and not fresh_done:
+                    if is_completed:
+                        fresh_summary = self._eval_summary_from_tier3_result(
+                            wu["result"],
+                            expected_checkpoint_sha256=expected_sha,
+                            category_weights=category_weights,
+                            ref_task_losses=None,
+                        )
+                        fresh_done = True
+                    elif is_failed:
+                        fresh_done = True
+            if anchor_done and fresh_done:
+                break
+            if poll_wait == 0:
+                time.sleep(min(0.15, max(0.02, deadline - time.monotonic())))
+
+        return anchor_summary, fresh_summary, round(time.monotonic() - t0, 2)
+
+    def collect_tier3_workunit_results(
+        self,
+        round_num: int,
+        *,
+        task_kind: str,
+        wait_timeout_sec: float = 0.0,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Collect completed Tier-3 workunit result payloads for `(round_num, task_kind)` with bounded wait."""
+        deadline = time.monotonic() + max(0.0, float(wait_timeout_sec))
+        target_kind = str(task_kind or "").strip().lower()
+        while True:
+            rem = deadline - time.monotonic()
+            poll_wait = min(3, max(0, int(math.floor(rem)))) if rem > 0.0 else 0
+            polled = self.client.poll_round_workunits(int(round_num), wait_sec=poll_wait, raise_on_error=False)
+            found: List[Dict[str, Any]] = []
+            for wu in polled.get("workunits") or []:
+                if not isinstance(wu, Mapping):
+                    continue
+                res = wu.get("result")
+                if not isinstance(res, Mapping):
+                    continue
+                w_kind = str(wu.get("taskKind") or wu.get("kind") or res.get("kind") or "").strip().lower()
+                if w_kind != target_kind:
+                    continue
+                status = str(wu.get("status") or "").strip().lower()
+                if wu.get("ok") is True or status in ("completed", "done"):
+                    found.append(dict(res))
+            if found or rem <= 0.0 or (stop_check is not None and stop_check()) or polled.get("notFound"):
+                return found
+            if poll_wait == 0:
+                time.sleep(min(0.15, max(0.02, deadline - time.monotonic())))
+
+    @staticmethod
+    def filter_dpo_rows_with_scores(
+        rows: Sequence[Mapping[str, Any]],
+        dpo_results: Sequence[Mapping[str, Any]],
+        *,
+        min_keep_fraction: float = 0.5,
+    ) -> List[Dict[str, Any]]:
+        """Filter DPO preference rows using Tier-3 `dpo_scoring` verdicts without starving the batch."""
+        row_list = [dict(r) for r in rows]
+        if not row_list or not dpo_results:
+            return row_list
+        drop_indices: set[int] = set()
+        drop_ids: set[str] = set()
+        for res in dpo_results:
+            for sc in (res.get("items") or res.get("scores") or []):
+                if not isinstance(sc, Mapping):
+                    continue
+                if sc.get("keep") is False:
+                    if sc.get("index") is not None:
+                        try:
+                            drop_indices.add(int(sc["index"]))
+                        except (TypeError, ValueError):
+                            pass
+                    if sc.get("id") is not None:
+                        drop_ids.add(str(sc["id"]))
+        if not drop_indices and not drop_ids:
+            return row_list
+        kept = [
+            r
+            for idx, r in enumerate(row_list)
+            if idx not in drop_indices and str(r.get("id") or "") not in drop_ids
+        ]
+        min_rows = max(1, min(len(row_list), int(math.ceil(len(row_list) * float(min_keep_fraction)))))
+        if len(kept) < min_rows:
+            return row_list
+        return kept
 
     def prewarm(
         self,
@@ -2223,6 +3368,13 @@ class DynamicClusterRoundSession:
             self.last_degraded_solo_reason = None
             if use_rslora is not None:
                 info["useRslora"] = bool(use_rslora)
+            async_node_ids = self._extract_async_node_ids(info)
+            info["asyncNodeIds"] = list(async_node_ids)
+            info["asyncNodes"] = list(async_node_ids)
+            self.active_async_node_ids = list(async_node_ids)
+            if async_node_ids:
+                info["isSolo"] = False
+            self.update_monotonic_speedup(current_sps=None, coord_snapshot=info)
             # Adopt canonical coordinator server nodeId (e.g. "node-coordinator" vs hostname)
             cur_low = self.server_node_id.lower()
             cur_prefixed = cur_low if cur_low.startswith("node-") else f"node-{cur_low}"
@@ -2242,7 +3394,8 @@ class DynamicClusterRoundSession:
             log(
                 f"Cluster :11438 round {round_num} begin: isSolo={info['isSolo']}, "
                 f"mode={info.get('parallelismMode', eff_parallelism)}, "
-                f"participants={len(info['participants'])}, tier3={len(info['tier3Nodes'])}, "
+                f"participants={len(info['participants'])}, async={len(async_node_ids)}, "
+                f"tier3={len(info['tier3Nodes'])}, "
                 f"tag={base_model_tag!r}, digest={(base_model_digest[:20] if base_model_digest else '')!r}"
             )
             return info
@@ -2570,8 +3723,12 @@ class DynamicClusterRoundSession:
         delta_format: str = "safetensors",
         status_path: Optional[Path] = None,
         base_model: str = "",
+        train_method: str = "sft",
+        round_train_t0: Optional[float] = None,
+        baseline_stack_sps: Optional[float] = None,
     ) -> Dict[str, Any]:
-        if bool(round_info.get("isSolo", True)):
+        round_async_ids = self._extract_async_node_ids(round_info)
+        if bool(round_info.get("isSolo", True)) and not round_async_ids:
             rec = {
                 "round": int(round_num),
                 "isSolo": True,
@@ -2593,6 +3750,7 @@ class DynamicClusterRoundSession:
                     }
                 ],
                 "checkpointSha256": None,
+                "mergedAsyncCount": 0,
             }
             self._record_round_history(
                 {"round": int(round_num), "isSolo": True, "completedNodes": [self.server_node_id], "droppedNodes": []}
@@ -2624,6 +3782,7 @@ class DynamicClusterRoundSession:
                     }
                 ],
                 "checkpointSha256": None,
+                "mergedAsyncCount": 0,
             }
             self.last_cluster_error = reason
             self.last_degraded_solo_reason = reason
@@ -2741,12 +3900,9 @@ class DynamicClusterRoundSession:
                 continue
             seen_ids.add(nid.lower())
             try:
-                raw_b, verified_sha, d_fmt = self.client.resolve_delta_payload_bytes(d_entry)
-                remote_w, _ = cluster_trainer.deserialize_weights_payload(
-                    raw_b,
-                    expected_sha256=verified_sha,
-                    fmt=d_fmt,
-                )
+                remote_w, _, _, w_bytes, r_bytes = self._decode_delta_entry(d_entry)
+                if w_bytes > 0 and r_bytes > 0 and r_bytes > w_bytes:
+                    self.last_delta_compression_ratio = round(float(r_bytes) / float(w_bytes), 3)
                 r_samples = max(1, int(d_entry.get("sampleCount") or 1))
                 r_steps = int(d_entry.get("stepsCompleted") or 0)
                 r_sps = float(d_entry.get("stepsPerSec") or d_entry.get("observedStepsPerSec") or 0.0)
@@ -2793,42 +3949,181 @@ class DynamicClusterRoundSession:
                     }
                 )
 
-        expected_nodes: List[Dict[str, Any]] = []
-        for p in round_info.get("participants") or []:
-            if isinstance(p, Mapping):
-                expected_nodes.append(dict(p))
-            elif isinstance(p, str) and p.strip():
-                expected_nodes.append({"nodeId": p.strip(), "nodeMode": "worker"})
-
-        agg = cluster_trainer.aggregate_lora_deltas(
-            base_weights,
-            updates,
-            prev_momentum=self.outer_momentum_state,
-            outer_lr=self.outer_lr,
-            outer_momentum=self.outer_momentum,
-            round_num=round_num,
-            adapter_config=adapter_config,
-            status_path=status_path,
-            expected_nodes=expected_nodes or None,
-            sync_strategy=cluster_trainer.SYNC_STRATEGY_DILOCO,
-            base_model=base_model,
-            output_format=norm_fmt,
+        # Drain eligible bounded-async Wi-Fi deltas returned by GET /barrier
+        async_deltas_raw = self._extract_async_deltas_from_barrier(barrier)
+        barrier_async_ids = self._extract_async_node_ids(round_info, barrier)
+        self.active_async_node_ids = list(barrier_async_ids)
+        self.async_pending_count = len(async_deltas_raw)
+        has_active_async_cohort = bool(async_deltas_raw or barrier_async_ids)
+        async_candidates, async_key_map, corrupt_keys, comp_ratios = self._build_async_candidates(
+            async_deltas_raw, round_num
         )
-        merged_weights = agg["newWeights"]
+        valid_wired_updates = [u for u in updates if not u.get("dropped") and isinstance(u.get("weights"), Mapping)]
 
-        ckpt_bytes, ckpt_sha, ckpt_fmt = cluster_trainer.serialize_weights_payload(
+        async_merge_out: Optional[Dict[str, Any]] = None
+        if (async_candidates or has_active_async_cohort) and _get_async_diloco_merge() is not None:
+            async_merge_out = self._run_bounded_async_merge(
+                round_num,
+                base_weights=base_weights,
+                wired_updates=valid_wired_updates,
+                async_candidates=async_candidates,
+                key_map=async_key_map,
+                corrupt_consumed_keys=corrupt_keys,
+                comp_ratios=comp_ratios,
+                train_method=train_method,
+                has_active_async_cohort=has_active_async_cohort,
+            )
+
+        consumed_async_keys: List[str] = list(corrupt_keys)
+        async_telemetry: Optional[Dict[str, Any]] = None
+        merged_async_count = 0
+        async_sample_count = 0
+
+        if async_merge_out is not None and async_merge_out.get("mergedWeights"):
+            merged_weights = async_merge_out["mergedWeights"]
+            new_momentum = async_merge_out["newMomentum"]
+            delta_l2_norm = async_merge_out["deltaL2Norm"]
+            merged_async_count = int(async_merge_out["mergedAsyncCount"])
+            async_sample_count = int(async_merge_out["acceptedAsyncSamples"])
+            consumed_async_keys = list(async_merge_out["consumedAsyncKeys"])
+            async_telemetry = dict(async_merge_out["asyncTelemetry"])
+            completed_ids = [str(u["nodeId"]) for u in valid_wired_updates if u.get("nodeId")]
+            per_node_samples = dict(async_merge_out.get("perNodeAsyncSamples") or {})
+            per_node_steps = dict(async_merge_out.get("perNodeAsyncSteps") or {})
+            for anid in async_merge_out["acceptedAsyncNodes"]:
+                if anid not in completed_ids:
+                    completed_ids.append(anid)
+                a_sc = max(1, int(per_node_samples.get(anid) or 1))
+                a_st = max(0, int(per_node_steps.get(anid) or 0))
+                node_metrics.append(
+                    {
+                        "nodeId": anid,
+                        "sampleCount": a_sc,
+                        "stepsCompleted": a_st,
+                        "stepsPerSec": 0.0,
+                        "tokensPerSec": None,
+                        "asyncReplica": True,
+                    }
+                )
+            dropped_ids = sorted(
+                set(barrier_dropped)
+                | {str(u.get("nodeId")) for u in updates if u.get("dropped") and u.get("nodeId")}
+            )
+            eff_acfg = dict(adapter_config)
+            participating_nodes = len(completed_ids)
+        else:
+            expected_nodes: List[Dict[str, Any]] = []
+            for p in round_info.get("participants") or []:
+                if isinstance(p, Mapping):
+                    expected_nodes.append(dict(p))
+                elif isinstance(p, str) and p.strip():
+                    expected_nodes.append({"nodeId": p.strip(), "nodeMode": "worker"})
+
+            agg = cluster_trainer.aggregate_lora_deltas(
+                base_weights,
+                updates,
+                prev_momentum=self.outer_momentum_state,
+                outer_lr=self.outer_lr,
+                outer_momentum=self.outer_momentum,
+                round_num=round_num,
+                adapter_config=adapter_config,
+                status_path=status_path,
+                expected_nodes=expected_nodes or None,
+                sync_strategy=cluster_trainer.SYNC_STRATEGY_DILOCO,
+                base_model=base_model,
+                output_format=norm_fmt,
+            )
+            merged_weights = agg["newWeights"]
+            new_momentum = agg["momentum"]
+            delta_l2_norm = agg["deltaL2Norm"]
+            completed_ids = [c["nodeId"] for c in agg["completedNodes"]]
+            dropped_ids = sorted(
+                set(barrier_dropped)
+                | {str(d.get("nodeId")) for d in agg.get("droppedNodes", []) if isinstance(d, Mapping) and d.get("nodeId")}
+            )
+            eff_acfg = dict(agg.get("adapterConfig") or adapter_config)
+            participating_nodes = int(agg["participatingNodes"])
+
+        total_sample_count = sum(int(nm.get("sampleCount") or 0) for nm in node_metrics)
+        total_steps_completed = sum(int(nm.get("stepsCompleted") or 0) for nm in node_metrics)
+
+        # Compute Invariant #0 monotonic speedup telemetry & per-peer contributions BEFORE POST /checkpoint
+        # so Rust MonotonicSpeedupGuard receives baselineStackSps, currentStackSps, and peerContributions
+        # on EVERY multi-node commit (both wired-only DiLoCo and Hybrid Async DiLoCo).
+        eff_wall_s: Optional[float] = None
+        if round_train_t0 is not None and _is_finite(round_train_t0):
+            eff_wall_s = max(1e-3, time.time() - float(round_train_t0))
+        elif local_samples_per_sec is not None and _is_finite(local_samples_per_sec) and float(local_samples_per_sec) > 0.0:
+            eff_wall_s = max(1e-3, float(max(1, int(local_sample_count))) / float(local_samples_per_sec))
+        elif _is_finite(steps_per_sec) and float(steps_per_sec) > 0.0 and int(steps_completed) > 0:
+            eff_wall_s = max(1e-3, float(int(steps_completed)) / float(steps_per_sec))
+
+        round_current_sps: Optional[float] = (
+            round(float(max(1, total_sample_count)) / eff_wall_s, 4) if (eff_wall_s is not None and eff_wall_s > 0.0) else None
+        )
+        eff_base_sps = baseline_stack_sps
+        if (eff_base_sps is None or not _is_finite(eff_base_sps) or float(eff_base_sps) <= 0.0):
+            if self.baseline_stack_sps is not None and self.baseline_stack_sps > 0.0:
+                eff_base_sps = self.baseline_stack_sps
+            elif local_samples_per_sec is not None and _is_finite(local_samples_per_sec) and float(local_samples_per_sec) > 0.0:
+                eff_base_sps = float(local_samples_per_sec)
+            elif eff_wall_s is not None and eff_wall_s > 0.0:
+                eff_base_sps = float(max(1, int(local_sample_count))) / eff_wall_s
+
+        peer_contributions: Dict[str, float] = {}
+        if eff_wall_s is not None and eff_wall_s > 0.0:
+            srv_low = self.server_node_id.lower()
+            for nm in node_metrics:
+                nid = str(nm.get("nodeId") or "").strip()
+                if not nid or nid.lower() == srv_low:
+                    continue
+                n_sc = max(0, int(nm.get("sampleCount") or 0))
+                peer_contributions[nid] = round(peer_contributions.get(nid, 0.0) + (float(n_sc) / eff_wall_s), 4)
+            if async_merge_out is not None:
+                for rej_nid in async_merge_out.get("rejectedAsyncNodes") or []:
+                    if rej_nid and rej_nid.lower() != srv_low:
+                        peer_contributions.setdefault(str(rej_nid), 0.0)
+            for d_nid in dropped_ids:
+                if d_nid and d_nid.lower() != srv_low:
+                    peer_contributions.setdefault(str(d_nid), 0.0)
+
+        mono_dl = self.update_monotonic_speedup(
+            current_sps=round_current_sps,
+            baseline_sps=eff_base_sps,
+            coord_snapshot=round_info,
+        )
+
+        ckpt_bytes, ckpt_sha, ckpt_fmt, sidecar_bytes, ckpt_comp_ratio = self._encode_checkpoint_and_sidecar(
             merged_weights,
-            adapter_config=agg.get("adapterConfig") or adapter_config,
+            adapter_config=eff_acfg,
             fmt=norm_fmt,
             metadata={"round": str(int(round_num)), "merged": "true"},
         )
+        if ckpt_comp_ratio is not None and self.last_delta_compression_ratio is None:
+            self.last_delta_compression_ratio = ckpt_comp_ratio
+
+        commit_telemetry: Dict[str, Any] = dict(async_telemetry or {})
+        if mono_dl.get("baselineStackSps") is not None:
+            commit_telemetry["baselineStackSps"] = mono_dl["baselineStackSps"]
+        if mono_dl.get("currentStackSps") is not None:
+            commit_telemetry["currentStackSps"] = mono_dl["currentStackSps"]
+        if peer_contributions:
+            commit_telemetry["peerContributions"] = peer_contributions
+        if self.last_delta_compression_ratio is not None:
+            commit_telemetry.setdefault("deltaCompressionRatio", self.last_delta_compression_ratio)
+        if commit_telemetry:
+            self.last_async_telemetry = dict(commit_telemetry)
+
         try:
-            self.client.upload_checkpoint(
+            self._upload_checkpoint_with_async_meta(
                 round_num,
                 ckpt_bytes,
                 sha256_hex=ckpt_sha,
                 fmt=ckpt_fmt,
                 adapter_version=f"cluster-r{int(round_num)}",
+                consumed_async_keys=consumed_async_keys,
+                async_telemetry=(commit_telemetry or None),
+                sidecar_zstd_bytes=sidecar_bytes,
             )
         except Exception as exc:
             err_detail = f"{type(exc).__name__}: {exc}"
@@ -2837,17 +4132,19 @@ class DynamicClusterRoundSession:
                 f"gracefully falling back to local coordinator trained weights for this round."
             )
             return _local_fallback_record(f"upload_checkpoint_failed: {err_detail}")
-        self.outer_momentum_state = agg["momentum"]
+        self.outer_momentum_state = new_momentum
         self.last_checkpoint_round = int(round_num)
         self.last_checkpoint_sha256 = ckpt_sha
-        completed_ids = [c["nodeId"] for c in agg["completedNodes"]]
-        dropped_ids = sorted(
-            set(barrier_dropped)
-            | {str(d.get("nodeId")) for d in agg.get("droppedNodes", []) if isinstance(d, Mapping) and d.get("nodeId")}
+        self._record_anchor_checkpoint(int(round_num), ckpt_sha, merged_weights)
+        async_note = (
+            f", async_merged={merged_async_count}, consumed={len(consumed_async_keys)}, "
+            f"beta_eff={async_merge_out['effectiveBeta']:.4f}"
+            if async_merge_out is not None
+            else ""
         )
         log(
             f"Cluster round {round_num} DiLoCo merge complete: completed={completed_ids}, "
-            f"dropped={dropped_ids}, deltaL2={agg['deltaL2Norm']}, ckpt_sha={ckpt_sha[:12]}"
+            f"dropped={dropped_ids}, deltaL2={delta_l2_norm}, ckpt_sha={ckpt_sha[:12]}{async_note}"
         )
         self._record_round_history(
             {
@@ -2856,24 +4153,28 @@ class DynamicClusterRoundSession:
                 "completedNodes": completed_ids,
                 "droppedNodes": dropped_ids,
                 "checkpointSha256": ckpt_sha,
+                "mergedAsyncCount": merged_async_count,
             }
         )
-        total_sample_count = sum(int(nm.get("sampleCount") or 0) for nm in node_metrics)
-        total_steps_completed = sum(int(nm.get("stepsCompleted") or 0) for nm in node_metrics)
         return {
             "round": int(round_num),
             "isSolo": False,
             "merged": True,
             "weights": merged_weights,
-            "momentum": agg["momentum"],
+            "momentum": new_momentum,
             "completedNodes": completed_ids,
             "droppedNodes": dropped_ids,
-            "participatingNodes": int(agg["participatingNodes"]),
+            "participatingNodes": participating_nodes,
             "totalSampleCount": total_sample_count,
             "totalStepsCompleted": total_steps_completed,
             "nodeMetrics": node_metrics,
             "checkpointSha256": ckpt_sha,
-            "deltaL2Norm": agg["deltaL2Norm"],
+            "deltaL2Norm": delta_l2_norm,
+            "mergedAsyncCount": merged_async_count,
+            "asyncSampleCount": async_sample_count,
+            "consumedAsyncKeys": consumed_async_keys,
+            "asyncTelemetry": commit_telemetry or None,
+            "monotonicTelemetry": mono_dl,
         }
 
     def publish_pipeline_round(
@@ -2889,14 +4190,34 @@ class DynamicClusterRoundSession:
         adapter_config: Mapping[str, Any],
         stage_node_ids: Sequence[str],
         delta_format: str = "safetensors",
+        base_weights: Optional[Mapping[str, Any]] = None,
+        round_info: Optional[Mapping[str, Any]] = None,
+        train_method: str = "sft",
+        pp_coord: Optional[Any] = None,
+        round_train_t0: Optional[float] = None,
+        baseline_stack_sps: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Upload Stage-0's single gathered 1-GPU PEFT delta & checkpoint to :11438 for a 1F1B pipeline round."""
+        """Upload Stage-0's gathered 1F1B delta, drain & merge eligible Wi-Fi async deltas, publish `.bin`+`.bin.zst`, and broadcast merged LoRA to wired stages."""
         payload_bytes, payload_sha, norm_fmt = cluster_trainer.serialize_weights_payload(
             gathered_weights,
             adapter_config=adapter_config,
             fmt=delta_format,
             metadata={"node_id": self.server_node_id, "round": str(int(round_num)), "parallelism": "pipeline_model_parallel"},
         )
+        final_weights: Dict[str, Any] = dict(gathered_weights)
+        merged_async_count = 0
+        async_sample_count = 0
+        async_steps_count = 0
+        consumed_async_keys: List[str] = []
+        async_telemetry: Optional[Dict[str, Any]] = None
+        commit_telemetry: Dict[str, Any] = {}
+        mono_pp: Dict[str, Any] = {}
+        accepted_async_nodes: List[str] = []
+        rejected_async_nodes: List[str] = []
+        per_node_async_samples: Dict[str, int] = {}
+        eff_pmode = "pipeline_model_parallel"
+        published_sha = payload_sha
+
         try:
             self.client.upload_delta(
                 round_num,
@@ -2912,22 +4233,161 @@ class DynamicClusterRoundSession:
                 fmt=norm_fmt,
                 sha256_hex=payload_sha,
             )
+            barrier: Dict[str, Any] = {}
             try:
-                self.client.poll_barrier(round_num, wait_sec=1)
+                barrier = self.client.poll_barrier(round_num, wait_sec=1)
             except Exception:
-                pass
-            self.client.upload_checkpoint(
-                round_num,
-                payload_bytes,
-                sha256_hex=payload_sha,
-                fmt=norm_fmt,
-                adapter_version=f"pipeline-r{int(round_num)}",
+                barrier = {}
+
+            async_deltas_raw = self._extract_async_deltas_from_barrier(barrier)
+            async_node_ids = self._extract_async_node_ids(round_info, barrier)
+            self.active_async_node_ids = list(async_node_ids)
+            self.async_pending_count = len(async_deltas_raw)
+            has_active_async_cohort = bool(
+                async_deltas_raw
+                or async_node_ids
+                or (round_info and str(round_info.get("parallelismMode") or "").strip().lower() == "hybrid")
             )
+            if has_active_async_cohort:
+                eff_pmode = "hybrid"
+
+            async_candidates, async_key_map, corrupt_keys, comp_ratios = self._build_async_candidates(
+                async_deltas_raw, round_num
+            )
+            consumed_async_keys = list(corrupt_keys)
+
+            if (async_candidates or has_active_async_cohort) and _get_async_diloco_merge() is not None:
+                eff_base = base_weights if base_weights is not None else self._get_anchor_weights(max(0, int(round_num) - 1))
+                if eff_base is not None:
+                    wired_ref = [
+                        {
+                            "nodeId": self.server_node_id,
+                            "nodeMode": "server",
+                            "sampleCount": max(1, int(sample_count)),
+                            "weights": dict(gathered_weights),
+                        }
+                    ]
+                    async_merge_out = self._run_bounded_async_merge(
+                        round_num,
+                        base_weights=eff_base,
+                        wired_updates=wired_ref,
+                        async_candidates=async_candidates,
+                        key_map=async_key_map,
+                        corrupt_consumed_keys=corrupt_keys,
+                        comp_ratios=comp_ratios,
+                        train_method=train_method,
+                        has_active_async_cohort=has_active_async_cohort,
+                    )
+                    if async_merge_out is not None and async_merge_out.get("mergedWeights"):
+                        final_weights = dict(async_merge_out["mergedWeights"])
+                        self.outer_momentum_state = async_merge_out["newMomentum"]
+                        merged_async_count = int(async_merge_out["mergedAsyncCount"])
+                        async_sample_count = int(async_merge_out["acceptedAsyncSamples"])
+                        async_steps_count = int(async_merge_out["acceptedAsyncSteps"])
+                        consumed_async_keys = list(async_merge_out["consumedAsyncKeys"])
+                        async_telemetry = dict(async_merge_out["asyncTelemetry"])
+                        accepted_async_nodes = list(async_merge_out["acceptedAsyncNodes"])
+                        rejected_async_nodes = list(async_merge_out.get("rejectedAsyncNodes") or [])
+                        per_node_async_samples = dict(async_merge_out.get("perNodeAsyncSamples") or {})
+
+                        # Immediately scatter merged LoRA weights across wired 1F1B stages WITHOUT resetting inner AdamW moments!
+                        if pp_coord is not None and merged_async_count > 0:
+                            pp_coord.broadcast_lora_state(final_weights, reset_optimizer=False)
+                            log(
+                                f"Hybrid 1F1B round {round_num}: broadcast merged LoRA state "
+                                f"(merged_async={merged_async_count}, beta_eff={async_merge_out['effectiveBeta']:.4f}) "
+                                f"across wired stages {list(stage_node_ids)} with reset_optimizer=False"
+                            )
+
+            # Compute Invariant #0 monotonic speedup telemetry & per-peer contributions BEFORE POST /checkpoint
+            total_pp_samples = max(1, int(sample_count)) + async_sample_count
+            eff_wall_s: Optional[float] = None
+            if round_train_t0 is not None and _is_finite(round_train_t0):
+                eff_wall_s = max(1e-3, time.time() - float(round_train_t0))
+            elif samples_per_sec is not None and _is_finite(samples_per_sec) and float(samples_per_sec) > 0.0:
+                eff_wall_s = max(1e-3, float(max(1, int(sample_count))) / float(samples_per_sec))
+            elif _is_finite(steps_per_sec) and float(steps_per_sec) > 0.0 and int(steps_completed) > 0:
+                eff_wall_s = max(1e-3, float(int(steps_completed)) / float(steps_per_sec))
+
+            pp_current_sps: Optional[float] = (
+                round(float(total_pp_samples) / eff_wall_s, 4) if (eff_wall_s is not None and eff_wall_s > 0.0) else None
+            )
+            eff_base_sps = baseline_stack_sps
+            if eff_base_sps is None or not _is_finite(eff_base_sps) or float(eff_base_sps) <= 0.0:
+                if self.baseline_stack_sps is not None and self.baseline_stack_sps > 0.0:
+                    eff_base_sps = self.baseline_stack_sps
+                elif samples_per_sec is not None and _is_finite(samples_per_sec) and float(samples_per_sec) > 0.0:
+                    eff_base_sps = float(samples_per_sec)
+
+            peer_contributions: Dict[str, float] = {}
+            if eff_wall_s is not None and eff_wall_s > 0.0:
+                srv_low = self.server_node_id.lower()
+                n_stages = max(1, len(stage_node_ids))
+                per_stage_sps = round((float(max(1, int(sample_count))) / float(n_stages)) / eff_wall_s, 4)
+                for s_nid in stage_node_ids:
+                    sn = str(s_nid or "").strip()
+                    if sn and sn.lower() != srv_low:
+                        peer_contributions[sn] = per_stage_sps
+                for a_nid in accepted_async_nodes:
+                    an = str(a_nid or "").strip()
+                    if an and an.lower() != srv_low:
+                        a_sc = max(1, int(per_node_async_samples.get(an) or 1))
+                        peer_contributions[an] = round(peer_contributions.get(an, 0.0) + (float(a_sc) / eff_wall_s), 4)
+                for r_nid in rejected_async_nodes:
+                    rn = str(r_nid or "").strip()
+                    if rn and rn.lower() != srv_low:
+                        peer_contributions.setdefault(rn, 0.0)
+
+            mono_pp = self.update_monotonic_speedup(
+                current_sps=pp_current_sps,
+                baseline_sps=eff_base_sps,
+                coord_snapshot=round_info,
+            )
+
+            ckpt_bytes, ckpt_sha, ckpt_fmt, sidecar_bytes, ckpt_comp_ratio = self._encode_checkpoint_and_sidecar(
+                final_weights,
+                adapter_config=adapter_config,
+                fmt=norm_fmt,
+                metadata={
+                    "node_id": self.server_node_id,
+                    "round": str(int(round_num)),
+                    "parallelism": eff_pmode,
+                    "merged_async": str(merged_async_count),
+                },
+            )
+            if ckpt_comp_ratio is not None and self.last_delta_compression_ratio is None:
+                self.last_delta_compression_ratio = ckpt_comp_ratio
+
+            commit_telemetry = dict(async_telemetry or {})
+            if mono_pp.get("baselineStackSps") is not None:
+                commit_telemetry["baselineStackSps"] = mono_pp["baselineStackSps"]
+            if mono_pp.get("currentStackSps") is not None:
+                commit_telemetry["currentStackSps"] = mono_pp["currentStackSps"]
+            if peer_contributions:
+                commit_telemetry["peerContributions"] = peer_contributions
+            if self.last_delta_compression_ratio is not None:
+                commit_telemetry.setdefault("deltaCompressionRatio", self.last_delta_compression_ratio)
+            if commit_telemetry:
+                self.last_async_telemetry = dict(commit_telemetry)
+
+            self._upload_checkpoint_with_async_meta(
+                round_num,
+                ckpt_bytes,
+                sha256_hex=ckpt_sha,
+                fmt=ckpt_fmt,
+                adapter_version=f"{'hybrid' if eff_pmode == 'hybrid' else 'pipeline'}-r{int(round_num)}",
+                consumed_async_keys=consumed_async_keys,
+                async_telemetry=(commit_telemetry or None),
+                sidecar_zstd_bytes=sidecar_bytes,
+            )
+            published_sha = ckpt_sha
             self.last_checkpoint_round = int(round_num)
-            self.last_checkpoint_sha256 = payload_sha
+            self.last_checkpoint_sha256 = ckpt_sha
+            self._record_anchor_checkpoint(int(round_num), ckpt_sha, final_weights)
             log(
-                f"Cluster pipeline round {round_num} published single gathered PEFT delta & checkpoint "
-                f"(stages={list(stage_node_ids)}, sha256={payload_sha[:12]})"
+                f"Cluster {eff_pmode} round {round_num} published checkpoint "
+                f"(stages={list(stage_node_ids)}, async_merged={merged_async_count}, "
+                f"consumed={len(consumed_async_keys)}, sha256={ckpt_sha[:12]})"
             )
         except Exception as exc:
             err_txt = f"publish_pipeline_round({round_num}) note: {type(exc).__name__}: {exc}"
@@ -2935,27 +4395,37 @@ class DynamicClusterRoundSession:
             log(f"WARN: {err_txt}")
 
         completed = list(stage_node_ids) if stage_node_ids else [self.server_node_id]
+        for anid in accepted_async_nodes:
+            if anid not in completed:
+                completed.append(anid)
         self._record_round_history(
             {
                 "round": int(round_num),
                 "isSolo": False,
-                "parallelismMode": "pipeline_model_parallel",
+                "parallelismMode": eff_pmode,
                 "completedNodes": completed,
                 "droppedNodes": [],
-                "checkpointSha256": self.last_checkpoint_sha256 or payload_sha,
+                "checkpointSha256": self.last_checkpoint_sha256 or published_sha,
+                "mergedAsyncCount": merged_async_count,
             }
         )
         return {
             "round": int(round_num),
             "isSolo": False,
-            "merged": False,
-            "parallelismMode": "pipeline_model_parallel",
+            "merged": merged_async_count > 0,
+            "weights": final_weights,
+            "parallelismMode": eff_pmode,
             "completedNodes": completed,
             "droppedNodes": [],
             "participatingNodes": len(completed),
-            "totalSampleCount": max(1, int(sample_count)),
-            "totalStepsCompleted": max(1, int(steps_completed)),
-            "checkpointSha256": self.last_checkpoint_sha256 or payload_sha,
+            "totalSampleCount": max(1, int(sample_count)) + async_sample_count,
+            "totalStepsCompleted": max(1, int(steps_completed)) + async_steps_count,
+            "asyncSampleCount": async_sample_count,
+            "mergedAsyncCount": merged_async_count,
+            "consumedAsyncKeys": consumed_async_keys,
+            "asyncTelemetry": commit_telemetry or None,
+            "monotonicTelemetry": mono_pp or None,
+            "checkpointSha256": self.last_checkpoint_sha256 or published_sha,
         }
 
 
@@ -3201,6 +4671,8 @@ def run_continuous(args: argparse.Namespace) -> int:
             return float(live_v)
         return None
 
+    cluster_session: Optional[DynamicClusterRoundSession] = None
+
     def _emit_status(**fields: Any) -> Dict[str, Any]:
         payload = build_session_status_fields(
             fields,
@@ -3215,6 +4687,12 @@ def run_continuous(args: argparse.Namespace) -> int:
         payload.setdefault("runOrigin", run_origin)
         payload.setdefault("freshSession", is_fresh_session)
         payload.setdefault("parallelismMode", parallelism_mode)
+        if cluster_session is not None:
+            for tk, tv in cluster_session.get_status_telemetry_patch().items():
+                payload.setdefault(tk, tv)
+        for mk in ("baselineStackSps", "currentStackSps", "monotonicSpeedupPct"):
+            if mk not in payload and _is_finite(metrics.get(mk)):
+                payload[mk] = float(metrics[mk])
         return update_status(status_path, **payload)
 
     def _record_eval_point(loss_val: float, step_idx: int, *, replace_if_same_step: bool = True) -> None:
@@ -3309,11 +4787,11 @@ def run_continuous(args: argparse.Namespace) -> int:
 
     # Instantiate cluster session EARLY and trigger parallel worker prewarm at t=0s
     # BEFORE coordinator loads its base model & runs step-0 eval so both GPUs load VRAM in parallel.
+    requested_parallelism_mode = parallelism_mode
     coord_url = (
         str(getattr(args, "coordinator_url", None) or "").strip()
         or os.environ.get("OFLO_CLUSTER_COORDINATOR_URL", "").strip()
     )
-    cluster_session: Optional[DynamicClusterRoundSession] = None
     pp_stage0_enabled = is_pipeline_stage0_enabled(training_method, parallelism_mode)
     pp_master_port = _resolve_pipeline_master_port(cfg)
     pp_master_addr: Optional[str] = None
@@ -3533,10 +5011,10 @@ def run_continuous(args: argparse.Namespace) -> int:
                 peft_already_attached = True
                 batch_size = 1
                 grad_accum = max(2, int(grad_accum), 8)
-                parallelism_mode = "pipeline_model_parallel"
+                parallelism_mode = str(planned_stage0.get("parallelismMode") or "pipeline_model_parallel")
                 log(
                     f"Pipeline Stage 0 connected to Stage 1 on :{s0_port} "
-                    f"(ack={init_ack}, layers=[{s0_start}..{s0_end})/{s0_total}, microbatches={grad_accum})"
+                    f"(ack={init_ack}, mode={parallelism_mode}, layers=[{s0_start}..{s0_end})/{s0_total}, microbatches={grad_accum})"
                 )
             else:
                 # Stage 1 did not connect within timeout and require_cluster is False: clean fallback to Data Parallel
@@ -4178,6 +5656,17 @@ def run_continuous(args: argparse.Namespace) -> int:
                         session_started_utc,
                         round_num,
                     )
+                    eff_begin_pmode = (
+                        "hybrid"
+                        if (
+                            pp_active
+                            and (
+                                requested_parallelism_mode == "hybrid"
+                                or (pp_stage0_plan is not None and str(pp_stage0_plan.get("parallelismMode") or "").lower() == "hybrid")
+                            )
+                        )
+                        else ("pipeline_model_parallel" if pp_active else parallelism_mode)
+                    )
                     round_cluster_info = cluster_session.begin_round(
                         round_num,
                         base_model_tag=eff_cluster_tag,
@@ -4189,7 +5678,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                         use_rslora=use_rslora,
                         target_modules=raw_targets_list,
                         train_method=training_method,
-                        parallelism_mode="pipeline_model_parallel" if pp_active else parallelism_mode,
+                        parallelism_mode=eff_begin_pmode,
                         pipeline_stage0_supported=pp_active,
                         master_addr=pp_master_addr if pp_active else None,
                         master_port=(int(pp_stage0_plan["masterPort"]) if (pp_active and pp_stage0_plan) else pp_master_port),
@@ -4213,6 +5702,16 @@ def run_continuous(args: argparse.Namespace) -> int:
                             "syncEverySteps": round_steps,
                         },
                     )
+                    round_async_nodes = list(round_cluster_info.get("asyncNodeIds") or [])
+                    eff_round_pmode = (
+                        "hybrid"
+                        if (pp_active and (round_async_nodes or str(round_cluster_info.get("parallelismMode") or "").lower() == "hybrid"))
+                        else (
+                            "pipeline_model_parallel"
+                            if pp_active
+                            else (round_cluster_info.get("parallelismMode") or parallelism_mode)
+                        )
+                    )
                     # Surface cluster errors / degraded solo loudly (never hide silently)
                     if round_cluster_info.get("clusterError") or round_cluster_info.get("degradedSoloReason"):
                         _emit_status(
@@ -4224,21 +5723,77 @@ def run_continuous(args: argparse.Namespace) -> int:
                         _emit_status(
                             clusterError=None,
                             degradedSoloReason=None,
-                            parallelismMode=(
-                                "pipeline_model_parallel"
-                                if pp_active
-                                else (round_cluster_info.get("parallelismMode") or parallelism_mode)
-                            ),
+                            parallelismMode=eff_round_pmode,
                         )
-                    # Dual-phase Tier-3 producer: enqueue parallel eval/scoring/rollout tasks when Tier-3 nodes exist
+                    # Dual-phase Tier-3 producer: enqueue & consume non-blocking rollout / preference / scoring offload
                     tier3_list = list(round_cluster_info.get("tier3Nodes") or [])
                     if tier3_list and training_method == "grpo" and rows:
+                        # Consume any completed Tier-3 GRPO rollouts from previous or current round if available
+                        grpo_rollout_results: List[Dict[str, Any]] = []
+                        if cluster_session._pending_tier3_grpo_round is not None:
+                            grpo_rollout_results = cluster_session.collect_tier3_workunit_results(
+                                cluster_session._pending_tier3_grpo_round,
+                                task_kind="grpo_rollout",
+                                wait_timeout_sec=0.0,
+                            )
+                            cluster_session._pending_tier3_grpo_round = None
                         cluster_session.enqueue_tier3_tasks(
                             round_num,
                             task_kind="grpo_rollout",
                             items=rows[: min(16, len(rows))],
                             base_model_digest=eff_cluster_digest,
                         )
+                        cluster_session._pending_tier3_grpo_round = round_num
+                        if not grpo_rollout_results and float(cfg.get("tier3_grpo_wait_sec", 0.0)) > 0.0:
+                            grpo_rollout_results = cluster_session.collect_tier3_workunit_results(
+                                round_num,
+                                task_kind="grpo_rollout",
+                                wait_timeout_sec=float(cfg.get("tier3_grpo_wait_sec", 0.0)),
+                                stop_check=lambda: is_stop_requested(cfg),
+                            )
+                        if grpo_rollout_results and callable(getattr(method_runners, "apply_precomputed_grpo_rollouts", None)):
+                            try:
+                                flat_rollouts: List[Dict[str, Any]] = []
+                                for gr in grpo_rollout_results:
+                                    flat_rollouts.extend(list(gr.get("rollouts") or []))
+                                if flat_rollouts:
+                                    applied_grpo = method_runners.apply_precomputed_grpo_rollouts(rows, flat_rollouts)
+                                    if isinstance(applied_grpo, Mapping) and isinstance(applied_grpo.get("rows"), list):
+                                        rows = list(applied_grpo["rows"])
+                                    elif isinstance(applied_grpo, list):
+                                        rows = list(applied_grpo)
+                                    log(f"Round {round_num} applied {len(flat_rollouts)} Tier-3 precomputed GRPO rollouts.")
+                            except Exception as grpo_t3_exc:
+                                log(f"WARN: apply_precomputed_grpo_rollouts skipped ({grpo_t3_exc})")
+                    elif tier3_list and training_method == "dpo" and rows:
+                        dpo_results: List[Dict[str, Any]] = []
+                        if cluster_session._pending_tier3_dpo_round is not None:
+                            dpo_results = cluster_session.collect_tier3_workunit_results(
+                                cluster_session._pending_tier3_dpo_round,
+                                task_kind="dpo_scoring",
+                                wait_timeout_sec=0.0,
+                            )
+                            cluster_session._pending_tier3_dpo_round = None
+                        cluster_session.enqueue_tier3_tasks(
+                            round_num,
+                            task_kind="dpo_scoring",
+                            items=rows[: min(64, len(rows))],
+                            base_model_digest=eff_cluster_digest,
+                        )
+                        cluster_session._pending_tier3_dpo_round = round_num
+                        dpo_wait_s = float(cfg.get("tier3_dpo_wait_sec", 5.0))
+                        if not dpo_results and dpo_wait_s > 0.0:
+                            dpo_results = cluster_session.collect_tier3_workunit_results(
+                                round_num,
+                                task_kind="dpo_scoring",
+                                wait_timeout_sec=dpo_wait_s,
+                                stop_check=lambda: is_stop_requested(cfg),
+                            )
+                        if dpo_results:
+                            before_n = len(rows)
+                            rows = cluster_session.filter_dpo_rows_with_scores(rows, dpo_results)
+                            if len(rows) != before_n:
+                                log(f"Round {round_num} Tier-3 dpo_scoring filtered preference pairs: {before_n} -> {len(rows)}")
                     elif tier3_list and rows:
                         cluster_session.enqueue_tier3_tasks(
                             round_num,
@@ -4250,18 +5805,38 @@ def run_continuous(args: argparse.Namespace) -> int:
                     if pp_active and pp_stage0_plan is not None:
                         steps_this_round = round_steps
                         stage_ids = list(pp_stage0_plan.get("stageNodeIds") or [cluster_session.server_node_id])
+                        # Capture anchor theta^(r-1) for Hybrid 1F1B bounded-async merge without extra RPC when already in ring
+                        theta_before_round = cluster_session._get_anchor_weights(max(0, round_num - 1))
+                        if theta_before_round is None and (round_async_nodes or eff_round_pmode == "hybrid"):
+                            theta_before_round = _get_full_peft_state()
+                        # In Hybrid 1F1B with active asyncNodes, pull Stage-0's strictly disjoint shard (0.00% row overlap)
+                        if round_async_nodes or eff_round_pmode == "hybrid":
+                            srv_shard_tmp = state_dir / f"server_shard_r{round_num}.jsonl"
+                            pulled_shard = cluster_session.maybe_pull_server_shard(round_num, srv_shard_tmp)
+                            if pulled_shard is not None and pulled_shard.is_file():
+                                shard_rows = load_jsonl_rows(pulled_shard)
+                                if shard_rows:
+                                    rows = shard_rows
+                                    log(
+                                        f"Cluster round {round_num} Hybrid 1F1B pulled Stage-0 disjoint shard: "
+                                        f"{len(rows)}/{total_round_rows} rows (asyncNodes={round_async_nodes})"
+                                    )
+                                try:
+                                    pulled_shard.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
                         log(
-                            f"Cluster round {round_num} Pipeline 1F1B: rows={len(rows)}, "
-                            f"steps={steps_this_round}, stages={stage_ids}"
+                            f"Cluster round {round_num} {'Hybrid 1F1B' if eff_round_pmode == 'hybrid' else 'Pipeline 1F1B'}: "
+                            f"rows={len(rows)}, steps={steps_this_round}, stages={stage_ids}, asyncNodes={round_async_nodes}"
                         )
                         _emit_status(
                             clusterTrainingActive=True,
                             cluster_training_active=True,
-                            parallelismMode="pipeline_model_parallel",
-                            participatingNodes=stage_ids,
+                            parallelismMode=eff_round_pmode,
+                            participatingNodes=list(stage_ids) + [n for n in round_async_nodes if n not in stage_ids],
                             tier3Nodes=list(round_cluster_info.get("tier3Nodes") or []),
                         )
-                    elif not round_cluster_info.get("isSolo", True):
+                    elif (not round_cluster_info.get("isSolo", True)) or bool(round_async_nodes):
                         theta_before_round = extract_peft_state_from_model(model)
                         srv_shard_tmp = state_dir / f"server_shard_r{round_num}.jsonl"
                         pulled_shard = cluster_session.maybe_pull_server_shard(round_num, srv_shard_tmp)
@@ -4288,7 +5863,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                         ]
                         log(
                             f"Cluster round {round_num} parallel split: server shard={len(rows)}/{total_round_rows} rows, "
-                            f"steps={steps_this_round}/{round_steps}, participants={participant_ids}"
+                            f"steps={steps_this_round}/{round_steps}, participants={participant_ids}, asyncNodes={round_async_nodes}"
                         )
                         _emit_status(
                             clusterTrainingActive=True,
@@ -4490,8 +6065,9 @@ def run_continuous(args: argparse.Namespace) -> int:
                             pipeline_peft_dir,
                             _build_adapter_config_dict(),
                         )
+                        pp_pub: Optional[Dict[str, Any]] = None
                         if cluster_session is not None:
-                            cluster_session.publish_pipeline_round(
+                            pp_pub = cluster_session.publish_pipeline_round(
                                 round_num,
                                 gathered_weights=round_gathered_sd,
                                 sample_count=pp_samples_done,
@@ -4501,29 +6077,67 @@ def run_continuous(args: argparse.Namespace) -> int:
                                 tokens_per_sec=pp_tps,
                                 adapter_config=_build_adapter_config_dict(),
                                 stage_node_ids=stage_ids,
+                                base_weights=theta_before_round,
+                                round_info=round_cluster_info,
+                                train_method=training_method,
+                                pp_coord=pp_coord,
+                                round_train_t0=round_train_t0,
+                                baseline_stack_sps=metrics.get("soloBaselineSamplesPerSec"),
                             )
+                            if pp_pub.get("mergedAsyncCount", 0) > 0 and isinstance(pp_pub.get("weights"), Mapping):
+                                round_gathered_sd = dict(pp_pub["weights"])
+                                pipeline_parallel_runner.save_gathered_peft_adapter(
+                                    model,
+                                    round_gathered_sd,
+                                    pipeline_peft_dir,
+                                    _build_adapter_config_dict(),
+                                )
+                        pp_wall_total_s = max(1e-3, time.time() - round_train_t0)
+                        pp_total_samples = int(pp_pub.get("totalSampleCount") or pp_samples_done) if pp_pub else pp_samples_done
+                        pp_eff_sps = round(float(pp_total_samples) / pp_wall_total_s, 4)
                         solo_base = metrics.get("soloBaselineSamplesPerSec")
                         if solo_base is None or float(solo_base) <= 0:
                             solo_base = pp_sps
-                        speedup_pp = round(pp_sps / max(1e-6, float(solo_base)), 3)
-                        metrics["clusterSamplesPerSec"] = pp_sps
+                        speedup_pp = round(pp_eff_sps / max(1e-6, float(solo_base)), 3)
+                        mono_pp = (
+                            cluster_session.update_monotonic_speedup(
+                                current_sps=pp_eff_sps,
+                                baseline_sps=float(solo_base),
+                                coord_snapshot=round_cluster_info,
+                            )
+                            if cluster_session is not None
+                            else compute_monotonic_speedup_telemetry(
+                                baseline_stack_sps=float(solo_base),
+                                current_stack_sps=pp_eff_sps,
+                            )
+                        )
+                        metrics["clusterSamplesPerSec"] = pp_eff_sps
                         metrics["clusterTokensPerSec"] = pp_tps
                         metrics["clusterSpeedupRatio"] = speedup_pp
+                        metrics["baselineStackSps"] = mono_pp.get("baselineStackSps")
+                        metrics["currentStackSps"] = mono_pp.get("currentStackSps")
+                        metrics["monotonicSpeedupPct"] = mono_pp.get("monotonicSpeedupPct")
+                        pp_completed_nodes = list(pp_pub.get("completedNodes") or stage_ids) if pp_pub else stage_ids
+                        pp_final_mode = str(pp_pub.get("parallelismMode") or "pipeline_model_parallel") if pp_pub else "pipeline_model_parallel"
                         log(
-                            f"Pipeline round {round_num} complete: steps={ran_steps}, "
-                            f"samples/s={pp_sps:.4f}, tok/s={pp_tps:.1f}, stages={stage_ids}"
+                            f"Pipeline round {round_num} complete ({pp_final_mode}): steps={ran_steps}, "
+                            f"samples/s={pp_eff_sps:.4f} (wired={pp_sps:.4f}, monotonic={mono_pp.get('monotonicSpeedupPct')}%), "
+                            f"tok/s={pp_tps:.1f}, nodes={pp_completed_nodes}"
                         )
                         _emit_status(
                             clusterTrainingActive=True,
                             cluster_training_active=True,
-                            parallelismMode="pipeline_model_parallel",
-                            participatingNodes=stage_ids,
+                            parallelismMode=pp_final_mode,
+                            participatingNodes=pp_completed_nodes,
                             droppedNodes=[],
-                            clusterSamplesPerSec=pp_sps,
+                            clusterSamplesPerSec=pp_eff_sps,
                             clusterTokensPerSec=pp_tps,
                             soloBaselineSamplesPerSec=round(float(solo_base), 4),
                             clusterSpeedupRatio=speedup_pp,
-                            samplesPerSec=pp_sps,
+                            baselineStackSps=mono_pp.get("baselineStackSps"),
+                            currentStackSps=mono_pp.get("currentStackSps"),
+                            monotonicSpeedupPct=mono_pp.get("monotonicSpeedupPct"),
+                            samplesPerSec=pp_eff_sps,
                             trainTokensPerSec=pp_tps,
                         )
                     global_step += ran_steps
@@ -4804,7 +6418,7 @@ def run_continuous(args: argparse.Namespace) -> int:
                     if (
                         cluster_session is not None
                         and round_cluster_info is not None
-                        and not round_cluster_info.get("isSolo", True)
+                        and ((not round_cluster_info.get("isSolo", True)) or bool(round_cluster_info.get("asyncNodeIds")))
                         and theta_before_round is not None
                         and ran_steps > 0
                     ):
@@ -4823,6 +6437,9 @@ def run_continuous(args: argparse.Namespace) -> int:
                             stop_check=lambda: is_stop_requested(cfg),
                             status_path=status_path,
                             base_model=base_model_tag,
+                            train_method=training_method,
+                            round_train_t0=round_train_t0,
+                            baseline_stack_sps=metrics.get("soloBaselineSamplesPerSec"),
                         )
                         round_wall_sec = max(1e-3, time.time() - round_train_t0)
                         tot_cluster_samples = int(merge_res.get("totalSampleCount") or total_round_rows or len(rows))
@@ -4837,16 +6454,25 @@ def run_continuous(args: argparse.Namespace) -> int:
                         )
                         if metrics.get("soloBaselineSamplesPerSec") is None and c_metrics["soloBaselineSamplesPerSec"] > 0:
                             metrics["soloBaselineSamplesPerSec"] = c_metrics["soloBaselineSamplesPerSec"]
+                        mono_dl = cluster_session.update_monotonic_speedup(
+                            current_sps=c_metrics["clusterSamplesPerSec"],
+                            baseline_sps=c_metrics["soloBaselineSamplesPerSec"],
+                            coord_snapshot=round_cluster_info,
+                        )
                         metrics["clusterSamplesPerSec"] = c_metrics["clusterSamplesPerSec"]
                         metrics["clusterTokensPerSec"] = c_metrics["clusterTokensPerSec"]
                         metrics["clusterSpeedupRatio"] = c_metrics["clusterSpeedupRatio"]
+                        metrics["baselineStackSps"] = mono_dl.get("baselineStackSps")
+                        metrics["currentStackSps"] = mono_dl.get("currentStackSps")
+                        metrics["monotonicSpeedupPct"] = mono_dl.get("monotonicSpeedupPct")
                         if merge_res.get("merged") and merge_res.get("weights"):
                             load_peft_state_into_model(model, merge_res["weights"])
                         log(
                             f"Cluster round {round_num} throughput: "
                             f"clusterSamplesPerSec={c_metrics['clusterSamplesPerSec']:.4f} "
                             f"(soloBaseline={c_metrics['soloBaselineSamplesPerSec']:.4f}, "
-                            f"speedup={c_metrics['clusterSpeedupRatio']:.2f}x), "
+                            f"speedup={c_metrics['clusterSpeedupRatio']:.2f}x, "
+                            f"monotonic={mono_dl.get('monotonicSpeedupPct')}%), "
                             f"clusterTokensPerSec={c_metrics['clusterTokensPerSec']:.1f}, "
                             f"nodes={merge_res.get('completedNodes')}"
                         )
@@ -4859,6 +6485,9 @@ def run_continuous(args: argparse.Namespace) -> int:
                             clusterTokensPerSec=c_metrics["clusterTokensPerSec"],
                             soloBaselineSamplesPerSec=c_metrics["soloBaselineSamplesPerSec"],
                             clusterSpeedupRatio=c_metrics["clusterSpeedupRatio"],
+                            baselineStackSps=mono_dl.get("baselineStackSps"),
+                            currentStackSps=mono_dl.get("currentStackSps"),
+                            monotonicSpeedupPct=mono_dl.get("monotonicSpeedupPct"),
                             samplesPerSec=c_metrics["clusterSamplesPerSec"],
                             trainTokensPerSec=c_metrics["clusterTokensPerSec"],
                         )
@@ -4870,8 +6499,18 @@ def run_continuous(args: argparse.Namespace) -> int:
                             metrics["soloBaselineSamplesPerSec"] = round(
                                 0.7 * float(prev_solo) + 0.3 * local_sps_measured, 4
                             )
+                        mono_solo = compute_monotonic_speedup_telemetry(
+                            baseline_stack_sps=metrics["soloBaselineSamplesPerSec"],
+                            current_stack_sps=local_sps_measured,
+                        )
+                        metrics["baselineStackSps"] = mono_solo.get("baselineStackSps")
+                        metrics["currentStackSps"] = mono_solo.get("currentStackSps")
+                        metrics["monotonicSpeedupPct"] = mono_solo.get("monotonicSpeedupPct")
                         _emit_status(
                             soloBaselineSamplesPerSec=metrics["soloBaselineSamplesPerSec"],
+                            baselineStackSps=mono_solo.get("baselineStackSps"),
+                            currentStackSps=mono_solo.get("currentStackSps"),
+                            monotonicSpeedupPct=mono_solo.get("monotonicSpeedupPct"),
                         )
                     global_step += ran_steps
                     metrics["globalStep"] = global_step
@@ -4894,7 +6533,9 @@ def run_continuous(args: argparse.Namespace) -> int:
                 log(f"Round {round_num} stopped before step 1 (0 steps ran); skipping eval & fit update.")
                 continue
 
-            # Compute fast in-VRAM balanced Testing Loss (64 anchor + 32 brand-new rotating unseen tasks)
+            # Compute balanced Testing Loss (64 anchor + 32 brand-new rotating unseen tasks):
+            # prefer non-blocking Tier-3 Wi-Fi real-NLL offload when Tier-3 peers are active,
+            # with seamless inline timeout fallback for 100% NLL parity.
             _emit_status(
                 state="evaluating",
                 stage="evaluating_test",
@@ -4906,29 +6547,90 @@ def run_continuous(args: argparse.Namespace) -> int:
                 ),
             )
             best_task_ref = metrics.get("bestTaskLosses") or metrics.get("liveTaskLosses") or {}
-            try:
-                anchor_summary, anchor_sec = evaluate_testing_loss(
-                    model, test_tensors, pad_token_id=eval_pad_id, eval_batch_size=eval_batch_size,
-                    category_weights=eval_cat_weights, ref_task_losses=best_task_ref,
-                    pp_coord=pp_coord if pp_active else None,
-                )
-            except (torch.cuda.OutOfMemoryError, Exception) as eval_exc:
-                if is_oom_error(eval_exc):
-                    return _handle_cuda_oom(
-                        "evaluating_test",
-                        f"CUDA OOM during round {round_num} anchor eval ({type(eval_exc).__name__}); requesting VRAM profile step-down...",
-                        status_path=status_path,
-                        adapter_version=session_candidate_version,
-                        active_version=active_ver,
-                    )
-                raise
+            fresh_rows_loaded: List[Dict[str, Any]] = []
+            if fresh_path is not None and fresh_path.is_file():
+                try:
+                    fresh_rows_loaded = load_jsonl_rows(fresh_path)
+                except Exception:
+                    fresh_rows_loaded = []
 
+            anchor_summary: Optional[eval_metrics.EvalSummary] = None
             fresh_summary: Optional[eval_metrics.EvalSummary] = None
+            anchor_sec = 0.0
             fresh_sec = 0.0
+
+            eval_tier3_nodes = (
+                list(round_cluster_info.get("tier3Nodes") or [])
+                if isinstance(round_cluster_info, Mapping)
+                else []
+            )
+            if (
+                cluster_session is not None
+                and eval_tier3_nodes
+                and bool(cfg.get("enable_tier3_eval_offload", True))
+                and cluster_session.last_checkpoint_sha256
+                and (test_rows or fresh_rows_loaded)
+            ):
+                t3_timeout = float(cfg.get("tier3_eval_timeout_sec", 45.0))
+                t3_handle = cluster_session.dispatch_tier3_eval(
+                    round_num,
+                    anchor_rows=test_rows,
+                    fresh_rows=fresh_rows_loaded or None,
+                    base_model_digest=base_model_digest or active_digest,
+                    checkpoint_round=cluster_session.last_checkpoint_round,
+                    checkpoint_sha256=cluster_session.last_checkpoint_sha256,
+                    eval_max_seq_len=eval_max_seq_len,
+                    timeout_sec=t3_timeout,
+                )
+                if t3_handle is not None:
+                    t3_anchor, t3_fresh, t3_sec = cluster_session.collect_tier3_eval(
+                        t3_handle,
+                        category_weights=eval_cat_weights,
+                        ref_task_losses=best_task_ref,
+                        wait_timeout_sec=t3_timeout,
+                        stop_check=lambda: is_stop_requested(cfg),
+                    )
+                    if t3_anchor is not None and t3_anchor.task_count > 0 and _is_finite(t3_anchor.macro_loss):
+                        anchor_summary = t3_anchor
+                        anchor_sec = t3_sec
+                        log(
+                            f"Round {round_num} Tier-3 offloaded real-NLL anchor_eval completed in {t3_sec:.1f}s "
+                            f"(macro={t3_anchor.macro_loss:.4f}, tasks={t3_anchor.task_count})"
+                        )
+                    else:
+                        log(
+                            f"Round {round_num} Tier-3 anchor_eval timed out/unavailable after {t3_sec:.1f}s; "
+                            f"falling back to inline evaluate_testing_loss()."
+                        )
+                    if t3_fresh is not None and t3_fresh.task_count > 0 and _is_finite(t3_fresh.macro_loss):
+                        fresh_summary = t3_fresh
+                        fresh_sec = 0.0 if anchor_summary is not None else t3_sec
+                        log(
+                            f"Round {round_num} Tier-3 offloaded real-NLL fresh_eval completed "
+                            f"(macro={t3_fresh.macro_loss:.4f}, tasks={t3_fresh.task_count})"
+                        )
+
+            if anchor_summary is None:
+                try:
+                    anchor_summary, anchor_sec = evaluate_testing_loss(
+                        model, test_tensors, pad_token_id=eval_pad_id, eval_batch_size=eval_batch_size,
+                        category_weights=eval_cat_weights, ref_task_losses=best_task_ref,
+                        pp_coord=pp_coord if pp_active else None,
+                    )
+                except (torch.cuda.OutOfMemoryError, Exception) as eval_exc:
+                    if is_oom_error(eval_exc):
+                        return _handle_cuda_oom(
+                            "evaluating_test",
+                            f"CUDA OOM during round {round_num} anchor eval ({type(eval_exc).__name__}); requesting VRAM profile step-down...",
+                            status_path=status_path,
+                            adapter_version=session_candidate_version,
+                            active_version=active_ver,
+                        )
+                    raise
+
             try:
-                if fresh_path is not None and fresh_path.is_file():
-                    fresh_rows = load_jsonl_rows(fresh_path)
-                    fresh_tensors = prepare_frozen_test_tensors(fresh_rows, tokenizer, eval_max_seq_len)
+                if fresh_summary is None and fresh_rows_loaded:
+                    fresh_tensors = prepare_frozen_test_tensors(fresh_rows_loaded, tokenizer, eval_max_seq_len)
                     if fresh_tensors:
                         try:
                             fresh_summary, fresh_sec = evaluate_testing_loss(

@@ -329,7 +329,7 @@ pub fn verify_chunk_lossless<R: Rng + ?Sized>(
 ) -> ChunkVerificationOutcome {
     let k = draft_tokens.len();
     assert!(
-        step_logits.len() >= k + 1,
+        step_logits.len() > k,
         "verify_chunk_lossless requires k + 1 logit vectors (got {}, k={})",
         step_logits.len(),
         k

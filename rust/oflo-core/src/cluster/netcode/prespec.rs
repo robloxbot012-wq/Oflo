@@ -42,8 +42,8 @@ impl PreSpecCache {
 
     pub fn insert(&mut self, chain: DraftChain) {
         let key = chain.prefix_hash;
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, chain);
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(key) {
+            e.insert(chain);
             return;
         }
         while self.entries.len() >= self.capacity {

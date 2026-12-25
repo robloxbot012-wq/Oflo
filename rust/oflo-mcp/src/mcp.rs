@@ -16,6 +16,7 @@ pub enum Framing {
 /// Reads the next JSON-RPC message from `reader`, supporting BOTH:
 /// - Newline-delimited JSON (`{...}\n`)
 /// - LSP / MCP `Content-Length: N\r\n\r\n<N bytes>` framed messages
+///
 /// Returns `Ok(None)` cleanly on EOF.
 pub async fn read_next_message<R: AsyncBufRead + Unpin>(
     reader: &mut R,

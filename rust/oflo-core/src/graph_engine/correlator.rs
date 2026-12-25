@@ -478,7 +478,7 @@ impl TelemetryEngine {
                 .unwrap_or(std::time::UNIX_EPOCH);
             files.push((mtime, p));
         }
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         files.truncate(24);
 
         let mut agents = Vec::with_capacity(files.len());

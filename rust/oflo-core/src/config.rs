@@ -1223,6 +1223,7 @@ pub fn build_lan_host_binding(
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod cluster_config_tests {
     use super::*;
     use crate::cluster::models::{ClusterPeerOverride, ClusterTransportMode, FastestDrivePolicy};

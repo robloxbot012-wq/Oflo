@@ -319,20 +319,70 @@ public partial class LocalTrainingView : UserControl
         TrainingStatus? ts = null,
         IReadOnlyList<ClusterTrainParticipantDto>? liveParticipants = null,
         string? localGpuName = null,
-        long localVramTotalMb = 0)
+        long localVramTotalMb = 0,
+        ClusterTrainingTelemetrySnapshot? telemetryOverride = null)
     {
         var cluster = cfg?.Cluster ?? ClusterConfigDto.Default;
         var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
-        string strat = !string.IsNullOrWhiteSpace(ts?.SyncStrategy)
-            ? ts!.SyncStrategy
-            : (trainCfg.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "DDP" : "DiLoCo");
-        if (strat.Equals("SyncDdpGloo", StringComparison.OrdinalIgnoreCase) || strat.Equals("syncDdpGloo", StringComparison.OrdinalIgnoreCase))
-            strat = "DDP";
-        else if (strat.Equals("diLoCo", StringComparison.OrdinalIgnoreCase) || strat.Equals("DiLoCo", StringComparison.OrdinalIgnoreCase))
-            strat = "DiLoCo";
+        var tel = telemetryOverride ?? ClusterTrainingTelemetryStore.Get(ts);
+
+        string rawMode = !string.IsNullOrWhiteSpace(ts?.ParallelismMode)
+            ? ts!.ParallelismMode.Trim()
+            : (!string.IsNullOrWhiteSpace(tel?.ParallelismMode)
+                ? tel!.ParallelismMode!.Trim()
+                : (trainCfg.ParallelismMode != ClusterParallelismMode.Auto ? trainCfg.ParallelismMode.ToCliArg() : ""));
+
+        bool isHybridMode = rawMode.Equals("hybrid", StringComparison.OrdinalIgnoreCase)
+            || tel?.AsyncReplica == true
+            || ClusterTelemetryFormatter.IsAsyncCoupling(tel?.SyncCoupling, tel?.AsyncReplica)
+            || tel?.AsyncAcceptedCount.HasValue == true
+            || tel?.AsyncRejectedStaleCount.HasValue == true
+            || tel?.AsyncRejectedCosineCount.HasValue == true
+            || tel?.AsyncPendingCount.HasValue == true;
+
+        string strat;
+        if (isHybridMode)
+        {
+            strat = "Hybrid (Wired 1F1B + Wi-Fi Async τ≤2)";
+        }
+        else
+        {
+            strat = !string.IsNullOrWhiteSpace(ts?.SyncStrategy)
+                ? ts!.SyncStrategy
+                : (trainCfg.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "DDP" : "DiLoCo");
+            if (strat.Equals("SyncDdpGloo", StringComparison.OrdinalIgnoreCase) || strat.Equals("syncDdpGloo", StringComparison.OrdinalIgnoreCase))
+                strat = "DDP";
+            else if (strat.Equals("diLoCo", StringComparison.OrdinalIgnoreCase) || strat.Equals("DiLoCo", StringComparison.OrdinalIgnoreCase))
+                strat = "DiLoCo";
+        }
 
         int round = ts != null && ts.ClusterSyncRound > 0 ? ts.ClusterSyncRound : (ts?.Round ?? 0);
         string roundLabel = round > 0 ? $"Round {round}" : (ts?.ClusterTrainingActive == true ? "Syncing" : "Ready");
+
+        var extraParts = new List<string>(4);
+        if (tel?.EffectiveMonotonicSpeedupPct is double speedupPct && double.IsFinite(speedupPct))
+        {
+            extraParts.Add(string.Create(CultureInfo.InvariantCulture, $"{(speedupPct >= 0 ? "+" : "")}{speedupPct:0.#}% vs prior stack"));
+        }
+        if (tel != null && (tel.AsyncAcceptedCount.HasValue || tel.AsyncRejectedStaleCount.HasValue
+            || tel.AsyncRejectedCosineCount.HasValue || tel.AsyncPendingCount.HasValue))
+        {
+            int acc = tel.AsyncAcceptedCount ?? 0;
+            int stale = tel.AsyncRejectedStaleCount ?? 0;
+            int cos = tel.AsyncRejectedCosineCount ?? 0;
+            int pend = tel.AsyncPendingCount ?? 0;
+            string pendPart = pend > 0 ? $" / {pend} pending" : "";
+            extraParts.Add($"async {acc} ok / {stale} stale / {cos} cos{pendPart}");
+        }
+        if (tel?.DeltaCompressionRatio is double zstd && double.IsFinite(zstd) && zstd > 1.005)
+        {
+            extraParts.Add(string.Create(CultureInfo.InvariantCulture, $"zstd {zstd:0.0}x"));
+        }
+        if (!string.IsNullOrWhiteSpace(tel?.AutoReroutedReason))
+        {
+            extraParts.Add($"rerouted: {tel!.AutoReroutedReason!.Trim()}");
+        }
+        string extraSuffix = extraParts.Count > 0 ? " · " + string.Join(" · ", extraParts) : "";
 
         if (liveParticipants != null && liveParticipants.Count > 0)
         {
@@ -344,13 +394,13 @@ public partial class LocalTrainingView : UserControl
                 : "0 active GPUs";
             string exclNote = excluded.Count > 0 ? $" · Host excluded ({excluded.Count})" : "";
             string vramNote = totalMb > 0 ? $" · {totalMb / 1024.0:0.#} GB VRAM" : "";
-            return $"{included.Count} GPU(s): {gpuNames}{vramNote}{exclNote} · {strat} ({roundLabel})";
+            return $"{included.Count} GPU(s): {gpuNames}{vramNote}{exclNote} · {strat} ({roundLabel}){extraSuffix}";
         }
 
         if (ts?.ParticipatingNodes is { Count: > 0 } statusNodes)
         {
             string vramNote = ts.CombinedVramMb > 0 ? $" · {ts.CombinedVramMb / 1024.0:0.#} GB VRAM" : "";
-            return $"{statusNodes.Count} GPU(s): {string.Join(" + ", statusNodes)}{vramNote} · {strat} ({roundLabel})";
+            return $"{statusNodes.Count} GPU(s): {string.Join(" + ", statusNodes)}{vramNote} · {strat} ({roundLabel}){extraSuffix}";
         }
 
         if (cfg != null)
@@ -361,10 +411,10 @@ public partial class LocalTrainingView : UserControl
                 : "0 active GPUs";
             string exclNote = pool.ExcludedParticipants.Count > 0 ? " · Host excluded (contribution OFF)" : "";
             string vramNote = pool.CombinedVramMb > 0 ? $" · {pool.CombinedVramMb / 1024.0:0.#} GB VRAM" : "";
-            return $"{pool.IncludedParticipants.Count} GPU(s): {names}{vramNote}{exclNote} · {strat} ({roundLabel})";
+            return $"{pool.IncludedParticipants.Count} GPU(s): {names}{vramNote}{exclNote} · {strat} ({roundLabel}){extraSuffix}";
         }
 
-        return $"Cluster Pool · {strat} ({roundLabel})";
+        return $"Cluster Pool · {strat} ({roundLabel}){extraSuffix}";
     }
 
     public static string FormatTrainingWorkerCardLine(ContributingGpuNodeDto node)
@@ -384,13 +434,33 @@ public partial class LocalTrainingView : UserControl
         string rttPart = node.LastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0
             ? string.Create(CultureInfo.InvariantCulture, $" · {rtt:0.#}ms")
             : "";
+        string goodputPart = node.GoodputMbps is double gp && double.IsFinite(gp) && gp > 0.05
+            ? string.Create(CultureInfo.InvariantCulture, $" · {gp:0.#} Mbps")
+            : "";
+        string couplingBadge = ClusterTelemetryFormatter.FormatSyncCouplingBadge(node.SyncCoupling, node.AsyncReplica, node.LastStalenessTau);
+        string couplingPart = !string.IsNullOrEmpty(couplingBadge)
+            && !(couplingBadge == "TIER-3 OFFLOAD" && badge.Contains("EVAL OFFLOAD", StringComparison.OrdinalIgnoreCase))
+            ? $" · {couplingBadge}"
+            : "";
+        string ttlPart = node.LeaseTtlSec is int ttl && ttl > 0
+            ? $" · {ttl}s TTL"
+            : "";
+        string zstdPart = node.DeltaCompressionRatio is double zstd && double.IsFinite(zstd) && zstd > 1.005
+            ? string.Create(CultureInfo.InvariantCulture, $" · zstd {zstd:0.0}x")
+            : "";
         string vram = node.VramTotalMb > 0
             ? string.Create(CultureInfo.InvariantCulture, $"{node.VramUsedMb / 1024.0:0.0}/{node.VramTotalMb / 1024.0:0.0}G")
             : "0G";
         string speed = node.ThroughputMetric > 0.005
             ? string.Create(CultureInfo.InvariantCulture, $" · {node.ThroughputMetric:0.00} samp/s")
             : "";
-        return $"{node.MachineName}{slotSuffix} [{badge}] · {phaseTag}{linkPart}{rttPart} · GPU {node.UtilPct}% · VRAM {vram}{speed}";
+        string speedupPart = node.MonotonicSpeedupPct is double sp && double.IsFinite(sp)
+            ? string.Create(CultureInfo.InvariantCulture, $" · {(sp >= 0 ? "+" : "")}{sp:0.#}% vs prior stack")
+            : "";
+        string reroutePart = !string.IsNullOrWhiteSpace(node.AutoReroutedReason)
+            ? $" · rerouted: {node.AutoReroutedReason.Trim()}"
+            : "";
+        return $"{node.MachineName}{slotSuffix} [{badge}] · {phaseTag}{linkPart}{rttPart}{goodputPart}{couplingPart}{ttlPart}{zstdPart} · GPU {node.UtilPct}% · VRAM {vram}{speed}{speedupPart}{reroutePart}";
     }
 
     private void RenderClusterTrainingWorkerCards(
@@ -540,13 +610,21 @@ public partial class LocalTrainingView : UserControl
         long localVramMb = _lastSnap.Gpu?.Available == true ? _lastSnap.Gpu.VramTotalMb : 0;
         ClusterPoolSummaryText.Text = FormatClusterTrainingPoolSummary(cfg, ts, null, localGpuName, localVramMb);
 
-        string strat = !string.IsNullOrWhiteSpace(ts?.ParallelismMode)
+        var clusterTelemetry = ClusterTrainingTelemetryStore.Get(ts);
+        string rawParMode = !string.IsNullOrWhiteSpace(ts?.ParallelismMode)
             ? ts!.ParallelismMode
-            : (trainCfg.ParallelismMode != ClusterParallelismMode.Auto
-                ? trainCfg.ParallelismMode.ToDisplayLabel()
-                : (!string.IsNullOrWhiteSpace(ts?.SyncStrategy)
-                    ? (ts!.SyncStrategy.Contains("ddp", StringComparison.OrdinalIgnoreCase) ? "DDP" : "DiLoCo")
-                    : (trainCfg.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "DDP" : "DiLoCo")));
+            : (!string.IsNullOrWhiteSpace(clusterTelemetry?.ParallelismMode) ? clusterTelemetry!.ParallelismMode! : "");
+        string strat = rawParMode.Equals("hybrid", StringComparison.OrdinalIgnoreCase)
+            ? "Wired 1F1B + Wi-Fi Async τ≤2"
+            : (!string.IsNullOrWhiteSpace(rawParMode)
+                ? rawParMode
+                : (trainCfg.ParallelismMode == ClusterParallelismMode.Hybrid
+                    ? "Wired 1F1B + Wi-Fi Async τ≤2"
+                    : (trainCfg.ParallelismMode != ClusterParallelismMode.Auto
+                        ? trainCfg.ParallelismMode.ToDisplayLabel()
+                        : (!string.IsNullOrWhiteSpace(ts?.SyncStrategy)
+                            ? (ts!.SyncStrategy.Contains("ddp", StringComparison.OrdinalIgnoreCase) ? "DDP" : "DiLoCo")
+                            : (trainCfg.SyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? "DDP" : "DiLoCo")))));
         int round = ts != null && ts.ClusterSyncRound > 0 ? ts.ClusterSyncRound : (ts?.Round ?? 0);
         string roundTag = round > 0 ? $"R{round}" : (ts?.ClusterTrainingActive == true ? "ACTIVE" : "READY");
         string strictTag = trainCfg.RequireCluster ? " · STRICT" : "";
@@ -554,7 +632,6 @@ public partial class LocalTrainingView : UserControl
 
         if (ClusterPoolSpeedupBadge != null && ClusterPoolSpeedupText != null)
         {
-            var clusterTelemetry = ClusterTrainingTelemetryStore.Get(ts);
             int activeNodes = _lastSnap.ContributingNodes?.Count(n => n != null && n.Online) ?? 0;
             string speedupLabel = ClusterTrainingTelemetryStore.FormatSpeedupBadge(ts, clusterTelemetry, activeNodes);
             if (!string.IsNullOrEmpty(speedupLabel))
@@ -562,12 +639,24 @@ public partial class LocalTrainingView : UserControl
                 ClusterPoolSpeedupText.Text = speedupLabel;
                 ClusterPoolSpeedupBadge.Visibility = Visibility.Visible;
                 var tipParts = new List<string>();
+                if (clusterTelemetry?.BaselineStackSps is > 0 && clusterTelemetry?.CurrentStackSps is > 0)
+                    tipParts.Add($"Stack throughput: {clusterTelemetry.BaselineStackSps.Value:0.00} -> {clusterTelemetry.CurrentStackSps.Value:0.00} samp/s");
+                if (clusterTelemetry?.EffectiveMonotonicSpeedupPct is double pct && double.IsFinite(pct))
+                    tipParts.Add($"Monotonic gain: {(pct >= 0 ? "+" : "")}{pct:0.#}% vs prior stack");
                 if (clusterTelemetry?.ClusterSamplesPerSec is > 0)
                     tipParts.Add($"Cluster samples/s: {clusterTelemetry.ClusterSamplesPerSec.Value:0.00}");
                 if (clusterTelemetry?.ClusterTokensPerSec is > 0)
                     tipParts.Add($"Cluster tok/s: {clusterTelemetry.ClusterTokensPerSec.Value:0.0}");
                 if (clusterTelemetry?.ClusterSpeedupRatio is > 0)
                     tipParts.Add($"Speedup: {clusterTelemetry.ClusterSpeedupRatio.Value:0.00}x");
+                if (clusterTelemetry?.AsyncAcceptedCount.HasValue == true
+                    || clusterTelemetry?.AsyncRejectedStaleCount.HasValue == true
+                    || clusterTelemetry?.AsyncRejectedCosineCount.HasValue == true)
+                {
+                    tipParts.Add($"Async merges: {clusterTelemetry.AsyncAcceptedCount ?? 0} ok / {clusterTelemetry.AsyncRejectedStaleCount ?? 0} stale / {clusterTelemetry.AsyncRejectedCosineCount ?? 0} cos");
+                }
+                if (clusterTelemetry?.DeltaCompressionRatio is > 1.005)
+                    tipParts.Add($"Lossless wire compression: zstd {clusterTelemetry.DeltaCompressionRatio.Value:0.0}x");
                 ClusterPoolSpeedupBadge.ToolTip = tipParts.Count > 0 ? string.Join(" · ", tipParts) : speedupLabel;
             }
             else
@@ -1747,9 +1836,11 @@ public partial class LocalTrainingView : UserControl
 
         string lrStr = FormatLearningRate(ts.LearningRate);
         string gradStr = ts.GradNorm.HasValue ? $"{ts.GradNorm.Value:0.00}" : "—";
-        string speedupPrefix = (ts.ClusterTrainingActive && clusterSpeedTel?.ClusterSpeedupRatio is double sr && sr > 0.05)
-            ? string.Create(CultureInfo.InvariantCulture, $"{sr:0.0}x • ")
-            : "";
+        string speedupPrefix = "";
+        if (ts.ClusterTrainingActive && clusterSpeedTel?.EffectiveMonotonicSpeedupPct is double mPct && double.IsFinite(mPct))
+            speedupPrefix = string.Create(CultureInfo.InvariantCulture, $"{(mPct >= 0 ? "+" : "")}{mPct:0.#}% vs prior • ");
+        else if (ts.ClusterTrainingActive && clusterSpeedTel?.ClusterSpeedupRatio is double sr && sr > 0.05)
+            speedupPrefix = string.Create(CultureInfo.InvariantCulture, $"{sr:0.0}x • ");
         TrainKpiSpeedSub.Text = $"{speedupPrefix}LR {lrStr} • Grad {gradStr}";
 
         double vramPct = (s.Gpu.Available && s.Gpu.VramTotalMb > 0) ? (s.Gpu.VramUsedMb * 100.0 / s.Gpu.VramTotalMb) : 0;

@@ -12,22 +12,49 @@
             <!-- Pixel-Snapped Orthogonal Connector Layer (Behind Cards & Caption Border) -->
             <Canvas x:Name="ConnectorCanvas" IsHitTestVisible="False" RenderOptions.EdgeMode="Aliased"/>
 
-            <!-- Adaptive Proportional 4-Tier Organizational Tree (Fills Fullscreen Cleanly, Shrinks Gracefully in Small Windows) -->
+            <!-- Adaptive Proportional Organizational Tree (Cluster GPU Strip -> Cloud Lead -> Compact Slots -> 0-LLM Tools -> Verify) -->
             <Grid x:Name="TierGrid" SizeChanged="OnTreeLayoutChanged">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="1.15*" MinHeight="74"/>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*" MinHeight="10" MaxHeight="26"/>
-                    <RowDefinition Height="0.95*" MinHeight="70"/>
-                    <RowDefinition Height="*" MinHeight="10" MaxHeight="24"/>
+                    <RowDefinition Height="0.88*" MinHeight="56"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*" MinHeight="8" MaxHeight="20"/>
+                    <RowDefinition Height="0.90*" MinHeight="64"/>
+                    <RowDefinition Height="*" MinHeight="8" MaxHeight="18"/>
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
+                <!-- TIER 0 (ABOVE CLOUD LEAD): CLUSTER COMPUTERS · GPU ACTIVITY & EXPECTED LOAD -->
+                <Border x:Name="ClusterGpuFleetCard"
+                        Grid.Row="0"
+                        HorizontalAlignment="Stretch"
+                        Background="{DynamicResource SurfaceCard}"
+                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderThickness="1"
+                        Padding="10,5"
+                        Margin="18,2,18,5"
+                        Visibility="Collapsed">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,3">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="[00] CLUSTER GPUS · " Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalLocal}" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="ClusterGpuModeText" Text="SOLO" Style="{DynamicResource TypeCaption}" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <TextBlock x:Name="ClusterGpuSummaryText" Grid.Column="1" Text="" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                        </Grid>
+                        <StackPanel x:Name="ClusterGpuRowsPanel"/>
+                    </StackPanel>
+                </Border>
+
                 <!-- TIER 1 (SINGLE): CLOUD LEAD MODEL -->
                 <Border x:Name="Tier1Card"
-                        Grid.Row="0"
+                        Grid.Row="1"
                         HorizontalAlignment="Stretch"
                         Background="{DynamicResource SurfaceCard}"
                         BorderBrush="{DynamicResource SignalCloud}"
@@ -94,12 +121,12 @@
 
                 <!-- TIER 1 (MULTI-CHAT SPLIT): 2..4 CONCURRENT CLOUD LEAD CARDS -->
                 <Grid x:Name="SplitLeadsGrid"
-                      Grid.Row="0"
+                      Grid.Row="1"
                       Visibility="Collapsed"
                       Margin="4,2,4,0"/>
 
                 <!-- Fan-out caption + Stop All button + optional Lockout Banner -->
-                <StackPanel x:Name="DelegateCaptionPanel" Grid.Row="1" Margin="4,6,4,8">
+                <StackPanel x:Name="DelegateCaptionPanel" Grid.Row="2" Margin="4,4,4,5">
                     <Grid>
                         <Border Background="{DynamicResource SurfaceWindow}" HorizontalAlignment="Center" Padding="6,1">
                             <TextBlock x:Name="DelegateCaptionText"
@@ -133,11 +160,11 @@
                     </Border>
                 </StackPanel>
 
-                <!-- TIER 2: REAL HOST LOCAL-AIDE SLOTS -->
-                <Grid x:Name="Tier3SlotsGrid" Grid.Row="2" Margin="2,0,2,0"/>
+                <!-- TIER 2: REAL HOST LOCAL-AIDE SLOTS (COMPACT) -->
+                <Grid x:Name="Tier3SlotsGrid" Grid.Row="3" Margin="2,0,2,0"/>
 
                 <!-- Optional Selected Slot Inspector -->
-                <Border x:Name="SlotDetailDrawer" Grid.Row="3" Visibility="Collapsed" Margin="4,4,4,4"
+                <Border x:Name="SlotDetailDrawer" Grid.Row="4" Visibility="Collapsed" Margin="4,4,4,4"
                         Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1" Padding="10,6">
                     <DockPanel>
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
@@ -164,7 +191,7 @@
 
                 <!-- TIER 3: 0-LLM LOCAL TOOLS -->
                 <Border x:Name="Tier4Card"
-                        Grid.Row="5"
+                        Grid.Row="6"
                         Margin="4,0,4,0"
                         Background="{DynamicResource SurfaceCard}"
                         BorderBrush="{DynamicResource BorderStrong}"
@@ -226,7 +253,7 @@
 
                 <!-- TIER 4: BACK TO CLOUD REVIEW + VERIFY -->
                 <Border x:Name="Tier5Card"
-                        Grid.Row="7"
+                        Grid.Row="8"
                         HorizontalAlignment="Stretch"
                         Background="{DynamicResource SurfaceCard}"
                         BorderBrush="{DynamicResource BorderHairline}"

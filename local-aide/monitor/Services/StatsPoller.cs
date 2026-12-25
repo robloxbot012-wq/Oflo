@@ -429,8 +429,27 @@ public sealed class StatsPoller : IDisposable
                     ThroughputMetric = Math.Max(node.ThroughputMetric, projected.ThroughputMetric),
                     LeaseState = !string.IsNullOrWhiteSpace(projected.LeaseState) ? projected.LeaseState : node.LeaseState,
                     PreferredIp = !string.IsNullOrWhiteSpace(projected.PreferredIp) ? projected.PreferredIp : (node.PreferredIp ?? ""),
+                    ObservedPeerIp = !string.IsNullOrWhiteSpace(projected.ObservedPeerIp) ? projected.ObservedPeerIp : node.ObservedPeerIp,
+                    CoordinatorRouteIp = !string.IsNullOrWhiteSpace(projected.CoordinatorRouteIp) ? projected.CoordinatorRouteIp : node.CoordinatorRouteIp,
+                    LastRttMs = projected.LastRttMs ?? node.LastRttMs,
+                    GoodputMbps = projected.GoodputMbps ?? node.GoodputMbps,
                     EstimatedBandwidthMbps = Math.Max(node.EstimatedBandwidthMbps, projected.EstimatedBandwidthMbps),
-                    FreeDiskGb = Math.Max(node.FreeDiskGb, projected.FreeDiskGb)
+                    FreeDiskGb = Math.Max(node.FreeDiskGb, projected.FreeDiskGb),
+                    ParallelismMode = !string.IsNullOrWhiteSpace(projected.ParallelismMode) ? projected.ParallelismMode : node.ParallelismMode,
+                    SyncCoupling = !string.IsNullOrWhiteSpace(projected.SyncCoupling) ? projected.SyncCoupling : node.SyncCoupling,
+                    AsyncReplica = projected.AsyncReplica ?? node.AsyncReplica,
+                    LeaseTtlSec = projected.LeaseTtlSec ?? node.LeaseTtlSec,
+                    LastStalenessTau = projected.LastStalenessTau ?? node.LastStalenessTau,
+                    DeltaCompressionRatio = projected.DeltaCompressionRatio ?? node.DeltaCompressionRatio,
+                    AsyncAcceptedCount = projected.AsyncAcceptedCount ?? node.AsyncAcceptedCount,
+                    AsyncRejectedStaleCount = projected.AsyncRejectedStaleCount ?? node.AsyncRejectedStaleCount,
+                    AsyncRejectedCosineCount = projected.AsyncRejectedCosineCount ?? node.AsyncRejectedCosineCount,
+                    AsyncPendingCount = projected.AsyncPendingCount ?? node.AsyncPendingCount,
+                    BaselineStackSps = projected.BaselineStackSps ?? node.BaselineStackSps,
+                    CurrentStackSps = projected.CurrentStackSps ?? node.CurrentStackSps,
+                    MonotonicSpeedupPct = projected.MonotonicSpeedupPct ?? node.MonotonicSpeedupPct,
+                    AutoReroutedReason = !string.IsNullOrWhiteSpace(projected.AutoReroutedReason) ? projected.AutoReroutedReason : node.AutoReroutedReason,
+                    BoundCoordinatorEndpoints = (projected.BoundCoordinatorEndpoints is { Count: > 0 }) ? projected.BoundCoordinatorEndpoints : node.BoundCoordinatorEndpoints
                 });
             }
             else

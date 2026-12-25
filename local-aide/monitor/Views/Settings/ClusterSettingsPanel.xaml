@@ -268,38 +268,45 @@
             </StackPanel>
         </Border>
 
-        <!-- Card 2: Network Link Mode (LAN | ETHERNET) & Fine-Grained Transport -->
+        <!-- Card 2: Network Link Mode (LAN | ETHERNET | WI-FI) & Fine-Grained Transport -->
         <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
             <StackPanel>
-                <DockPanel Margin="0,0,0,8">
-                    <Border x:Name="NicBadgeBorder"
-                            DockPanel.Dock="Right"
-                            Background="{DynamicResource SurfaceCard}"
-                            BorderBrush="{DynamicResource BorderStrong}"
-                            BorderThickness="1"
-                            CornerRadius="0"
-                            Padding="6,2"
-                            VerticalAlignment="Center"
-                            Margin="10,0,0,0">
-                        <TextBlock x:Name="NicReadoutText"
-                                   Text="SCANNING NICS..."
-                                   Style="{DynamicResource TypeCaption}"
-                                   FontSize="10"/>
-                    </Border>
-                    <StackPanel VerticalAlignment="Center">
-                        <TextBlock Text="[ 2. NETWORK LINK MODE — LAN / ETHERNET ]"
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" MinWidth="220"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock Text="[ 2. NETWORK LINK MODE — LAN / ETHERNET / WI-FI ]"
                                    Style="{DynamicResource TypeCaption}"/>
-                        <TextBlock Text="Choose private mixed LAN or dedicated physical wired Ethernet (direct cable 169.254.0.0/16 or wired switch)."
+                        <TextBlock Text="Choose mixed wired+Wi-Fi LAN, dedicated wired Ethernet (direct cable 169.254.x.x / switch), or pure Wi-Fi LAN (25s lease + lossless zstd)."
                                    Style="{DynamicResource TypeCallout}"
                                    FontSize="10.5"
                                    Margin="0,2,0,0"
                                    TextWrapping="Wrap"/>
                     </StackPanel>
-                </DockPanel>
+                    <Border x:Name="NicBadgeBorder"
+                            Grid.Column="1"
+                            MaxWidth="260"
+                            Background="{DynamicResource SurfaceCard}"
+                            BorderBrush="{DynamicResource BorderStrong}"
+                            BorderThickness="1"
+                            CornerRadius="0"
+                            Padding="6,2"
+                            VerticalAlignment="Center">
+                        <TextBlock x:Name="NicReadoutText"
+                                   Text="SCANNING NICS..."
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontSize="10"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </Border>
+                </Grid>
 
-                <!-- Prominent LAN | ETHERNET Switch -->
+                <!-- Prominent LAN | ETHERNET | WI-FI Switch -->
                 <Grid Margin="0,0,0,8">
                     <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="8"/>
                         <ColumnDefinition Width="*"/>
@@ -335,14 +342,14 @@
                                            VerticalAlignment="Center"/>
                             </DockPanel>
                             <TextBlock x:Name="ClusterLinkLanTagline"
-                                       Text="MIXED LAN (WI-FI + WIRED)"
+                                       Text="MIXED (WI-FI + WIRED)"
                                        Style="{DynamicResource TypeCaption}"
                                        FontSize="9.5"
                                        Margin="0,0,0,3"/>
-                            <TextBlock Text="Private RFC1918 LAN across Wi-Fi &amp; wired Ethernet. Auto prefers wired Backbone links while letting Wi-Fi peers join."
+                            <TextBlock Text="Wired PCs stay fast on Ethernet while Wi-Fi PCs join via bounded-async zstd &amp; Tier-3 offload."
                                        Style="{DynamicResource TypeCallout}"
-                                       FontSize="10.5"
-                                       LineHeight="14"
+                                       FontSize="10"
+                                       LineHeight="13.5"
                                        TextWrapping="Wrap"/>
                         </StackPanel>
                     </Button>
@@ -377,14 +384,56 @@
                                            VerticalAlignment="Center"/>
                             </DockPanel>
                             <TextBlock x:Name="ClusterLinkEthTagline"
-                                       Text="DIRECT CABLE / WIRED SWITCH"
+                                       Text="DIRECT CABLE / SWITCH"
                                        Style="{DynamicResource TypeCaption}"
                                        FontSize="9.5"
                                        Margin="0,0,0,3"/>
-                            <TextBlock Text="Direct Ethernet-to-Ethernet cable (169.254.0.0/16) or Wired Switch. Keeps Wi-Fi free for internet."
+                            <TextBlock Text="Direct Ethernet cable (169.254.0.0/16) or wired switch only. Keeps Wi-Fi free for internet."
                                        Style="{DynamicResource TypeCallout}"
-                                       FontSize="10.5"
-                                       LineHeight="14"
+                                       FontSize="10"
+                                       LineHeight="13.5"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClusterLinkWifiBtn"
+                            Grid.Column="4"
+                            Tag="Wifi"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Cluster Network Link Wi-Fi"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterNetworkLinkBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterLinkWifiBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="0"
+                                        Padding="4,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterLinkWifiBadgeText"
+                                               Text="[ SELECT ]"
+                                               Style="{DynamicResource TypeCaption}"
+                                               FontSize="9"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterLinkWifiTitle"
+                                           Text="WI-FI"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           FontSize="12"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterLinkWifiTagline"
+                                       Text="WI-FI LAN · 25s LEASE"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontSize="9.5"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Wireless private LAN (no cables). Uses 25s jitter lease, lossless zstd deltas &amp; bounded-async."
+                                       Style="{DynamicResource TypeCallout}"
+                                       FontSize="10"
+                                       LineHeight="13.5"
                                        TextWrapping="Wrap"/>
                         </StackPanel>
                     </Button>
@@ -397,10 +446,11 @@
                           FontSize="11.5"
                           Padding="6,4"
                           SelectionChanged="TransportModeCombo_SelectionChanged">
-                    <ComboBoxItem Tag="Auto" Content="Auto (Prefer Wired Ethernet — allows Direct Cable 169.254.x.x)"/>
+                    <ComboBoxItem Tag="Auto" Content="Auto (Hybrid Wired + Wi-Fi — allows Direct Cable 169.254.x.x)"/>
                     <ComboBoxItem Tag="EthernetDirect" Content="Direct Ethernet-to-Ethernet Cable (RFC 3927 169.254.0.0/16 + Wi-Fi Internet)"/>
                     <ComboBoxItem Tag="EthernetSwitch" Content="Wired Ethernet Switch (RFC1918 Wired NICs Only)"/>
-                    <ComboBoxItem Tag="MixedLan" Content="Mixed LAN (Wired Backbone + Wi-Fi Elastic Helpers)"/>
+                    <ComboBoxItem Tag="MixedLan" Content="Mixed LAN (Wired Backbone + Wi-Fi Async / Tier-3 Helpers)"/>
+                    <ComboBoxItem Tag="WifiLan" Content="Wi-Fi LAN (Wireless Private LAN — 25s Lease + Lossless zstd Async)"/>
                 </ComboBox>
 
                 <TextBlock x:Name="TransportHintText"
@@ -409,6 +459,23 @@
                            FontSize="10"
                            Margin="0,5,0,0"
                            TextWrapping="Wrap"/>
+
+                <Border x:Name="BoundEndpointsBanner"
+                        Background="{DynamicResource SurfaceWindow}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="0"
+                        Padding="8,5"
+                        Margin="0,6,0,0"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="BoundEndpointsText"
+                               Text=""
+                               Style="{DynamicResource TypeCaption}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="10"
+                               Foreground="{DynamicResource SignalLocal}"
+                               TextWrapping="Wrap"/>
+                </Border>
             </StackPanel>
         </Border>
 
@@ -740,6 +807,16 @@
                               Unchecked="AutoToggle_Changed"/>
                 </UniformGrid>
 
+                <CheckBox x:Name="ForcePipelinePoolBox"
+                          Content="Force Pipeline Pool (always split layers across all contributing LAN/Wi-Fi GPUs)"
+                          IsChecked="False"
+                          Margin="0,6,0,2"
+                          Foreground="{DynamicResource TextPrimary}"
+                          FontFamily="{StaticResource MonoFontFamily}"
+                          FontSize="11"
+                          Checked="AutoToggle_Changed"
+                          Unchecked="AutoToggle_Changed"/>
+
                 <!-- Portable Model Cache Cap (GB) & Lease TTL (6..15s) -->
                 <Grid Margin="0,10,0,2">
                     <Grid.ColumnDefinitions>
@@ -764,7 +841,7 @@
                                  LostFocus="CacheOrLeaseInput_LostFocus"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2">
-                        <TextBlock Text="LEASE TTL (6–15 SEC)"
+                        <TextBlock Text="LEASE TTL (6–15s WIRED · 25s WI-FI)"
                                    Style="{DynamicResource TypeCaption}"
                                    FontSize="9.5"
                                    Margin="0,0,0,4"/>
@@ -777,7 +854,7 @@
                                  Foreground="{DynamicResource TextPrimary}"
                                  BorderBrush="{DynamicResource BorderHairline}"
                                  BorderThickness="1"
-                                 ToolTip="Cluster lease failover timeout in seconds (clamped strictly to 6..=15s)."
+                                 ToolTip="Wired Ethernet failover TTL (6..=15s). Wi-Fi LAN peers automatically receive a jitter-tolerant 25s lease."
                                  LostFocus="CacheOrLeaseInput_LostFocus"/>
                     </StackPanel>
                 </Grid>

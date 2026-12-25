@@ -408,3 +408,109 @@ def derive_session_seed(
     material = f"oflo-seed-v2|{session_id}|{started_utc}|{int(round_num)}|{int(cursor_epoch)}|{salt}"
     digest = hashlib.sha256(material.encode("utf-8", errors="ignore")).digest()
     return int.from_bytes(digest[:8], "big") & 0x7FFFFFFF
+
+
+def _canonical_row_fingerprint(raw_line: str) -> str:
+    stripped = raw_line.strip()
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return "raw:" + hashlib.sha256(stripped.encode("utf-8", errors="ignore")).hexdigest()
+    if isinstance(obj, dict):
+        for key in ("prompt_hash", "sha256"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return f"{key}:{val.strip().lower()}"
+        canonical = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return "json:" + hashlib.sha256(canonical.encode("utf-8", errors="ignore")).hexdigest()
+    canonical = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "json:" + hashlib.sha256(canonical.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def verify_disjoint_round_shards(
+    shard_paths: Any,
+    *,
+    raise_on_overlap: bool = False,
+) -> Dict[str, Any]:
+    """Verify strictly ``0.00%`` row overlap across wired and Wi-Fi round shard JSONL files.
+
+    Accepts either a sequence of paths (``[Path, ...]``) or a mapping of
+    ``{shard_label: Path}``. Returns a structured overlap audit report.
+    """
+    if isinstance(shard_paths, dict):
+        labeled: List[Tuple[str, Path]] = [(str(k), Path(v)) for k, v in shard_paths.items()]
+    else:
+        labeled = [(f"shard_{idx}:{Path(p).name}", Path(p)) for idx, p in enumerate(shard_paths)]
+
+    shard_counts: Dict[str, int] = {}
+    shard_sets: Dict[str, Set[str]] = {}
+    within_shard_duplicates = 0
+    total_rows = 0
+
+    for label, path in labeled:
+        seen_local: Set[str] = set()
+        count = 0
+        if path.is_file():
+            for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+                s = raw_line.strip()
+                if not s:
+                    continue
+                count += 1
+                fp = _canonical_row_fingerprint(s)
+                if fp in seen_local:
+                    within_shard_duplicates += 1
+                else:
+                    seen_local.add(fp)
+        shard_counts[label] = count
+        shard_sets[label] = seen_local
+        total_rows += count
+
+    labels = [label for label, _ in labeled]
+    overlapping_pairs: List[Dict[str, Any]] = []
+    cross_shard_overlapping_fps: Set[str] = set()
+    for i in range(len(labels)):
+        for j in range(i + 1, len(labels)):
+            la, lb = labels[i], labels[j]
+            inter = shard_sets[la] & shard_sets[lb]
+            if inter:
+                cross_shard_overlapping_fps.update(inter)
+                overlapping_pairs.append(
+                    {
+                        "shardA": la,
+                        "shardB": lb,
+                        "overlapCount": len(inter),
+                        "sampleHashes": sorted(inter)[:5],
+                    }
+                )
+
+    all_unique: Set[str] = set()
+    for fps in shard_sets.values():
+        all_unique.update(fps)
+
+    # Exact count of cross-shard duplicate row occurrences (excluding within-shard duplicates)
+    sum_unique_per_shard = sum(len(fps) for fps in shard_sets.values())
+    cross_shard_overlap_count = max(0, sum_unique_per_shard - len(all_unique))
+    overlap_ratio = float(cross_shard_overlap_count) / float(max(1, total_rows))
+    overlap_pct = round(overlap_ratio * 100.0, 4)
+    is_disjoint = cross_shard_overlap_count == 0
+
+    report: Dict[str, Any] = {
+        "isDisjoint": is_disjoint,
+        "is_disjoint": is_disjoint,
+        "shardCount": len(labeled),
+        "totalRows": total_rows,
+        "uniqueRows": len(all_unique),
+        "overlapCount": cross_shard_overlap_count,
+        "withinShardDuplicates": within_shard_duplicates,
+        "overlapRatio": round(overlap_ratio, 6),
+        "overlapPct": overlap_pct,
+        "overlap_pct": overlap_pct,
+        "shardCounts": shard_counts,
+        "overlappingPairs": overlapping_pairs,
+    }
+    if raise_on_overlap and not is_disjoint:
+        raise ValueError(
+            f"Disjoint shard invariant violated: {cross_shard_overlap_count} overlapping rows "
+            f"({overlap_pct:.4f}%) across {len(overlapping_pairs)} shard pair(s)"
+        )
+    return report

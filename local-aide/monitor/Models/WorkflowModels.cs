@@ -341,6 +341,126 @@ public sealed record ReturnVerifyState(
     string RepoRoot,
     bool HasGraphifyGraph);
 
+public sealed record WorkflowClusterGpuCard(
+    string NodeId,
+    string ComputerName,
+    string GpuName,
+    long VramTotalMb,
+    string LinkBadge,
+    string PreciseActivity,
+    double ExpectedVramLoadPct,
+    double ExpectedComputeLoadPct,
+    double? LiveGpuUtilPct = null,
+    bool IsContributing = true)
+{
+    public static string NormalizeLinkBadge(string? raw)
+    {
+        string s = (raw ?? "").Trim().ToLowerInvariant();
+        if (s.Contains("wifi")) return "WIFI";
+        if (s.Contains("direct") || s.Contains("eth")) return "ETH";
+        if (s.Contains("lan")) return "LAN";
+        return "LOCAL";
+    }
+
+    public static IReadOnlyList<WorkflowClusterGpuCard> BuildFromClusterStatus(
+        ClusterStatusSnapshot? status,
+        GpuInfo? localFallbackGpu = null,
+        string? localMachineName = null,
+        int activeSlots = 0,
+        int totalSlots = 0)
+    {
+        var cards = new List<WorkflowClusterGpuCard>();
+        if (status != null && status.NodeActivities is { Count: > 0 })
+        {
+            var liveUtilByNode = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            if (status.ContributingNodes != null)
+            {
+                foreach (var cn in status.ContributingNodes)
+                {
+                    if (!string.IsNullOrWhiteSpace(cn.NodeId) && cn.UtilPct > 0)
+                        liveUtilByNode[cn.NodeId] = cn.UtilPct;
+                }
+            }
+            foreach (var act in status.NodeActivities)
+            {
+                liveUtilByNode.TryGetValue(act.NodeId, out double liveUtil);
+                bool contrib = !act.PreciseActivity.Contains("Standby", StringComparison.OrdinalIgnoreCase)
+                               && !act.PreciseActivity.Contains("Offline", StringComparison.OrdinalIgnoreCase);
+                cards.Add(new WorkflowClusterGpuCard(
+                    NodeId: act.NodeId,
+                    ComputerName: string.IsNullOrWhiteSpace(act.HostName) ? act.NodeId : act.HostName,
+                    GpuName: string.IsNullOrWhiteSpace(act.GpuName) ? "GPU" : act.GpuName,
+                    VramTotalMb: act.VramTotalMb,
+                    LinkBadge: NormalizeLinkBadge(act.LinkClass),
+                    PreciseActivity: string.IsNullOrWhiteSpace(act.PreciseActivity) ? "Idle" : act.PreciseActivity,
+                    ExpectedVramLoadPct: Math.Clamp(act.ExpectedVramLoadPct, 0.0, 100.0),
+                    ExpectedComputeLoadPct: Math.Clamp(act.ExpectedComputeLoadPct, 0.0, 100.0),
+                    LiveGpuUtilPct: liveUtil > 0 ? liveUtil : null,
+                    IsContributing: contrib));
+            }
+            return cards;
+        }
+
+        if (status != null && status.ContributingNodes is { Count: > 0 })
+        {
+            string modeLabel = ClusterTelemetryFormatter.FormatInferencePoolMode(status.InferencePoolMode);
+            foreach (var n in status.ContributingNodes)
+            {
+                string comp = string.IsNullOrWhiteSpace(n.MachineName) ? n.NodeId : n.MachineName;
+                string gpu = string.IsNullOrWhiteSpace(n.GpuName) ? "GPU" : n.GpuName;
+                string stageDesc = ClusterTelemetryFormatter.FormatPipelineStageOrTierBadge(n);
+                bool isContrib = n.Online
+                    && !string.Equals(n.AssignedInferenceRole, "offline", StringComparison.OrdinalIgnoreCase);
+                string precise = !isContrib
+                    ? "Standby · Contribute OFF"
+                    : (!string.IsNullOrWhiteSpace(stageDesc)
+                        ? $"{modeLabel} · {stageDesc}"
+                        : $"{modeLabel} · Active GPU contributor");
+                double vramPct = n.VramTotalMb > 0
+                    ? Math.Clamp((n.VramUsedMb * 100.0) / n.VramTotalMb, 0.0, 100.0)
+                    : 0.0;
+                double expCompute = !isContrib ? 0.0 : (n.UtilPct > 1 ? n.UtilPct : 75.0);
+                cards.Add(new WorkflowClusterGpuCard(
+                    NodeId: n.NodeId,
+                    ComputerName: comp,
+                    GpuName: gpu,
+                    VramTotalMb: n.VramTotalMb,
+                    LinkBadge: NormalizeLinkBadge(n.LinkClass),
+                    PreciseActivity: precise,
+                    ExpectedVramLoadPct: Math.Round(vramPct, 1),
+                    ExpectedComputeLoadPct: Math.Round(Math.Clamp(expCompute, 0.0, 100.0), 1),
+                    LiveGpuUtilPct: n.UtilPct > 0 ? n.UtilPct : null,
+                    IsContributing: isContrib));
+            }
+            return cards;
+        }
+
+        if (localFallbackGpu != null && localFallbackGpu.Available && !string.IsNullOrWhiteSpace(localFallbackGpu.Name))
+        {
+            long totalMb = Math.Max(0, localFallbackGpu.VramTotalMb);
+            double vramPct = totalMb > 0
+                ? Math.Clamp((localFallbackGpu.VramUsedMb * 100.0) / totalMb, 0.0, 100.0)
+                : 0.0;
+            string slotDesc = totalSlots > 0
+                ? $"Solo Local Inference · {activeSlots}/{totalSlots} active slots"
+                : "Solo Local Inference · Standby";
+            cards.Add(new WorkflowClusterGpuCard(
+                NodeId: "local",
+                ComputerName: string.IsNullOrWhiteSpace(localMachineName) ? Environment.MachineName : localMachineName,
+                GpuName: localFallbackGpu.Name,
+                VramTotalMb: totalMb,
+                LinkBadge: "LOCAL",
+                PreciseActivity: slotDesc,
+                ExpectedVramLoadPct: Math.Round(vramPct, 1),
+                ExpectedComputeLoadPct: activeSlots > 0 ? 85.0 : 5.0,
+                LiveGpuUtilPct: localFallbackGpu.UtilizationPct,
+                IsContributing: true));
+        }
+
+        return cards;
+    }
+}
+
 public sealed record WorkflowChatSnapshot(
     ChatTabDescriptor Tab,
     SupervisorRailState Supervisor,
@@ -352,9 +472,11 @@ public sealed record WorkflowChatSnapshot(
     IReadOnlyList<TerminalLogDto> SessionLogs,
     string PromptBarCommand,
     string PromptBarStatus,
-    IReadOnlyList<ActiveCloudLeadCard>? ActiveCloudLeads = null)
+    IReadOnlyList<ActiveCloudLeadCard>? ActiveCloudLeads = null,
+    IReadOnlyList<WorkflowClusterGpuCard>? ClusterGpuNodes = null)
 {
     public IReadOnlyList<ActiveCloudLeadCard> Leads => ActiveCloudLeads ?? Array.Empty<ActiveCloudLeadCard>();
+    public IReadOnlyList<WorkflowClusterGpuCard> GpuNodes => ClusterGpuNodes ?? Array.Empty<WorkflowClusterGpuCard>();
 }
 
 public sealed record WorkflowFleetSnapshot(

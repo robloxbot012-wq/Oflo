@@ -266,12 +266,15 @@ public static class LanAddressPolicy
     /// </summary>
     public static IReadOnlyList<LocalClusterInterfaceInfo> GetDiscoveryInterfaces(
         bool ethernetOnly,
-        bool includeWiredLinkLocal)
+        bool includeWiredLinkLocal,
+        bool wifiOnly = false)
     {
         var all = GetLocalClusterInterfaces();
         var filtered = new List<LocalClusterInterfaceInfo>(all.Count);
         foreach (var info in all)
         {
+            if (wifiOnly && info.LinkClass != ClusterLinkClass.Wifi)
+                continue;
             if (ethernetOnly && info.LinkClass != ClusterLinkClass.WiredEthernet)
                 continue;
             if (info.IsLinkLocal && (!includeWiredLinkLocal || info.LinkClass != ClusterLinkClass.WiredEthernet))

@@ -408,7 +408,7 @@ impl LanPairingManager {
     pub fn get_paired_clients(&self) -> Vec<PairedClientRecord> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = st.paired_clients.clone();
-        out.sort_by(|a, b| b.last_seen_utc.cmp(&a.last_seen_utc));
+        out.sort_by_key(|a| std::cmp::Reverse(a.last_seen_utc));
         out
     }
 
@@ -494,7 +494,7 @@ fn load_paired_clients(path: &PathBuf) -> Vec<PairedClientRecord> {
         .unwrap_or_default()
 }
 
-fn save_paired_clients(path: &PathBuf, clients: &[PairedClientRecord]) {
+fn save_paired_clients(path: &std::path::Path, clients: &[PairedClientRecord]) {
     if let Ok(json) = serde_json::to_string_pretty(clients) {
         let _ = write_atomic(path, &(json + "\n"));
     }

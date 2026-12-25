@@ -1,13 +1,15 @@
 use crate::cluster::halda::rank_drives_fastest_first;
+use crate::cluster::lease::resolve_lease_ttl_for_link;
 use crate::cluster::model_relay::{
-    download_file_resumable, extract_ustar_archive, EngineBundleManifest, ModelCacheManager,
-    ModelManifest, TrainingBundleManifest,
+    download_file_resumable, extract_ustar_archive, streaming_file_sha256, EngineBundleManifest,
+    ModelCacheManager, ModelManifest, TrainingBundleManifest,
 };
 use crate::cluster::models::{
     ClusterNodeCapability, ClusterTransportMode, HeartbeatDirective, LinkClass,
-    StorageDriveProfile, TrainingTier, WorkUnitSpec, WorkerPhase, DEFAULT_CLUSTER_DAEMON_PORT,
-    DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_LEASE_TTL_SEC, DEFAULT_MODEL_CACHE_CAP_GB,
-    DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT, DEFAULT_SLOT_GUARD_PORT,
+    StorageDriveProfile, TrainingTier, WireLinkClass, WorkUnitSpec, WorkerPhase,
+    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_LEASE_TTL_SEC,
+    DEFAULT_MODEL_CACHE_CAP_GB, DEFAULT_RPC_BACKEND_PORT, DEFAULT_RPC_GUARD_PORT,
+    DEFAULT_SLOT_GUARD_PORT,
 };
 use crate::cluster::profiler;
 use crate::cluster::rpc_guard::{start_rpc_guard, RpcGuardConfig, RpcGuardHandle};
@@ -49,6 +51,8 @@ pub struct WorkerAgentConfig {
     pub lease_ttl_sec: u64,
     pub model_cache_cap_gb: u64,
     pub contribute_hardware: bool,
+    pub wifi_heartbeat_retry_delays_ms: Vec<u64>,
+    pub ollama_blob_dirs_override: Option<Vec<PathBuf>>,
 }
 
 impl WorkerAgentConfig {
@@ -83,8 +87,163 @@ impl WorkerAgentConfig {
             lease_ttl_sec: DEFAULT_LEASE_TTL_SEC,
             model_cache_cap_gb: DEFAULT_MODEL_CACHE_CAP_GB,
             contribute_hardware: true,
+            wifi_heartbeat_retry_delays_ms: vec![250, 750, 1500],
+            ollama_blob_dirs_override: None,
         }
     }
+}
+
+/// Computes Wi-Fi heartbeat retry backoff in milliseconds (`250 / 750 / 1500 ms` base schedule)
+/// with deterministic ±15% jitter (`jitter_unit` in `[0.0, 1.0]`).
+pub fn compute_wifi_heartbeat_backoff_ms(base_ms: u64, jitter_unit: f64) -> u64 {
+    let clamped_u = jitter_unit.clamp(0.0, 1.0);
+    let factor = 0.85 + 0.30 * clamped_u;
+    ((base_ms as f64) * factor).round().max(1.0) as u64
+}
+
+/// Extracts an IPv4/IPv6 host address from a coordinator URL like `http://192.168.1.10:11438`.
+pub fn parse_endpoint_ip(endpoint_url: &str) -> Option<IpAddr> {
+    let trimmed = endpoint_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next()?;
+    let host = if authority.starts_with('[') {
+        authority.split(']').next()?.trim_start_matches('[')
+    } else {
+        authority.split(':').next()?
+    };
+    host.trim().parse::<IpAddr>().ok().map(lan_policy::normalize_ip)
+}
+
+/// Resolves the exact local NIC matching `endpoint_url` so dual-homed workers report the link
+/// class and IP of the NIC actually talking to the coordinator (never blindly `mode_ifaces.first()`).
+pub fn resolve_capability_nic_for_endpoint(
+    ifaces: &[lan_policy::ClusterLanInterface],
+    endpoint_url: &str,
+    mode: ClusterTransportMode,
+) -> Option<(WireLinkClass, String, f64)> {
+    let remote_ip = parse_endpoint_ip(endpoint_url)?;
+    if lan_policy::is_loopback(remote_ip) {
+        return None;
+    }
+    let matched = lan_policy::select_matching_local_cluster_iface_from(ifaces, Some(remote_ip), mode)?;
+    let ip = IpAddr::V4(matched.iface.address);
+    let wlc = lan_policy::classify_wire_link_class(ip, matched.iface.link_class);
+    let speed = if matched.iface.link_speed_mbps > 0 {
+        matched.iface.link_speed_mbps as f64
+    } else if wlc == WireLinkClass::LanWifi {
+        250.0
+    } else {
+        1000.0
+    };
+    Some((wlc, matched.iface.address.to_string(), speed))
+}
+
+/// Collects default local Ollama blob directories (`OLLAMA_MODELS/blobs` + `~/.ollama/models/blobs`
+/// + Windows `ProgramData/Ollama/models/blobs`).
+pub fn default_local_ollama_blob_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("OLLAMA_MODELS") {
+        let p = PathBuf::from(env_dir.trim());
+        if !p.as_os_str().is_empty() {
+            let blobs = p.join("blobs");
+            if blobs.is_dir() && !dirs.contains(&blobs) {
+                dirs.push(blobs);
+            }
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let blobs = home.join(".ollama").join("models").join("blobs");
+        if blobs.is_dir() && !dirs.contains(&blobs) {
+            dirs.push(blobs);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let prog = PathBuf::from(r"C:\ProgramData\Ollama\models\blobs");
+        if prog.is_dir() && !dirs.contains(&prog) {
+            dirs.push(prog);
+        }
+    }
+    dirs
+}
+
+/// Zero-copy local Ollama blob staging before HTTP Range transfer:
+/// checks `OLLAMA_MODELS/blobs`, `~/.ollama/models/blobs`, and `find_primary_gguf_in_dir` for a
+/// matching verified GGUF blob and stages it via `fs::hard_link` (falling back to `fs::copy`).
+pub fn try_stage_from_local_ollama_blobs(
+    ollama_blob_dirs: &[PathBuf],
+    expected_sha256: &str,
+    expected_bytes: u64,
+    dest_path: &Path,
+) -> Option<PathBuf> {
+    let clean_sha = expected_sha256
+        .trim()
+        .trim_start_matches("sha256:")
+        .trim_start_matches("sha256-")
+        .to_ascii_lowercase();
+    if clean_sha.is_empty() && expected_bytes == 0 {
+        return None;
+    }
+    for dir in ollama_blob_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if !clean_sha.is_empty() {
+            let direct_dash = dir.join(format!("sha256-{clean_sha}"));
+            if direct_dash.is_file() {
+                candidates.push(direct_dash);
+            }
+            let direct_raw = dir.join(&clean_sha);
+            if direct_raw.is_file() && !candidates.contains(&direct_raw) {
+                candidates.push(direct_raw);
+            }
+        }
+        if let Some(primary) = find_primary_gguf_in_dir(dir) {
+            if !candidates.contains(&primary) {
+                candidates.push(primary);
+            }
+        }
+        for cand in candidates {
+            let Ok(meta) = fs::metadata(&cand) else {
+                continue;
+            };
+            if expected_bytes > 0 && meta.len() != expected_bytes {
+                continue;
+            }
+            if !clean_sha.is_empty() {
+                let Ok((actual_sha, _)) = streaming_file_sha256(&cand) else {
+                    continue;
+                };
+                if !actual_sha.eq_ignore_ascii_case(&clean_sha) {
+                    continue;
+                }
+            } else if !is_gguf_magic_file(&cand) {
+                continue;
+            }
+            if let Some(parent) = dest_path.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+            if dest_path.exists() {
+                let _ = fs::remove_file(dest_path);
+            }
+            if fs::hard_link(&cand, dest_path).is_ok() {
+                return Some(cand);
+            }
+            if fs::copy(&cand, dest_path).is_ok() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 /// Sweeps orphaned `%TEMP%\oflo_worker_*` directories older than `max_age` to prevent multi-hour disk leaks.
@@ -207,6 +366,10 @@ impl CoordinatorEndpointPool {
 
     pub fn len(&self) -> usize {
         self.endpoints.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -1003,11 +1166,21 @@ pub fn build_python_worker_args(
             allow_disk_offload,
             gpu_device_index,
             max_seq_len_cap,
+            sync_coupling,
+            preferred_delta_format,
+            overlap_upload,
+            coordinator_base_url,
             ..
         } => {
+            let resolved_coord_url = coordinator_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.coordinator_url)
+                .to_string();
             args.extend([
                 "--coordinator-url".to_string(),
-                cfg.coordinator_url.clone(),
+                resolved_coord_url,
                 "--node-id".to_string(),
                 cfg.node_id.clone(),
                 "--session-id".to_string(),
@@ -1022,7 +1195,21 @@ pub fn build_python_worker_args(
                 local_agent_url,
                 "--tier".to_string(),
                 training_tier_to_cli_str(*tier).to_string(),
+                "--sync-mode".to_string(),
+                sync_coupling.wire_sync_mode().to_string(),
+                "--delta-format".to_string(),
+                preferred_delta_format
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("safetensors")
+                    .to_string(),
+                "--wire-dtype".to_string(),
+                "bf16".to_string(),
             ]);
+            if *overlap_upload {
+                args.push("--overlap-upload".to_string());
+            }
             if !base_model_tag.trim().is_empty() {
                 args.extend(["--base-model-tag".to_string(), base_model_tag.clone()]);
             }
@@ -1116,11 +1303,18 @@ pub fn build_python_worker_args(
             stage_plan,
             base_checkpoint_round,
             base_checkpoint_sha256,
+            coordinator_base_url,
             ..
         } => {
+            let resolved_coord_url = coordinator_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.coordinator_url)
+                .to_string();
             args.extend([
                 "--coordinator-url".to_string(),
-                cfg.coordinator_url.clone(),
+                resolved_coord_url,
                 "--node-id".to_string(),
                 cfg.node_id.clone(),
                 "--session-id".to_string(),
@@ -1197,10 +1391,17 @@ pub fn build_python_worker_args(
             checkpoint_round,
             checkpoint_sha256,
             gpu_device_index,
+            coordinator_base_url,
         } => {
+            let resolved_coord_url = coordinator_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.coordinator_url)
+                .to_string();
             args.extend([
                 "--coordinator-url".to_string(),
-                cfg.coordinator_url.clone(),
+                resolved_coord_url,
                 "--node-id".to_string(),
                 cfg.node_id.clone(),
                 "--session-id".to_string(),
@@ -1271,6 +1472,8 @@ struct ActiveWorkerHandles {
     venv_bootstrap_child: Option<ZeroZombieChildGuard>,
 }
 
+type SnapshotCallback = Arc<dyn Fn(WorkerAgentSnapshot) + Send + Sync>;
+
 pub struct WorkerAgent {
     config: Mutex<WorkerAgentConfig>,
     contribute_hardware: AtomicBool,
@@ -1284,7 +1487,7 @@ pub struct WorkerAgent {
     model_cache: Arc<ModelCacheManager>,
     handles: tokio::sync::Mutex<ActiveWorkerHandles>,
     wake_notify: Arc<Notify>,
-    snapshot_callback: Mutex<Option<Arc<dyn Fn(WorkerAgentSnapshot) + Send + Sync>>>,
+    snapshot_callback: Mutex<Option<SnapshotCallback>>,
     endpoint_pool: Arc<CoordinatorEndpointPool>,
     async_venv_probe: Arc<AsyncVenvProbe>,
     last_rtt_ms: Mutex<Option<f64>>,
@@ -1644,8 +1847,23 @@ impl WorkerAgent {
             cfg.rpc_guard_port,
             cfg.slot_guard_port,
         );
+        // Detect the exact local NIC matching `endpoint_pool.current()` rather than blindly
+        // picking `mode_ifaces.first()`, preventing dual-homed Wi-Fi peers from misreporting as wired.
+        let current_endpoint = self.endpoint_pool.current();
+        let all_ifaces = lan_policy::get_local_cluster_interfaces(
+            ClusterTransportMode::Auto,
+            cfg.preferred_nic_name.as_deref(),
+        );
+        if let Some((route_wlc, route_ip, route_bw)) =
+            resolve_capability_nic_for_endpoint(&all_ifaces, &current_endpoint, cfg.transport_mode)
+        {
+            cap.link_class = route_wlc;
+            cap.preferred_ip = route_ip;
+            cap.estimated_bandwidth_mbps = route_bw;
+        }
         cap.fastest_drive_path = self.workspace_root.to_string_lossy().to_string();
         cap.cached_model_digests = self.list_all_cached_model_digests();
+        cap.available_draft_models = self.discover_local_draft_models();
         cap.training_venv_ready = snap.training_venv_ready;
         cap.unsloth_available = snap.unsloth_available;
         cap.llama_cpp_ready = snap.llama_cpp_ready;
@@ -1658,8 +1876,178 @@ impl WorkerAgent {
             Some(idx) => format!("{}:gpu{idx}", cfg.node_id),
             None => cfg.node_id.clone(),
         };
+        if cap.supported_delta_formats.is_empty() {
+            cap.supported_delta_formats = vec![
+                "safetensors+zstd".to_string(),
+                "safetensors".to_string(),
+            ];
+        }
         cap.last_heartbeat_utc = Utc::now();
         cap
+    }
+
+    /// Scans local model cache & draft directory for small (< 6 GB) GGUF draft models
+    /// (e.g., `dflash-2`, `*-0.5b*`, `*-1.5b*`, `*draft*`) to advertise for speculative decoding.
+    fn discover_local_draft_models(&self) -> Vec<crate::cluster::models::DraftModelDescriptor> {
+        let mut out = Vec::new();
+        let search_roots = [
+            self.workspace_root.join("drafts"),
+            self.workspace_root.join("models"),
+        ];
+        for root in search_roots {
+            let Ok(entries) = fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let lower = fname.to_ascii_lowercase();
+                if !lower.ends_with(".gguf") {
+                    continue;
+                }
+                let is_draft_name = lower.contains("draft")
+                    || lower.contains("dflash")
+                    || lower.contains("0.5b")
+                    || lower.contains("1.5b")
+                    || lower.contains("1b")
+                    || lower.contains("2b")
+                    || lower.contains("3b");
+                if !is_draft_name {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&p) else {
+                    continue;
+                };
+                let size_mb = meta.len() / (1024 * 1024);
+                if size_mb == 0 || size_mb > 6144 {
+                    continue;
+                }
+                let family = if lower.contains("dflash") || lower.contains("glimmer") {
+                    "muse".to_string()
+                } else if lower.contains("qwen") {
+                    "qwen".to_string()
+                } else if lower.contains("llama") {
+                    "llama".to_string()
+                } else {
+                    "universal_draft".to_string()
+                };
+                out.push(crate::cluster::models::DraftModelDescriptor {
+                    tag: fname.trim_end_matches(".gguf").to_string(),
+                    digest: String::new(),
+                    path: p.to_string_lossy().to_string(),
+                    family,
+                    size_mb,
+                });
+            }
+        }
+        out
+    }
+
+    async fn start_draft_helper_unit(
+        &self,
+        cfg: &WorkerAgentConfig,
+        draft_model_path: &str,
+        draft_port: u16,
+        coordinator_ip: &str,
+        ttl: Duration,
+    ) -> bool {
+        let coord_ip: IpAddr = match coordinator_ip.parse() {
+            Ok(ip) => ip,
+            Err(e) => {
+                self.set_phase(
+                    WorkerPhase::Error,
+                    Some(format!("Invalid coordinator IP '{coordinator_ip}': {e}")),
+                );
+                return false;
+            }
+        };
+        let Some(llama_exe) = resolve_llama_server_exe(&self.workspace_root, &cfg.engine_dir) else {
+            self.set_phase_if_changed(WorkerPhase::Ready, Some(LLAMA_MISSING_WAIT_MSG.to_string()));
+            return false;
+        };
+        let model_path = PathBuf::from(draft_model_path);
+        if !model_path.is_file() {
+            self.set_phase(
+                WorkerPhase::Ready,
+                Some(format!("Draft GGUF not found locally at '{draft_model_path}'")),
+            );
+            return false;
+        }
+        let local_draft_port = draft_port.saturating_add(4);
+        let llama_args = vec![
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            local_draft_port.to_string(),
+            "--model".to_string(),
+            model_path.to_string_lossy().to_string(),
+            "--parallel".to_string(),
+            "1".to_string(),
+            "--ctx-size".to_string(),
+            "8192".to_string(),
+            "--n-gpu-layers".to_string(),
+            "99".to_string(),
+            "--flash-attn".to_string(),
+            "on".to_string(),
+        ];
+        let mut cmd = Command::new(&llama_exe);
+        cmd.args(&llama_args).env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
+        if let Some(parent) = llama_exe.parent() {
+            if parent.is_dir() {
+                cmd.current_dir(parent);
+            }
+        }
+        let _ = self.configure_child_io_and_window(&mut cmd, WORKER_SLOT_LOG_FILE, &llama_exe, &llama_args);
+        let child = match ZeroZombieChildGuard::spawn(cmd) {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_phase(
+                    WorkerPhase::Error,
+                    Some(format!("Failed spawning draft llama-server: {e}")),
+                );
+                return false;
+            }
+        };
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), draft_port);
+        let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_draft_port);
+        let bind_link_class = Self::resolve_active_link_class(cfg);
+        let sg = match start_slot_guard(SlotGuardConfig {
+            bind_addr,
+            backend_addr,
+            coordinator_ip: coord_ip,
+            coordinator_ips: vec![coord_ip],
+            auth_token: cfg.auth_token.clone(),
+            coordinator_link_class: bind_link_class,
+            lease_ttl: ttl,
+        })
+        .await
+        {
+            Ok(g) => g,
+            Err(e) => {
+                let mut c = child;
+                c.terminate_now();
+                self.set_phase(
+                    WorkerPhase::Error,
+                    Some(format!("Failed starting draft slot_guard :{draft_port}: {e}")),
+                );
+                return false;
+            }
+        };
+        {
+            let mut h = self.handles.lock().await;
+            h.rpc_child = Some(child);
+            h.slot_guard = Some(sg);
+            h.slot_retry_not_before = None;
+        }
+        self.set_phase(WorkerPhase::SlotServing, None);
+        true
     }
 
     /// Stops every active GPU child / guard immediately (single-tenant VRAM release <= 2s).
@@ -1765,7 +2153,9 @@ impl WorkerAgent {
         match work_unit {
             WorkUnitSpec::Standby => WorkerPhase::Ready,
             WorkUnitSpec::RpcBackbone { .. } => WorkerPhase::RpcServing,
-            WorkUnitSpec::SlotWorker { .. } => WorkerPhase::SlotServing,
+            WorkUnitSpec::SlotWorker { .. } | WorkUnitSpec::DraftHelper { .. } => {
+                WorkerPhase::SlotServing
+            }
             WorkUnitSpec::TrainShard { .. } | WorkUnitSpec::TrainPipelineStage { .. } => {
                 WorkerPhase::Training
             }
@@ -1805,7 +2195,14 @@ impl WorkerAgent {
             return;
         }
 
-        let ttl = Duration::from_secs(directive.lease_ttl_sec.clamp(6, 15));
+        let effective_link = directive
+            .effective_link_class
+            .unwrap_or(WireLinkClass::EthernetDirect);
+        let ttl = Duration::from_secs(resolve_lease_ttl_for_link(
+            effective_link,
+            Some(directive.lease_ttl_sec),
+            DEFAULT_LEASE_TTL_SEC,
+        ));
         let mut current = self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         if matches!(
@@ -1970,6 +2367,15 @@ impl WorkerAgent {
                     ttl,
                 )
                 .await
+            }
+            WorkUnitSpec::DraftHelper {
+                draft_model_path,
+                draft_port,
+                coordinator_ip,
+                ..
+            } => {
+                self.start_draft_helper_unit(&cfg, draft_model_path, *draft_port, coordinator_ip, ttl)
+                    .await
             }
             WorkUnitSpec::TrainShard { .. }
             | WorkUnitSpec::TrainPipelineStage { .. }
@@ -2498,9 +2904,27 @@ impl WorkerAgent {
             self.set_phase(WorkerPhase::SyncingModel, None);
         }
         let target_dir = self.model_cache.digest_dir(&manifest.digest);
+        let ollama_blob_dirs = cfg
+            .ollama_blob_dirs_override
+            .clone()
+            .unwrap_or_else(default_local_ollama_blob_dirs);
         let mut acc_done = 0u64;
         for entry in &manifest.files {
             let dest = target_dir.join(entry.relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if try_stage_from_local_ollama_blobs(
+                &ollama_blob_dirs,
+                &entry.sha256,
+                entry.byte_length,
+                &dest,
+            )
+            .is_some()
+            {
+                acc_done += entry.byte_length;
+                let total = manifest.total_bytes.max(1);
+                let pct = ((acc_done as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                self.set_sync_progress_pct(Some((pct * 10.0).round() / 10.0));
+                continue;
+            }
             let url = format!("{base}/oflo/cluster/models/{}/files/{}", manifest.digest, entry.index);
             let total = manifest.total_bytes.max(1);
             let res = download_file_resumable(
@@ -2554,27 +2978,55 @@ impl WorkerAgent {
         let active_base = self.endpoint_pool.current();
         let url = format!("{}/oflo/cluster/heartbeat", active_base.trim_end_matches('/'));
         let prev_rtt_ms = *self.last_rtt_ms.lock().unwrap_or_else(|e| e.into_inner());
+        let requested_ttl_sec = resolve_lease_ttl_for_link(
+            cap.link_class,
+            Some(cfg.lease_ttl_sec),
+            DEFAULT_LEASE_TTL_SEC,
+        );
         let mut body = serde_json::json!({
-            "leaseTtlSec": cfg.lease_ttl_sec.clamp(6, 15),
+            "leaseTtlSec": requested_ttl_sec,
             "capability": cap,
         });
         if let Some(rtt) = prev_rtt_ms {
             body["lastRttMs"] = serde_json::json!(rtt);
         }
-        let mut req = self.heartbeat_http_client.post(&url).json(&body);
-        if !cfg.auth_token.trim().is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
-        }
-        let rtt_start = Instant::now();
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                // Multi-NIC failover: rotate to backup Coordinator IP on transport error.
-                if self.endpoint_pool.len() > 1 {
-                    let next_base = self.endpoint_pool.rotate_next();
-                    self.config.lock().unwrap_or_else(|e| e.into_inner()).coordinator_url = next_base;
+        let is_wifi_retry = cap.link_class == WireLinkClass::LanWifi
+            && !parse_endpoint_ip(&active_base).is_some_and(lan_policy::is_loopback);
+        let retry_delays: &[u64] = if is_wifi_retry {
+            &cfg.wifi_heartbeat_retry_delays_ms
+        } else {
+            &[]
+        };
+
+        let mut rtt_start;
+        let mut attempt = 0usize;
+        let resp = loop {
+            rtt_start = Instant::now();
+            let mut req = self.heartbeat_http_client.post(&url).json(&body);
+            if !cfg.auth_token.trim().is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", cfg.auth_token.trim()));
+            }
+            match req.send().await {
+                Ok(r) => break r,
+                Err(e) => {
+                    if attempt < retry_delays.len() {
+                        let base_ms = retry_delays[attempt];
+                        let delay_ms = compute_wifi_heartbeat_backoff_ms(
+                            base_ms,
+                            rand::random::<f64>(),
+                        );
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    // Multi-NIC failover: rotate to backup Coordinator IP on transport error.
+                    if self.endpoint_pool.len() > 1 {
+                        let next_base = self.endpoint_pool.rotate_next();
+                        self.config.lock().unwrap_or_else(|e| e.into_inner()).coordinator_url =
+                            next_base;
+                    }
+                    return Err(format!("Heartbeat unreachable: {e}"));
                 }
-                return Err(format!("Heartbeat unreachable: {e}"));
             }
         };
         let rtt_ms = (rtt_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
@@ -2586,6 +3038,19 @@ impl WorkerAgent {
             .json::<HeartbeatDirective>()
             .await
             .map_err(|e| format!("Invalid directive JSON: {e}"))?;
+        if let Some(ref resolved_coord) = directive.coordinator_base_url {
+            let clean = resolved_coord.trim().trim_end_matches('/');
+            if !clean.is_empty()
+                && parse_endpoint_ip(clean).is_some_and(|ip| {
+                    lan_policy::is_trusted_cluster_lan_ip(ip, LinkClass::WiredEthernet)
+                })
+            {
+                self.config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .coordinator_url = clean.to_string();
+            }
+        }
         // Single-flight ArtifactSyncActor: enqueue sync non-blockingly so heartbeats stay <200ms!
         let sync_req = ArtifactSyncRequest {
             training_bundle_version: directive.training_bundle_version.clone(),
@@ -2752,6 +3217,9 @@ mod tests {
             engine_bundle_version: None,
             desired_model_digest: None,
             desired_model_tag: None,
+            coordinator_base_url: None,
+            effective_link_class: None,
+            preferred_delta_format: None,
             message: "ok".into(),
         };
         agent.apply_directive(&dir).await;
@@ -2830,6 +3298,12 @@ mod tests {
             gpu_device_index: None,
             max_seq_len_cap: None,
             weight_source: None,
+            sync_coupling: crate::cluster::models::SyncCoupling::SynchronousWired,
+            async_replica: false,
+            max_staleness: None,
+            preferred_delta_format: None,
+            overlap_upload: false,
+            coordinator_base_url: None,
         };
         let mut r2 = r1.clone();
         if let WorkUnitSpec::TrainShard { ref mut round, ref mut shard_url, .. } = r2 {
@@ -2865,6 +3339,7 @@ mod tests {
             checkpoint_round: None,
             checkpoint_sha256: None,
             gpu_device_index: None,
+            coordinator_base_url: None,
         };
         let eval2 = WorkUnitSpec::TrainEvalOffload {
             session_id: "sess-eval".into(),
@@ -2875,6 +3350,7 @@ mod tests {
             checkpoint_round: None,
             checkpoint_sha256: None,
             gpu_device_index: None,
+            coordinator_base_url: None,
         };
         assert!(is_same_warm_training_session(&eval1, &eval2));
         assert!(!is_same_warm_training_session(&r1, &eval1));
@@ -2923,6 +3399,9 @@ mod tests {
             engine_bundle_version: None,
             desired_model_digest: None,
             desired_model_tag: None,
+            coordinator_base_url: None,
+            effective_link_class: None,
+            preferred_delta_format: None,
             message: "ok".into(),
         };
         agent.apply_directive(&standby_dir).await;
@@ -3006,6 +3485,12 @@ mod tests {
             gpu_device_index: None,
             max_seq_len_cap: None,
             weight_source: None,
+            sync_coupling: crate::cluster::models::SyncCoupling::SynchronousWired,
+            async_replica: false,
+            max_staleness: None,
+            preferred_delta_format: None,
+            overlap_upload: false,
+            coordinator_base_url: None,
         };
         let args = build_python_worker_args(&cfg, tmp.path(), &unit);
         let has_pair = |flag: &str, val: &str| {
@@ -3399,6 +3884,9 @@ mod tests {
             engine_bundle_version: None,
             desired_model_digest: None,
             desired_model_tag: None,
+            coordinator_base_url: None,
+            effective_link_class: None,
+            preferred_delta_format: None,
             message: "ok".into(),
         };
 
@@ -3532,6 +4020,12 @@ mod tests {
             gpu_device_index: None,
             max_seq_len_cap: None,
             weight_source: None,
+            sync_coupling: crate::cluster::models::SyncCoupling::SynchronousWired,
+            async_replica: false,
+            max_staleness: None,
+            preferred_delta_format: None,
+            overlap_upload: false,
+            coordinator_base_url: None,
         };
         let mut real_r4 = prewarm_r0.clone();
         if let WorkUnitSpec::TrainShard { ref mut round, ref mut shard_url, .. } = real_r4 {
@@ -3580,6 +4074,7 @@ mod tests {
             checkpoint_round: None,
             checkpoint_sha256: None,
             gpu_device_index: None,
+            coordinator_base_url: None,
         };
 
         let _ = agent.start_python_worker_unit(&cfg, &unit).await;
@@ -3657,6 +4152,7 @@ mod tests {
             base_checkpoint_round: None,
             base_checkpoint_sha256: None,
             shard_url: None,
+            coordinator_base_url: None,
         };
         let args = build_python_worker_args(&cfg, tmp.path(), &pp);
         let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
@@ -3717,6 +4213,9 @@ mod tests {
                         engine_bundle_version: None,
                         desired_model_digest: None,
                         desired_model_tag: None,
+                        coordinator_base_url: None,
+                        effective_link_class: None,
+                        preferred_delta_format: None,
                         message: "ok".into(),
                     })
                 }
@@ -3765,6 +4264,213 @@ mod tests {
         let rtts = captured_rtts.lock().unwrap().clone();
         assert!(rtts.len() >= 2);
         assert!(rtts[1].is_some_and(|ms| ms >= 0.0));
+        srv.abort();
+    }
+
+    #[test]
+    fn route_aware_nic_detection_wifi_backoff_and_v28_python_cli_args() {
+        let ifaces = vec![
+            lan_policy::ClusterLanInterface {
+                iface: lan_policy::LocalLanInterface {
+                    address: std::net::Ipv4Addr::new(192, 168, 137, 2),
+                    broadcast: std::net::Ipv4Addr::new(192, 168, 137, 255),
+                    link_class: crate::cluster::models::LinkClass::WiredEthernet,
+                    link_speed_mbps: 2500,
+                },
+                adapter_name: "Ethernet".into(),
+                description: "2.5GbE".into(),
+                is_link_local: false,
+            },
+            lan_policy::ClusterLanInterface {
+                iface: lan_policy::LocalLanInterface {
+                    address: std::net::Ipv4Addr::new(192, 168, 1, 40),
+                    broadcast: std::net::Ipv4Addr::new(192, 168, 1, 255),
+                    link_class: crate::cluster::models::LinkClass::Wifi,
+                    link_speed_mbps: 1200,
+                },
+                adapter_name: "Wi-Fi".into(),
+                description: "Wi-Fi 6E".into(),
+                is_link_local: false,
+            },
+        ];
+
+        // Even though wired NIC is first in the list, talking to Wi-Fi coordinator selects Wi-Fi NIC!
+        let (wlc_wifi, ip_wifi, _) = resolve_capability_nic_for_endpoint(
+            &ifaces,
+            "http://192.168.1.10:11438",
+            ClusterTransportMode::Auto,
+        )
+        .expect("wifi NIC match");
+        assert_eq!(wlc_wifi, WireLinkClass::LanWifi);
+        assert_eq!(ip_wifi, "192.168.1.40");
+
+        // Talking to wired coordinator selects wired Direct Ethernet NIC!
+        let (wlc_eth, ip_eth, _) = resolve_capability_nic_for_endpoint(
+            &ifaces,
+            "http://192.168.137.1:11438",
+            ClusterTransportMode::Auto,
+        )
+        .expect("wired NIC match");
+        assert_eq!(wlc_eth, WireLinkClass::EthernetDirect);
+        assert_eq!(ip_eth, "192.168.137.2");
+
+        // Wi-Fi heartbeat retry backoff obeys ±15% jittered 250 / 750 / 1500ms schedule
+        let tmp = tempdir().unwrap();
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://192.168.137.1:11438".into(),
+            "tok-v28".into(),
+            "wifi-node".into(),
+            "WIFI-BOX".into(),
+            "host".into(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("engine"),
+        );
+        assert_eq!(cfg.wifi_heartbeat_retry_delays_ms, vec![250, 750, 1500]);
+        let b0 = compute_wifi_heartbeat_backoff_ms(cfg.wifi_heartbeat_retry_delays_ms[0], 0.5);
+        let b1 = compute_wifi_heartbeat_backoff_ms(cfg.wifi_heartbeat_retry_delays_ms[1], 0.0);
+        let b2 = compute_wifi_heartbeat_backoff_ms(cfg.wifi_heartbeat_retry_delays_ms[2], 1.0);
+        assert_eq!(b0, 250);
+        assert!((637..=863).contains(&b1), "b1={b1}");
+        assert!((1275..=1725).contains(&b2), "b2={b2}");
+
+        // build_python_worker_args forwards --sync-mode, --delta-format, --wire-dtype, --overlap-upload, and resolved --coordinator-url
+        let wu = WorkUnitSpec::TrainShard {
+            session_id: "sess-v28".into(),
+            round: 3,
+            tier: TrainingTier::FullGpu,
+            base_model_tag: "qwen:q4".into(),
+            base_model_digest: "d1".into(),
+            lora_r: 16,
+            lora_alpha: 32,
+            target_modules: vec!["q_proj".into()],
+            batch_size: 2,
+            grad_accum_steps: 4,
+            max_seq_len: 2048,
+            offload_layers: 0,
+            offload_embedding: false,
+            sync_every_steps: 20,
+            shard_url: "http://192.168.1.10:11438/oflo/cluster/train/rounds/3/shard/wifi-node".into(),
+            recipe: None,
+            base_checkpoint_round: Some(2),
+            base_checkpoint_sha256: Some("abc".into()),
+            assigned_steps: Some(12),
+            allow_disk_offload: false,
+            gpu_device_index: None,
+            max_seq_len_cap: None,
+            weight_source: Some("ema".into()),
+            sync_coupling: crate::cluster::models::SyncCoupling::BoundedAsyncWifi,
+            async_replica: true,
+            max_staleness: Some(2),
+            preferred_delta_format: Some("safetensors+zstd".into()),
+            overlap_upload: true,
+            coordinator_base_url: Some("http://192.168.1.10:11438".into()),
+        };
+        let args = build_python_worker_args(&cfg, &tmp.path().join("ws"), &wu);
+        let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("--coordinator-url", "http://192.168.1.10:11438"));
+        assert!(has_pair("--sync-mode", "async_bounded"));
+        assert!(has_pair("--delta-format", "safetensors+zstd"));
+        assert!(has_pair("--wire-dtype", "bf16"));
+        assert!(args.iter().any(|a| a == "--overlap-upload"));
+    }
+
+    #[tokio::test]
+    async fn sync_model_stages_local_ollama_blob_via_hardlink_without_http_download() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempdir().unwrap();
+        let blobs_dir = tmp.path().join("ollama_blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+
+        // Create a valid GGUF-magic local Ollama blob (`sha256-<hex>`)
+        let mut gguf_bytes = b"GGUF".to_vec();
+        gguf_bytes.extend_from_slice(&[0u8; 4096]);
+        let blob_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let blob_path = blobs_dir.join(format!("sha256-{blob_sha}"));
+        fs::write(&blob_path, &gguf_bytes).unwrap();
+
+        let http_file_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&http_file_hits);
+        let manifest_sha = blob_sha.clone();
+        let manifest_path = blob_path.clone();
+        let manifest_len = gguf_bytes.len() as u64;
+        let app = Router::new()
+            .route(
+                "/oflo/cluster/models/{digest}/manifest",
+                get(move || {
+                    let sha = manifest_sha.clone();
+                    let lpath = manifest_path.clone();
+                    async move {
+                        Json(ModelManifest {
+                            model_tag: "qwen:test".into(),
+                            digest: "sha256-local-test".into(),
+                            format: "gguf".into(),
+                            total_bytes: manifest_len,
+                            files: vec![crate::cluster::model_relay::ModelFileEntry {
+                                index: 0,
+                                relative_path: "model.gguf".into(),
+                                byte_length: manifest_len,
+                                sha256: sha,
+                                local_path: lpath,
+                            }],
+                            registered_utc: Utc::now(),
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/oflo/cluster/models/{digest}/files/{index}",
+                get(move || {
+                    let hits_srv = Arc::clone(&hits_srv);
+                    async move {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = WorkerAgentConfig::default_for_node(
+            format!("http://{addr}"),
+            String::new(),
+            "wifi-ollama".into(),
+            "WIFI-OLLAMA".into(),
+            "host".into(),
+            tmp.path().join("ws"),
+            tmp.path().join("engine"),
+        );
+        cfg.ollama_blob_dirs_override = Some(vec![blobs_dir]);
+        let agent = WorkerAgent::new_with_workspace(
+            cfg,
+            tmp.path().join("ws"),
+            200 * 1024 * 1024 * 1024,
+            Arc::new(Notify::new()),
+        );
+
+        agent.sync_model_if_needed(Some("sha256-local-test")).await;
+
+        assert_eq!(
+            http_file_hits.load(Ordering::SeqCst),
+            0,
+            "local Ollama GGUF blob hardlink must skip HTTP file transfer completely"
+        );
+        let staged = agent
+            .model_cache
+            .digest_dir("sha256-local-test")
+            .join("model.gguf");
+        assert!(staged.is_file(), "staged model.gguf must exist");
+        let (staged_sha, staged_len) = streaming_file_sha256(&staged).unwrap();
+        assert_eq!(staged_sha, blob_sha);
+        assert_eq!(staged_len, gguf_bytes.len() as u64);
+
         srv.abort();
     }
 }

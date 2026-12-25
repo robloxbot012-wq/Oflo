@@ -2630,7 +2630,7 @@ pub struct GitHubCalendarDay {
     pub count: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubSnapshot {
     pub account_login: String,
@@ -2642,22 +2642,6 @@ pub struct GitHubSnapshot {
     pub recent_pushes: Vec<GitHubPushItem>,
     pub contribution_calendar: Vec<GitHubCalendarDay>,
     pub total_year_contributions: i32,
-}
-
-impl Default for GitHubSnapshot {
-    fn default() -> Self {
-        Self {
-            account_login: String::new(),
-            last_refreshed_utc: None,
-            is_from_cache: false,
-            error: None,
-            by_window: BTreeMap::new(),
-            recent_prs: Vec::new(),
-            recent_pushes: Vec::new(),
-            contribution_calendar: Vec::new(),
-            total_year_contributions: 0,
-        }
-    }
 }
 
 // ============================================================================

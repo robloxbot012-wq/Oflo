@@ -1068,3 +1068,446 @@ def extract_method_log_metrics(method: str, logs: Dict[str, Any]) -> Dict[str, A
                 break
 
     return out
+
+
+# ---------------------------------------------------------------------------
+# Tier-3 Wi-Fi Offload Helpers: DPO Implicit-Ref Scoring & Precomputed GRPO Rollouts
+# ---------------------------------------------------------------------------
+def _disable_peft_adapters_context(model: Any) -> Tuple[Any, bool]:
+    """Return ``(context_manager, implicit_ref_used)`` for PEFT ``ref_model=None`` scoring."""
+    import contextlib
+
+    disable_cm = getattr(model, "disable_adapter", None)
+    if callable(disable_cm):
+        return disable_cm(), True
+
+    disable_fn = getattr(model, "disable_adapters", None)
+    enable_fn = getattr(model, "enable_adapters", None)
+    if callable(disable_fn) and callable(enable_fn):
+        @contextlib.contextmanager
+        def _toggle():
+            disable_fn()
+            try:
+                yield
+            finally:
+                enable_fn()
+
+        return _toggle(), True
+
+    return contextlib.nullcontext(), False
+
+
+def _tokenize_prompt_and_response(
+    tokenizer: Any,
+    prompt: str,
+    response: str,
+    *,
+    max_length: int,
+) -> Tuple[List[int], int]:
+    """Tokenize ``prompt`` and ``prompt + response``, returning ``(full_ids, prompt_len)``."""
+    def _encode_ids(text: str) -> List[int]:
+        if hasattr(tokenizer, "encode") and callable(tokenizer.encode):
+            try:
+                ids = tokenizer.encode(text, add_special_tokens=False)
+            except TypeError:
+                ids = tokenizer.encode(text)
+            if isinstance(ids, dict) and "input_ids" in ids:
+                ids = ids["input_ids"]
+            return [int(x) for x in ids]
+        out = tokenizer(text, add_special_tokens=False)
+        ids = out["input_ids"] if isinstance(out, dict) else getattr(out, "input_ids", out)
+        if ids and isinstance(ids[0], list):
+            ids = ids[0]
+        return [int(x) for x in ids]
+
+    prompt_ids = _encode_ids(prompt) if prompt else []
+    resp_ids = _encode_ids(response) if response else []
+    if not resp_ids:
+        return [], 0
+
+    cap = max(2, int(max_length))
+    if len(prompt_ids) + len(resp_ids) > cap:
+        # Preserve response tokens first, truncating excess prompt context from the left
+        keep_resp = min(len(resp_ids), max(1, cap - 1))
+        keep_prompt = max(0, cap - keep_resp)
+        if keep_prompt > 0:
+            prompt_ids = prompt_ids[-keep_prompt:]
+        else:
+            prompt_ids = []
+        resp_ids = resp_ids[:keep_resp]
+
+    full_ids = prompt_ids + resp_ids
+    if len(full_ids) < 2:
+        bos = getattr(tokenizer, "bos_token_id", None)
+        pad = getattr(tokenizer, "pad_token_id", None)
+        prefix_id = int(bos if bos is not None else (pad if pad is not None else 0))
+        full_ids = [prefix_id] + full_ids
+        prompt_len = len(prompt_ids) + 1
+    else:
+        prompt_len = len(prompt_ids)
+    return full_ids, prompt_len
+
+
+def _forward_sequence_logp_and_nll(
+    model: Any,
+    token_ids: Sequence[int],
+    prompt_len: int,
+    *,
+    device: Any,
+    torch_mod: Any,
+) -> Tuple[float, float, int]:
+    """Compute forward-only conditional log-prob sum and mean NLL over response tokens."""
+    if len(token_ids) < 2:
+        return 0.0, float("nan"), 0
+
+    input_ids = torch_mod.tensor([list(token_ids)], dtype=torch_mod.long, device=device)
+    attn_mask = torch_mod.ones_like(input_ids)
+    try:
+        outputs = model(input_ids=input_ids, attention_mask=attn_mask)
+    except TypeError:
+        outputs = model(input_ids)
+    logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+
+    # Predict token t from logits at position t - 1
+    shift_logits = logits[:, :-1, :].float()
+    shift_labels = input_ids[:, 1:]
+    log_probs = torch_mod.nn.functional.log_softmax(shift_logits, dim=-1)
+    token_log_probs = log_probs.gather(-1, shift_labels.unsqueeze(-1)).squeeze(-1)[0]
+
+    # Response tokens start at index `prompt_len` in `input_ids`, which corresponds to
+    # index `max(0, prompt_len - 1)` in `shift_labels` (when prompt_len > 0).
+    start_idx = max(0, int(prompt_len) - 1) if int(prompt_len) > 0 else 0
+    resp_log_probs = token_log_probs[start_idx:]
+    resp_count = int(resp_log_probs.numel())
+    if resp_count <= 0:
+        return 0.0, float("nan"), 0
+
+    logp_sum = float(resp_log_probs.sum().item())
+    mean_nll = float((-resp_log_probs.mean()).item())
+    return logp_sum, mean_nll, resp_count
+
+
+def score_dpo_preference_batch(
+    model: Any,
+    tokenizer: Any,
+    pairs: Sequence[Dict[str, Any]],
+    *,
+    beta: float = 0.1,
+    max_length: int = 1536,
+    min_margin: float = -2.0,
+    filter_inverted: bool = True,
+    device: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Score DPO ``(prompt, chosen, rejected)`` preference pairs forward-only using PEFT implicit ``ref_model=None``.
+
+    Computes exact staleness-invariant DPO reward margins by toggling ``model.disable_adapter()``
+    for the frozen base reference without duplicating the base model in VRAM:
+      ``margin = beta * [(log pi_theta(y_w|x) - log pi_ref(y_w|x)) - (log pi_theta(y_l|x) - log pi_ref(y_l|x))]``.
+    """
+    import torch
+
+    if device is None:
+        try:
+            device = next(model.parameters()).device
+        except Exception:
+            device = torch.device("cpu")
+
+    eff_beta = float(beta)
+    was_training = bool(getattr(model, "training", False))
+    if hasattr(model, "eval") and callable(model.eval):
+        model.eval()
+
+    scored_items: List[Dict[str, Any]] = []
+    kept_pairs: List[Dict[str, Any]] = []
+    finite_margins: List[float] = []
+    wins = 0
+    implicit_ref_used = False
+
+    try:
+        with torch.no_grad():
+            for idx, raw_pair in enumerate(pairs):
+                if not isinstance(raw_pair, dict):
+                    continue
+                item_id = raw_pair.get("id") or raw_pair.get("prompt_hash") or f"dpo-{idx}"
+                prompt = str(raw_pair.get("prompt") or "")
+                chosen = str(raw_pair.get("chosen") or "")
+                rejected = str(raw_pair.get("rejected") or "")
+
+                if not chosen.strip() or not rejected.strip() or chosen.strip() == rejected.strip():
+                    scored_items.append(
+                        {
+                            "index": idx,
+                            "id": item_id,
+                            "margin": 0.0,
+                            "chosenLogp": None,
+                            "rejectedLogp": None,
+                            "refChosenLogp": None,
+                            "refRejectedLogp": None,
+                            "chosenNll": None,
+                            "rejectedNll": None,
+                            "keep": False,
+                            "reason": "degenerate_pair",
+                        }
+                    )
+                    continue
+
+                chosen_ids, chosen_plen = _tokenize_prompt_and_response(
+                    tokenizer, prompt, chosen, max_length=max_length
+                )
+                rejected_ids, rejected_plen = _tokenize_prompt_and_response(
+                    tokenizer, prompt, rejected, max_length=max_length
+                )
+                if len(chosen_ids) < 2 or len(rejected_ids) < 2:
+                    scored_items.append(
+                        {
+                            "index": idx,
+                            "id": item_id,
+                            "margin": 0.0,
+                            "chosenLogp": None,
+                            "rejectedLogp": None,
+                            "refChosenLogp": None,
+                            "refRejectedLogp": None,
+                            "chosenNll": None,
+                            "rejectedNll": None,
+                            "keep": False,
+                            "reason": "empty_tokenization",
+                        }
+                    )
+                    continue
+
+                pol_c_logp, pol_c_nll, _ = _forward_sequence_logp_and_nll(
+                    model, chosen_ids, chosen_plen, device=device, torch_mod=torch
+                )
+                pol_r_logp, pol_r_nll, _ = _forward_sequence_logp_and_nll(
+                    model, rejected_ids, rejected_plen, device=device, torch_mod=torch
+                )
+
+                ref_cm, used_implicit = _disable_peft_adapters_context(model)
+                if used_implicit:
+                    implicit_ref_used = True
+                    with ref_cm:
+                        ref_c_logp, _, _ = _forward_sequence_logp_and_nll(
+                            model, chosen_ids, chosen_plen, device=device, torch_mod=torch
+                        )
+                        ref_r_logp, _, _ = _forward_sequence_logp_and_nll(
+                            model, rejected_ids, rejected_plen, device=device, torch_mod=torch
+                        )
+                else:
+                    ref_c_logp = 0.0
+                    ref_r_logp = 0.0
+
+                chosen_reward = eff_beta * (pol_c_logp - ref_c_logp)
+                rejected_reward = eff_beta * (pol_r_logp - ref_r_logp)
+                margin = chosen_reward - rejected_reward
+
+                vals_finite = all(
+                    math.isfinite(v)
+                    for v in (pol_c_logp, pol_r_logp, pol_c_nll, pol_r_nll, ref_c_logp, ref_r_logp, margin)
+                )
+                if not vals_finite:
+                    keep = False
+                    reason = "non_finite"
+                elif filter_inverted and margin < float(min_margin):
+                    keep = False
+                    reason = "below_min_margin"
+                else:
+                    keep = True
+                    reason = "ok"
+
+                if vals_finite:
+                    finite_margins.append(margin)
+                    if margin > 0.0:
+                        wins += 1
+
+                scored_items.append(
+                    {
+                        "index": idx,
+                        "id": item_id,
+                        "margin": round(margin, 6) if vals_finite else None,
+                        "chosenReward": round(chosen_reward, 6) if vals_finite else None,
+                        "rejectedReward": round(rejected_reward, 6) if vals_finite else None,
+                        "chosenLogp": round(pol_c_logp, 6) if math.isfinite(pol_c_logp) else None,
+                        "rejectedLogp": round(pol_r_logp, 6) if math.isfinite(pol_r_logp) else None,
+                        "refChosenLogp": round(ref_c_logp, 6) if math.isfinite(ref_c_logp) else None,
+                        "refRejectedLogp": round(ref_r_logp, 6) if math.isfinite(ref_r_logp) else None,
+                        "chosenNll": round(pol_c_nll, 6) if math.isfinite(pol_c_nll) else None,
+                        "rejectedNll": round(pol_r_nll, 6) if math.isfinite(pol_r_nll) else None,
+                        "keep": keep,
+                        "reason": reason,
+                    }
+                )
+                if keep:
+                    kept_pairs.append(dict(raw_pair))
+    finally:
+        if was_training and hasattr(model, "train") and callable(model.train):
+            model.train()
+
+    mean_margin = round(sum(finite_margins) / len(finite_margins), 6) if finite_margins else 0.0
+    win_acc = round(float(wins) / float(len(finite_margins)), 4) if finite_margins else 0.0
+    return {
+        "itemCount": len(scored_items),
+        "keptCount": len(kept_pairs),
+        "filteredCount": len(scored_items) - len(kept_pairs),
+        "meanMargin": mean_margin,
+        "winAccuracy": win_acc,
+        "implicitRefUsed": implicit_ref_used,
+        "beta": eff_beta,
+        "items": scored_items,
+        "keptPairs": kept_pairs,
+    }
+
+
+def apply_precomputed_grpo_rollouts(
+    train_rows: Sequence[Dict[str, Any]],
+    precomputed_rollouts: Sequence[Dict[str, Any]],
+    *,
+    min_reward_std: float = 0.0,
+    group_size: Optional[int] = None,
+    drop_zero_variance: bool = False,
+) -> Dict[str, Any]:
+    """Attach Tier-3 precomputed GRPO completion rollouts & normalized group advantages to training rows.
+
+    Returns enriched rows, group-advantage statistics, and a lookup ``rewardFunc`` compatible
+    with ``TRL GRPOTrainer`` (falling back cleanly to ``grpo_rewards`` on cache misses).
+    """
+    # Unwrap either a raw list of rollout dicts or a list of workunit result envelopes
+    flat_rollouts: List[Dict[str, Any]] = []
+    for entry in precomputed_rollouts:
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("rollouts"), list):
+            flat_rollouts.extend(r for r in entry["rollouts"] if isinstance(r, dict))
+        elif isinstance(entry.get("result"), dict) and isinstance(entry["result"].get("rollouts"), list):
+            flat_rollouts.extend(r for r in entry["result"]["rollouts"] if isinstance(r, dict))
+        else:
+            flat_rollouts.append(entry)
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    by_prompt: Dict[str, Dict[str, Any]] = {}
+    by_index: Dict[int, Dict[str, Any]] = {}
+
+    for r in flat_rollouts:
+        rid = str(r.get("id") or r.get("prompt_hash") or "").strip()
+        if rid:
+            by_id[rid] = r
+        rp = str(r.get("prompt") or "").strip()
+        if rp:
+            by_prompt[rp] = r
+        if r.get("index") is not None:
+            try:
+                by_index[int(r["index"])] = r
+            except (TypeError, ValueError):
+                pass
+
+    enriched_rows: List[Dict[str, Any]] = []
+    reward_lookup: Dict[Tuple[str, str], float] = {}
+    completion_only_lookup: Dict[str, float] = {}
+    matched_count = 0
+    unmatched_count = 0
+    dropped_zero_var = 0
+    all_rewards: List[float] = []
+
+    for idx, raw_row in enumerate(train_rows):
+        if not isinstance(raw_row, dict):
+            continue
+        row = dict(raw_row)
+        row_id = str(row.get("id") or row.get("prompt_hash") or "").strip()
+        row_prompt = str(row.get("prompt") or "").strip()
+
+        matched: Optional[Dict[str, Any]] = None
+        if row_id and row_id in by_id:
+            matched = by_id[row_id]
+        elif row_prompt and row_prompt in by_prompt:
+            matched = by_prompt[row_prompt]
+        elif idx in by_index:
+            matched = by_index[idx]
+
+        if matched is None:
+            row.setdefault("rollout_source", "inline")
+            enriched_rows.append(row)
+            unmatched_count += 1
+            continue
+
+        raw_comps = matched.get("completions") or []
+        completions: List[str] = []
+        rewards: List[float] = []
+        for item in raw_comps:
+            if isinstance(item, dict):
+                c_txt = str(item.get("completion") or item.get("response") or "")
+                try:
+                    r_val = float(item.get("reward", 0.0))
+                except (TypeError, ValueError):
+                    r_val = 0.0
+                if not math.isfinite(r_val):
+                    r_val = 0.0
+                completions.append(c_txt)
+                rewards.append(r_val)
+            elif isinstance(item, str):
+                completions.append(item)
+                rewards.append(0.0)
+
+        if group_size is not None and int(group_size) > 0:
+            cap = int(group_size)
+            completions = completions[:cap]
+            rewards = rewards[:cap]
+
+        if not completions:
+            row.setdefault("rollout_source", "inline")
+            enriched_rows.append(row)
+            unmatched_count += 1
+            continue
+
+        mean_r = sum(rewards) / float(len(rewards))
+        var_r = sum((rv - mean_r) ** 2 for rv in rewards) / float(len(rewards))
+        std_r = math.sqrt(max(0.0, var_r))
+        advantages = [(rv - mean_r) / (std_r + 1e-8) for rv in rewards]
+
+        if drop_zero_variance and std_r <= float(min_reward_std):
+            dropped_zero_var += 1
+            continue
+
+        for c_txt, r_val in zip(completions, rewards):
+            reward_lookup[(row_prompt, c_txt)] = r_val
+            completion_only_lookup[c_txt] = r_val
+        all_rewards.extend(rewards)
+        matched_count += 1
+
+        row["precomputed_completions"] = completions
+        row["precomputed_rewards"] = [round(rv, 6) for rv in rewards]
+        row["precomputed_advantages"] = [round(av, 6) for av in advantages]
+        row["precomputed_mean_reward"] = round(mean_r, 6)
+        row["precomputed_reward_std"] = round(std_r, 6)
+        row["rollout_source"] = "tier3_offload"
+        enriched_rows.append(row)
+
+    def precomputed_reward_func(
+        completions: Sequence[Any],
+        prompts: Optional[Sequence[Any]] = None,
+        **_kwargs: Any,
+    ) -> List[float]:
+        out_scores: List[float] = []
+        p_list = list(prompts) if prompts is not None else [""] * len(completions)
+        for i, comp in enumerate(completions):
+            c_str = comp[-1]["content"] if (isinstance(comp, list) and comp and isinstance(comp[-1], dict)) else str(comp)
+            p_raw = p_list[i] if i < len(p_list) else ""
+            p_str = str(p_raw or "").strip()
+            if (p_str, c_str) in reward_lookup:
+                out_scores.append(reward_lookup[(p_str, c_str)])
+            elif c_str in completion_only_lookup:
+                out_scores.append(completion_only_lookup[c_str])
+            else:
+                # Graceful fallback to format_compliance_reward on cache miss
+                out_scores.append(grpo_rewards.format_compliance_reward([c_str])[0])
+        return out_scores
+
+    mean_reward = round(sum(all_rewards) / float(len(all_rewards)), 6) if all_rewards else 0.0
+    return {
+        "rows": enriched_rows,
+        "matchedCount": matched_count,
+        "unmatchedCount": unmatched_count,
+        "droppedZeroVarianceCount": dropped_zero_var,
+        "totalCompletions": len(all_rewards),
+        "meanReward": mean_reward,
+        "rewardLookup": reward_lookup,
+        "rewardFunc": precomputed_reward_func,
+    }

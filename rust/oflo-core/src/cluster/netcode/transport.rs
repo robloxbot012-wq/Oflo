@@ -1674,8 +1674,10 @@ mod tests {
         });
 
         let backend = HttpVerifydBackend::from_loopback_url(format!("http://{addr}")).unwrap();
-        let mut stoch_cfg = SamplerConfig::default();
-        stoch_cfg.temperature = 0.8;
+        let stoch_cfg = SamplerConfig {
+            temperature: 0.8,
+            ..SamplerConfig::default()
+        };
 
         // Position 0: valid full-vocab dist; Position 1: truncated SparseTopM (tail_mass = 0.25);
         // Position 2: valid full-vocab dist. Must truncate BEFORE index 1 (safe_len == 1)!

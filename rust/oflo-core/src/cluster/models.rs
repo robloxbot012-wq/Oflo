@@ -84,6 +84,7 @@ pub enum ClusterTransportMode {
     EthernetDirect,
     EthernetSwitch,
     MixedLan,
+    WifiLan,
 }
 
 impl ClusterTransportMode {
@@ -137,8 +138,9 @@ impl ClusterMachineRole {
     }
 }
 
-/// Simplified `LAN` vs `Ethernet` link mode in Server Settings, mapped 1-to-1 with
-/// `ClusterTransportMode` (`Ethernet` <=> `EthernetDirect`/`EthernetSwitch`, `Lan` <=> `Auto`/`MixedLan`).
+/// Simplified `LAN` vs `Ethernet` vs `Wi-Fi` link mode in Cluster Settings, mapped 1-to-1 with
+/// `ClusterTransportMode` (`Ethernet` <=> `EthernetDirect`/`EthernetSwitch`,
+/// `Wifi` <=> `WifiLan`, `Lan` <=> `Auto`/`MixedLan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum ClusterNetworkLinkMode {
@@ -147,6 +149,8 @@ pub enum ClusterNetworkLinkMode {
     Lan,
     #[serde(alias = "Ethernet", alias = "ETHERNET", alias = "wired", alias = "Wired")]
     Ethernet,
+    #[serde(alias = "Wifi", alias = "WIFI", alias = "WiFi", alias = "wifiLan", alias = "WifiLan", alias = "wireless", alias = "Wireless")]
+    Wifi,
 }
 
 impl ClusterNetworkLinkMode {
@@ -154,6 +158,7 @@ impl ClusterNetworkLinkMode {
         match self {
             ClusterNetworkLinkMode::Lan => "lan",
             ClusterNetworkLinkMode::Ethernet => "ethernet",
+            ClusterNetworkLinkMode::Wifi => "wifi",
         }
     }
 
@@ -164,7 +169,8 @@ impl ClusterNetworkLinkMode {
             .replace(['-', '_'], "")
             .as_str()
         {
-            "lan" | "mixedlan" | "wifi" | "auto" => Some(ClusterNetworkLinkMode::Lan),
+            "lan" | "mixedlan" | "auto" => Some(ClusterNetworkLinkMode::Lan),
+            "wifi" | "wifilan" | "wireless" => Some(ClusterNetworkLinkMode::Wifi),
             "ethernet" | "wired" | "ethernetdirect" | "ethernetswitch" | "direct" | "switch" => {
                 Some(ClusterNetworkLinkMode::Ethernet)
             }
@@ -178,6 +184,7 @@ impl ClusterNetworkLinkMode {
             ClusterTransportMode::EthernetDirect | ClusterTransportMode::EthernetSwitch => {
                 ClusterNetworkLinkMode::Ethernet
             }
+            ClusterTransportMode::WifiLan => ClusterNetworkLinkMode::Wifi,
             ClusterTransportMode::Auto | ClusterTransportMode::MixedLan => {
                 ClusterNetworkLinkMode::Lan
             }
@@ -185,22 +192,23 @@ impl ClusterNetworkLinkMode {
     }
 
     /// Maps `ClusterNetworkLinkMode` to a compatible `ClusterTransportMode`, preserving a
-    /// matching fine-grained setting (`EthernetDirect`/`EthernetSwitch` or `Auto`/`MixedLan`).
+    /// matching fine-grained setting (`EthernetDirect`/`EthernetSwitch`, `WifiLan`, or `Auto`/`MixedLan`).
     pub fn to_transport_mode(self, current: ClusterTransportMode) -> ClusterTransportMode {
         match self {
             ClusterNetworkLinkMode::Ethernet => match current {
                 ClusterTransportMode::EthernetDirect | ClusterTransportMode::EthernetSwitch => {
                     current
                 }
-                ClusterTransportMode::Auto | ClusterTransportMode::MixedLan => {
-                    ClusterTransportMode::EthernetDirect
-                }
+                ClusterTransportMode::Auto
+                | ClusterTransportMode::MixedLan
+                | ClusterTransportMode::WifiLan => ClusterTransportMode::EthernetDirect,
             },
+            ClusterNetworkLinkMode::Wifi => ClusterTransportMode::WifiLan,
             ClusterNetworkLinkMode::Lan => match current {
                 ClusterTransportMode::Auto | ClusterTransportMode::MixedLan => current,
-                ClusterTransportMode::EthernetDirect | ClusterTransportMode::EthernetSwitch => {
-                    ClusterTransportMode::Auto
-                }
+                ClusterTransportMode::EthernetDirect
+                | ClusterTransportMode::EthernetSwitch
+                | ClusterTransportMode::WifiLan => ClusterTransportMode::Auto,
             },
         }
     }
@@ -209,6 +217,7 @@ impl ClusterNetworkLinkMode {
     pub fn default_transport_mode(self) -> ClusterTransportMode {
         match self {
             ClusterNetworkLinkMode::Ethernet => ClusterTransportMode::EthernetDirect,
+            ClusterNetworkLinkMode::Wifi => ClusterTransportMode::WifiLan,
             ClusterNetworkLinkMode::Lan => ClusterTransportMode::Auto,
         }
     }
@@ -362,6 +371,30 @@ pub struct ClusterTrainingStatusSnapshot {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelism_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_accepted_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_rejected_stale_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_rejected_cosine_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_pending_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_staleness_tau: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_compression_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_stack_sps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_stack_sps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic_speedup_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rerouted_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_coordinator_endpoints: Vec<BoundListenerMeta>,
 }
 
 impl Default for ClusterTrainingStatusSnapshot {
@@ -379,6 +412,18 @@ impl Default for ClusterTrainingStatusSnapshot {
             merged_adapter_path: None,
             last_error: None,
             updated_utc: None,
+            parallelism_mode: None,
+            async_accepted_count: None,
+            async_rejected_stale_count: None,
+            async_rejected_cosine_count: None,
+            async_pending_count: None,
+            last_staleness_tau: None,
+            delta_compression_ratio: None,
+            baseline_stack_sps: None,
+            current_stack_sps: None,
+            monotonic_speedup_pct: None,
+            auto_rerouted_reason: None,
+            bound_coordinator_endpoints: Vec::new(),
         }
     }
 }
@@ -1135,6 +1180,12 @@ pub struct ClusterConfig {
     pub lease_ttl_sec: u64,
     #[serde(default = "default_model_cache_cap_gb")]
     pub model_cache_cap_gb: u64,
+    #[serde(default)]
+    pub force_pipeline_pool: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model_path: Option<String>,
 }
 
 pub const DEFAULT_CLUSTER_DAEMON_PORT: u16 = 11438;
@@ -1148,6 +1199,11 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_SEC: u64 = 3;
 pub const MIN_LEASE_TTL_SEC: u64 = 6;
 pub const MAX_LEASE_TTL_SEC: u64 = 15;
 pub const DEFAULT_LEASE_TTL_SEC: u64 = 12;
+pub const MIN_WIFI_LEASE_TTL_SEC: u64 = 15;
+pub const DEFAULT_WIFI_LEASE_TTL_SEC: u64 = 25;
+pub const MAX_WIFI_LEASE_TTL_SEC: u64 = 30;
+pub const WIFI_GRACE_RECONNECT_WINDOW_SEC: i64 = 20;
+pub const DEFAULT_MAX_ASYNC_STALENESS: u32 = 2;
 pub const DEFAULT_MODEL_CACHE_CAP_GB: u64 = 100;
 
 fn default_coordinator_port() -> u16 {
@@ -1206,6 +1262,9 @@ impl Default for ClusterConfig {
             manual_peer_ips: Vec::new(),
             lease_ttl_sec: DEFAULT_LEASE_TTL_SEC,
             model_cache_cap_gb: DEFAULT_MODEL_CACHE_CAP_GB,
+            force_pipeline_pool: false,
+            draft_model_tag: None,
+            draft_model_path: None,
         }
     }
 }
@@ -1286,6 +1345,36 @@ pub struct ContributingGpuNode {
     pub online: bool,
     #[serde(default)]
     pub is_local_machine: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_class: Option<WireLinkClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_coupling: Option<SyncCoupling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ttl_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelism_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_accepted_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_rejected_stale_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_rejected_cosine_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_pending_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_staleness_tau: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_compression_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_stack_sps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_stack_sps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic_speedup_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rerouted_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_coordinator_endpoints: Vec<BoundListenerMeta>,
 }
 
 impl Default for ContributingGpuNode {
@@ -1301,6 +1390,21 @@ impl Default for ContributingGpuNode {
             util_pct: 0.0,
             online: true,
             is_local_machine: false,
+            link_class: None,
+            sync_coupling: None,
+            lease_ttl_sec: None,
+            parallelism_mode: None,
+            async_accepted_count: None,
+            async_rejected_stale_count: None,
+            async_rejected_cosine_count: None,
+            async_pending_count: None,
+            last_staleness_tau: None,
+            delta_compression_ratio: None,
+            baseline_stack_sps: None,
+            current_stack_sps: None,
+            monotonic_speedup_pct: None,
+            auto_rerouted_reason: None,
+            bound_coordinator_endpoints: Vec::new(),
         }
     }
 }
@@ -1530,6 +1634,18 @@ mod tests {
         assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Lan);
         assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
 
+        // Switching to Wi-Fi maps cleanly to WifiLan (no link-local)
+        cfg.set_network_link_mode(ClusterNetworkLinkMode::Wifi);
+        assert_eq!(cfg.network_link_mode, ClusterNetworkLinkMode::Wifi);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::WifiLan);
+        assert!(!cfg.transport_mode.allows_wired_link_local());
+        assert_eq!(
+            ClusterNetworkLinkMode::from_transport_mode(ClusterTransportMode::WifiLan),
+            ClusterNetworkLinkMode::Wifi
+        );
+        cfg.set_network_link_mode(ClusterNetworkLinkMode::Lan);
+        assert_eq!(cfg.transport_mode, ClusterTransportMode::Auto);
+
         // Machine role sync & contribute_host_hardware behavior
         cfg.set_node_mode(ClusterMachineRole::Host);
         assert!(!cfg.is_coordinator);
@@ -1560,6 +1676,7 @@ mod tests {
             util_pct: 37.5,
             online: true,
             is_local_machine: false,
+            ..ContributingGpuNode::default()
         };
         let n_json = serde_json::to_string(&node).unwrap();
         for key in [
@@ -1699,6 +1816,12 @@ mod tests {
             gpu_device_index: None,
             max_seq_len_cap: None,
             weight_source: None,
+            sync_coupling: SyncCoupling::SynchronousWired,
+            async_replica: false,
+            max_staleness: None,
+            preferred_delta_format: None,
+            overlap_upload: false,
+            coordinator_base_url: None,
         };
         let shard_json = serde_json::to_string(&shard).unwrap();
         assert!(shard_json.contains("\"kind\":\"trainShard\""));
@@ -1746,10 +1869,12 @@ mod tests {
             serde_json::from_str(r#"{"nodeId":"host-1"}"#).unwrap();
         assert!(!minimal_cap.rpc_server_ready);
 
-        let mut ready_cap = ClusterNodeCapability::default();
-        ready_cap.node_id = "host-1".into();
-        ready_cap.rpc_server_ready = true;
-        ready_cap.llama_cpp_ready = true;
+        let ready_cap = ClusterNodeCapability {
+            node_id: "host-1".into(),
+            rpc_server_ready: true,
+            llama_cpp_ready: true,
+            ..ClusterNodeCapability::default()
+        };
         let cap_json = serde_json::to_string(&ready_cap).unwrap();
         assert!(cap_json.contains("\"rpcServerReady\":true"));
         assert!(cap_json.contains("\"llamaCppReady\":true"));
@@ -1773,6 +1898,9 @@ mod tests {
             engine_bundle_version: Some("engine-v1".into()),
             desired_model_digest: None,
             desired_model_tag: None,
+            coordinator_base_url: None,
+            effective_link_class: None,
+            preferred_delta_format: None,
             message: "ok".into(),
         };
         let dir_json = serde_json::to_string(&dir).unwrap();
@@ -1812,6 +1940,63 @@ impl WireLinkClass {
             WireLinkClass::EthernetDirect => 3,
             WireLinkClass::EthernetSwitch => 2,
             WireLinkClass::LanWifi => 1,
+        }
+    }
+
+    /// Conservative end-to-end link classification: downgrades to the weaker of the two endpoints
+    /// so any hop traversing Wi-Fi on either end is classified as `WireLinkClass::LanWifi`.
+    pub fn min_conservative(self, other: Self) -> Self {
+        if self.priority_rank() <= other.priority_rank() {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+/// Socket-ground-truth listener metadata attached via `axum::Extension` to every per-NIC listener
+/// in `start_cluster_daemon_multi_bind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundListenerMeta {
+    pub local_ip: std::net::IpAddr,
+    pub port: u16,
+    pub link_class: LinkClass,
+    pub wire_link_class: WireLinkClass,
+    #[serde(default)]
+    pub adapter_name: String,
+    #[serde(default)]
+    pub is_link_local: bool,
+}
+
+/// Synchronization coupling plane for a training participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncCoupling {
+    #[default]
+    #[serde(alias = "sync_barrier", alias = "SynchronousWired", alias = "synchronousWired")]
+    SynchronousWired,
+    #[serde(alias = "async_bounded", alias = "BoundedAsyncWifi", alias = "boundedAsyncWifi")]
+    BoundedAsyncWifi,
+    #[serde(alias = "tier3_offload", alias = "Tier3Offload", alias = "tier3Offload")]
+    Tier3Offload,
+}
+
+impl SyncCoupling {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncCoupling::SynchronousWired => "synchronous_wired",
+            SyncCoupling::BoundedAsyncWifi => "bounded_async_wifi",
+            SyncCoupling::Tier3Offload => "tier3_offload",
+        }
+    }
+
+    /// Wire value used for `X-Oflo-Sync-Mode` HTTP headers and `--sync-mode` Python CLI args.
+    pub fn wire_sync_mode(self) -> &'static str {
+        match self {
+            SyncCoupling::SynchronousWired => "sync_barrier",
+            SyncCoupling::BoundedAsyncWifi => "async_bounded",
+            SyncCoupling::Tier3Offload => "tier3_offload",
         }
     }
 }
@@ -1874,6 +2059,7 @@ pub enum InferencePoolMode {
     #[default]
     Solo,
     WiredRpc,
+    SpeculativeDraft,
     ParallelSlots,
     Hybrid,
 }
@@ -2041,6 +2227,14 @@ pub enum WorkUnitSpec {
         gpu_layers: i32,
         coordinator_ip: String,
     },
+    DraftHelper {
+        target_model_digest: String,
+        draft_model_tag: String,
+        draft_model_path: String,
+        draft_port: u16,
+        verifyd_port: u16,
+        coordinator_ip: String,
+    },
     TrainShard {
         session_id: String,
         round: u32,
@@ -2073,6 +2267,18 @@ pub enum WorkUnitSpec {
         max_seq_len_cap: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         weight_source: Option<String>,
+        #[serde(default)]
+        sync_coupling: SyncCoupling,
+        #[serde(default)]
+        async_replica: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_staleness: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_delta_format: Option<String>,
+        #[serde(default)]
+        overlap_upload: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinator_base_url: Option<String>,
     },
     TrainPipelineStage {
         session_id: String,
@@ -2094,6 +2300,8 @@ pub enum WorkUnitSpec {
         base_checkpoint_sha256: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shard_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinator_base_url: Option<String>,
     },
     TrainEvalOffload {
         session_id: String,
@@ -2107,7 +2315,66 @@ pub enum WorkUnitSpec {
         checkpoint_sha256: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gpu_device_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinator_base_url: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftModelDescriptor {
+    pub tag: String,
+    #[serde(default)]
+    pub digest: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub size_mb: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineInferenceStage {
+    pub stage_index: u32,
+    pub node_id: String,
+    pub device_label: String,
+    pub layer_start: u32,
+    pub layer_end: u32,
+    pub allocated_vram_mb: u64,
+    pub tensor_split_weight: f64,
+    pub is_rpc: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeActivitySummary {
+    pub node_id: String,
+    pub host_name: String,
+    pub gpu_name: String,
+    pub vram_total_mb: u64,
+    pub link_class: WireLinkClass,
+    pub precise_activity: String,
+    pub expected_vram_load_pct: f64,
+    pub expected_compute_load_pct: f64,
+    pub allocated_vram_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_stages: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftHelperAssignment {
+    pub node_id: String,
+    pub draft_model_tag: String,
+    pub draft_model_path: String,
+    pub helper_url: String,
+    pub link_class: WireLinkClass,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2182,6 +2449,14 @@ pub struct ClusterNodeCapability {
     pub gpus: Vec<GpuDeviceSpec>,
     #[serde(default)]
     pub device_slot_id: String,
+    #[serde(default)]
+    pub supported_delta_formats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_goodput_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_ready: Option<bool>,
+    #[serde(default)]
+    pub available_draft_models: Vec<DraftModelDescriptor>,
     #[serde(default = "Utc::now")]
     pub last_heartbeat_utc: DateTime<Utc>,
 }
@@ -2224,6 +2499,10 @@ impl Default for ClusterNodeCapability {
             gpu_device_index: None,
             gpus: Vec::new(),
             device_slot_id: String::new(),
+            supported_delta_formats: Vec::new(),
+            measured_goodput_mbps: None,
+            warm_ready: None,
+            available_draft_models: Vec::new(),
             last_heartbeat_utc: Utc::now(),
         }
     }
@@ -2237,7 +2516,12 @@ pub struct ClusterLeaseRecord {
     pub cluster_epoch: u64,
     pub issued_utc: DateTime<Utc>,
     pub expires_utc: DateTime<Utc>,
+    #[serde(default)]
     pub lease_ttl_sec: u64,
+    #[serde(default)]
+    pub effective_link_class: WireLinkClass,
+    #[serde(default)]
+    pub sync_coupling: SyncCoupling,
     pub assigned_training_tier: TrainingTier,
     pub assigned_inference_role: InferenceRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2307,6 +2591,12 @@ pub struct HeartbeatDirective {
     pub desired_model_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_model_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_link_class: Option<WireLinkClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_delta_format: Option<String>,
     pub message: String,
 }
 
@@ -2348,6 +2638,12 @@ pub struct ClusterConfigPatchRequest {
     pub coordinator_ip: Option<String>,
     #[serde(default)]
     pub transport_mode: Option<ClusterTransportMode>,
+    #[serde(default)]
+    pub force_pipeline_pool: Option<bool>,
+    #[serde(default)]
+    pub draft_model_tag: Option<String>,
+    #[serde(default)]
+    pub draft_model_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

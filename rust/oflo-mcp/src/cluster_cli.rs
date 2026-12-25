@@ -1,8 +1,10 @@
 use oflo_core::cluster::halda::{plan_cluster_training_shards, solve_placement};
+use oflo_core::cluster::lease::resolve_lease_ttl_for_link;
 use oflo_core::cluster::models::{
     ClusterConfig, ClusterMachineRole, ClusterTrainSyncStrategy, ClusterTrainingPlanRequest,
     GpuDeviceSpec, LinkClass, MoEModelProfile, NodeHardwareProfile, PeerLinkMetrics,
-    StorageBusType, StorageDriveProfile, DEFAULT_CLUSTER_DAEMON_PORT,
+    StorageBusType, StorageDriveProfile, WireLinkClass, DEFAULT_CLUSTER_DAEMON_PORT,
+    DEFAULT_LEASE_TTL_SEC,
 };
 use oflo_core::cluster::netcode::engram_prefetch::NoopEngramPrefetcher;
 use oflo_core::cluster::netcode::state::SamplerConfig;
@@ -20,12 +22,18 @@ use oflo_core::cluster::supervisor::{
     start_cluster_daemon, start_cluster_daemon_multi_bind, ClusterPlanRequest,
     ClusterRebalanceRequest, ClusterSupervisorState,
 };
-use oflo_core::cluster::worker_agent::{spawn_worker_agent, WorkerAgentConfig};
+use oflo_core::cluster::worker_agent::{
+    parse_endpoint_ip, spawn_worker_agent, WorkerAgentConfig,
+};
+use oflo_core::lan_discovery::{LanDiscoveryService, BEACON_PROTOCOL, DISCOVERY_PORT};
+use oflo_core::models::LanBeaconPacket;
 use oflo_core::{
     gguf, lan_policy, LanPairingManager, OfloConfigStore, OfloControlClient, ServerModeController,
 };
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -460,11 +468,15 @@ pub async fn run_cluster_cli(args: &[String]) -> i32 {
 
             let model = resolve_model_arg(model_arg.as_deref());
             let nodes = build_synthetic_topology(nodes_count, vram_gb, ram_gb, wifi_helpers);
-            let mut cfg = ClusterConfig::default();
-            cfg.allow_wifi_backbone_override = has_flag(rest, "--allow-wifi-backbone");
+            let cfg = ClusterConfig {
+                allow_wifi_backbone_override: has_flag(rest, "--allow-wifi-backbone"),
+                ..ClusterConfig::default()
+            };
 
-            let mut params = RooflineParams::default();
-            params.acceptance_alpha = alpha.clamp(0.1, 0.99);
+            let params = RooflineParams {
+                acceptance_alpha: alpha.clamp(0.1, 0.99),
+                ..RooflineParams::default()
+            };
             let plan = solve_placement(&model, &nodes, &cfg, params);
 
             if as_json {
@@ -617,7 +629,51 @@ pub async fn run_cluster_cli(args: &[String]) -> i32 {
                     let res = client.get_cluster_status(&host, Some(port), None, allow_ll).await;
                     if res.ok {
                         if let Some(st) = res.data {
-                            println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                            if as_json {
+                                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                            } else {
+                                println!(
+                                    "Oflo Cluster Status [epoch #{}, phase={}, mode={:?}, forcePipelinePool={}]",
+                                    st.cluster_epoch,
+                                    if st.orchestrator_phase.is_empty() { "solo" } else { &st.orchestrator_phase },
+                                    st.inference_pool_mode,
+                                    st.force_pipeline_pool
+                                );
+                                if !st.device_order.is_empty() {
+                                    println!(
+                                        "  Pipeline Devices: {} | Tensor Split: {:?}",
+                                        st.device_order.join(","),
+                                        st.tensor_split
+                                    );
+                                }
+                                if let Some(tps) = st.measured_tok_per_sec {
+                                    println!("  Measured Throughput: {tps:.1} tok/s");
+                                }
+                                for stage in &st.pipeline_stages {
+                                    println!(
+                                        "  Stage {}: {} [{}] Layers {}..{} ({:.0}%, {:.1} GB)",
+                                        stage.stage_index + 1,
+                                        stage.node_id,
+                                        stage.device_label,
+                                        stage.layer_start,
+                                        stage.layer_end,
+                                        stage.tensor_split_weight * 100.0,
+                                        (stage.allocated_vram_mb as f64) / 1024.0
+                                    );
+                                }
+                                for act in &st.node_activities {
+                                    println!(
+                                        "  Node {} ({}, {:.1} GB, {:?}): {} | Exp Load: {:.0}% VRAM, {:.0}% GPU",
+                                        act.host_name,
+                                        act.gpu_name,
+                                        (act.vram_total_mb as f64) / 1024.0,
+                                        act.link_class,
+                                        act.precise_activity,
+                                        act.expected_vram_load_pct,
+                                        act.expected_compute_load_pct
+                                    );
+                                }
+                            }
                             return 0;
                         }
                     }
@@ -1029,6 +1085,51 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         }
     };
 
+    // Advertise coordinator over multi-NIC UDP :11437 beacons so every active private wired +
+    // Wi-Fi NIC broadcasts its own IP (matching oflo-node/src/main.rs).
+    let discovery_opt = if !is_worker {
+        let discovery = LanDiscoveryService::new(DISCOVERY_PORT);
+        let beacon_profile = sup
+            .local_profile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let cfg_now = store.load();
+        let beacon_host_name = cfg_now.machine_name.clone();
+        let beacon_gpu_name = beacon_profile
+            .gpus
+            .first()
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let beacon_vram_mb = beacon_profile.total_vram_mb().min(i32::MAX as u64) as i32;
+        let beacon_model = if !cfg_now.active_model.tag.trim().is_empty() {
+            cfg_now.active_model.tag.clone()
+        } else {
+            "oflo-coordinator".to_string()
+        };
+        let beacon_slots = cfg_now.slots.resolved_count.clamp(1, 8);
+        discovery.start_cluster_beacon(
+            cfg_now.cluster.transport_mode,
+            cfg_now.cluster.preferred_nic_name.clone(),
+            port,
+            move |ip_str| LanBeaconPacket {
+                proto: BEACON_PROTOCOL.to_string(),
+                host_name: beacon_host_name.clone(),
+                lan_ip: ip_str.to_string(),
+                router_port: 11434,
+                monitor_port: 11435,
+                gpu_name: beacon_gpu_name.clone(),
+                vram_total_mb: beacon_vram_mb,
+                active_model: beacon_model.clone(),
+                slots: beacon_slots,
+                pairing_open: false,
+            },
+        );
+        Some(discovery)
+    } else {
+        None
+    };
+
     // Spawn shared persistent WorkerAgent in worker mode
     let worker_handle = if is_worker {
         let cfg = store.load();
@@ -1054,8 +1155,15 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
                 .get_paired_host_token()
                 .or_else(|| pairing.get_expected_host_token())
                 .unwrap_or_default();
+            let route_wlc = lan_policy::select_matching_local_cluster_iface(
+                parse_endpoint_ip(&url),
+                cfg.cluster.transport_mode,
+                cfg.cluster.preferred_nic_name.as_deref(),
+            )
+            .map(|c| lan_policy::classify_wire_link_class(IpAddr::V4(c.iface.address), c.iface.link_class))
+            .unwrap_or(WireLinkClass::LanWifi);
             let mut wcfg = WorkerAgentConfig::default_for_node(
-                url,
+                url.clone(),
                 token,
                 sup.node_id.clone(),
                 cfg.machine_name.clone(),
@@ -1063,11 +1171,21 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
                 state_dir.clone(),
                 store.resolve_engine_dir(),
             );
+            for extra_ip in &cfg.cluster.manual_peer_ips {
+                let cand = format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", extra_ip.trim());
+                if cand != url && !wcfg.backup_coordinator_urls.contains(&cand) {
+                    wcfg.backup_coordinator_urls.push(cand);
+                }
+            }
             wcfg.bundle_source_dir = Some(bundle_dir.clone());
             wcfg.transport_mode = cfg.cluster.transport_mode;
             wcfg.preferred_nic_name = cfg.cluster.preferred_nic_name.clone();
             wcfg.contribute_hardware = cfg.cluster.contribute_host_hardware;
-            wcfg.lease_ttl_sec = cfg.cluster.lease_ttl_sec;
+            wcfg.lease_ttl_sec = resolve_lease_ttl_for_link(
+                route_wlc,
+                Some(cfg.cluster.lease_ttl_sec),
+                DEFAULT_LEASE_TTL_SEC,
+            );
             wcfg.model_cache_cap_gb = cfg.cluster.model_cache_cap_gb;
             wcfg.local_daemon_port = port;
             let (agent, wtx, wh) = spawn_worker_agent(wcfg, Arc::clone(&sup.worker_wake_notify));
@@ -1108,6 +1226,9 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
         bound_label
     );
     let _ = tokio::signal::ctrl_c().await;
+    if let Some(discovery) = discovery_opt {
+        discovery.stop_host_beacon();
+    }
     if let Some((_agent, wtx, wh)) = worker_handle {
         let _ = wtx.send(());
         let _ = wh.await;

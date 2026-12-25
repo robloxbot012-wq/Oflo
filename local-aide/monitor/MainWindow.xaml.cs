@@ -479,6 +479,12 @@ public partial class MainWindow : Window
     {
         LocalPanel.RenderSnapshot(s);
         OverviewPanel.UpdateLocalSnapshot(s);
+        WorkflowPanel.UpdateClusterStatus(
+            _poller.LatestClusterStatus,
+            s.Gpu,
+            _ofloConfigStore?.Load().MachineName,
+            s.ActiveSlots,
+            s.MaxSlots);
 
         if (s.ActiveSlots > 0)
         {

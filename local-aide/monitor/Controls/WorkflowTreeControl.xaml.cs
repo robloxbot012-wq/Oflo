@@ -18,6 +18,9 @@ public partial class WorkflowTreeControl : UserControl
     private readonly List<(LocalSlotCardState Slot, Border Border)> _slotEntries = new(8);
     private readonly List<(ActiveCloudLeadCard Lead, Border Border)> _splitLeadEntries = new(4);
     private WorkflowChatSnapshot? _lastSnap;
+    private IReadOnlyList<WorkflowClusterGpuCard> _liveClusterGpus = Array.Empty<WorkflowClusterGpuCard>();
+    private string _liveClusterModeBadge = "SOLO";
+    private string _liveClusterSummary = "";
     private int? _selectedSlotNumber;
     private bool _expandIdleSlots;
 
@@ -62,9 +65,25 @@ public partial class WorkflowTreeControl : UserControl
         if (_lastSnap != null) Render(_lastSnap);
     }
 
+    public void UpdateClusterGpus(
+        IReadOnlyList<WorkflowClusterGpuCard> nodes,
+        string? modeBadge = null,
+        string? summaryText = null)
+    {
+        _liveClusterGpus = nodes ?? Array.Empty<WorkflowClusterGpuCard>();
+        if (!string.IsNullOrWhiteSpace(modeBadge))
+            _liveClusterModeBadge = modeBadge;
+        _liveClusterSummary = summaryText ?? "";
+        RenderClusterGpuFleetStrip(_liveClusterGpus);
+        Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
     public void Render(WorkflowChatSnapshot snap)
     {
         _lastSnap = snap;
+
+        var gpusToRender = snap.GpuNodes.Count > 0 ? snap.GpuNodes : _liveClusterGpus;
+        RenderClusterGpuFleetStrip(gpusToRender);
 
         var leads = snap.Leads;
         bool isMultiLead = leads.Count >= 2;
@@ -140,6 +159,111 @@ public partial class WorkflowTreeControl : UserControl
         OpenGraphifyBtn.Content = vf.HasGraphifyGraph ? "[ OPEN GRAPHIFY ▸ ]" : "[ GRAPHIFY (BUILD) ▸ ]";
 
         Dispatcher.BeginInvoke(new Action(RedrawConnectors), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void RenderClusterGpuFleetStrip(IReadOnlyList<WorkflowClusterGpuCard> nodes)
+    {
+        if (ClusterGpuFleetCard == null || ClusterGpuRowsPanel == null) return;
+        ClusterGpuRowsPanel.Children.Clear();
+        if (nodes == null || nodes.Count == 0)
+        {
+            ClusterGpuFleetCard.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ClusterGpuFleetCard.Visibility = Visibility.Visible;
+        ClusterGpuModeText.Text = string.IsNullOrWhiteSpace(_liveClusterModeBadge) ? "CLUSTER" : _liveClusterModeBadge;
+        long totalVramMb = nodes.Where(n => n.IsContributing).Sum(n => Math.Max(0, n.VramTotalMb));
+        string vramLabel = totalVramMb > 0 ? $"{totalVramMb / 1024.0:0.#} GB pooled" : "";
+        ClusterGpuSummaryText.Text = string.IsNullOrWhiteSpace(_liveClusterSummary)
+            ? $"{nodes.Count} {(nodes.Count == 1 ? "GPU" : "GPUs")}{(string.IsNullOrEmpty(vramLabel) ? "" : " · " + vramLabel)}"
+            : _liveClusterSummary;
+
+        foreach (var node in nodes)
+        {
+            var rowBorder = new Border
+            {
+                Margin = new Thickness(0, 1, 0, 1),
+                Padding = new Thickness(7, 3, 7, 3),
+                BorderThickness = new Thickness(1),
+                SnapsToDevicePixels = true
+            };
+            rowBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
+            rowBorder.SetResourceReference(Border.BorderBrushProperty,
+                node.IsContributing ? "BorderHairline" : "SignalWarning");
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.2, GridUnitType.Star), MinWidth = 150 });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3.2, GridUnitType.Star), MinWidth = 180 });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            string vramGb = node.VramTotalMb > 0 ? $" ({node.VramTotalMb / 1024.0:0.#} GB)" : "";
+            var leftPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var dot = new Rectangle
+            {
+                Width = 6,
+                Height = 6,
+                Margin = new Thickness(0, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            dot.SetResourceReference(Shape.FillProperty, node.IsContributing ? "SignalLocal" : "TextTertiary");
+            leftPanel.Children.Add(dot);
+
+            var gpuTitle = new TextBlock
+            {
+                Text = $"{node.ComputerName} · {node.GpuName}{vramGb} [{node.LinkBadge}]",
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            gpuTitle.SetResourceReference(TextBlock.StyleProperty, "TypeCaption");
+            gpuTitle.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+            leftPanel.Children.Add(gpuTitle);
+            Grid.SetColumn(leftPanel, 0);
+            grid.Children.Add(leftPanel);
+
+            var activityText = new TextBlock
+            {
+                Text = node.PreciseActivity,
+                Margin = new Thickness(8, 0, 8, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = node.PreciseActivity
+            };
+            activityText.SetResourceReference(TextBlock.StyleProperty, "TypeCaption");
+            activityText.SetResourceReference(TextBlock.ForegroundProperty,
+                node.IsContributing ? "TextSecondary" : "SignalWarning");
+            Grid.SetColumn(activityText, 1);
+            grid.Children.Add(activityText);
+
+            var loadPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            string liveSuffix = node.LiveGpuUtilPct.HasValue ? $" (live {node.LiveGpuUtilPct.Value:0}%)" : "";
+            var loadText = new TextBlock
+            {
+                Text = $"Exp: {node.ExpectedVramLoadPct:0}% VRAM · ~{node.ExpectedComputeLoadPct:0}% GPU{liveSuffix}",
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            loadText.SetResourceReference(TextBlock.StyleProperty, "TypeCaption");
+            loadText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            loadPanel.Children.Add(loadText);
+
+            var bar = new PixelProgressBar
+            {
+                Width = 54,
+                BarHeight = 6,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            bar.SetProgress(Math.Clamp(node.ExpectedComputeLoadPct / 100.0, 0.0, 1.0),
+                node.IsContributing ? "SignalLocal" : "PixelBlockFilled");
+            loadPanel.Children.Add(bar);
+
+            Grid.SetColumn(loadPanel, 2);
+            grid.Children.Add(loadPanel);
+
+            rowBorder.Child = grid;
+            ClusterGpuRowsPanel.Children.Add(rowBorder);
+        }
     }
 
     private void RenderSingleCloudLeadCard(WorkflowChatSnapshot snap)
@@ -371,7 +495,7 @@ public partial class WorkflowTreeControl : UserControl
             var border = new Border
             {
                 Margin = new Thickness(i == 0 ? 0 : 3, 0, i == count - 1 ? 0 : 3, 0),
-                Padding = new Thickness(7, 5, 7, 5),
+                Padding = new Thickness(6, 3, 6, 3),
                 BorderThickness = new Thickness(s.IsActive ? 1.5 : 1),
                 CornerRadius = new CornerRadius(0),
                 Cursor = Cursors.Hand,

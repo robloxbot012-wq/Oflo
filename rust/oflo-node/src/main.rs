@@ -1,12 +1,16 @@
 use chrono::Utc;
+use oflo_core::cluster::lease::resolve_lease_ttl_for_link;
 use oflo_core::cluster::models::{
-    ClusterMachineRole, ClusterTransportMode, LinkClass, WorkerPhase, DEFAULT_CLUSTER_DAEMON_PORT,
+    ClusterMachineRole, ClusterTransportMode, LinkClass, WireLinkClass, WorkerPhase,
+    DEFAULT_CLUSTER_DAEMON_PORT, DEFAULT_LEASE_TTL_SEC,
 };
 use oflo_core::cluster::rpc_guard;
 use oflo_core::cluster::supervisor::{
     start_cluster_daemon, ClusterSupervisorState, NodeApplianceStatusDto, SweptProcessEntryDto,
 };
-use oflo_core::cluster::worker_agent::{spawn_worker_agent, WorkerAgentConfig};
+use oflo_core::cluster::worker_agent::{
+    parse_endpoint_ip, spawn_worker_agent, WorkerAgentConfig,
+};
 use oflo_core::lan_discovery::{LanDiscoveryService, BEACON_PROTOCOL, DISCOVERY_PORT};
 use oflo_core::models::{LanBeaconPacket, OfloRole, ServerModeActionKind};
 use oflo_core::{
@@ -782,9 +786,13 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
     };
 
     // Register live WorkerAgent spawn factory so GUI pairing (POST /oflo/node/join) spawns immediately!
-    let worker_handles_slot: Arc<
-        std::sync::Mutex<Option<(Arc<oflo_core::cluster::worker_agent::WorkerAgent>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
-    > = Arc::new(std::sync::Mutex::new(None));
+    type LiveWorkerHandle = (
+        Arc<oflo_core::cluster::worker_agent::WorkerAgent>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    );
+    let worker_handles_slot: Arc<std::sync::Mutex<Option<LiveWorkerHandle>>> =
+        Arc::new(std::sync::Mutex::new(None));
     {
         let sup_factory = Arc::clone(&sup);
         let store_factory = Arc::clone(&store);
@@ -793,8 +801,20 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
         let slot_factory = Arc::clone(&worker_handles_slot);
         let spawn_fn = move |coord_url: String, token: String| {
             let cfg = store_factory.load();
+            let route_wlc = lan_policy::select_matching_local_cluster_iface(
+                parse_endpoint_ip(&coord_url),
+                cfg.cluster.transport_mode,
+                cfg.cluster.preferred_nic_name.as_deref(),
+            )
+            .map(|c| {
+                lan_policy::classify_wire_link_class(
+                    IpAddr::V4(c.iface.address),
+                    c.iface.link_class,
+                )
+            })
+            .unwrap_or(WireLinkClass::LanWifi);
             let mut wcfg = WorkerAgentConfig::default_for_node(
-                coord_url,
+                coord_url.clone(),
                 token,
                 sup_factory.node_id.clone(),
                 cfg.machine_name.clone(),
@@ -802,10 +822,20 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
                 state_dir_factory.clone(),
                 store_factory.resolve_engine_dir(),
             );
+            for extra_ip in &cfg.cluster.manual_peer_ips {
+                let cand = format!("http://{}:{DEFAULT_CLUSTER_DAEMON_PORT}", extra_ip.trim());
+                if cand != coord_url && !wcfg.backup_coordinator_urls.contains(&cand) {
+                    wcfg.backup_coordinator_urls.push(cand);
+                }
+            }
             wcfg.transport_mode = cfg.cluster.transport_mode;
             wcfg.preferred_nic_name = cfg.cluster.preferred_nic_name.clone();
             wcfg.contribute_hardware = cfg.cluster.contribute_host_hardware;
-            wcfg.lease_ttl_sec = cfg.cluster.lease_ttl_sec;
+            wcfg.lease_ttl_sec = resolve_lease_ttl_for_link(
+                route_wlc,
+                Some(cfg.cluster.lease_ttl_sec),
+                DEFAULT_LEASE_TTL_SEC,
+            );
             wcfg.model_cache_cap_gb = cfg.cluster.model_cache_cap_gb;
             wcfg.local_daemon_port = bound_port;
             let (agent, wtx, wh) = spawn_worker_agent(wcfg, Arc::clone(&sup_factory.worker_wake_notify));

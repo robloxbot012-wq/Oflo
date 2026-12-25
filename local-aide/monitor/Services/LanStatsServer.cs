@@ -1602,6 +1602,36 @@ public sealed class LanStatsServer : IDisposable
                     tsObj["clusterTokensPerSec"] = telemetry.ClusterTokensPerSec.Value;
                 if (telemetry.ClusterSpeedupRatio.HasValue && double.IsFinite(telemetry.ClusterSpeedupRatio.Value))
                     tsObj["clusterSpeedupRatio"] = telemetry.ClusterSpeedupRatio.Value;
+                if (!string.IsNullOrWhiteSpace(telemetry.ParallelismMode))
+                    tsObj["parallelismMode"] = telemetry.ParallelismMode;
+                if (!string.IsNullOrWhiteSpace(telemetry.SyncCoupling))
+                    tsObj["syncCoupling"] = telemetry.SyncCoupling;
+                if (telemetry.AsyncReplica.HasValue)
+                    tsObj["asyncReplica"] = telemetry.AsyncReplica.Value;
+                if (telemetry.LeaseTtlSec.HasValue)
+                    tsObj["leaseTtlSec"] = telemetry.LeaseTtlSec.Value;
+                if (telemetry.LastStalenessTau.HasValue)
+                    tsObj["lastStalenessTau"] = telemetry.LastStalenessTau.Value;
+                if (telemetry.DeltaCompressionRatio.HasValue && double.IsFinite(telemetry.DeltaCompressionRatio.Value))
+                    tsObj["deltaCompressionRatio"] = telemetry.DeltaCompressionRatio.Value;
+                if (telemetry.AsyncAcceptedCount.HasValue)
+                    tsObj["asyncAcceptedCount"] = telemetry.AsyncAcceptedCount.Value;
+                if (telemetry.AsyncRejectedStaleCount.HasValue)
+                    tsObj["asyncRejectedStaleCount"] = telemetry.AsyncRejectedStaleCount.Value;
+                if (telemetry.AsyncRejectedCosineCount.HasValue)
+                    tsObj["asyncRejectedCosineCount"] = telemetry.AsyncRejectedCosineCount.Value;
+                if (telemetry.AsyncPendingCount.HasValue)
+                    tsObj["asyncPendingCount"] = telemetry.AsyncPendingCount.Value;
+                if (telemetry.BaselineStackSps.HasValue && double.IsFinite(telemetry.BaselineStackSps.Value))
+                    tsObj["baselineStackSps"] = telemetry.BaselineStackSps.Value;
+                if (telemetry.CurrentStackSps.HasValue && double.IsFinite(telemetry.CurrentStackSps.Value))
+                    tsObj["currentStackSps"] = telemetry.CurrentStackSps.Value;
+                if (telemetry.MonotonicSpeedupPct.HasValue && double.IsFinite(telemetry.MonotonicSpeedupPct.Value))
+                    tsObj["monotonicSpeedupPct"] = telemetry.MonotonicSpeedupPct.Value;
+                if (!string.IsNullOrWhiteSpace(telemetry.AutoReroutedReason))
+                    tsObj["autoReroutedReason"] = telemetry.AutoReroutedReason;
+                if (telemetry.BoundCoordinatorEndpoints is { Count: > 0 } eps)
+                    tsObj["boundCoordinatorEndpoints"] = JsonSerializer.SerializeToNode(eps);
                 return node.ToJsonString();
             }
         }
@@ -2128,40 +2158,106 @@ public sealed class LanStatsServer : IDisposable
         return sb.ToString();
     }
 
+    internal static readonly string[] RequiredHybridTrainingModules =
+    {
+        "wire_codec.py",
+        "async_diloco_merge.py",
+        "background_uploader.py",
+        "cluster_trainer.py",
+        "cluster_worker_runner.py",
+        "cluster_client.py",
+        "continuous_trainer.py",
+        "dataset_cursor.py",
+        "method_runners.py",
+        "requirements-training.txt"
+    };
+
+    internal static bool IsStageableTrainingFile(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return false;
+        if (fileName.Equals("config.json", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("gold.jsonl", StringComparison.OrdinalIgnoreCase))
+            return false;
+        string ext = Path.GetExtension(fileName);
+        return ext.Equals(".py", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("training-packs.json", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("requirements-training.txt", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static int SyncTrainingStagingDirectory(string bundledDir, string trainingWorkDir)
+    {
+        if (string.IsNullOrWhiteSpace(bundledDir) || string.IsNullOrWhiteSpace(trainingWorkDir))
+            return 0;
+        if (!Directory.Exists(bundledDir) || !Directory.Exists(trainingWorkDir))
+            return 0;
+        if (string.Equals(Path.GetFullPath(bundledDir), Path.GetFullPath(trainingWorkDir), StringComparison.OrdinalIgnoreCase))
+            return 0;
+
+        int copied = 0;
+        string scriptsSubDir = Path.Combine(trainingWorkDir, "scripts");
+        foreach (string src in Directory.EnumerateFiles(bundledDir))
+        {
+            string fn = Path.GetFileName(src);
+            if (!IsStageableTrainingFile(fn))
+                continue;
+
+            var srcInfo = new FileInfo(src);
+            static bool NeedsCopy(FileInfo srcFi, string dstPath)
+            {
+                if (!File.Exists(dstPath)) return true;
+                var dstFi = new FileInfo(dstPath);
+                return srcFi.LastWriteTimeUtc > dstFi.LastWriteTimeUtc || srcFi.Length != dstFi.Length;
+            }
+
+            string dst = Path.Combine(trainingWorkDir, fn);
+            if (NeedsCopy(srcInfo, dst))
+            {
+                try
+                {
+                    File.Copy(src, dst, overwrite: true);
+                    copied++;
+                }
+                catch { }
+            }
+            if (!fn.Equals("run-training.ps1", StringComparison.OrdinalIgnoreCase) && Directory.Exists(scriptsSubDir))
+            {
+                string dstScript = Path.Combine(scriptsSubDir, fn);
+                if (NeedsCopy(srcInfo, dstScript))
+                {
+                    try { File.Copy(src, dstScript, overwrite: true); } catch { }
+                }
+            }
+        }
+        return copied;
+    }
+
     private void SyncBundledTrainingScriptsBeforeLaunch(string trainingWorkDir)
     {
         if (string.IsNullOrWhiteSpace(trainingWorkDir) || !Directory.Exists(trainingWorkDir)) return;
         try
         {
+            string? bundledDir = null;
             string? installRoot = AutoUpdateService.DeriveInstallRootFromExe(Environment.ProcessPath);
-            if (string.IsNullOrWhiteSpace(installRoot)) return;
-            string bundledDir = Path.Combine(installRoot, "local-aide", "training-staging");
-            if (!Directory.Exists(bundledDir)) return;
-            if (string.Equals(Path.GetFullPath(bundledDir), Path.GetFullPath(trainingWorkDir), StringComparison.OrdinalIgnoreCase))
-                return;
-
-            string scriptsSubDir = Path.Combine(trainingWorkDir, "scripts");
-            foreach (string src in Directory.EnumerateFiles(bundledDir))
+            if (!string.IsNullOrWhiteSpace(installRoot))
             {
-                string fn = Path.GetFileName(src);
-                string ext = Path.GetExtension(fn);
-                if (!ext.Equals(".py", StringComparison.OrdinalIgnoreCase)
-                    && !ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase)
-                    && !fn.Equals("training-packs.json", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                string dst = Path.Combine(trainingWorkDir, fn);
-                if (!File.Exists(dst) || File.GetLastWriteTimeUtc(src) > File.GetLastWriteTimeUtc(dst))
+                string candidate = Path.Combine(installRoot, "local-aide", "training-staging");
+                if (Directory.Exists(candidate))
+                    bundledDir = candidate;
+            }
+            if (bundledDir == null)
+            {
+                string repoRoot = OfloConfigStore?.ResolveRepoRoot() ?? "";
+                if (!string.IsNullOrWhiteSpace(repoRoot))
                 {
-                    try { File.Copy(src, dst, overwrite: true); } catch { }
+                    string repoCand = Path.Combine(repoRoot, "local-aide", "training-staging");
+                    if (Directory.Exists(repoCand))
+                        bundledDir = repoCand;
                 }
-                if (!fn.Equals("run-training.ps1", StringComparison.OrdinalIgnoreCase) && Directory.Exists(scriptsSubDir))
-                {
-                    string dstScript = Path.Combine(scriptsSubDir, fn);
-                    if (!File.Exists(dstScript) || File.GetLastWriteTimeUtc(src) > File.GetLastWriteTimeUtc(dstScript))
-                    {
-                        try { File.Copy(src, dstScript, overwrite: true); } catch { }
-                    }
-                }
+            }
+            if (bundledDir != null)
+            {
+                SyncTrainingStagingDirectory(bundledDir, trainingWorkDir);
             }
         }
         catch { }

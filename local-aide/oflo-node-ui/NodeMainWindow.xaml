@@ -59,11 +59,12 @@
                     </Border>
                 </DockPanel>
 
-                <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,0,8">
+                <UniformGrid Grid.Row="1" Columns="5" Margin="0,0,0,8">
                     <Button x:Name="TransportAutoBtn" Content="AUTO" Tag="Auto" Style="{StaticResource TerminalPrimaryButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
-                    <Button x:Name="TransportEthDirectBtn" Content="ETHERNET DIRECT" Tag="EthernetDirect" Style="{StaticResource TerminalButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
-                    <Button x:Name="TransportEthSwitchBtn" Content="ETHERNET SWITCH" Tag="EthernetSwitch" Style="{StaticResource TerminalButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
-                    <Button x:Name="TransportMixedBtn" Content="MIXED LAN" Tag="MixedLan" Style="{StaticResource TerminalButton}" Click="TransportModeBtn_Click"/>
+                    <Button x:Name="TransportEthDirectBtn" Content="ETH DIRECT" Tag="EthernetDirect" Style="{StaticResource TerminalButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
+                    <Button x:Name="TransportEthSwitchBtn" Content="ETH SWITCH" Tag="EthernetSwitch" Style="{StaticResource TerminalButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
+                    <Button x:Name="TransportMixedBtn" Content="MIXED LAN" Tag="MixedLan" Style="{StaticResource TerminalButton}" Margin="0,0,6,0" Click="TransportModeBtn_Click"/>
+                    <Button x:Name="TransportWifiBtn" Content="WI-FI LAN" Tag="WifiLan" Style="{StaticResource TerminalButton}" Click="TransportModeBtn_Click"/>
                 </UniformGrid>
 
                 <TextBlock Grid.Row="2" x:Name="NetworkDetailsText"
@@ -179,7 +180,7 @@
         <!-- 5. Compact Footer -->
         <DockPanel Grid.Row="4" Margin="0,10,0,0" LastChildFill="False">
             <TextBlock DockPanel.Dock="Left" x:Name="FooterStatusText" Text="Ports: :11438 Worker | :50052 rpc_guard | :11440 Draft (Private LAN only)" Style="{StaticResource TypeCaption}"/>
-            <TextBlock DockPanel.Dock="Right" Text="OfloNode v2.1.0 · Zero Harness Bloat" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextTertiary}"/>
+            <TextBlock DockPanel.Dock="Right" Text="OfloNode v2.8.0 · Zero Harness Bloat" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextTertiary}"/>
         </DockPanel>
     </Grid>
 </Window>

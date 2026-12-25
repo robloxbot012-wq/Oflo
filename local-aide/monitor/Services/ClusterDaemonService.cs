@@ -345,6 +345,9 @@ public sealed class ClusterDaemonService : IDisposable
         return new ClusterLocalConfigPushDto
         {
             ContributeHostHardware = cluster.EffectiveIsServer() || cluster.ContributeHostHardware,
+            ForcePipelinePool = cluster.ForcePipelinePool,
+            DraftModelTag = string.IsNullOrWhiteSpace(cluster.DraftModelTag) ? null : cluster.DraftModelTag.Trim(),
+            DraftModelPath = string.IsNullOrWhiteSpace(cluster.DraftModelPath) ? null : cluster.DraftModelPath.Trim(),
             ModelCacheCapGb = cluster.ModelCacheCapGb,
             LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(cluster.LeaseTtlSec),
             TransportMode = cluster.TransportMode,

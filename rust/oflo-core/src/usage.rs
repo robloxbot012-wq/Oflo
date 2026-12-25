@@ -48,7 +48,7 @@ pub fn aggregate_dashboard(
     }
 
     let mut sample: Vec<UsageRecord> = records.to_vec();
-    sample.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc));
+    sample.sort_by_key(|a| std::cmp::Reverse(a.timestamp_utc));
     sample.truncate(200);
 
     CloudDashboardSnapshot {
@@ -306,7 +306,7 @@ fn build_window_aggregate(
             }
         })
         .collect();
-    top_models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+    top_models.sort_by_key(|a| std::cmp::Reverse(a.total_tokens));
     top_models.truncate(16);
 
     let mut top_projects: Vec<LeaderboardEntry> = by_project
@@ -332,7 +332,7 @@ fn build_window_aggregate(
             }
         })
         .collect();
-    top_projects.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+    top_projects.sort_by_key(|a| std::cmp::Reverse(a.total_tokens));
     top_projects.truncate(16);
 
     let top_harnesses: Vec<LeaderboardEntry> = harness_summaries
@@ -542,14 +542,14 @@ fn compute_streaks(dates: &BTreeSet<NaiveDate>, today: NaiveDate) -> (i32, i32) 
     let mut cursor = today;
     while dates.contains(&cursor) {
         current += 1;
-        cursor = cursor - Duration::days(1);
+        cursor -= Duration::days(1);
     }
     if current == 0 {
         let yesterday = today - Duration::days(1);
         cursor = yesterday;
         while dates.contains(&cursor) {
             current += 1;
-            cursor = cursor - Duration::days(1);
+            cursor -= Duration::days(1);
         }
     }
 

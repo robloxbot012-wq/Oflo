@@ -137,7 +137,7 @@ if (Test-Path -LiteralPath $ReqFile) {
     Write-Output "[setup-venv] Installing core transformers/peft/trl/accelerate/bitsandbytes/datasets stack ..."
     $corePkgs = @(
         "transformers>=4.49.0", "peft>=0.14.0", "trl>=0.15.0", "accelerate>=1.3.0",
-        "bitsandbytes>=0.45.0", "datasets>=3.2.0,<5.0.0", "safetensors>=0.4.5",
+        "bitsandbytes>=0.45.0", "datasets>=3.2.0,<5.0.0", "safetensors>=0.4.5", "zstandard>=0.23.0",
         "huggingface_hub>=0.28.0", "hf_transfer>=0.1.8", "sentencepiece", "protobuf",
         "tiktoken", "gguf>=0.17.0", "numpy", "psutil", "triton-windows>=3.8.0"
     )
@@ -195,7 +195,7 @@ info = {
     "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
     "packages": {},
 }
-for pkg in ("transformers", "trl", "peft", "accelerate", "bitsandbytes", "datasets", "safetensors", "gguf", "psutil", "triton", "unsloth", "graphify"):
+for pkg in ("transformers", "trl", "peft", "accelerate", "bitsandbytes", "datasets", "safetensors", "zstandard", "gguf", "psutil", "triton", "unsloth", "graphify"):
     try:
         mod = __import__(pkg)
         info["packages"][pkg] = getattr(mod, "__version__", "installed")

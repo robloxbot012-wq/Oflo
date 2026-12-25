@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -21,7 +22,8 @@ public enum ClusterTransportMode
     Auto,
     EthernetDirect,
     EthernetSwitch,
-    MixedLan
+    MixedLan,
+    WifiLan
 }
 
 public enum NodeLinkClass
@@ -105,6 +107,36 @@ public sealed class NodeActiveLease
     public int RpcPort { get; set; } = 50052;
     public int DraftPort { get; set; } = 11440;
     public string? ExpiresAtUtc { get; set; }
+
+    private string? _syncCoupling;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCoupling { get => _syncCoupling; set => _syncCoupling = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("sync_coupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCouplingSnake { get => null; set { if (value != null && _syncCoupling == null) _syncCoupling = value; } }
+
+    private bool? _asyncReplica;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplica { get => _asyncReplica; set => _asyncReplica = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_replica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplicaSnake { get => null; set { if (value.HasValue && !_asyncReplica.HasValue) _asyncReplica = value; } }
+
+    private int? _leaseTtlSec;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSec { get => _leaseTtlSec; set => _leaseTtlSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("lease_ttl_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSecSnake { get => null; set { if (value.HasValue && !_leaseTtlSec.HasValue) _leaseTtlSec = value; } }
+
+    private int? _lastStalenessTau;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTau { get => _lastStalenessTau; set => _lastStalenessTau = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_staleness_tau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTauSnake { get => null; set { if (value.HasValue && !_lastStalenessTau.HasValue) _lastStalenessTau = value; } }
+
+    private double? _deltaCompressionRatio;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatio { get => _deltaCompressionRatio; set => _deltaCompressionRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("delta_compression_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatioSnake { get => null; set { if (value.HasValue && !_deltaCompressionRatio.HasValue) _deltaCompressionRatio = value; } }
 }
 
 public sealed class SweptProcessEntry
@@ -138,7 +170,7 @@ public sealed class NodeApplianceStatus
     public string NodeId { get; set; } = string.Empty;
     public string MachineName { get; set; } = Environment.MachineName;
     public bool DaemonOnline { get; set; }
-    public string DaemonVersion { get; set; } = "2.1.0";
+    public string DaemonVersion { get; set; } = "2.8.0";
     public string DaemonUrl { get; set; } = "http://127.0.0.1:11438";
     public NodeOperatingState OperatingState { get; set; } = NodeOperatingState.Standby;
     public double RamTotalMb { get; set; }
@@ -161,7 +193,53 @@ public sealed class NodeApplianceStatus
     public string ObservedPeerIp { get; set; } = string.Empty;
     public string CoordinatorRouteIp { get; set; } = string.Empty;
     public double? ModelCacheCapGb { get; set; }
-    public int LeaseTtlSec { get; set; } = 12;
+    private int _leaseTtlSec = 12;
+    public int LeaseTtlSec { get => _leaseTtlSec; set => _leaseTtlSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("lease_ttl_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSecSnake { get => null; set { if (value.HasValue) _leaseTtlSec = value.Value; } }
+
+    private string? _syncCoupling;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCoupling { get => _syncCoupling; set => _syncCoupling = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("sync_coupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCouplingSnake { get => null; set { if (value != null && _syncCoupling == null) _syncCoupling = value; } }
+
+    private bool? _asyncReplica;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplica { get => _asyncReplica; set => _asyncReplica = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_replica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplicaSnake { get => null; set { if (value.HasValue && !_asyncReplica.HasValue) _asyncReplica = value; } }
+
+    private int? _lastStalenessTau;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTau { get => _lastStalenessTau; set => _lastStalenessTau = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_staleness_tau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTauSnake { get => null; set { if (value.HasValue && !_lastStalenessTau.HasValue) _lastStalenessTau = value; } }
+
+    private double? _deltaCompressionRatio;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatio { get => _deltaCompressionRatio; set => _deltaCompressionRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("delta_compression_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatioSnake { get => null; set { if (value.HasValue && !_deltaCompressionRatio.HasValue) _deltaCompressionRatio = value; } }
+
+    private double? _monotonicSpeedupPct;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPct { get => _monotonicSpeedupPct; set => _monotonicSpeedupPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("monotonic_speedup_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPctSnake { get => null; set { if (value.HasValue && !_monotonicSpeedupPct.HasValue) _monotonicSpeedupPct = value; } }
+
+    private double? _goodputMbps;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbps { get => _goodputMbps; set => _goodputMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsSnake { get => null; set { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+
+    private string? _autoReroutedReason;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReason { get => _autoReroutedReason; set => _autoReroutedReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("auto_rerouted_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReasonSnake { get => null; set { if (value != null && _autoReroutedReason == null) _autoReroutedReason = value; } }
+
     public string StatusMessage { get; set; } = "Cluster appliance standby";
     public string UpdatedUtc { get; set; } = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
 
@@ -175,7 +253,7 @@ public sealed class NodeApplianceStatus
             SchemaVersion = 1,
             MachineName = Environment.MachineName,
             DaemonOnline = false,
-            DaemonVersion = "2.1.0",
+            DaemonVersion = "2.8.0",
             DaemonUrl = string.IsNullOrWhiteSpace(daemonUrl) ? "http://127.0.0.1:11438" : daemonUrl,
             OperatingState = NodeOperatingState.Standby,
             Network = detectedNetwork ?? new NodeNetworkInfo { TransportMode = ClusterTransportMode.Auto },
@@ -233,12 +311,12 @@ public sealed class NodeSelfTestReport
 {
     public bool Ok { get; set; }
     public string App { get; set; } = "OfloNode";
-    public string Version { get; set; } = "2.1.0";
+    public string Version { get; set; } = "2.8.0";
     public string ServerModeDefault { get; set; } = "Aggressive";
     public bool ClusterApplianceDefault { get; set; } = true;
     public string TransportDefault { get; set; } = "Auto";
     public string[] SupportedTransports { get; set; } =
-        { "Auto", "EthernetDirect", "EthernetSwitch", "MixedLan" };
+        { "Auto", "EthernetDirect", "EthernetSwitch", "MixedLan", "WifiLan" };
     public string StatusEndpoint { get; set; } = "http://127.0.0.1:11438/oflo/node/status";
     public bool UiVerified { get; set; }
     public bool DtoParityVerified { get; set; }
@@ -369,6 +447,78 @@ public static class NodeApplianceFormatting
         {
             parts.Add(slotId);
         }
+
+        string mixedStrip = FormatMixedLinkHeaderStrip(status);
+        if (!string.IsNullOrEmpty(mixedStrip))
+        {
+            parts.Add(mixedStrip);
+        }
+        return string.Join(" · ", parts);
+    }
+
+    private static bool IsAsyncCoupling(string? syncCoupling, bool? asyncReplica)
+    {
+        if (asyncReplica == true) return true;
+        string norm = (syncCoupling ?? string.Empty).Trim().Replace("_", "").Replace("-", "").ToLowerInvariant();
+        return norm is "boundedasyncwifi" or "boundedasync" or "asyncbounded" or "async" or "asyncwifi";
+    }
+
+    private static bool IsTier3Offload(string? syncCoupling)
+    {
+        string norm = (syncCoupling ?? string.Empty).Trim().Replace("_", "").Replace("-", "").ToLowerInvariant();
+        return norm is "tier3offload" or "evaloffload";
+    }
+
+    /// <summary>
+    /// Formats mixed-link Wi-Fi / bounded-async / lossless zstd / monotonic speedup telemetry strip
+    /// (e.g. <c>WI-FI 25s · ASYNC τ=1 · zstd 1.8x</c>) while returning an empty string for pure
+    /// wired-only nodes so wired-only formatting stays untouched.
+    /// </summary>
+    public static string FormatMixedLinkHeaderStrip(NodeApplianceStatus? status)
+    {
+        if (status == null) return string.Empty;
+
+        string? coupling = !string.IsNullOrWhiteSpace(status.SyncCoupling)
+            ? status.SyncCoupling
+            : status.ActiveLease?.SyncCoupling;
+        bool? asyncReplica = status.AsyncReplica ?? status.ActiveLease?.AsyncReplica;
+        int? tau = status.LastStalenessTau ?? status.ActiveLease?.LastStalenessTau;
+        double? zstd = status.DeltaCompressionRatio ?? status.ActiveLease?.DeltaCompressionRatio;
+        double? speedupPct = status.MonotonicSpeedupPct;
+        bool isWifi = status.Network?.LinkClass == NodeLinkClass.Wifi;
+        bool isAsync = IsAsyncCoupling(coupling, asyncReplica) || tau.HasValue;
+        bool isTier3 = !isAsync && IsTier3Offload(coupling);
+        bool hasZstd = zstd is double z && double.IsFinite(z) && z > 1.005;
+        bool hasSpeedup = speedupPct is double sp && double.IsFinite(sp);
+
+        if (!isWifi && !isAsync && !isTier3 && !hasZstd && !hasSpeedup)
+            return string.Empty;
+
+        var parts = new List<string>(5);
+        if (isWifi)
+        {
+            int ttl = status.ActiveLease?.LeaseTtlSec is int leaseTtl && leaseTtl > 0
+                ? leaseTtl
+                : (status.LeaseTtlSec > 12 ? status.LeaseTtlSec : 25);
+            parts.Add($"WI-FI {ttl}s");
+        }
+        if (isAsync)
+        {
+            parts.Add(tau is int tauVal && tauVal >= 0 ? $"ASYNC τ={tauVal}" : "ASYNC");
+        }
+        else if (isTier3)
+        {
+            parts.Add("TIER-3 OFFLOAD");
+        }
+        if (hasZstd)
+        {
+            parts.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"zstd {zstd!.Value:0.0}x"));
+        }
+        if (hasSpeedup)
+        {
+            double pct = speedupPct!.Value;
+            parts.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{(pct >= 0 ? "+" : "")}{pct:0.#}% vs prior"));
+        }
         return string.Join(" · ", parts);
     }
 
@@ -393,6 +543,8 @@ public static class NodeApplianceFormatting
                     : $"ETHERNET DIRECT{speedTag}",
             ClusterTransportMode.EthernetSwitch =>
                 $"ETHERNET SWITCH{speedTag}",
+            ClusterTransportMode.WifiLan =>
+                $"WI-FI LAN · 25s LEASE{speedTag}",
             ClusterTransportMode.MixedLan =>
                 network?.LinkClass == NodeLinkClass.Wifi
                     ? $"MIXED LAN · WI-FI{speedTag}"

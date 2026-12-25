@@ -387,5 +387,111 @@ public sealed class NodeApplianceTests
 
         string leaseLine = NodeApplianceFormatting.FormatLeaseSummary(parsed.ActiveLease);
         Assert.Contains("PIPELINE STAGE 2/2 (LAYERS 20-39)", leaseLine);
+        Assert.Equal(string.Empty, NodeApplianceFormatting.FormatMixedLinkHeaderStrip(parsed));
+    }
+
+    [Fact]
+    public void MixedLinkWifiAsyncTelemetry_DeserializesCamelAndSnakeCase_AndPreservesWiredFormatting()
+    {
+        const string wifiCamelJson = @"{
+            ""schemaVersion"": 1,
+            ""nodeId"": ""node-wifi-laptop"",
+            ""machineName"": ""WIFI-LAPTOP"",
+            ""daemonOnline"": true,
+            ""daemonVersion"": ""2.8.0"",
+            ""operatingState"": ""ElasticHelper"",
+            ""workerPhase"": ""training"",
+            ""assignedTrainingTier"": ""full_gpu"",
+            ""leaseTtlSec"": 25,
+            ""syncCoupling"": ""bounded_async_wifi"",
+            ""asyncReplica"": true,
+            ""lastStalenessTau"": 1,
+            ""deltaCompressionRatio"": 1.8,
+            ""monotonicSpeedupPct"": 48.5,
+            ""goodputMbps"": 315.0,
+            ""coordinatorRouteIp"": ""192.168.1.50"",
+            ""lastRttMs"": 42.0,
+            ""throughputMetric"": 1.2,
+            ""network"": {
+                ""transportMode"": ""Auto"",
+                ""linkClass"": ""Wifi"",
+                ""adapterName"": ""Wi-Fi 6E"",
+                ""localIp"": ""192.168.1.88"",
+                ""linkSpeedMbps"": 866,
+                ""rttMs"": 42.0
+            },
+            ""gpu"": { ""available"": true, ""name"": ""RTX 4070 Laptop"", ""vramTotalMb"": 12288, ""vramUsedMb"": 9216, ""vramFreeMb"": 3072, ""utilPct"": 92 }
+        }";
+
+        var wifi = JsonSerializer.Deserialize<NodeApplianceStatus>(wifiCamelJson, NodeJson.Options);
+        Assert.NotNull(wifi);
+        Assert.Equal("bounded_async_wifi", wifi!.SyncCoupling);
+        Assert.True(wifi.AsyncReplica);
+        Assert.Equal(25, wifi.LeaseTtlSec);
+        Assert.Equal(1, wifi.LastStalenessTau);
+        Assert.Equal(1.8, wifi.DeltaCompressionRatio);
+        Assert.Equal(48.5, wifi.MonotonicSpeedupPct);
+
+        string headerStrip = NodeApplianceFormatting.FormatMixedLinkHeaderStrip(wifi);
+        Assert.Equal("WI-FI 25s · ASYNC τ=1 · zstd 1.8x · +48.5% vs prior", headerStrip);
+
+        string telemetryLine = NodeApplianceFormatting.FormatWorkerTelemetryLine(wifi);
+        Assert.Contains("WI-FI 25s · ASYNC τ=1 · zstd 1.8x", telemetryLine);
+        Assert.Contains("42 ms", telemetryLine);
+        Assert.Contains("GPU 92%", telemetryLine);
+
+        // Snake-case wire parity + exact WI-FI 25s · ASYNC τ=1 · zstd 1.8x without speedup
+        const string wifiSnakeJson = @"{
+            ""nodeId"": ""node-wifi-snake"",
+            ""machineName"": ""WIFI-SNAKE"",
+            ""daemonOnline"": true,
+            ""workerPhase"": ""uploading_delta"",
+            ""lease_ttl_sec"": 25,
+            ""sync_coupling"": ""bounded_async_wifi"",
+            ""async_replica"": true,
+            ""last_staleness_tau"": 1,
+            ""delta_compression_ratio"": 1.8,
+            ""network"": { ""linkClass"": ""Wifi"", ""localIp"": ""192.168.1.91"" }
+        }";
+
+        var snake = JsonSerializer.Deserialize<NodeApplianceStatus>(wifiSnakeJson, NodeJson.Options);
+        Assert.NotNull(snake);
+        Assert.Equal(25, snake!.LeaseTtlSec);
+        Assert.Equal("bounded_async_wifi", snake.SyncCoupling);
+        Assert.True(snake.AsyncReplica);
+        Assert.Equal(1, snake.LastStalenessTau);
+        Assert.Equal(1.8, snake.DeltaCompressionRatio);
+        Assert.Equal("WI-FI 25s · ASYNC τ=1 · zstd 1.8x", NodeApplianceFormatting.FormatMixedLinkHeaderStrip(snake));
+
+        // Pure wired node preserves original formatting with zero Wi-Fi/async noise
+        var wiredOnly = new NodeApplianceStatus
+        {
+            MachineName = "WIRED-BOX",
+            DaemonOnline = true,
+            WorkerPhase = "training",
+            AssignedTrainingTier = "full_gpu",
+            LeaseTtlSec = 12,
+            ThroughputMetric = 3.2,
+            LastRttMs = 0.5,
+            Network = new NodeNetworkInfo
+            {
+                TransportMode = ClusterTransportMode.EthernetDirect,
+                LinkClass = NodeLinkClass.WiredEthernet,
+                LocalIp = "169.254.10.2",
+                LinkSpeedMbps = 2500
+            },
+            Gpu = new NodeGpuMetrics { Available = true, Name = "RTX 5080", UtilPct = 95 }
+        };
+        Assert.Equal(string.Empty, NodeApplianceFormatting.FormatMixedLinkHeaderStrip(wiredOnly));
+        string wiredLine = NodeApplianceFormatting.FormatWorkerTelemetryLine(wiredOnly);
+        Assert.DoesNotContain("WI-FI", wiredLine);
+        Assert.DoesNotContain("ASYNC", wiredLine);
+        Assert.DoesNotContain("zstd", wiredLine);
+        Assert.Contains("TRAINING · TRAIN:FULL GPU · GPU 95% · 3.2/s · 0.5 ms", wiredLine);
+
+        // Version 2.8.0 metadata check
+        var report = NodeSelfTestRunner.Run(includeWindowSmoke: false);
+        Assert.Equal("2.8.0", report.Version);
+        Assert.Equal("2.8.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
     }
 }

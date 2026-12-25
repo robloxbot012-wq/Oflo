@@ -539,7 +539,7 @@ fn collect_training_bundle_files(root: &Path, dir: &Path, out: &mut Vec<(String,
     Ok(())
 }
 
-const USTAR_MAX_FILE_SIZE: u64 = 0o7777_7777_777; // 8 GiB - 1 (11 octal digits)
+const USTAR_MAX_FILE_SIZE: u64 = 0o77_777_777_777; // 8 GiB - 1 (11 octal digits)
 
 fn is_rpc_server_exe_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("rpc-server.exe") || name.eq_ignore_ascii_case("ggml-rpc-server.exe")
@@ -829,7 +829,7 @@ impl ModelCacheManager {
     fn persist_index(&self) -> io::Result<()> {
         fs::create_dir_all(&self.root_dir)?;
         let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        let json = serde_json::to_string_pretty(&*idx).map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let json = serde_json::to_string_pretty(&*idx).map_err(|e| io::Error::other(e.to_string()))?;
         let tmp = self.root_dir.join("cache-index.json.tmp");
         let dst = self.root_dir.join("cache-index.json");
         fs::write(&tmp, json)?;
@@ -1123,7 +1123,7 @@ mod tests {
         let empty_dir = tmp.path().join("empty");
         fs::create_dir_all(&empty_dir).unwrap();
         assert_eq!(
-            store.build_or_refresh_engine_bundle(&[empty_dir.clone()]),
+            store.build_or_refresh_engine_bundle(std::slice::from_ref(&empty_dir)),
             Err("no_engine_binaries_found".to_string())
         );
 

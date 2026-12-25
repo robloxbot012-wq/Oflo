@@ -32,6 +32,28 @@ public partial class WorkflowView : UserControl
 
     public void SetExpandIdleSlots(bool expand) => ChatBody.SetExpandIdleSlots(expand);
 
+    public void UpdateClusterStatus(
+        ClusterStatusSnapshot? status,
+        GpuInfo? localFallbackGpu = null,
+        string? localMachineName = null,
+        int activeSlots = 0,
+        int totalSlots = 0)
+    {
+        var cards = WorkflowClusterGpuCard.BuildFromClusterStatus(
+            status,
+            localFallbackGpu,
+            localMachineName,
+            activeSlots,
+            totalSlots);
+        string modeBadge = status != null
+            ? ClusterTelemetryFormatter.FormatInferencePoolMode(status.InferencePoolMode)
+            : "SOLO";
+        string summary = status?.MeasuredTokPerSec is double tps && tps > 0
+            ? $"{cards.Count} {(cards.Count == 1 ? "GPU" : "GPUs")} · {tps:0.#} tok/s"
+            : "";
+        ChatBody.UpdateClusterGpus(cards, modeBadge, summary);
+    }
+
     public void SetViewMode(WorkflowViewMode mode) => ChatBody.SetViewMode(mode);
 
     public void RenderFleet(WorkflowFleetSnapshot fleet)

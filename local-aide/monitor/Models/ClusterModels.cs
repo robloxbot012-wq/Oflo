@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
 using System.Net;
@@ -202,30 +203,202 @@ public sealed class FlexibleClusterErrorsConverter : JsonConverter<List<string>>
 }
 
 /// <summary>
-/// Optional cluster training throughput/speedup metrics parsed from <c>training-status.json</c>
-/// (supports both camelCase and snake_case keys from Python trainers and remote <c>/stats</c>).
+/// Multi-NIC bound coordinator endpoint reported by Rust <c>BoundListenerMeta</c>
+/// on <c>/oflo/cluster/status</c> (supports both camelCase and snake_case JSON keys).
+/// </summary>
+public sealed record BoundEndpointDto
+{
+    private string _localIp = "";
+    private int _port = ClusterConfigDto.DefaultCoordinatorPort;
+    private string _linkClass = "";
+    private string _wireLinkClass = "";
+    private string _adapterName = "";
+
+    [JsonPropertyName("localIp")]
+    public string LocalIp { get => _localIp; init => _localIp = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("local_ip"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LocalIpSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_localIp)) _localIp = value; } }
+
+    [JsonPropertyName("port")]
+    public int Port { get => _port; init => _port = value > 0 ? value : ClusterConfigDto.DefaultCoordinatorPort; }
+
+    [JsonPropertyName("linkClass")]
+    public string LinkClass { get => _linkClass; init => _linkClass = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("link_class"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LinkClassSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_linkClass)) _linkClass = value; } }
+
+    [JsonPropertyName("wireLinkClass")]
+    public string WireLinkClass { get => _wireLinkClass; init => _wireLinkClass = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("wire_link_class"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WireLinkClassSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_wireLinkClass)) _wireLinkClass = value; } }
+
+    [JsonPropertyName("adapterName")]
+    public string AdapterName { get => _adapterName; init => _adapterName = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("adapter_name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AdapterNameSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_adapterName)) _adapterName = value; } }
+
+    [JsonIgnore]
+    public string EffectiveLinkClass =>
+        !string.IsNullOrWhiteSpace(WireLinkClass) ? WireLinkClass : LinkClass;
+}
+
+/// <summary>
+/// Optional cluster training throughput/speedup and mixed-link async telemetry metrics parsed from
+/// <c>training-status.json</c> (supports both camelCase and snake_case keys from Python trainers,
+/// Rust control plane, and remote <c>/stats</c>).
 /// </summary>
 public sealed record ClusterTrainingTelemetrySnapshot
 {
-    [JsonPropertyName("clusterSamplesPerSec")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public double? ClusterSamplesPerSec { get; init; }
+    private double? _clusterSamplesPerSec;
+    private double? _clusterTokensPerSec;
+    private double? _clusterSpeedupRatio;
+    private List<string> _participatingNodes = new();
+    private string? _parallelismMode;
+    private string? _syncCoupling;
+    private bool? _asyncReplica;
+    private int? _leaseTtlSec;
+    private int? _lastStalenessTau;
+    private double? _deltaCompressionRatio;
+    private int? _asyncAcceptedCount;
+    private int? _asyncRejectedStaleCount;
+    private int? _asyncRejectedCosineCount;
+    private int? _asyncPendingCount;
+    private double? _baselineStackSps;
+    private double? _currentStackSps;
+    private double? _monotonicSpeedupPct;
+    private string? _autoReroutedReason;
+    private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
 
-    [JsonPropertyName("clusterTokensPerSec")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public double? ClusterTokensPerSec { get; init; }
+    [JsonPropertyName("clusterSamplesPerSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterSamplesPerSec { get => _clusterSamplesPerSec; init => _clusterSamplesPerSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("cluster_samples_per_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterSamplesPerSecSnake { get => null; init { if (value.HasValue && !_clusterSamplesPerSec.HasValue) _clusterSamplesPerSec = value; } }
 
-    [JsonPropertyName("clusterSpeedupRatio")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public double? ClusterSpeedupRatio { get; init; }
+    [JsonPropertyName("clusterTokensPerSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterTokensPerSec { get => _clusterTokensPerSec; init => _clusterTokensPerSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("cluster_tokens_per_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterTokensPerSecSnake { get => null; init { if (value.HasValue && !_clusterTokensPerSec.HasValue) _clusterTokensPerSec = value; } }
+
+    [JsonPropertyName("clusterSpeedupRatio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterSpeedupRatio { get => _clusterSpeedupRatio; init => _clusterSpeedupRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("cluster_speedup_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ClusterSpeedupRatioSnake { get => null; init { if (value.HasValue && !_clusterSpeedupRatio.HasValue) _clusterSpeedupRatio = value; } }
 
     [JsonPropertyName("participatingNodes")]
-    public List<string> ParticipatingNodes { get; init; } = new();
+    public List<string> ParticipatingNodes { get => _participatingNodes; init => _participatingNodes = value ?? new(); }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("participating_nodes"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? ParticipatingNodesSnake { get => null; init { if (value is { Count: > 0 } && _participatingNodes.Count == 0) _participatingNodes = value; } }
+
+    [JsonPropertyName("parallelismMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismMode { get => _parallelismMode; init => _parallelismMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("parallelism_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismModeSnake { get => null; init { if (value != null && _parallelismMode == null) _parallelismMode = value; } }
+
+    [JsonPropertyName("syncCoupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCoupling { get => _syncCoupling; init => _syncCoupling = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("sync_coupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCouplingSnake { get => null; init { if (value != null && _syncCoupling == null) _syncCoupling = value; } }
+
+    [JsonPropertyName("asyncReplica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplica { get => _asyncReplica; init => _asyncReplica = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_replica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplicaSnake { get => null; init { if (value.HasValue && !_asyncReplica.HasValue) _asyncReplica = value; } }
+
+    [JsonPropertyName("leaseTtlSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSec { get => _leaseTtlSec; init => _leaseTtlSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("lease_ttl_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSecSnake { get => null; init { if (value.HasValue && !_leaseTtlSec.HasValue) _leaseTtlSec = value; } }
+
+    [JsonPropertyName("lastStalenessTau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTau { get => _lastStalenessTau; init => _lastStalenessTau = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_staleness_tau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTauSnake { get => null; init { if (value.HasValue && !_lastStalenessTau.HasValue) _lastStalenessTau = value; } }
+
+    [JsonPropertyName("deltaCompressionRatio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatio { get => _deltaCompressionRatio; init => _deltaCompressionRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("delta_compression_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatioSnake { get => null; init { if (value.HasValue && !_deltaCompressionRatio.HasValue) _deltaCompressionRatio = value; } }
+
+    [JsonPropertyName("asyncAcceptedCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCount { get => _asyncAcceptedCount; init => _asyncAcceptedCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_accepted_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCountSnake { get => null; init { if (value.HasValue && !_asyncAcceptedCount.HasValue) _asyncAcceptedCount = value; } }
+
+    [JsonPropertyName("asyncRejectedStaleCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCount { get => _asyncRejectedStaleCount; init => _asyncRejectedStaleCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_stale_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedStaleCount.HasValue) _asyncRejectedStaleCount = value; } }
+
+    [JsonPropertyName("asyncRejectedCosineCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCount { get => _asyncRejectedCosineCount; init => _asyncRejectedCosineCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_cosine_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedCosineCount.HasValue) _asyncRejectedCosineCount = value; } }
+
+    [JsonPropertyName("asyncPendingCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCount { get => _asyncPendingCount; init => _asyncPendingCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_pending_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCountSnake { get => null; init { if (value.HasValue && !_asyncPendingCount.HasValue) _asyncPendingCount = value; } }
+
+    [JsonPropertyName("baselineStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSps { get => _baselineStackSps; init => _baselineStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("baseline_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSpsSnake { get => null; init { if (value.HasValue && !_baselineStackSps.HasValue) _baselineStackSps = value; } }
+
+    [JsonPropertyName("currentStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSps { get => _currentStackSps; init => _currentStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("current_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSpsSnake { get => null; init { if (value.HasValue && !_currentStackSps.HasValue) _currentStackSps = value; } }
+
+    [JsonPropertyName("monotonicSpeedupPct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPct { get => _monotonicSpeedupPct; init => _monotonicSpeedupPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("monotonic_speedup_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPctSnake { get => null; init { if (value.HasValue && !_monotonicSpeedupPct.HasValue) _monotonicSpeedupPct = value; } }
+
+    [JsonPropertyName("autoReroutedReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReason { get => _autoReroutedReason; init => _autoReroutedReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("auto_rerouted_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReasonSnake { get => null; init { if (value != null && _autoReroutedReason == null) _autoReroutedReason = value; } }
+
+    [JsonPropertyName("boundCoordinatorEndpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpoints { get => _boundCoordinatorEndpoints; init => _boundCoordinatorEndpoints = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
+
+    [JsonIgnore]
+    public double? EffectiveMonotonicSpeedupPct
+    {
+        get
+        {
+            if (MonotonicSpeedupPct is double pct && double.IsFinite(pct))
+                return pct;
+            if (BaselineStackSps is double baseSps && CurrentStackSps is double curSps
+                && double.IsFinite(baseSps) && double.IsFinite(curSps) && baseSps > 0.0001)
+            {
+                return ((curSps - baseSps) / baseSps) * 100.0;
+            }
+            return null;
+        }
+    }
 
     public bool HasAnyMetric =>
         (ClusterSamplesPerSec is > 0.0001)
         || (ClusterTokensPerSec is > 0.05)
-        || (ClusterSpeedupRatio is > 0.01);
+        || (ClusterSpeedupRatio is > 0.01)
+        || EffectiveMonotonicSpeedupPct.HasValue
+        || (CurrentStackSps is > 0.0001)
+        || (BaselineStackSps is > 0.0001)
+        || (DeltaCompressionRatio is > 0.01)
+        || LastStalenessTau.HasValue
+        || AsyncAcceptedCount.HasValue
+        || AsyncRejectedStaleCount.HasValue
+        || AsyncRejectedCosineCount.HasValue
+        || AsyncPendingCount.HasValue
+        || AsyncReplica.HasValue
+        || LeaseTtlSec.HasValue
+        || !string.IsNullOrWhiteSpace(ParallelismMode)
+        || !string.IsNullOrWhiteSpace(SyncCoupling)
+        || !string.IsNullOrWhiteSpace(AutoReroutedReason)
+        || (BoundCoordinatorEndpoints is { Count: > 0 });
 }
 
 public static class ClusterTrainingTelemetryStore
@@ -265,9 +438,70 @@ public static class ClusterTrainingTelemetryStore
             return null;
         }
 
+        static int? ReadInt(JsonElement root, string camel, string snake)
+        {
+            foreach (string key in new[] { camel, snake })
+            {
+                if (!root.TryGetProperty(key, out var p)) continue;
+                if (p.ValueKind == JsonValueKind.Number)
+                {
+                    if (p.TryGetInt32(out int iv)) return iv;
+                    if (p.TryGetDouble(out double dv) && double.IsFinite(dv)) return (int)Math.Round(dv);
+                }
+                if (p.ValueKind == JsonValueKind.String)
+                {
+                    string? raw = p.GetString();
+                    if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int iv)) return iv;
+                    if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv) && double.IsFinite(dv))
+                        return (int)Math.Round(dv);
+                }
+            }
+            return null;
+        }
+
+        static bool? ReadBool(JsonElement root, string camel, string snake)
+        {
+            foreach (string key in new[] { camel, snake })
+            {
+                if (!root.TryGetProperty(key, out var p)) continue;
+                if (p.ValueKind == JsonValueKind.True) return true;
+                if (p.ValueKind == JsonValueKind.False) return false;
+                if (p.ValueKind == JsonValueKind.String && bool.TryParse(p.GetString(), out bool bv)) return bv;
+            }
+            return null;
+        }
+
+        static string? ReadString(JsonElement root, string camel, string snake)
+        {
+            foreach (string key in new[] { camel, snake })
+            {
+                if (!root.TryGetProperty(key, out var p)) continue;
+                if (p.ValueKind == JsonValueKind.String)
+                {
+                    string s = (p.GetString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(s)) return s;
+                }
+            }
+            return null;
+        }
+
         double? samplesPerSec = ReadDouble(el, "clusterSamplesPerSec", "cluster_samples_per_sec");
         double? tokensPerSec = ReadDouble(el, "clusterTokensPerSec", "cluster_tokens_per_sec");
         double? speedupRatio = ReadDouble(el, "clusterSpeedupRatio", "cluster_speedup_ratio");
+        string? parallelismMode = ReadString(el, "parallelismMode", "parallelism_mode");
+        string? syncCoupling = ReadString(el, "syncCoupling", "sync_coupling");
+        bool? asyncReplica = ReadBool(el, "asyncReplica", "async_replica");
+        int? leaseTtlSec = ReadInt(el, "leaseTtlSec", "lease_ttl_sec");
+        int? lastStalenessTau = ReadInt(el, "lastStalenessTau", "last_staleness_tau");
+        double? deltaCompressionRatio = ReadDouble(el, "deltaCompressionRatio", "delta_compression_ratio");
+        int? asyncAcceptedCount = ReadInt(el, "asyncAcceptedCount", "async_accepted_count");
+        int? asyncRejectedStaleCount = ReadInt(el, "asyncRejectedStaleCount", "async_rejected_stale_count");
+        int? asyncRejectedCosineCount = ReadInt(el, "asyncRejectedCosineCount", "async_rejected_cosine_count");
+        int? asyncPendingCount = ReadInt(el, "asyncPendingCount", "async_pending_count");
+        double? baselineStackSps = ReadDouble(el, "baselineStackSps", "baseline_stack_sps");
+        double? currentStackSps = ReadDouble(el, "currentStackSps", "current_stack_sps");
+        double? monotonicSpeedupPct = ReadDouble(el, "monotonicSpeedupPct", "monotonic_speedup_pct");
+        string? autoReroutedReason = ReadString(el, "autoReroutedReason", "auto_rerouted_reason");
 
         var nodes = new List<string>();
         foreach (string key in new[] { "participatingNodes", "participating_nodes" })
@@ -286,16 +520,64 @@ public static class ClusterTrainingTelemetryStore
             }
         }
 
-        if (!samplesPerSec.HasValue && !tokensPerSec.HasValue && !speedupRatio.HasValue && nodes.Count == 0)
-            return null;
+        List<BoundEndpointDto>? endpoints = null;
+        foreach (string key in new[] { "boundCoordinatorEndpoints", "bound_coordinator_endpoints" })
+        {
+            if (el.TryGetProperty(key, out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<BoundEndpointDto>();
+                foreach (var item in arr.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    string localIp = ReadString(item, "localIp", "local_ip") ?? "";
+                    int port = ReadInt(item, "port", "port") ?? ClusterConfigDto.DefaultCoordinatorPort;
+                    string linkClass = ReadString(item, "linkClass", "link_class") ?? "";
+                    string wireLinkClass = ReadString(item, "wireLinkClass", "wire_link_class") ?? "";
+                    string adapterName = ReadString(item, "adapterName", "adapter_name") ?? "";
+                    if (!string.IsNullOrEmpty(localIp))
+                    {
+                        list.Add(new BoundEndpointDto
+                        {
+                            LocalIp = localIp,
+                            Port = port,
+                            LinkClass = linkClass,
+                            WireLinkClass = wireLinkClass,
+                            AdapterName = adapterName
+                        });
+                    }
+                }
+                if (list.Count > 0)
+                {
+                    endpoints = list;
+                    break;
+                }
+            }
+        }
 
-        return new ClusterTrainingTelemetrySnapshot
+        var snapshot = new ClusterTrainingTelemetrySnapshot
         {
             ClusterSamplesPerSec = samplesPerSec,
             ClusterTokensPerSec = tokensPerSec,
             ClusterSpeedupRatio = speedupRatio,
-            ParticipatingNodes = nodes
+            ParticipatingNodes = nodes,
+            ParallelismMode = parallelismMode,
+            SyncCoupling = syncCoupling,
+            AsyncReplica = asyncReplica,
+            LeaseTtlSec = leaseTtlSec,
+            LastStalenessTau = lastStalenessTau,
+            DeltaCompressionRatio = deltaCompressionRatio,
+            AsyncAcceptedCount = asyncAcceptedCount,
+            AsyncRejectedStaleCount = asyncRejectedStaleCount,
+            AsyncRejectedCosineCount = asyncRejectedCosineCount,
+            AsyncPendingCount = asyncPendingCount,
+            BaselineStackSps = baselineStackSps,
+            CurrentStackSps = currentStackSps,
+            MonotonicSpeedupPct = monotonicSpeedupPct,
+            AutoReroutedReason = autoReroutedReason,
+            BoundCoordinatorEndpoints = endpoints
         };
+
+        return snapshot.HasAnyMetric || nodes.Count > 0 ? snapshot : null;
     }
 
     public static string FormatSpeedupBadge(
@@ -312,15 +594,19 @@ public static class ClusterTrainingTelemetryStore
         if (!active && telemetry?.HasAnyMetric != true)
             return "";
 
-        var parts = new List<string>(3);
+        var parts = new List<string>(5);
         if (gpuCount > 0)
             parts.Add(gpuCount == 1 ? "1 GPU" : $"{gpuCount} GPUs");
-        if (telemetry?.ClusterSpeedupRatio is double ratio && double.IsFinite(ratio) && ratio > 0.05)
+        if (telemetry?.EffectiveMonotonicSpeedupPct is double pct && double.IsFinite(pct))
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{(pct >= 0 ? "+" : "")}{pct:0.#}% vs prior stack"));
+        else if (telemetry?.ClusterSpeedupRatio is double ratio && double.IsFinite(ratio) && ratio > 0.05)
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"{ratio:0.0}x speedup"));
         if (telemetry?.ClusterTokensPerSec is double tps && double.IsFinite(tps) && tps > 0.05)
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"{tps:0.0} tok/s"));
         else if (telemetry?.ClusterSamplesPerSec is double sps && double.IsFinite(sps) && sps > 0.005)
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"{sps:0.00} samp/s"));
+        if (telemetry?.DeltaCompressionRatio is double zstd && double.IsFinite(zstd) && zstd > 1.005)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"zstd {zstd:0.0}x"));
 
         return string.Join(" · ", parts);
     }
@@ -328,6 +614,25 @@ public static class ClusterTrainingTelemetryStore
 
 public sealed record ContributingGpuNodeDto
 {
+    private string _coordinatorRouteIp = "";
+    private double? _lastRttMs;
+    private double? _goodputMbps;
+    private string? _parallelismMode;
+    private string? _syncCoupling;
+    private bool? _asyncReplica;
+    private int? _leaseTtlSec;
+    private int? _lastStalenessTau;
+    private double? _deltaCompressionRatio;
+    private int? _asyncAcceptedCount;
+    private int? _asyncRejectedStaleCount;
+    private int? _asyncRejectedCosineCount;
+    private int? _asyncPendingCount;
+    private double? _baselineStackSps;
+    private double? _currentStackSps;
+    private double? _monotonicSpeedupPct;
+    private string? _autoReroutedReason;
+    private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+
     [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
     [JsonPropertyName("machineName")] public string MachineName { get; init; } = "";
     [JsonPropertyName("role")] public string Role { get; init; } = "server";
@@ -349,10 +654,25 @@ public sealed record ContributingGpuNodeDto
     [JsonPropertyName("leaseState")] public string LeaseState { get; init; } = "";
     [JsonPropertyName("preferredIp")] public string PreferredIp { get; init; } = "";
     [JsonPropertyName("observedPeerIp")] public string ObservedPeerIp { get; init; } = "";
-    [JsonPropertyName("coordinatorRouteIp")] public string CoordinatorRouteIp { get; init; } = "";
-    [JsonPropertyName("lastRttMs")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public double? LastRttMs { get; init; }
+    [JsonPropertyName("coordinatorRouteIp")]
+    public string CoordinatorRouteIp { get => _coordinatorRouteIp; init => _coordinatorRouteIp = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("coordinator_route_ip"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CoordinatorRouteIpSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_coordinatorRouteIp)) _coordinatorRouteIp = value; } }
+
+    [JsonPropertyName("lastRttMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? LastRttMs { get => _lastRttMs; init => _lastRttMs = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_rtt_ms"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? LastRttMsSnake { get => null; init { if (value.HasValue && !_lastRttMs.HasValue) _lastRttMs = value; } }
+
+    [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbps { get => _goodputMbps; init => _goodputMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsSnake { get => null; init { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("measuredGoodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MeasuredGoodputMbpsCamel { get => null; init { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("measured_goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MeasuredGoodputMbpsSnake { get => null; init { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+
     [JsonPropertyName("deviceSlotId")] public string DeviceSlotId { get; init; } = "";
     [JsonPropertyName("isPendingLease")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -371,6 +691,81 @@ public sealed record ContributingGpuNodeDto
     public int? LayerEnd { get; init; }
     [JsonPropertyName("estimatedBandwidthMbps")] public double EstimatedBandwidthMbps { get; init; }
     [JsonPropertyName("freeDiskGb")] public double FreeDiskGb { get; init; }
+
+    [JsonPropertyName("parallelismMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismMode { get => _parallelismMode; init => _parallelismMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("parallelism_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismModeSnake { get => null; init { if (value != null && _parallelismMode == null) _parallelismMode = value; } }
+
+    [JsonPropertyName("syncCoupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCoupling { get => _syncCoupling; init => _syncCoupling = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("sync_coupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCouplingSnake { get => null; init { if (value != null && _syncCoupling == null) _syncCoupling = value; } }
+
+    [JsonPropertyName("asyncReplica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplica { get => _asyncReplica; init => _asyncReplica = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_replica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplicaSnake { get => null; init { if (value.HasValue && !_asyncReplica.HasValue) _asyncReplica = value; } }
+
+    [JsonPropertyName("leaseTtlSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSec { get => _leaseTtlSec; init => _leaseTtlSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("lease_ttl_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSecSnake { get => null; init { if (value.HasValue && !_leaseTtlSec.HasValue) _leaseTtlSec = value; } }
+
+    [JsonPropertyName("lastStalenessTau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTau { get => _lastStalenessTau; init => _lastStalenessTau = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_staleness_tau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTauSnake { get => null; init { if (value.HasValue && !_lastStalenessTau.HasValue) _lastStalenessTau = value; } }
+
+    [JsonPropertyName("deltaCompressionRatio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatio { get => _deltaCompressionRatio; init => _deltaCompressionRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("delta_compression_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatioSnake { get => null; init { if (value.HasValue && !_deltaCompressionRatio.HasValue) _deltaCompressionRatio = value; } }
+
+    [JsonPropertyName("asyncAcceptedCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCount { get => _asyncAcceptedCount; init => _asyncAcceptedCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_accepted_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCountSnake { get => null; init { if (value.HasValue && !_asyncAcceptedCount.HasValue) _asyncAcceptedCount = value; } }
+
+    [JsonPropertyName("asyncRejectedStaleCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCount { get => _asyncRejectedStaleCount; init => _asyncRejectedStaleCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_stale_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedStaleCount.HasValue) _asyncRejectedStaleCount = value; } }
+
+    [JsonPropertyName("asyncRejectedCosineCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCount { get => _asyncRejectedCosineCount; init => _asyncRejectedCosineCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_cosine_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedCosineCount.HasValue) _asyncRejectedCosineCount = value; } }
+
+    [JsonPropertyName("asyncPendingCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCount { get => _asyncPendingCount; init => _asyncPendingCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_pending_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCountSnake { get => null; init { if (value.HasValue && !_asyncPendingCount.HasValue) _asyncPendingCount = value; } }
+
+    [JsonPropertyName("baselineStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSps { get => _baselineStackSps; init => _baselineStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("baseline_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSpsSnake { get => null; init { if (value.HasValue && !_baselineStackSps.HasValue) _baselineStackSps = value; } }
+
+    [JsonPropertyName("currentStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSps { get => _currentStackSps; init => _currentStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("current_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSpsSnake { get => null; init { if (value.HasValue && !_currentStackSps.HasValue) _currentStackSps = value; } }
+
+    [JsonPropertyName("monotonicSpeedupPct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPct { get => _monotonicSpeedupPct; init => _monotonicSpeedupPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("monotonic_speedup_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPctSnake { get => null; init { if (value.HasValue && !_monotonicSpeedupPct.HasValue) _monotonicSpeedupPct = value; } }
+
+    [JsonPropertyName("autoReroutedReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReason { get => _autoReroutedReason; init => _autoReroutedReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("auto_rerouted_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReasonSnake { get => null; init { if (value != null && _autoReroutedReason == null) _autoReroutedReason = value; } }
+
+    [JsonPropertyName("boundCoordinatorEndpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpoints { get => _boundCoordinatorEndpoints; init => _boundCoordinatorEndpoints = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
 }
 
 [JsonConverter(typeof(SnakeCaseEnumConverter<ClusterInferencePoolMode>))]
@@ -378,6 +773,7 @@ public enum ClusterInferencePoolMode
 {
     Solo,
     WiredRpc,
+    SpeculativeDraft,
     ParallelSlots,
     Hybrid
 }
@@ -467,7 +863,23 @@ public sealed record ClusterNodeCapabilityDto
     [JsonPropertyName("workerError")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? WorkerError { get; init; }
+    private double? _measuredGoodputMbps;
+    private List<string>? _supportedDeltaFormats;
+
     [JsonPropertyName("throughputMetric")] public double ThroughputMetric { get; init; }
+    [JsonPropertyName("measuredGoodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MeasuredGoodputMbps { get => _measuredGoodputMbps; init => _measuredGoodputMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("measured_goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MeasuredGoodputMbpsSnake { get => null; init { if (value.HasValue && !_measuredGoodputMbps.HasValue) _measuredGoodputMbps = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsAlias { get => null; init { if (value.HasValue && !_measuredGoodputMbps.HasValue) _measuredGoodputMbps = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsSnakeAlias { get => null; init { if (value.HasValue && !_measuredGoodputMbps.HasValue) _measuredGoodputMbps = value; } }
+
+    [JsonPropertyName("supportedDeltaFormats"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? SupportedDeltaFormats { get => _supportedDeltaFormats; init => _supportedDeltaFormats = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("supported_delta_formats"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? SupportedDeltaFormatsSnake { get => null; init { if (value != null && _supportedDeltaFormats == null) _supportedDeltaFormats = value; } }
     [JsonPropertyName("lastHeartbeatUtc")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? LastHeartbeatUtc { get; init; }
@@ -475,6 +887,14 @@ public sealed record ClusterNodeCapabilityDto
 
 public sealed record ClusterLeaseRecordDto
 {
+    private string? _effectiveLinkClass;
+    private string? _syncCoupling;
+    private bool? _asyncReplica;
+    private int? _lastStalenessTau;
+    private double? _deltaCompressionRatio;
+    private string? _autoReroutedReason;
+    private double? _goodputMbps;
+
     [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
     [JsonPropertyName("leaseId")] public string LeaseId { get; init; } = "";
     [JsonPropertyName("clusterEpoch")] public long ClusterEpoch { get; init; }
@@ -509,12 +929,88 @@ public sealed record ClusterLeaseRecordDto
     [JsonPropertyName("layerEnd")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? LayerEnd { get; init; }
+    [JsonPropertyName("effectiveLinkClass"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? EffectiveLinkClass { get => _effectiveLinkClass; init => _effectiveLinkClass = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("effective_link_class"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? EffectiveLinkClassSnake { get => null; init { if (value != null && _effectiveLinkClass == null) _effectiveLinkClass = value; } }
+
+    [JsonPropertyName("syncCoupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCoupling { get => _syncCoupling; init => _syncCoupling = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("sync_coupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCouplingSnake { get => null; init { if (value != null && _syncCoupling == null) _syncCoupling = value; } }
+
+    [JsonPropertyName("asyncReplica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplica { get => _asyncReplica; init => _asyncReplica = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_replica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplicaSnake { get => null; init { if (value.HasValue && !_asyncReplica.HasValue) _asyncReplica = value; } }
+
+    [JsonPropertyName("lastStalenessTau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTau { get => _lastStalenessTau; init => _lastStalenessTau = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_staleness_tau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTauSnake { get => null; init { if (value.HasValue && !_lastStalenessTau.HasValue) _lastStalenessTau = value; } }
+
+    [JsonPropertyName("deltaCompressionRatio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatio { get => _deltaCompressionRatio; init => _deltaCompressionRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("delta_compression_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatioSnake { get => null; init { if (value.HasValue && !_deltaCompressionRatio.HasValue) _deltaCompressionRatio = value; } }
+
+    [JsonPropertyName("autoReroutedReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReason { get => _autoReroutedReason; init => _autoReroutedReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("auto_rerouted_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReasonSnake { get => null; init { if (value != null && _autoReroutedReason == null) _autoReroutedReason = value; } }
+
+    [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbps { get => _goodputMbps; init => _goodputMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsSnake { get => null; init { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+
     [JsonPropertyName("capability")] public ClusterNodeCapabilityDto? Capability { get; init; }
+}
+
+public sealed record PipelineInferenceStageDto
+{
+    [JsonPropertyName("stageIndex")] public int StageIndex { get; init; }
+    [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
+    [JsonPropertyName("deviceLabel")] public string DeviceLabel { get; init; } = "";
+    [JsonPropertyName("layerStart")] public int LayerStart { get; init; }
+    [JsonPropertyName("layerEnd")] public int LayerEnd { get; init; }
+    [JsonPropertyName("allocatedVramMb")] public long AllocatedVramMb { get; init; }
+    [JsonPropertyName("tensorSplitWeight")] public double TensorSplitWeight { get; init; }
+    [JsonPropertyName("isRpc")] public bool IsRpc { get; init; }
+    [JsonPropertyName("rpcEndpoint")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RpcEndpoint { get; init; }
+}
+
+public sealed record NodeActivitySummaryDto
+{
+    [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
+    [JsonPropertyName("hostName")] public string HostName { get; init; } = "";
+    [JsonPropertyName("gpuName")] public string GpuName { get; init; } = "";
+    [JsonPropertyName("vramTotalMb")] public long VramTotalMb { get; init; }
+    [JsonPropertyName("linkClass")] public string LinkClass { get; init; } = "";
+    [JsonPropertyName("preciseActivity")] public string PreciseActivity { get; init; } = "";
+    [JsonPropertyName("expectedVramLoadPct")] public double ExpectedVramLoadPct { get; init; }
+    [JsonPropertyName("expectedComputeLoadPct")] public double ExpectedComputeLoadPct { get; init; }
+    [JsonPropertyName("allocatedVramMb")] public long AllocatedVramMb { get; init; }
+    [JsonPropertyName("stageIndex")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? StageIndex { get; init; }
+    [JsonPropertyName("totalStages")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? TotalStages { get; init; }
 }
 
 public sealed record ClusterLocalConfigPushDto
 {
     [JsonPropertyName("contributeHostHardware")] public bool ContributeHostHardware { get; init; } = true;
+    [JsonPropertyName("forcePipelinePool")] public bool ForcePipelinePool { get; init; }
+    [JsonPropertyName("draftModelTag")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DraftModelTag { get; init; }
+    [JsonPropertyName("draftModelPath")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DraftModelPath { get; init; }
     [JsonPropertyName("modelCacheCapGb")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? ModelCacheCapGb { get; init; }
@@ -801,6 +1297,7 @@ public static class ClusterTelemetryFormatter
             ObservedPeerIp = !string.IsNullOrWhiteSpace(a.ObservedPeerIp) ? a.ObservedPeerIp : b.ObservedPeerIp,
             CoordinatorRouteIp = !string.IsNullOrWhiteSpace(a.CoordinatorRouteIp) ? a.CoordinatorRouteIp : b.CoordinatorRouteIp,
             LastRttMs = a.LastRttMs ?? b.LastRttMs,
+            GoodputMbps = a.GoodputMbps ?? b.GoodputMbps,
             DeviceSlotId = !string.IsNullOrWhiteSpace(a.DeviceSlotId) ? a.DeviceSlotId : b.DeviceSlotId,
             IsPendingLease = a.IsPendingLease && b.IsPendingLease,
             PipelineStageIndex = a.PipelineStageIndex ?? b.PipelineStageIndex,
@@ -808,7 +1305,22 @@ public static class ClusterTelemetryFormatter
             LayerStart = a.LayerStart ?? b.LayerStart,
             LayerEnd = a.LayerEnd ?? b.LayerEnd,
             EstimatedBandwidthMbps = Math.Max(aBw, bBw),
-            FreeDiskGb = Math.Max(aDisk, bDisk)
+            FreeDiskGb = Math.Max(aDisk, bDisk),
+            ParallelismMode = !string.IsNullOrWhiteSpace(a.ParallelismMode) ? a.ParallelismMode : b.ParallelismMode,
+            SyncCoupling = !string.IsNullOrWhiteSpace(a.SyncCoupling) ? a.SyncCoupling : b.SyncCoupling,
+            AsyncReplica = a.AsyncReplica ?? b.AsyncReplica,
+            LeaseTtlSec = a.LeaseTtlSec ?? b.LeaseTtlSec,
+            LastStalenessTau = a.LastStalenessTau ?? b.LastStalenessTau,
+            DeltaCompressionRatio = a.DeltaCompressionRatio ?? b.DeltaCompressionRatio,
+            AsyncAcceptedCount = a.AsyncAcceptedCount ?? b.AsyncAcceptedCount,
+            AsyncRejectedStaleCount = a.AsyncRejectedStaleCount ?? b.AsyncRejectedStaleCount,
+            AsyncRejectedCosineCount = a.AsyncRejectedCosineCount ?? b.AsyncRejectedCosineCount,
+            AsyncPendingCount = a.AsyncPendingCount ?? b.AsyncPendingCount,
+            BaselineStackSps = a.BaselineStackSps ?? b.BaselineStackSps,
+            CurrentStackSps = a.CurrentStackSps ?? b.CurrentStackSps,
+            MonotonicSpeedupPct = a.MonotonicSpeedupPct ?? b.MonotonicSpeedupPct,
+            AutoReroutedReason = !string.IsNullOrWhiteSpace(a.AutoReroutedReason) ? a.AutoReroutedReason : b.AutoReroutedReason,
+            BoundCoordinatorEndpoints = (a.BoundCoordinatorEndpoints is { Count: > 0 }) ? a.BoundCoordinatorEndpoints : b.BoundCoordinatorEndpoints
         };
     }
 
@@ -1023,12 +1535,17 @@ public static class ClusterTelemetryFormatter
                     || (!string.IsNullOrEmpty(localIdCanonical) && string.Equals(nodeCanonical, localIdCanonical, StringComparison.OrdinalIgnoreCase))))
             || string.Equals(cap.PreferredIp, "127.0.0.1", StringComparison.OrdinalIgnoreCase);
 
-        string linkWire = cap.LinkClass switch
-        {
-            ClusterCapabilityLinkClass.EthernetDirect => "ethernetDirect",
-            ClusterCapabilityLinkClass.LanWifi => "lanWifi",
-            _ => "ethernetSwitch"
-        };
+        string linkWire = !string.IsNullOrWhiteSpace(lease.EffectiveLinkClass)
+            ? lease.EffectiveLinkClass!.Trim()
+            : cap.LinkClass switch
+            {
+                ClusterCapabilityLinkClass.EthernetDirect => "ethernetDirect",
+                ClusterCapabilityLinkClass.LanWifi => "lanWifi",
+                _ => "ethernetSwitch"
+            };
+        double? goodput = lease.GoodputMbps is double lgp && double.IsFinite(lgp) && lgp > 0
+            ? lgp
+            : (cap.MeasuredGoodputMbps is double cgp && double.IsFinite(cgp) && cgp > 0 ? cgp : null);
 
         return new ContributingGpuNodeDto
         {
@@ -1055,6 +1572,7 @@ public static class ClusterTelemetryFormatter
             ObservedPeerIp = (lease.ObservedPeerIp ?? "").Trim(),
             CoordinatorRouteIp = (lease.CoordinatorRouteIp ?? "").Trim(),
             LastRttMs = lease.LastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0 ? rtt : null,
+            GoodputMbps = goodput,
             DeviceSlotId = (lease.DeviceSlotId ?? "").Trim(),
             IsPendingLease = false,
             PipelineStageIndex = lease.PipelineStageIndex,
@@ -1062,7 +1580,13 @@ public static class ClusterTelemetryFormatter
             LayerStart = lease.LayerStart,
             LayerEnd = lease.LayerEnd,
             EstimatedBandwidthMbps = double.IsFinite(cap.EstimatedBandwidthMbps) && cap.EstimatedBandwidthMbps > 0 ? cap.EstimatedBandwidthMbps : 0,
-            FreeDiskGb = double.IsFinite(cap.FreeDiskGb) && cap.FreeDiskGb > 0 ? cap.FreeDiskGb : 0
+            FreeDiskGb = double.IsFinite(cap.FreeDiskGb) && cap.FreeDiskGb > 0 ? cap.FreeDiskGb : 0,
+            SyncCoupling = string.IsNullOrWhiteSpace(lease.SyncCoupling) ? null : lease.SyncCoupling.Trim(),
+            AsyncReplica = lease.AsyncReplica,
+            LeaseTtlSec = lease.LeaseTtlSec > 0 ? lease.LeaseTtlSec : null,
+            LastStalenessTau = lease.LastStalenessTau,
+            DeltaCompressionRatio = lease.DeltaCompressionRatio is double dcr && double.IsFinite(dcr) && dcr > 0 ? dcr : null,
+            AutoReroutedReason = string.IsNullOrWhiteSpace(lease.AutoReroutedReason) ? null : lease.AutoReroutedReason.Trim()
         };
     }
 
@@ -1112,12 +1636,95 @@ public static class ClusterTelemetryFormatter
         return SnakeCaseEnumConverter<ClusterWorkerPhase>.ToSnakeCase(trimmed);
     }
 
+    public static bool IsWifiLinkClass(string? linkClass)
+    {
+        string norm = (linkClass ?? "").Trim().Replace("_", "").Replace("-", "").ToLowerInvariant();
+        return norm is "lanwifi" or "wifi";
+    }
+
+    public static bool IsAsyncCoupling(string? syncCoupling, bool? asyncReplica = null)
+    {
+        if (asyncReplica == true) return true;
+        string norm = (syncCoupling ?? "").Trim().Replace("_", "").Replace("-", "").ToLowerInvariant();
+        return norm is "boundedasyncwifi" or "boundedasync" or "asyncbounded" or "async" or "asyncwifi";
+    }
+
+    public static bool IsTier3OffloadCoupling(string? syncCoupling)
+    {
+        string norm = (syncCoupling ?? "").Trim().Replace("_", "").Replace("-", "").ToLowerInvariant();
+        return norm is "tier3offload" or "evaloffload";
+    }
+
+    public static string FormatSyncCouplingBadge(string? syncCoupling, bool? asyncReplica = null, int? lastStalenessTau = null)
+    {
+        if (IsAsyncCoupling(syncCoupling, asyncReplica) || lastStalenessTau.HasValue)
+        {
+            return lastStalenessTau is int tau && tau >= 0
+                ? $"ASYNC τ={tau}"
+                : "ASYNC";
+        }
+        if (IsTier3OffloadCoupling(syncCoupling))
+            return "TIER-3 OFFLOAD";
+        return "";
+    }
+
+    public static string FormatBoundEndpoint(BoundEndpointDto? endpoint)
+    {
+        if (endpoint == null || string.IsNullOrWhiteSpace(endpoint.LocalIp)) return "";
+        string linkBadge = FormatLinkClassBadge(endpoint.EffectiveLinkClass);
+        string prefix = string.IsNullOrEmpty(linkBadge) ? "" : $"{linkBadge} ";
+        string adapter = !string.IsNullOrWhiteSpace(endpoint.AdapterName) ? $" ({endpoint.AdapterName.Trim()})" : "";
+        int port = endpoint.Port > 0 ? endpoint.Port : ClusterConfigDto.DefaultCoordinatorPort;
+        return $"{prefix}{endpoint.LocalIp.Trim()}:{port}{adapter}";
+    }
+
+    public static string FormatBoundEndpointsSummary(IEnumerable<BoundEndpointDto>? endpoints)
+    {
+        if (endpoints == null) return "";
+        var items = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ep in endpoints)
+        {
+            string formatted = FormatBoundEndpoint(ep);
+            if (!string.IsNullOrEmpty(formatted) && seen.Add(formatted))
+                items.Add(formatted);
+        }
+        return string.Join(" · ", items);
+    }
+
+    /// <summary>
+    /// Compact single-line badge summary for Card 2's header pill so multi-NIC endpoints never
+    /// overflow the header row (full endpoint list is rendered inside the wrapped BoundEndpointsBanner).
+    /// </summary>
+    public static string FormatCompactNicBadge(IEnumerable<BoundEndpointDto>? endpoints)
+    {
+        if (endpoints == null) return "";
+        var nonLoopback = new List<BoundEndpointDto>();
+        foreach (var ep in endpoints)
+        {
+            if (ep == null || string.IsNullOrWhiteSpace(ep.LocalIp)) continue;
+            string ip = ep.LocalIp.Trim();
+            if (ip == "127.0.0.1" || ip == "::1" || string.Equals(ep.LinkClass, "loopback", StringComparison.OrdinalIgnoreCase))
+                continue;
+            nonLoopback.Add(ep);
+        }
+        if (nonLoopback.Count == 0) return "";
+        var primary = nonLoopback[0];
+        string badge = FormatLinkClassBadge(primary.EffectiveLinkClass);
+        string prefix = string.IsNullOrEmpty(badge) ? "LAN" : badge;
+        if (nonLoopback.Count == 1)
+            return $"{prefix} · {primary.LocalIp.Trim()}";
+        return $"{nonLoopback.Count} NICs · {primary.LocalIp.Trim()}";
+    }
+
     /// <summary>
     /// Formats a clean node status badge strip for GPU cards and cluster lease rows.
     /// Strictly suppresses <c>assignedInferenceRole</c> (e.g. <c>RPC BACKEND</c>) whenever
     /// the worker is in an active training, script/model sync, or error phase so the UI never
     /// shows misleading combinations like <c>SYNCING SCRIPTS · RPC BACKEND</c> or
-    /// <c>TRAINING · RPC BACKEND</c>.
+    /// <c>TRAINING · RPC BACKEND</c>. Enriches mixed-link nodes with <c>ETH DIRECT</c> /
+    /// <c>ETH SWITCH</c> / <c>LAN WI-FI</c>, RTT ms, goodput Mbps, <c>ASYNC τ=N</c>,
+    /// <c>25s</c> vs <c>12s</c> lease TTL, and lossless <c>zstd</c> compression ratio.
     /// </summary>
     public static string FormatNodePhaseAndRoleBadges(
         string? workerPhase,
@@ -1125,9 +1732,16 @@ public static class ClusterTelemetryFormatter
         string? assignedInferenceRole,
         string? linkClass = null,
         double estimatedBandwidthMbps = 0,
-        double throughputMetric = 0)
+        double throughputMetric = 0,
+        double? lastRttMs = null,
+        double? goodputMbps = null,
+        string? syncCoupling = null,
+        bool? asyncReplica = null,
+        int? lastStalenessTau = null,
+        int? leaseTtlSec = null,
+        double? deltaCompressionRatio = null)
     {
-        var parts = new List<string>(4);
+        var parts = new List<string>(9);
         string normPhase = NormalizeWorkerPhaseKey(workerPhase);
         string phaseLabel = !string.IsNullOrWhiteSpace(normPhase) ? FormatWorkerPhase(normPhase) : "";
         if (!string.IsNullOrEmpty(phaseLabel))
@@ -1164,6 +1778,20 @@ public static class ClusterTelemetryFormatter
         string link = FormatLinkClassBadge(linkClass, estimatedBandwidthMbps);
         if (!string.IsNullOrEmpty(link))
             parts.Add(link);
+        if (lastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{rtt:0.#}ms"));
+        if (goodputMbps is double gp && double.IsFinite(gp) && gp > 0.05)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{gp:0.#} Mbps"));
+        string couplingBadge = FormatSyncCouplingBadge(syncCoupling, asyncReplica, lastStalenessTau);
+        if (!string.IsNullOrEmpty(couplingBadge)
+            && !(couplingBadge == "TIER-3 OFFLOAD" && parts.Any(p => p.Contains("EVAL OFFLOAD", StringComparison.OrdinalIgnoreCase))))
+        {
+            parts.Add(couplingBadge);
+        }
+        if (leaseTtlSec is int ttl && ttl > 0)
+            parts.Add($"{ttl}s TTL");
+        if (deltaCompressionRatio is double zstd && double.IsFinite(zstd) && zstd > 1.005)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"zstd {zstd:0.0}x"));
         if (double.IsFinite(throughputMetric) && throughputMetric > 0.05)
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"{throughputMetric:0.0}/s"));
 
@@ -1226,7 +1854,8 @@ public static class ClusterTelemetryFormatter
 
     public static string FormatInferencePoolMode(ClusterInferencePoolMode mode) => mode switch
     {
-        ClusterInferencePoolMode.WiredRpc => "WIRED RPC",
+        ClusterInferencePoolMode.WiredRpc => "PIPELINE PARALLEL (RPC)",
+        ClusterInferencePoolMode.SpeculativeDraft => "SPECULATIVE DRAFT",
         ClusterInferencePoolMode.ParallelSlots => "PARALLEL SLOTS",
         ClusterInferencePoolMode.Hybrid => "HYBRID POOL",
         _ => "SOLO"
@@ -1312,7 +1941,8 @@ public enum ClusterMachineRole
 public enum ClusterNetworkLinkMode
 {
     Lan,
-    Ethernet
+    Ethernet,
+    Wifi
 }
 
 [JsonConverter(typeof(CamelCaseEnumConverter<ClusterTrainSyncStrategy>))]
@@ -1363,6 +1993,7 @@ public static class ClusterEnumExtensions
     public static ClusterNetworkLinkMode ToNetworkLinkMode(this ClusterTransportMode mode) => mode switch
     {
         ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch => ClusterNetworkLinkMode.Ethernet,
+        ClusterTransportMode.WifiLan => ClusterNetworkLinkMode.Wifi,
         _ => ClusterNetworkLinkMode.Lan
     };
 
@@ -1371,6 +2002,7 @@ public static class ClusterEnumExtensions
         ClusterNetworkLinkMode.Ethernet => current is ClusterTransportMode.EthernetDirect or ClusterTransportMode.EthernetSwitch
             ? current.Value
             : ClusterTransportMode.EthernetDirect,
+        ClusterNetworkLinkMode.Wifi => ClusterTransportMode.WifiLan,
         _ => current is ClusterTransportMode.Auto or ClusterTransportMode.MixedLan
             ? current.Value
             : ClusterTransportMode.Auto
@@ -1379,12 +2011,14 @@ public static class ClusterEnumExtensions
     public static string ToDisplayLabel(this ClusterNetworkLinkMode mode) => mode switch
     {
         ClusterNetworkLinkMode.Ethernet => "Ethernet (Direct Cable 169.254.x.x / Wired Switch)",
+        ClusterNetworkLinkMode.Wifi => "Wi-Fi (Wireless Private LAN · 25s Lease + Lossless zstd)",
         _ => "LAN (Mixed LAN · Wi-Fi + Wired)"
     };
 
     public static string ToCliArg(this ClusterNetworkLinkMode mode) => mode switch
     {
         ClusterNetworkLinkMode.Ethernet => "Ethernet",
+        ClusterNetworkLinkMode.Wifi => "Wifi",
         _ => "Lan"
     };
 
@@ -1416,7 +2050,8 @@ public enum ClusterTransportMode
     Auto,
     EthernetDirect,
     EthernetSwitch,
-    MixedLan
+    MixedLan,
+    WifiLan
 }
 
 public static class ClusterTransportModeExtensions
@@ -1428,6 +2063,7 @@ public static class ClusterTransportModeExtensions
     {
         ClusterTransportMode.EthernetDirect => "Direct Ethernet-to-Ethernet Cable (169.254.x.x)",
         ClusterTransportMode.EthernetSwitch => "Wired Ethernet Switch",
+        ClusterTransportMode.WifiLan => "Wi-Fi LAN (Wireless Private LAN · 25s Lease + zstd)",
         ClusterTransportMode.MixedLan => "Mixed LAN (Ethernet + Wi-Fi)",
         _ => "Auto (Prefer Wired Ethernet)"
     };
@@ -1535,8 +2171,31 @@ public sealed record PeerLinkMetricsDto
     [JsonPropertyName("measuredAtUtc")] public DateTimeOffset? MeasuredAtUtc { get; init; }
 }
 
+/// <summary>
+/// Per-peer summary mirroring Rust <c>ClusterPeerSummary</c> (supports camelCase &amp; snake_case wire keys).
+/// </summary>
 public sealed record ClusterPeerDto
 {
+    private string? _coordinatorRouteIp;
+    private string? _observedPeerIp;
+    private string? _effectiveLinkClass;
+    private double? _lastRttMs;
+    private string? _parallelismMode;
+    private string? _syncCoupling;
+    private bool? _asyncReplica;
+    private int? _leaseTtlSec;
+    private int? _lastStalenessTau;
+    private double? _deltaCompressionRatio;
+    private int? _asyncAcceptedCount;
+    private int? _asyncRejectedStaleCount;
+    private int? _asyncRejectedCosineCount;
+    private int? _asyncPendingCount;
+    private double? _baselineStackSps;
+    private double? _currentStackSps;
+    private double? _monotonicSpeedupPct;
+    private string? _autoReroutedReason;
+    private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+
     [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
     [JsonPropertyName("hostName")] public string HostName { get; init; } = "";
     [JsonPropertyName("lanIp")] public string LanIp { get; init; } = "";
@@ -1561,6 +2220,101 @@ public sealed record ClusterPeerDto
     [JsonPropertyName("leaseRemainingSec")] public int LeaseRemainingSec { get; init; }
     [JsonPropertyName("online")] public bool Online { get; init; } = true;
     [JsonPropertyName("healthy")] public bool Healthy { get; init; } = true;
+
+    [JsonPropertyName("coordinatorRouteIp"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CoordinatorRouteIp { get => _coordinatorRouteIp; init => _coordinatorRouteIp = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("coordinator_route_ip"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CoordinatorRouteIpSnake { get => null; init { if (value != null && _coordinatorRouteIp == null) _coordinatorRouteIp = value; } }
+
+    [JsonPropertyName("observedPeerIp"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ObservedPeerIp { get => _observedPeerIp; init => _observedPeerIp = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("observed_peer_ip"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ObservedPeerIpSnake { get => null; init { if (value != null && _observedPeerIp == null) _observedPeerIp = value; } }
+
+    [JsonPropertyName("effectiveLinkClass"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? EffectiveLinkClass { get => _effectiveLinkClass; init => _effectiveLinkClass = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("effective_link_class"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? EffectiveLinkClassSnake { get => null; init { if (value != null && _effectiveLinkClass == null) _effectiveLinkClass = value; } }
+
+    [JsonPropertyName("lastRttMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? LastRttMs { get => _lastRttMs; init => _lastRttMs = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_rtt_ms"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? LastRttMsSnake { get => null; init { if (value.HasValue && !_lastRttMs.HasValue) _lastRttMs = value; } }
+
+    [JsonPropertyName("parallelismMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismMode { get => _parallelismMode; init => _parallelismMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("parallelism_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismModeSnake { get => null; init { if (value != null && _parallelismMode == null) _parallelismMode = value; } }
+
+    [JsonPropertyName("syncCoupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCoupling { get => _syncCoupling; init => _syncCoupling = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("sync_coupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCouplingSnake { get => null; init { if (value != null && _syncCoupling == null) _syncCoupling = value; } }
+
+    [JsonPropertyName("asyncReplica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplica { get => _asyncReplica; init => _asyncReplica = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_replica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplicaSnake { get => null; init { if (value.HasValue && !_asyncReplica.HasValue) _asyncReplica = value; } }
+
+    [JsonPropertyName("leaseTtlSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSec { get => _leaseTtlSec; init => _leaseTtlSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("lease_ttl_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSecSnake { get => null; init { if (value.HasValue && !_leaseTtlSec.HasValue) _leaseTtlSec = value; } }
+
+    [JsonPropertyName("lastStalenessTau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTau { get => _lastStalenessTau; init => _lastStalenessTau = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_staleness_tau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTauSnake { get => null; init { if (value.HasValue && !_lastStalenessTau.HasValue) _lastStalenessTau = value; } }
+
+    [JsonPropertyName("deltaCompressionRatio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatio { get => _deltaCompressionRatio; init => _deltaCompressionRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("delta_compression_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatioSnake { get => null; init { if (value.HasValue && !_deltaCompressionRatio.HasValue) _deltaCompressionRatio = value; } }
+
+    [JsonPropertyName("asyncAcceptedCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCount { get => _asyncAcceptedCount; init => _asyncAcceptedCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_accepted_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCountSnake { get => null; init { if (value.HasValue && !_asyncAcceptedCount.HasValue) _asyncAcceptedCount = value; } }
+
+    [JsonPropertyName("asyncRejectedStaleCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCount { get => _asyncRejectedStaleCount; init => _asyncRejectedStaleCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_stale_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedStaleCount.HasValue) _asyncRejectedStaleCount = value; } }
+
+    [JsonPropertyName("asyncRejectedCosineCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCount { get => _asyncRejectedCosineCount; init => _asyncRejectedCosineCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_cosine_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedCosineCount.HasValue) _asyncRejectedCosineCount = value; } }
+
+    [JsonPropertyName("asyncPendingCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCount { get => _asyncPendingCount; init => _asyncPendingCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_pending_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCountSnake { get => null; init { if (value.HasValue && !_asyncPendingCount.HasValue) _asyncPendingCount = value; } }
+
+    [JsonPropertyName("baselineStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSps { get => _baselineStackSps; init => _baselineStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("baseline_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSpsSnake { get => null; init { if (value.HasValue && !_baselineStackSps.HasValue) _baselineStackSps = value; } }
+
+    [JsonPropertyName("currentStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSps { get => _currentStackSps; init => _currentStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("current_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSpsSnake { get => null; init { if (value.HasValue && !_currentStackSps.HasValue) _currentStackSps = value; } }
+
+    [JsonPropertyName("monotonicSpeedupPct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPct { get => _monotonicSpeedupPct; init => _monotonicSpeedupPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("monotonic_speedup_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPctSnake { get => null; init { if (value.HasValue && !_monotonicSpeedupPct.HasValue) _monotonicSpeedupPct = value; } }
+
+    [JsonPropertyName("autoReroutedReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReason { get => _autoReroutedReason; init => _autoReroutedReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("auto_rerouted_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReasonSnake { get => null; init { if (value != null && _autoReroutedReason == null) _autoReroutedReason = value; } }
+
+    [JsonPropertyName("boundCoordinatorEndpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpoints { get => _boundCoordinatorEndpoints; init => _boundCoordinatorEndpoints = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
 
     [JsonIgnore]
     public long EffectiveVramTotalMb
@@ -1700,6 +2454,9 @@ public sealed record ClusterConfigDto
     public const int MinLeaseTtlSec = 6;
     public const int MaxLeaseTtlSec = 15;
     public const int DefaultLeaseTtlSec = 12;
+    public const int MinWifiLeaseTtlSec = 15;
+    public const int DefaultWifiLeaseTtlSec = 25;
+    public const int MaxWifiLeaseTtlSec = 30;
     public const long DefaultLeaseTtlMs = 15_000;
 
     private ClusterMachineRole _nodeMode = ClusterMachineRole.Server;
@@ -1710,6 +2467,17 @@ public sealed record ClusterConfigDto
 
     public static int ClampLeaseTtlSec(int sec) =>
         Math.Clamp(sec <= 0 ? DefaultLeaseTtlSec : sec, MinLeaseTtlSec, MaxLeaseTtlSec);
+
+    public static int ResolveLeaseTtlForLink(string? linkClass, int? requestedSec = null)
+    {
+        if (ClusterTelemetryFormatter.IsWifiLinkClass(linkClass))
+        {
+            // Match Rust lease.rs: legacy <= 12s wired requests auto-upgrade to 25s on Wi-Fi.
+            int raw = requestedSec is int r && r > DefaultLeaseTtlSec ? r : DefaultWifiLeaseTtlSec;
+            return Math.Clamp(raw, MinWifiLeaseTtlSec, MaxWifiLeaseTtlSec);
+        }
+        return ClampLeaseTtlSec(requestedSec ?? DefaultLeaseTtlSec);
+    }
 
     [JsonPropertyName("enabled")] public bool Enabled { get; init; } = false;
 
@@ -1783,6 +2551,13 @@ public sealed record ClusterConfigDto
         init => _leaseTtlSec = ClampLeaseTtlSec(value);
     }
     [JsonPropertyName("leaseTtlMs")] public long LeaseTtlMs { get; init; } = DefaultLeaseTtlMs;
+    [JsonPropertyName("forcePipelinePool")] public bool ForcePipelinePool { get; init; }
+    [JsonPropertyName("draftModelTag")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DraftModelTag { get; init; }
+    [JsonPropertyName("draftModelPath")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DraftModelPath { get; init; }
     [JsonPropertyName("peerOverrides")] public List<ClusterPeerOverrideDto> PeerOverrides { get; init; } = new();
     [JsonPropertyName("manualPeerIps")] public List<string> ManualPeerIps { get; init; } = new();
 
@@ -1802,8 +2577,28 @@ public sealed record ClusterConfigDto
     public static ClusterConfigDto Default { get; } = new();
 }
 
+/// <summary>
+/// Cluster control-plane status snapshot mirroring Rust <c>ClusterStatusSnapshot</c>
+/// (supports camelCase &amp; snake_case mixed-link telemetry fields).
+/// </summary>
 public sealed record ClusterStatusSnapshot
 {
+    private string? _parallelismMode;
+    private string? _syncCoupling;
+    private bool? _asyncReplica;
+    private int? _leaseTtlSec;
+    private int? _lastStalenessTau;
+    private double? _deltaCompressionRatio;
+    private int? _asyncAcceptedCount;
+    private int? _asyncRejectedStaleCount;
+    private int? _asyncRejectedCosineCount;
+    private int? _asyncPendingCount;
+    private double? _baselineStackSps;
+    private double? _currentStackSps;
+    private double? _monotonicSpeedupPct;
+    private string? _autoReroutedReason;
+    private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+
     [JsonPropertyName("active")] public bool Active { get; init; }
     [JsonPropertyName("daemonOnline")] public bool DaemonOnline { get; init; }
     [JsonPropertyName("clusterEpoch")] public long ClusterEpoch { get; init; }
@@ -1818,6 +2613,16 @@ public sealed record ClusterStatusSnapshot
     [JsonPropertyName("combinedVramMb")] public long CombinedVramMb { get; init; }
     [JsonPropertyName("leases")] public List<ClusterLeaseRecordDto> Leases { get; init; } = new();
     [JsonPropertyName("inferencePoolMode")] public ClusterInferencePoolMode InferencePoolMode { get; init; } = ClusterInferencePoolMode.Solo;
+    [JsonPropertyName("forcePipelinePool")] public bool ForcePipelinePool { get; init; }
+    [JsonPropertyName("orchestratorPhase")] public string OrchestratorPhase { get; init; } = "solo";
+    [JsonPropertyName("deviceOrder")] public List<string> DeviceOrder { get; init; } = new();
+    [JsonPropertyName("tensorSplit")] public List<double> TensorSplit { get; init; } = new();
+    [JsonPropertyName("pipelineStages")] public List<PipelineInferenceStageDto> PipelineStages { get; init; } = new();
+    [JsonPropertyName("nodeActivities")] public List<NodeActivitySummaryDto> NodeActivities { get; init; } = new();
+    [JsonPropertyName("measuredTokPerSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MeasuredTokPerSec { get; init; }
+    [JsonPropertyName("speculativeAcceptRate"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? SpeculativeAcceptRate { get; init; }
     [JsonPropertyName("clusterErrors"), JsonConverter(typeof(FlexibleClusterErrorsConverter))] public List<string> ClusterErrors { get; init; } = new();
     [JsonPropertyName("localWorkerPhase")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -1832,8 +2637,85 @@ public sealed record ClusterStatusSnapshot
     [JsonPropertyName("driveSelection")] public DriveSelectionResultDto? DriveSelection { get; init; }
     [JsonPropertyName("activePlan")] public PlacementPlanDto? ActivePlan { get; init; }
     [JsonPropertyName("telemetry")] public NetcodeTelemetryDto? Telemetry { get; init; }
+    [JsonPropertyName("training"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ClusterTrainingStatusSnapshot? Training { get; init; }
     [JsonPropertyName("warnings")] public List<string> Warnings { get; init; } = new();
     [JsonPropertyName("message")] public string Message { get; init; } = "";
+
+    [JsonPropertyName("parallelismMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismMode { get => _parallelismMode; init => _parallelismMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("parallelism_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismModeSnake { get => null; init { if (value != null && _parallelismMode == null) _parallelismMode = value; } }
+
+    [JsonPropertyName("syncCoupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCoupling { get => _syncCoupling; init => _syncCoupling = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("sync_coupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCouplingSnake { get => null; init { if (value != null && _syncCoupling == null) _syncCoupling = value; } }
+
+    [JsonPropertyName("asyncReplica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplica { get => _asyncReplica; init => _asyncReplica = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_replica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplicaSnake { get => null; init { if (value.HasValue && !_asyncReplica.HasValue) _asyncReplica = value; } }
+
+    [JsonPropertyName("leaseTtlSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSec { get => _leaseTtlSec; init => _leaseTtlSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("lease_ttl_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSecSnake { get => null; init { if (value.HasValue && !_leaseTtlSec.HasValue) _leaseTtlSec = value; } }
+
+    [JsonPropertyName("lastStalenessTau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTau { get => _lastStalenessTau; init => _lastStalenessTau = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_staleness_tau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTauSnake { get => null; init { if (value.HasValue && !_lastStalenessTau.HasValue) _lastStalenessTau = value; } }
+
+    [JsonPropertyName("deltaCompressionRatio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatio { get => _deltaCompressionRatio; init => _deltaCompressionRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("delta_compression_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatioSnake { get => null; init { if (value.HasValue && !_deltaCompressionRatio.HasValue) _deltaCompressionRatio = value; } }
+
+    [JsonPropertyName("asyncAcceptedCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCount { get => _asyncAcceptedCount; init => _asyncAcceptedCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_accepted_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCountSnake { get => null; init { if (value.HasValue && !_asyncAcceptedCount.HasValue) _asyncAcceptedCount = value; } }
+
+    [JsonPropertyName("asyncRejectedStaleCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCount { get => _asyncRejectedStaleCount; init => _asyncRejectedStaleCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_stale_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedStaleCount.HasValue) _asyncRejectedStaleCount = value; } }
+
+    [JsonPropertyName("asyncRejectedCosineCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCount { get => _asyncRejectedCosineCount; init => _asyncRejectedCosineCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_cosine_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedCosineCount.HasValue) _asyncRejectedCosineCount = value; } }
+
+    [JsonPropertyName("asyncPendingCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCount { get => _asyncPendingCount; init => _asyncPendingCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_pending_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCountSnake { get => null; init { if (value.HasValue && !_asyncPendingCount.HasValue) _asyncPendingCount = value; } }
+
+    [JsonPropertyName("baselineStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSps { get => _baselineStackSps; init => _baselineStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("baseline_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSpsSnake { get => null; init { if (value.HasValue && !_baselineStackSps.HasValue) _baselineStackSps = value; } }
+
+    [JsonPropertyName("currentStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSps { get => _currentStackSps; init => _currentStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("current_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSpsSnake { get => null; init { if (value.HasValue && !_currentStackSps.HasValue) _currentStackSps = value; } }
+
+    [JsonPropertyName("monotonicSpeedupPct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPct { get => _monotonicSpeedupPct; init => _monotonicSpeedupPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("monotonic_speedup_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPctSnake { get => null; init { if (value.HasValue && !_monotonicSpeedupPct.HasValue) _monotonicSpeedupPct = value; } }
+
+    [JsonPropertyName("autoReroutedReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReason { get => _autoReroutedReason; init => _autoReroutedReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("auto_rerouted_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReasonSnake { get => null; init { if (value != null && _autoReroutedReason == null) _autoReroutedReason = value; } }
+
+    [JsonPropertyName("boundCoordinatorEndpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpoints { get => _boundCoordinatorEndpoints; init => _boundCoordinatorEndpoints = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
 }
 
 public sealed record ClusterRoleUpdateRequest(
@@ -1881,6 +2763,22 @@ public sealed record ClusterTrainParticipantDto
 
 public sealed record ClusterTrainingStatusSnapshot
 {
+    private string? _parallelismMode;
+    private string? _syncCoupling;
+    private bool? _asyncReplica;
+    private int? _leaseTtlSec;
+    private int? _lastStalenessTau;
+    private double? _deltaCompressionRatio;
+    private int? _asyncAcceptedCount;
+    private int? _asyncRejectedStaleCount;
+    private int? _asyncRejectedCosineCount;
+    private int? _asyncPendingCount;
+    private double? _baselineStackSps;
+    private double? _currentStackSps;
+    private double? _monotonicSpeedupPct;
+    private string? _autoReroutedReason;
+    private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+
     [JsonPropertyName("active")] public bool Active { get; init; }
     [JsonPropertyName("baseModel")] public string BaseModel { get; init; } = "";
     [JsonPropertyName("method")] public string Method { get; init; } = "sft";
@@ -1895,6 +2793,81 @@ public sealed record ClusterTrainingStatusSnapshot
     [JsonPropertyName("updatedUtc")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? UpdatedUtc { get; init; }
+
+    [JsonPropertyName("parallelismMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismMode { get => _parallelismMode; init => _parallelismMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("parallelism_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismModeSnake { get => null; init { if (value != null && _parallelismMode == null) _parallelismMode = value; } }
+
+    [JsonPropertyName("syncCoupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCoupling { get => _syncCoupling; init => _syncCoupling = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("sync_coupling"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SyncCouplingSnake { get => null; init { if (value != null && _syncCoupling == null) _syncCoupling = value; } }
+
+    [JsonPropertyName("asyncReplica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplica { get => _asyncReplica; init => _asyncReplica = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_replica"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AsyncReplicaSnake { get => null; init { if (value.HasValue && !_asyncReplica.HasValue) _asyncReplica = value; } }
+
+    [JsonPropertyName("leaseTtlSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSec { get => _leaseTtlSec; init => _leaseTtlSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("lease_ttl_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LeaseTtlSecSnake { get => null; init { if (value.HasValue && !_leaseTtlSec.HasValue) _leaseTtlSec = value; } }
+
+    [JsonPropertyName("lastStalenessTau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTau { get => _lastStalenessTau; init => _lastStalenessTau = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("last_staleness_tau"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? LastStalenessTauSnake { get => null; init { if (value.HasValue && !_lastStalenessTau.HasValue) _lastStalenessTau = value; } }
+
+    [JsonPropertyName("deltaCompressionRatio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatio { get => _deltaCompressionRatio; init => _deltaCompressionRatio = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("delta_compression_ratio"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? DeltaCompressionRatioSnake { get => null; init { if (value.HasValue && !_deltaCompressionRatio.HasValue) _deltaCompressionRatio = value; } }
+
+    [JsonPropertyName("asyncAcceptedCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCount { get => _asyncAcceptedCount; init => _asyncAcceptedCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_accepted_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncAcceptedCountSnake { get => null; init { if (value.HasValue && !_asyncAcceptedCount.HasValue) _asyncAcceptedCount = value; } }
+
+    [JsonPropertyName("asyncRejectedStaleCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCount { get => _asyncRejectedStaleCount; init => _asyncRejectedStaleCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_stale_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedStaleCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedStaleCount.HasValue) _asyncRejectedStaleCount = value; } }
+
+    [JsonPropertyName("asyncRejectedCosineCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCount { get => _asyncRejectedCosineCount; init => _asyncRejectedCosineCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_rejected_cosine_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncRejectedCosineCountSnake { get => null; init { if (value.HasValue && !_asyncRejectedCosineCount.HasValue) _asyncRejectedCosineCount = value; } }
+
+    [JsonPropertyName("asyncPendingCount"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCount { get => _asyncPendingCount; init => _asyncPendingCount = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("async_pending_count"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AsyncPendingCountSnake { get => null; init { if (value.HasValue && !_asyncPendingCount.HasValue) _asyncPendingCount = value; } }
+
+    [JsonPropertyName("baselineStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSps { get => _baselineStackSps; init => _baselineStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("baseline_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? BaselineStackSpsSnake { get => null; init { if (value.HasValue && !_baselineStackSps.HasValue) _baselineStackSps = value; } }
+
+    [JsonPropertyName("currentStackSps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSps { get => _currentStackSps; init => _currentStackSps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("current_stack_sps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CurrentStackSpsSnake { get => null; init { if (value.HasValue && !_currentStackSps.HasValue) _currentStackSps = value; } }
+
+    [JsonPropertyName("monotonicSpeedupPct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPct { get => _monotonicSpeedupPct; init => _monotonicSpeedupPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("monotonic_speedup_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MonotonicSpeedupPctSnake { get => null; init { if (value.HasValue && !_monotonicSpeedupPct.HasValue) _monotonicSpeedupPct = value; } }
+
+    [JsonPropertyName("autoReroutedReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReason { get => _autoReroutedReason; init => _autoReroutedReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("auto_rerouted_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AutoReroutedReasonSnake { get => null; init { if (value != null && _autoReroutedReason == null) _autoReroutedReason = value; } }
+
+    [JsonPropertyName("boundCoordinatorEndpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpoints { get => _boundCoordinatorEndpoints; init => _boundCoordinatorEndpoints = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
 }
 
 public sealed record ClusterTrainingPlanRequest

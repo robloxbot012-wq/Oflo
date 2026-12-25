@@ -450,9 +450,12 @@ impl LanDiscoveryService {
                                         .unwrap_or(false));
                             if probe_ok {
                                 let ifaces = lan_policy::get_local_cluster_interfaces(mode, preferred_nic.as_deref());
-                                let raw_ifaces: Vec<lan_policy::LocalLanInterface> = ifaces.iter().map(|c| c.iface).collect();
-                                if let Some(chosen) = lan_policy::select_ethernet_first_interface(&raw_ifaces, mode, Some(peer_ip)) {
-                                    let reply_ip = chosen.address.to_string();
+                                if let Some(chosen) = lan_policy::select_matching_local_cluster_iface_from(
+                                    &ifaces,
+                                    Some(peer_ip),
+                                    mode,
+                                ) {
+                                    let reply_ip = chosen.iface.address.to_string();
                                     let mut pkt = factory(&reply_ip);
                                     pkt.proto = BEACON_PROTOCOL.to_string();
                                     pkt.lan_ip = reply_ip;
@@ -460,7 +463,7 @@ impl LanDiscoveryService {
                                         &pkt,
                                         true,
                                         Some(cluster_port),
-                                        chosen.link_class,
+                                        chosen.iface.link_class,
                                     ) {
                                         let _ = sock.send_to(&payload, peer).await;
                                     }

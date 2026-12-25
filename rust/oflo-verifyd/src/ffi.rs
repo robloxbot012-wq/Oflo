@@ -1,3 +1,5 @@
+#![allow(clippy::result_large_err)]
+
 //! Runtime dynamic FFI loader for pinned upstream `llama.dll` / `libllama.so`
 //! and the `ggml-rpc` backend plugin.
 //!

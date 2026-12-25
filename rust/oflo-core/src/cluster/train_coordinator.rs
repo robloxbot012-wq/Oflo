@@ -6,24 +6,299 @@ use crate::cluster::compute_planner::{
 };
 use crate::cluster::lease::{ClusterLeaseRegistry, TopologyChangedEvent};
 use crate::cluster::models::{
-    ClusterNodeCapability, InferenceRole, ParallelismMode, RoundTrainingRecipe, TrainMethod,
-    TrainingTier, WorkUnitSpec, WorkerPhase,
+    ClusterNodeCapability, InferenceRole, ParallelismMode, RoundTrainingRecipe, SyncCoupling,
+    TrainMethod, TrainingTier, WorkUnitSpec, WorkerPhase, DEFAULT_CLUSTER_DAEMON_PORT,
+    DEFAULT_MAX_ASYNC_STALENESS,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-pub const KEEP_FINALIZED_ROUND_DIRS: usize = 5;
+pub const KEEP_FINALIZED_ROUND_DIRS: usize = 8;
+pub const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+pub const MAX_DECOMPRESSED_DELTA_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ROUNDS_IN_MEMORY: usize = 16;
 const MAX_CHECKPOINTS_IN_MEMORY: usize = 32;
 const MAX_WORKUNITS_IN_MEMORY: usize = 512;
 const ROUND_STATE_FILENAME: &str = "round-state.json";
+const PENDING_ASYNC_DELTAS_FILENAME: &str = "pending-async-deltas.json";
+
+/// Validates RFC 8878 Zstandard frame magic (`28 B5 2F FD`) without external compression crates.
+pub fn is_valid_zstd_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] == ZSTD_FRAME_MAGIC
+}
+
+/// Monotonic Speedup Guard auto-step-down ladder (Invariant #0 Rule 4):
+/// `SyncWired -> BoundedAsync -> Tier3Offload -> Standby`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardLadderLevel {
+    SyncWired,
+    BoundedAsync,
+    Tier3Offload,
+    Standby,
+}
+
+impl GuardLadderLevel {
+    pub fn step_down(self) -> Self {
+        match self {
+            GuardLadderLevel::SyncWired => GuardLadderLevel::BoundedAsync,
+            GuardLadderLevel::BoundedAsync => GuardLadderLevel::Tier3Offload,
+            GuardLadderLevel::Tier3Offload | GuardLadderLevel::Standby => GuardLadderLevel::Standby,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GuardLadderLevel::SyncWired => "SyncWired",
+            GuardLadderLevel::BoundedAsync => "BoundedAsync",
+            GuardLadderLevel::Tier3Offload => "Tier3Offload",
+            GuardLadderLevel::Standby => "Standby",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerMonotonicRecord {
+    pub node_id: String,
+    pub ladder_level: Option<GuardLadderLevel>,
+    pub net_contribution_sps: f64,
+    pub consecutive_non_positive_warm_rounds: u32,
+    pub warm_rounds_observed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rerouted_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MonotonicSpeedupSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_stack_sps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_stack_sps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic_speedup_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rerouted_reason: Option<String>,
+    #[serde(default)]
+    pub peers: BTreeMap<String, PeerMonotonicRecord>,
+}
+
+/// Self-correcting runtime watchdog enforcing Invariant #0 (`S(H U {h}) > S(H)`).
+/// Tracks pre-join `baseline_stack_sps`, 2-warm-round rolling `current_stack_sps`, and per-peer
+/// `net_contribution_sps`; steps any non-positive peer down `SyncWired -> BoundedAsync -> Tier3Offload -> Standby`.
+#[derive(Debug, Clone, Default)]
+pub struct MonotonicSpeedupGuard {
+    solo_floor_sps: Option<f64>,
+    baseline_stack_sps: Option<f64>,
+    recent_stack_sps: VecDeque<f64>,
+    last_active_peers: BTreeSet<String>,
+    peers: BTreeMap<String, PeerMonotonicRecord>,
+    last_auto_rerouted_reason: Option<String>,
+}
+
+impl MonotonicSpeedupGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn current_stack_sps(&self) -> Option<f64> {
+        if self.recent_stack_sps.is_empty() {
+            return None;
+        }
+        let sum: f64 = self.recent_stack_sps.iter().copied().sum();
+        Some(sum / (self.recent_stack_sps.len() as f64))
+    }
+
+    /// Records the solo/prior-stack baseline floor WITHOUT pushing `sps` into `recent_stack_sps`,
+    /// so multi-node warm rounds reporting `(baselineStackSps, currentStackSps)` never pollute the
+    /// 2-round rolling window or halve reported `monotonicSpeedupPct`.
+    pub fn set_baseline_floor(&mut self, sps: f64) {
+        if !sps.is_finite() || sps <= 0.0 {
+            return;
+        }
+        self.solo_floor_sps = Some(sps);
+        if self.baseline_stack_sps.is_none() {
+            self.baseline_stack_sps = Some(sps);
+        }
+    }
+
+    pub fn record_solo_baseline(&mut self, sps: f64) {
+        if !sps.is_finite() || sps <= 0.0 {
+            return;
+        }
+        self.set_baseline_floor(sps);
+        if self.recent_stack_sps.is_empty() {
+            self.recent_stack_sps.push_back(sps);
+        }
+    }
+
+    pub fn note_topology_peers(&mut self, active_non_coord_peers: &BTreeSet<String>) {
+        let joined_new = active_non_coord_peers
+            .iter()
+            .any(|p| !self.last_active_peers.contains(p));
+        if joined_new {
+            if let Some(prev_sps) = self.current_stack_sps().or(self.solo_floor_sps) {
+                self.baseline_stack_sps = Some(prev_sps);
+                self.recent_stack_sps.clear();
+            }
+        }
+        self.last_active_peers = active_non_coord_peers.clone();
+    }
+
+    /// Records one completed warm round's effective stack throughput (`samples/s`) and per-peer
+    /// `(current_ladder_level, net_contribution_sps)`. Returns any peers stepped down after 2
+    /// consecutive non-positive warm rounds.
+    pub fn record_warm_round(
+        &mut self,
+        stack_sps: f64,
+        peer_contributions: &BTreeMap<String, (GuardLadderLevel, f64)>,
+    ) -> Vec<(String, GuardLadderLevel, String)> {
+        let mut transitions = Vec::new();
+        if !stack_sps.is_finite() || stack_sps <= 0.0 {
+            return transitions;
+        }
+        if self.baseline_stack_sps.is_none() && peer_contributions.is_empty() {
+            self.record_solo_baseline(stack_sps);
+            return transitions;
+        }
+        self.recent_stack_sps.push_back(stack_sps);
+        while self.recent_stack_sps.len() > 2 {
+            self.recent_stack_sps.pop_front();
+        }
+        let rolling_sps = self.current_stack_sps().unwrap_or(stack_sps);
+        let baseline = self.baseline_stack_sps.or(self.solo_floor_sps);
+
+        for (node_id, &(level, net_contrib)) in peer_contributions {
+            let rec = self
+                .peers
+                .entry(node_id.clone())
+                .or_insert_with(|| PeerMonotonicRecord {
+                    node_id: node_id.clone(),
+                    ladder_level: Some(level),
+                    ..PeerMonotonicRecord::default()
+                });
+            let active_level = rec.ladder_level.unwrap_or(level);
+            rec.ladder_level = Some(active_level);
+            rec.net_contribution_sps = net_contrib;
+            rec.warm_rounds_observed = rec.warm_rounds_observed.saturating_add(1);
+
+            let non_positive = net_contrib <= 0.0
+                || baseline.is_some_and(|b| rolling_sps <= b);
+            if non_positive {
+                rec.consecutive_non_positive_warm_rounds =
+                    rec.consecutive_non_positive_warm_rounds.saturating_add(1);
+                if rec.consecutive_non_positive_warm_rounds >= 2 {
+                    let next_level = active_level.step_down();
+                    rec.ladder_level = Some(next_level);
+                    rec.consecutive_non_positive_warm_rounds = 0;
+                    let reason = format!(
+                        "monotonic_guard_stepdown: {} -> {} (2 warm rounds: rolling_sps={:.3}, baseline={:.3}, net_contrib={:.3})",
+                        active_level.label(),
+                        next_level.label(),
+                        rolling_sps,
+                        baseline.unwrap_or(0.0),
+                        net_contrib
+                    );
+                    rec.auto_rerouted_reason = Some(reason.clone());
+                    self.last_auto_rerouted_reason = Some(reason.clone());
+                    transitions.push((node_id.clone(), next_level, reason));
+                }
+            } else {
+                rec.consecutive_non_positive_warm_rounds = 0;
+            }
+        }
+        transitions
+    }
+
+    pub fn planner_overrides(
+        &self,
+    ) -> (
+        BTreeMap<String, (SyncCoupling, String)>,
+        BTreeMap<String, String>,
+    ) {
+        let mut coupling_overrides = BTreeMap::new();
+        let mut standby_nodes = BTreeMap::new();
+        for (nid, rec) in &self.peers {
+            let reason = rec
+                .auto_rerouted_reason
+                .clone()
+                .unwrap_or_else(|| "monotonic_guard_override".to_string());
+            match rec.ladder_level {
+                Some(GuardLadderLevel::BoundedAsync) => {
+                    coupling_overrides.insert(nid.clone(), (SyncCoupling::BoundedAsyncWifi, reason));
+                }
+                Some(GuardLadderLevel::Tier3Offload) => {
+                    coupling_overrides.insert(nid.clone(), (SyncCoupling::Tier3Offload, reason));
+                }
+                Some(GuardLadderLevel::Standby) => {
+                    standby_nodes.insert(nid.clone(), reason);
+                }
+                Some(GuardLadderLevel::SyncWired) | None => {}
+            }
+        }
+        (coupling_overrides, standby_nodes)
+    }
+
+    pub fn snapshot(&self) -> MonotonicSpeedupSnapshot {
+        let baseline = self.baseline_stack_sps.or(self.solo_floor_sps);
+        let current = self.current_stack_sps();
+        let pct = match (baseline, current) {
+            (Some(b), Some(c)) if b > 0.0 => Some(((c - b) / b * 100.0 * 10.0).round() / 10.0),
+            _ => None,
+        };
+        MonotonicSpeedupSnapshot {
+            baseline_stack_sps: baseline,
+            current_stack_sps: current,
+            monotonic_speedup_pct: pct,
+            auto_rerouted_reason: self.last_auto_rerouted_reason.clone(),
+            peers: self.peers.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncCommitTelemetry {
+    #[serde(default)]
+    pub async_accepted_count: Option<u64>,
+    #[serde(default)]
+    pub async_rejected_stale_count: Option<u64>,
+    #[serde(default)]
+    pub async_rejected_cosine_count: Option<u64>,
+    #[serde(default)]
+    pub last_staleness_tau: Option<u32>,
+    #[serde(default)]
+    pub delta_compression_ratio: Option<f64>,
+    #[serde(default)]
+    pub baseline_stack_sps: Option<f64>,
+    #[serde(default)]
+    pub current_stack_sps: Option<f64>,
+    #[serde(default)]
+    pub peer_contributions: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncCoordinatorTelemetry {
+    pub accepted_count: u64,
+    pub rejected_stale_count: u64,
+    pub rejected_cosine_count: u64,
+    pub pending_count: usize,
+    pub last_staleness_tau: Option<u32>,
+    pub delta_compression_ratio: Option<f64>,
+    pub per_node_last_tau: BTreeMap<String, u32>,
+    pub per_node_accepted: BTreeMap<String, u64>,
+    pub per_node_rejected_stale: BTreeMap<String, u64>,
+    pub per_node_rejected_cosine: BTreeMap<String, u64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,6 +390,8 @@ pub struct BeginRoundResponse {
     pub round: u32,
     pub solo_mode: bool,
     pub expected_trainer_node_ids: Vec<String>,
+    #[serde(default)]
+    pub async_trainer_node_ids: Vec<String>,
     pub plan: TrainingRoundPlan,
 }
 
@@ -152,7 +429,7 @@ pub struct RoundDeltaSubmission {
     pub metrics: serde_json::Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoundDeltaMetadata {
     pub actual_trained_samples: Option<u64>,
@@ -161,19 +438,12 @@ pub struct RoundDeltaMetadata {
     pub observed_steps_per_sec: Option<f64>,
     pub observed_tokens_per_sec: Option<f64>,
     pub base_checkpoint_sha256: Option<String>,
-}
-
-impl Default for RoundDeltaMetadata {
-    fn default() -> Self {
-        Self {
-            actual_trained_samples: None,
-            steps_completed: None,
-            observed_samples_per_sec: None,
-            observed_steps_per_sec: None,
-            observed_tokens_per_sec: None,
-            base_checkpoint_sha256: None,
-        }
-    }
+    pub base_checkpoint_round: Option<u32>,
+    pub payload_kind: Option<String>,
+    pub wire_dtype: Option<String>,
+    pub raw_sha256: Option<String>,
+    pub raw_bytes: Option<u64>,
+    pub sync_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,18 +458,36 @@ pub struct RoundDeltaResponse {
     pub updated_ema_steps_per_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_ema_samples_per_sec: Option<f64>,
+    #[serde(default)]
+    pub is_async: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staleness_tau: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_for_round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_checkpoint_round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_checkpoint_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoundDeltaError {
     BadRequest(String),
     Conflict(String),
+    ConflictWithHint {
+        message: String,
+        staleness_tau: Option<u32>,
+        latest_checkpoint_round: Option<u32>,
+        latest_checkpoint_sha256: Option<String>,
+    },
 }
 
 impl std::fmt::Display for RoundDeltaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RoundDeltaError::BadRequest(s) | RoundDeltaError::Conflict(s) => f.write_str(s),
+            RoundDeltaError::BadRequest(s)
+            | RoundDeltaError::Conflict(s)
+            | RoundDeltaError::ConflictWithHint { message: s, .. } => f.write_str(s),
         }
     }
 }
@@ -216,6 +504,28 @@ pub struct StoredRoundDeltaMeta {
     pub sha256: String,
     pub format: String,
     pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_checkpoint_round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_checkpoint_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staleness_tau: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_bytes: Option<u64>,
+    #[serde(default)]
+    pub is_async: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,6 +542,10 @@ pub struct BarrierStatusResponse {
     pub pending_node_ids: Vec<String>,
     #[serde(default)]
     pub deltas: Vec<StoredRoundDeltaMeta>,
+    #[serde(default)]
+    pub async_deltas: Vec<StoredRoundDeltaMeta>,
+    #[serde(default)]
+    pub async_node_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,6 +559,12 @@ pub struct StoredRoundCheckpointMeta {
     pub created_utc: DateTime<Utc>,
     #[serde(default)]
     pub file_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zstd_sidecar_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zstd_wire_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zstd_byte_length: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -376,6 +696,8 @@ struct PersistedRoundState {
     plan: TrainingRoundPlan,
     expected_trainers: Vec<String>,
     #[serde(default)]
+    async_trainers: Vec<String>,
+    #[serde(default)]
     demoted_nodes: Vec<String>,
     coordinator_node_id: String,
     #[serde(default)]
@@ -392,6 +714,7 @@ struct PersistedRoundState {
 struct RoundState {
     plan: TrainingRoundPlan,
     expected_trainers: BTreeSet<String>,
+    async_trainers: BTreeSet<String>,
     demoted_nodes: BTreeSet<String>,
     coordinator_node_id: String,
     base_model_digest: String,
@@ -408,6 +731,7 @@ impl RoundState {
             session_id: self.plan.session_id.clone(),
             plan: self.plan.clone(),
             expected_trainers: self.expected_trainers.iter().cloned().collect(),
+            async_trainers: self.async_trainers.iter().cloned().collect(),
             demoted_nodes: self.demoted_nodes.iter().cloned().collect(),
             coordinator_node_id: self.coordinator_node_id.clone(),
             base_model_digest: self.base_model_digest.clone(),
@@ -452,6 +776,7 @@ impl RoundState {
         Self {
             plan: p.plan,
             expected_trainers: p.expected_trainers.into_iter().collect(),
+            async_trainers: p.async_trainers.into_iter().collect(),
             demoted_nodes: p.demoted_nodes.into_iter().collect(),
             coordinator_node_id: p.coordinator_node_id,
             base_model_digest: p.base_model_digest,
@@ -500,10 +825,29 @@ fn write_json_atomic(path: &Path, json: &str) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("Failed renaming {}: {e}", path.display()))
 }
 
+fn extract_port_from_url(url: &str) -> Option<u16> {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next()?;
+    let port_str = if authority.starts_with('[') {
+        authority.split("]:").nth(1)?
+    } else {
+        authority.rsplit_once(':')?.1
+    };
+    port_str.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
 pub struct TrainRoundCoordinator {
     storage_dir: PathBuf,
+    current_session_id: Mutex<Option<String>>,
     rounds: Mutex<BTreeMap<u32, RoundState>>,
     checkpoints: Mutex<BTreeMap<u32, StoredRoundCheckpointMeta>>,
+    pending_async_deltas: Mutex<Vec<StoredRoundDeltaMeta>>,
+    async_telemetry: Mutex<AsyncCoordinatorTelemetry>,
+    monotonic_guard: Mutex<MonotonicSpeedupGuard>,
     ema_steps_per_sec: Mutex<BTreeMap<String, f64>>,
     scoped_ema: Mutex<BTreeMap<ThroughputMetricKey, NodeThroughputEma>>,
     demotions: Mutex<BTreeMap<String, NodeDemotionRecord>>,
@@ -517,8 +861,12 @@ impl TrainRoundCoordinator {
     pub fn new(storage_dir: impl Into<PathBuf>) -> Self {
         let coord = Self {
             storage_dir: storage_dir.into(),
+            current_session_id: Mutex::new(None),
             rounds: Mutex::new(BTreeMap::new()),
             checkpoints: Mutex::new(BTreeMap::new()),
+            pending_async_deltas: Mutex::new(Vec::new()),
+            async_telemetry: Mutex::new(AsyncCoordinatorTelemetry::default()),
+            monotonic_guard: Mutex::new(MonotonicSpeedupGuard::new()),
             ema_steps_per_sec: Mutex::new(BTreeMap::new()),
             scoped_ema: Mutex::new(BTreeMap::new()),
             demotions: Mutex::new(BTreeMap::new()),
@@ -529,6 +877,70 @@ impl TrainRoundCoordinator {
         };
         coord.reload_from_disk();
         coord
+    }
+
+    fn pending_async_deltas_path(&self) -> PathBuf {
+        self.storage_dir.join(PENDING_ASYNC_DELTAS_FILENAME)
+    }
+
+    fn persist_pending_async_deltas(&self, items: &[StoredRoundDeltaMeta]) {
+        if let Ok(json) = serde_json::to_string_pretty(items) {
+            let _ = write_json_atomic(&self.pending_async_deltas_path(), &json);
+        }
+    }
+
+    pub fn pending_async_deltas_snapshot(&self) -> Vec<StoredRoundDeltaMeta> {
+        self.pending_async_deltas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn async_telemetry_snapshot(&self) -> AsyncCoordinatorTelemetry {
+        let pending_count = self
+            .pending_async_deltas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let mut snap = self
+            .async_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        snap.pending_count = pending_count;
+        snap
+    }
+
+    pub fn monotonic_guard_snapshot(&self) -> MonotonicSpeedupSnapshot {
+        self.monotonic_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    pub fn record_monotonic_solo_baseline(&self, sps: f64) {
+        self.monotonic_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_solo_baseline(sps);
+    }
+
+    pub fn set_monotonic_baseline_floor(&self, sps: f64) {
+        self.monotonic_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_baseline_floor(sps);
+    }
+
+    pub fn record_monotonic_warm_round(
+        &self,
+        stack_sps: f64,
+        peer_contributions: &BTreeMap<String, (GuardLadderLevel, f64)>,
+    ) -> Vec<(String, GuardLadderLevel, String)> {
+        self.monotonic_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_warm_round(stack_sps, peer_contributions)
     }
 
     fn round_state_path(&self, round: u32) -> PathBuf {
@@ -617,6 +1029,18 @@ impl TrainRoundCoordinator {
                 ckpts.insert(r, meta);
             }
             self.bound_checkpoints_locked(&mut ckpts);
+        }
+        let pending_path = self.pending_async_deltas_path();
+        if pending_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&pending_path) {
+                if let Ok(items) = serde_json::from_str::<Vec<StoredRoundDeltaMeta>>(&raw) {
+                    let mut q = self
+                        .pending_async_deltas
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *q = items;
+                }
+            }
         }
     }
 
@@ -832,6 +1256,37 @@ impl TrainRoundCoordinator {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
             }
+            // Reset session-scoped MonotonicSpeedupGuard stepdowns, async telemetry counters,
+            // and stale pending async deltas so the next session starts cleanly.
+            *self
+                .monotonic_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = MonotonicSpeedupGuard::new();
+            *self
+                .async_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = AsyncCoordinatorTelemetry::default();
+            {
+                let mut q = self
+                    .pending_async_deltas
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !q.is_empty() {
+                    q.clear();
+                    self.persist_pending_async_deltas(&q);
+                }
+            }
+            if self
+                .rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                *self
+                    .current_session_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
             self.barrier_notify.notify_waiters();
             self.workunit_notify.notify_waiters();
         }
@@ -933,6 +1388,63 @@ impl TrainRoundCoordinator {
         });
         let base_model_digest = model_spec.model_digest.clone();
 
+        // Fresh-session isolation (Bug #1 & #3): when starting a new session_id at round <= 1
+        // (or when leftover prior-session rounds > req.round exist from disk reload), purge stale
+        // checkpoints/rounds/pending async deltas and reset monotonic_guard + async_telemetry so
+        // yesterday's round-14 never poisons tau=14 or leaks tier3 stepdowns into Round 1.
+        let is_new_session_start = {
+            let mut cur_sid = self
+                .current_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let sid_changed = !req.session_id.trim().is_empty()
+                && cur_sid.as_deref() != Some(req.session_id.trim());
+            let has_future_stale = self
+                .rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .any(|&r| r > req.round)
+                || self
+                    .checkpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .any(|&r| r > req.round);
+            if !req.session_id.trim().is_empty() {
+                *cur_sid = Some(req.session_id.trim().to_string());
+            }
+            req.round <= 1 && (sid_changed || has_future_stale)
+        };
+        if is_new_session_start {
+            *self
+                .monotonic_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = MonotonicSpeedupGuard::new();
+            *self
+                .async_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = AsyncCoordinatorTelemetry::default();
+            {
+                let mut q = self
+                    .pending_async_deltas
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !q.is_empty() {
+                    q.clear();
+                    self.persist_pending_async_deltas(&q);
+                }
+            }
+            {
+                let mut ckpts = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+                ckpts.retain(|&r, _| r < req.round);
+            }
+            {
+                let mut rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
+                rounds.retain(|&r, _| r < req.round);
+            }
+        }
+
         // Auto-reset demotion records whenever the base model digest changes.
         if !base_model_digest.trim().is_empty() {
             let mut dem = self.demotions.lock().unwrap_or_else(|e| e.into_inner());
@@ -975,6 +1487,8 @@ impl TrainRoundCoordinator {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "http://127.0.0.1:11438".to_string());
         let mut participants_caps = vec![local_coordinator_cap.clone()];
+        let mut peer_base_urls: BTreeMap<String, String> = BTreeMap::new();
+        let coord_port = extract_port_from_url(&coord_url).unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
         let mut warm_training_nodes: BTreeSet<String> = BTreeSet::new();
         // `continuous_trainer.py` invokes `begin_round` after loading the model into ServerPC VRAM.
         warm_training_nodes.insert(coord_id.clone());
@@ -1002,8 +1516,19 @@ impl TrainRoundCoordinator {
                 })
                 .unwrap_or_default()
         };
+        let mut active_non_coord_peers: BTreeSet<String> = BTreeSet::new();
         for lease in registry.active_leases(now) {
             if lease.node_id != coord_id {
+                active_non_coord_peers.insert(lease.node_id.clone());
+                if let Some(ref route_ip) = lease.coordinator_route_ip {
+                    let clean_ip = route_ip.trim();
+                    if !clean_ip.is_empty() {
+                        peer_base_urls.insert(
+                            lease.node_id.clone(),
+                            format!("http://{clean_ip}:{coord_port}"),
+                        );
+                    }
+                }
                 let holds_matching_train_unit = matches!(
                     &lease.assigned_work_unit,
                     WorkUnitSpec::TrainShard { base_model_digest: d, .. }
@@ -1024,6 +1549,19 @@ impl TrainRoundCoordinator {
                 participants_caps.push(lease.capability);
             }
         }
+        let (mut guard_coupling_overrides, mut guard_standby_nodes) = {
+            let mut guard = self
+                .monotonic_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.note_topology_peers(&active_non_coord_peers);
+            guard.planner_overrides()
+        };
+        // Never allow MonotonicSpeedupGuard to demote or standby the coordinator server itself.
+        guard_coupling_overrides.remove(&coord_id);
+        guard_coupling_overrides.remove(&local_coordinator_cap.node_id);
+        guard_standby_nodes.remove(&coord_id);
+        guard_standby_nodes.remove(&local_coordinator_cap.node_id);
         let ema = self.ema_snapshot();
         let scoped_ema = self.scoped_ema_snapshot();
         let demotions = self.demotions_snapshot();
@@ -1062,8 +1600,11 @@ impl TrainRoundCoordinator {
             demotions,
             warm_training_nodes,
             pipeline_stage0_supported: req.pipeline_stage0_supported.unwrap_or(false),
+            peer_base_urls,
+            guard_coupling_overrides,
+            guard_standby_nodes,
         };
-        let plan = plan_training_round_with_options(
+        let mut plan = plan_training_round_with_options(
             &session_id,
             req.round,
             &coord_url,
@@ -1080,60 +1621,92 @@ impl TrainRoundCoordinator {
             &opts,
         );
         let mut expected_trainers = BTreeSet::new();
+        let mut async_trainers = BTreeSet::new();
         let mut shard_files: BTreeMap<String, (PathBuf, String, u64)> = BTreeMap::new();
         let round_dir = self.storage_dir.join(format!("round-{}", req.round));
         let mut cursor: usize = 0;
         let is_pipeline = !plan.pipeline_stages.is_empty();
-        let trainer_count = plan
+
+        // Collect all data-consuming participants (Stage-0 / wired DiLoCo + async replicas)
+        // to slice strictly disjoint ranges with 0.00% row overlap and zero duplicate fallback.
+        let data_consumer_indices: Vec<usize> = plan
             .participants
             .iter()
-            .filter(|p| {
-                if is_pipeline {
-                    plan.pipeline_stages.iter().any(|s| s.node_id == p.node_id)
-                } else {
-                    matches!(p.fit.tier, TrainingTier::FullGpu | TrainingTier::CpuOffload)
-                }
+            .enumerate()
+            .filter(|(_, p)| {
+                let is_stage0 = is_pipeline
+                    && plan
+                        .pipeline_stages
+                        .first()
+                        .is_some_and(|s0| s0.node_id == p.node_id);
+                let is_shard_trainer = matches!(p.work_unit, WorkUnitSpec::TrainShard { .. });
+                is_stage0 || is_shard_trainer
             })
-            .count();
-        let mut trainer_seen: usize = 0;
-        for p in &plan.participants {
-            let is_trainer = if is_pipeline {
-                plan.pipeline_stages.iter().any(|s| s.node_id == p.node_id)
-            } else {
-                matches!(p.fit.tier, TrainingTier::FullGpu | TrainingTier::CpuOffload)
-            };
-            if is_trainer {
-                if !is_pipeline || p.sample_count > 0 {
-                    expected_trainers.insert(p.node_id.clone());
-                }
-                trainer_seen += 1;
-                if !dataset_lines.is_empty() && (!is_pipeline || p.sample_count > 0) {
-                    let take_n = if is_pipeline || trainer_seen == trainer_count {
-                        dataset_lines.len().saturating_sub(cursor)
+            .map(|(i, _)| i)
+            .collect();
+        let total_planned_consumer_samples: u64 = data_consumer_indices
+            .iter()
+            .map(|&i| plan.participants[i].sample_count)
+            .sum();
+
+        for (pos, &p_idx) in data_consumer_indices.iter().enumerate() {
+            let p = &mut plan.participants[p_idx];
+            let is_async = p.is_async_replica || p.sync_coupling == SyncCoupling::BoundedAsyncWifi;
+            let mut allocated_any = true;
+            if !dataset_lines.is_empty() {
+                let remaining = dataset_lines.len().saturating_sub(cursor);
+                if remaining == 0 {
+                    // Never duplicate lines (removed v2.7 &dataset_lines[..min(2)] fallback)!
+                    allocated_any = false;
+                    p.sample_count = 0;
+                    p.work_unit = WorkUnitSpec::Standby;
+                } else {
+                    let is_last = pos + 1 == data_consumer_indices.len();
+                    let proportional_take = if total_planned_consumer_samples > 0 {
+                        let frac = (p.sample_count as f64) / (total_planned_consumer_samples as f64);
+                        ((frac * (dataset_lines.len() as f64)).round() as usize)
+                            .max(1)
+                            .min(remaining)
                     } else {
-                        (p.sample_count as usize).min(dataset_lines.len().saturating_sub(cursor))
+                        (p.sample_count as usize).max(1).min(remaining)
                     };
-                    let slice = if take_n > 0 {
-                        &dataset_lines[cursor..cursor + take_n]
-                    } else {
-                        &dataset_lines[..dataset_lines.len().min(2)]
-                    };
+                    let take_n = if is_last { remaining } else { proportional_take };
+                    let slice = &dataset_lines[cursor..cursor + take_n];
                     cursor = (cursor + take_n).min(dataset_lines.len());
                     if fs::create_dir_all(&round_dir).is_ok() {
                         let safe_id: String = p
                             .node_id
                             .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
                             .collect();
                         let shard_path = round_dir.join(format!("shard-{safe_id}.jsonl"));
                         let payload = format!("{}\n", slice.join("\n"));
                         if fs::write(&shard_path, payload.as_bytes()).is_ok() {
                             let sha = hex::encode(Sha256::digest(payload.as_bytes()));
-                            shard_files.insert(p.node_id.clone(), (shard_path, sha, slice.len() as u64));
+                            shard_files.insert(
+                                p.node_id.clone(),
+                                (shard_path, sha, slice.len() as u64),
+                            );
                         }
                     }
                 }
             }
+            if allocated_any {
+                if is_async {
+                    async_trainers.insert(p.node_id.clone());
+                } else {
+                    expected_trainers.insert(p.node_id.clone());
+                }
+            }
+        }
+
+        for p in &plan.participants {
             if p.node_id != coord_id {
                 let work_id = format!("{session_id}-r{}-{}", req.round, p.node_id);
                 let _ = registry.assign_work_unit(
@@ -1149,9 +1722,11 @@ impl TrainRoundCoordinator {
             self.enqueue_workunits(req.round, req.tier3_workunits);
         }
         let expected_vec: Vec<String> = expected_trainers.iter().cloned().collect();
+        let async_vec: Vec<String> = async_trainers.iter().cloned().collect();
         let round_state = RoundState {
             plan: plan.clone(),
             expected_trainers,
+            async_trainers,
             demoted_nodes: BTreeSet::new(),
             coordinator_node_id: coord_id,
             base_model_digest,
@@ -1176,6 +1751,7 @@ impl TrainRoundCoordinator {
             round: req.round,
             solo_mode: plan.solo_mode,
             expected_trainer_node_ids: expected_vec,
+            async_trainer_node_ids: async_vec,
             plan,
         }
     }
@@ -1220,6 +1796,7 @@ impl TrainRoundCoordinator {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_delta_with_format(
         &self,
         round: u32,
@@ -1246,6 +1823,82 @@ impl TrainRoundCoordinator {
         .map_err(|e| e.to_string())
     }
 
+    fn latest_checkpoint_info_up_to(&self, max_round_inclusive: Option<u32>) -> Option<(u32, String)> {
+        let ckpts = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+        match max_round_inclusive {
+            Some(cap) => ckpts
+                .range(..=cap)
+                .next_back()
+                .map(|(&r, meta)| (r, meta.sha256.clone())),
+            None => ckpts
+                .iter()
+                .next_back()
+                .map(|(&r, meta)| (r, meta.sha256.clone())),
+        }
+    }
+
+    fn resolve_checkpoint_round_by_sha_up_to(
+        &self,
+        sha: &str,
+        max_round_inclusive: Option<u32>,
+    ) -> Option<u32> {
+        let needle = sha.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        {
+            let ckpts = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((&r, _)) = ckpts.iter().rev().find(|(&r, meta)| {
+                max_round_inclusive.is_none_or(|cap| r <= cap)
+                    && meta.sha256.eq_ignore_ascii_case(needle)
+            }) {
+                return Some(r);
+            }
+        }
+        // Fallback disk scan for checkpoints persisted across restarts (strictly bounded to active session).
+        let Ok(entries) = fs::read_dir(&self.storage_dir) else {
+            return None;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(round_num) = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("round-"))
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Some(cap) = max_round_inclusive {
+                if round_num > cap {
+                    continue;
+                }
+            }
+            let meta_path = dir.join(format!("merged-round-{round_num}.meta.json"));
+            if let Ok(raw) = fs::read_to_string(&meta_path) {
+                if let Ok(meta) = serde_json::from_str::<StoredRoundCheckpointMeta>(&raw) {
+                    if meta.sha256.eq_ignore_ascii_case(needle) {
+                        return Some(meta.round);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn latest_active_round_num(&self) -> Option<u32> {
+        let rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
+        rounds
+            .iter()
+            .rev()
+            .find(|(_, rs)| !rs.finalized)
+            .map(|(&r, _)| r)
+            .or_else(|| rounds.keys().next_back().copied())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_delta_checked(
         &self,
@@ -1258,6 +1911,25 @@ impl TrainRoundCoordinator {
         meta: &RoundDeltaMetadata,
     ) -> Result<RoundDeltaResponse, RoundDeltaError> {
         self.ensure_round_loaded(round);
+        let norm_fmt = if format.trim().is_empty() {
+            "safetensors".to_string()
+        } else {
+            format.trim().to_ascii_lowercase()
+        };
+        if norm_fmt == "safetensors+zstd" {
+            if !is_valid_zstd_magic(payload_bytes) {
+                return Err(RoundDeltaError::BadRequest(format!(
+                    "Invalid Zstd frame magic for '{node_id}' round {round} (expected 28 B5 2F FD)"
+                )));
+            }
+            if let Some(raw_len) = meta.raw_bytes {
+                if raw_len > MAX_DECOMPRESSED_DELTA_BYTES {
+                    return Err(RoundDeltaError::BadRequest(format!(
+                        "Uncompressed delta size {raw_len} exceeds 512 MiB cap for '{node_id}' round {round}"
+                    )));
+                }
+            }
+        }
         let actual_sha = hex::encode(Sha256::digest(payload_bytes));
         if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
             if !actual_sha.eq_ignore_ascii_case(exp.trim()) {
@@ -1267,34 +1939,146 @@ impl TrainRoundCoordinator {
             }
         }
 
-        // Verify expected base checkpoint SHA-256 before writing (returns 409 Conflict on mismatch).
-        let (model_digest, node_tier) = {
+        // Determine sync vs bounded-async lane and extract round context.
+        // Bounded-async uploads may arrive referencing an older/earlier round whose round-state
+        // is already finalized or not in `self.rounds` (e.g., after coordinator restart or GC):
+        // always allow `async_bounded` uploads through to checkpoint-history staleness verification
+        // so `tau > 2` returns HTTP 409 (`ConflictWithHint`) instead of 400 (`Round not initialized`).
+        let explicit_async_mode = meta.sync_mode.as_deref().is_some_and(|m| {
+            m.eq_ignore_ascii_case("async_bounded") || m.eq_ignore_ascii_case("bounded_async_wifi")
+        });
+        let (model_digest, node_tier, is_async_peer, expected_sync_ckpt_sha) = {
             let rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
-            let st = rounds
-                .get(&round)
-                .ok_or_else(|| RoundDeltaError::BadRequest(format!("Round {round} not initialized")))?;
-            if let Some(ref expected_ckpt_sha) = st.expected_base_checkpoint_sha256 {
-                if let Some(ref provided_ckpt_sha) = meta
-                    .base_checkpoint_sha256
+            if let Some(st) = rounds.get(&round) {
+                let is_async = st.async_trainers.contains(node_id) || explicit_async_mode;
+                let tier = st
+                    .plan
+                    .participants
+                    .iter()
+                    .find(|p| p.node_id == node_id)
+                    .map(|p| p.fit.tier)
+                    .unwrap_or(TrainingTier::FullGpu);
+                (
+                    st.base_model_digest.clone(),
+                    tier,
+                    is_async,
+                    st.expected_base_checkpoint_sha256.clone(),
+                )
+            } else if explicit_async_mode {
+                let fallback_digest = rounds
+                    .values()
+                    .rev()
+                    .find(|rs| !rs.base_model_digest.is_empty())
+                    .map(|rs| rs.base_model_digest.clone())
+                    .unwrap_or_default();
+                (fallback_digest, TrainingTier::FullGpu, true, None)
+            } else {
+                return Err(RoundDeltaError::BadRequest(format!(
+                    "Round {round} not initialized"
+                )));
+            }
+        };
+
+        let provided_ckpt_sha = meta
+            .base_checkpoint_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let active_round_for_scope = self.latest_active_round_num().unwrap_or(round).max(round);
+        let ckpt_scope_cap = Some(active_round_for_scope);
+        let latest_ckpt = self.latest_checkpoint_info_up_to(ckpt_scope_cap);
+        let latest_ckpt_round = latest_ckpt.as_ref().map(|(r, _)| *r);
+        let latest_ckpt_sha = latest_ckpt.as_ref().map(|(_, s)| s.clone());
+
+        let async_resolved: Option<(u32, u32, u32)> = if is_async_peer {
+            // Bounded-async verification against stored checkpoints history scoped to `..=active_round`
+            // so stale prior-session round directories never poison `head_ckpt_round`.
+            let has_checkpoint_history = latest_ckpt_round.is_some();
+            let verified_base_round = if let Some(ref psha) = provided_ckpt_sha {
+                if let Some(found_r) = self.resolve_checkpoint_round_by_sha_up_to(psha, ckpt_scope_cap) {
+                    found_r
+                } else if expected_sync_ckpt_sha
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .is_some_and(|exp| exp.eq_ignore_ascii_case(psha))
                 {
-                    if !provided_ckpt_sha.eq_ignore_ascii_case(expected_ckpt_sha) {
+                    meta.base_checkpoint_round
+                        .unwrap_or_else(|| round.saturating_sub(1))
+                } else {
+                    let mut stats = self.async_telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                    stats.rejected_stale_count = stats.rejected_stale_count.saturating_add(1);
+                    *stats
+                        .per_node_rejected_stale
+                        .entry(node_id.to_string())
+                        .or_insert(0) += 1;
+                    return Err(RoundDeltaError::ConflictWithHint {
+                        message: format!(
+                            "Unknown base_checkpoint_sha256 '{psha}' for async peer '{node_id}' round {round}"
+                        ),
+                        staleness_tau: None,
+                        latest_checkpoint_round: latest_ckpt_round,
+                        latest_checkpoint_sha256: latest_ckpt_sha,
+                    });
+                }
+            } else if has_checkpoint_history {
+                let mut stats = self.async_telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                stats.rejected_stale_count = stats.rejected_stale_count.saturating_add(1);
+                *stats
+                    .per_node_rejected_stale
+                    .entry(node_id.to_string())
+                    .or_insert(0) += 1;
+                return Err(RoundDeltaError::ConflictWithHint {
+                    message: format!(
+                        "Missing base_checkpoint_sha256 for async peer '{node_id}' round {round}"
+                    ),
+                    staleness_tau: None,
+                    latest_checkpoint_round: latest_ckpt_round,
+                    latest_checkpoint_sha256: latest_ckpt_sha,
+                });
+            } else {
+                meta.base_checkpoint_round.unwrap_or(0)
+            };
+
+            let active_round = active_round_for_scope;
+            let head_ckpt_round = latest_ckpt_round
+                .unwrap_or_else(|| active_round.saturating_sub(1))
+                .max(active_round.saturating_sub(1));
+            if verified_base_round > head_ckpt_round {
+                return Err(RoundDeltaError::BadRequest(format!(
+                    "Future base_checkpoint_round {verified_base_round} > head {head_ckpt_round} for '{node_id}'"
+                )));
+            }
+            let tau = head_ckpt_round.saturating_sub(verified_base_round);
+            if tau > DEFAULT_MAX_ASYNC_STALENESS {
+                let mut stats = self.async_telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                stats.rejected_stale_count = stats.rejected_stale_count.saturating_add(1);
+                *stats
+                    .per_node_rejected_stale
+                    .entry(node_id.to_string())
+                    .or_insert(0) += 1;
+                return Err(RoundDeltaError::ConflictWithHint {
+                    message: format!(
+                        "Async staleness tau={tau} exceeds max={} for '{node_id}' (base_round={verified_base_round}, head={head_ckpt_round})",
+                        DEFAULT_MAX_ASYNC_STALENESS
+                    ),
+                    staleness_tau: Some(tau),
+                    latest_checkpoint_round: Some(head_ckpt_round),
+                    latest_checkpoint_sha256: latest_ckpt_sha,
+                });
+            }
+            Some((verified_base_round, tau, active_round))
+        } else {
+            // Wired synchronous lane: strict base_checkpoint_sha256 match (unchanged v2.7 behavior).
+            if let Some(ref expected_ckpt_sha) = expected_sync_ckpt_sha {
+                if let Some(ref psha) = provided_ckpt_sha {
+                    if !psha.eq_ignore_ascii_case(expected_ckpt_sha) {
                         return Err(RoundDeltaError::Conflict(format!(
-                            "base_checkpoint_sha256 mismatch for '{node_id}' round {round}: expected {expected_ckpt_sha}, got {provided_ckpt_sha}"
+                            "base_checkpoint_sha256 mismatch for '{node_id}' round {round}: expected {expected_ckpt_sha}, got {psha}"
                         )));
                     }
                 }
             }
-            let tier = st
-                .plan
-                .participants
-                .iter()
-                .find(|p| p.node_id == node_id)
-                .map(|p| p.fit.tier)
-                .unwrap_or(TrainingTier::FullGpu);
-            (st.base_model_digest.clone(), tier)
+            None
         };
 
         let round_dir = self.storage_dir.join(format!("round-{round}"));
@@ -1304,8 +2088,13 @@ impl TrainRoundCoordinator {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
-        let file_path = round_dir.join(format!("delta-{safe_id}.bin"));
-        let tmp_path = round_dir.join(format!("delta-{safe_id}.bin.tmp"));
+        let file_name = if let Some((base_r, _, _)) = async_resolved {
+            format!("async-delta-{safe_id}-b{base_r}.bin")
+        } else {
+            format!("delta-{safe_id}.bin")
+        };
+        let file_path = round_dir.join(&file_name);
+        let tmp_path = round_dir.join(format!("{file_name}.tmp"));
         fs::write(&tmp_path, payload_bytes)
             .map_err(|e| RoundDeltaError::BadRequest(format!("Failed writing delta: {e}")))?;
         if file_path.exists() {
@@ -1357,13 +2146,78 @@ impl TrainRoundCoordinator {
             next_sps
         });
 
-        let norm_fmt = if format.trim().is_empty() {
-            "safetensors".to_string()
-        } else {
-            format.trim().to_ascii_lowercase()
-        };
         let actual_samples = meta.actual_trained_samples.unwrap_or(sample_count);
         let steps_done = meta.steps_completed.unwrap_or(0);
+
+        if let Some((base_round, tau, queued_for_round)) = async_resolved {
+            let async_key = format!("{node_id}:{round}");
+            let entry = StoredRoundDeltaMeta {
+                node_id: node_id.to_string(),
+                sample_count,
+                actual_trained_samples: actual_samples,
+                steps_completed: steps_done,
+                sha256: actual_sha.clone(),
+                format: norm_fmt,
+                file_path: file_path.to_string_lossy().to_string(),
+                async_key: Some(async_key.clone()),
+                source_round: Some(round),
+                base_checkpoint_round: Some(base_round),
+                base_checkpoint_sha256: provided_ckpt_sha,
+                staleness_tau: Some(tau),
+                payload_kind: Some(
+                    meta.payload_kind
+                        .clone()
+                        .unwrap_or_else(|| "weights".to_string()),
+                ),
+                wire_dtype: Some(
+                    meta.wire_dtype
+                        .clone()
+                        .unwrap_or_else(|| "bf16".to_string()),
+                ),
+                raw_sha256: meta.raw_sha256.clone(),
+                raw_bytes: meta.raw_bytes,
+                wire_bytes: Some(payload_bytes.len() as u64),
+                is_async: true,
+            };
+            let pending_len = {
+                let mut q = self
+                    .pending_async_deltas
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                q.retain(|existing| existing.async_key.as_deref() != Some(async_key.as_str()));
+                q.push(entry);
+                self.persist_pending_async_deltas(&q);
+                q.len()
+            };
+            {
+                let mut stats = self.async_telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                // Do NOT pre-increment `accepted_count` on HTTP ingress before Python's
+                // cosine divergence gate runs (`pending_count` tracks queued ingress).
+                stats.last_staleness_tau = Some(tau);
+                stats.per_node_last_tau.insert(node_id.to_string(), tau);
+                if let Some(raw_b) = meta.raw_bytes {
+                    if raw_b > 0 && !payload_bytes.is_empty() {
+                        let ratio = ((raw_b as f64 / payload_bytes.len() as f64) * 100.0).round() / 100.0;
+                        stats.delta_compression_ratio = Some(ratio);
+                    }
+                }
+            }
+            return Ok(RoundDeltaResponse {
+                ok: true,
+                round,
+                node_id: node_id.to_string(),
+                sha256: actual_sha,
+                bytes_stored: payload_bytes.len(),
+                received_count: pending_len,
+                updated_ema_steps_per_sec: updated_ema_steps,
+                updated_ema_samples_per_sec: updated_ema_samples,
+                is_async: true,
+                staleness_tau: Some(tau),
+                queued_for_round: Some(queued_for_round),
+                latest_checkpoint_round: latest_ckpt_round,
+                latest_checkpoint_sha256: latest_ckpt_sha,
+            });
+        }
 
         let received_count = {
             let mut rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
@@ -1429,6 +2283,11 @@ impl TrainRoundCoordinator {
             received_count,
             updated_ema_steps_per_sec: updated_ema_steps,
             updated_ema_samples_per_sec: updated_ema_samples,
+            is_async: false,
+            staleness_tau: Some(0),
+            queued_for_round: None,
+            latest_checkpoint_round: latest_ckpt_round,
+            latest_checkpoint_sha256: latest_ckpt_sha,
         })
     }
 
@@ -1470,6 +2329,17 @@ impl TrainRoundCoordinator {
                 sha256: sha.clone(),
                 format: fmt.clone(),
                 file_path: fp.to_string_lossy().to_string(),
+                async_key: None,
+                source_round: Some(round),
+                base_checkpoint_round: Some(round.saturating_sub(1)),
+                base_checkpoint_sha256: st.expected_base_checkpoint_sha256.clone(),
+                staleness_tau: Some(0),
+                payload_kind: Some("weights".to_string()),
+                wire_dtype: None,
+                raw_sha256: None,
+                raw_bytes: None,
+                wire_bytes: None,
+                is_async: false,
             })
             .collect();
         let ready = pending.is_empty();
@@ -1480,6 +2350,52 @@ impl TrainRoundCoordinator {
                 .filter(|n| !evicted.contains(n))
                 .count()
                 <= 1;
+        drop(rounds);
+
+        // Attach eligible pending async deltas (re-checked `0 <= tau <= 2`) WITHOUT draining them;
+        // crash-safe atomic drain happens strictly on POST /checkpoint commit.
+        let target_base_round = round.saturating_sub(1);
+        let mut async_deltas = Vec::new();
+        let mut async_node_ids = Vec::new();
+        let mut pruned_stale: Vec<String> = Vec::new();
+        {
+            let mut q = self
+                .pending_async_deltas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
+            q.retain(|item| {
+                let base_r = item.base_checkpoint_round.unwrap_or(0);
+                if base_r > target_base_round {
+                    // Future relative to an older barrier query; keep queued for later round.
+                    return true;
+                }
+                let tau_now = target_base_round.saturating_sub(base_r);
+                if tau_now > DEFAULT_MAX_ASYNC_STALENESS {
+                    pruned_stale.push(item.node_id.clone());
+                    changed = true;
+                    return false;
+                }
+                let mut attached = item.clone();
+                attached.staleness_tau = Some(tau_now);
+                if !async_node_ids.contains(&attached.node_id) {
+                    async_node_ids.push(attached.node_id.clone());
+                }
+                async_deltas.push(attached);
+                true
+            });
+            if changed {
+                self.persist_pending_async_deltas(&q);
+            }
+        }
+        if !pruned_stale.is_empty() {
+            let mut stats = self.async_telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            for nid in pruned_stale {
+                stats.rejected_stale_count = stats.rejected_stale_count.saturating_add(1);
+                *stats.per_node_rejected_stale.entry(nid).or_insert(0) += 1;
+            }
+        }
+
         Some(BarrierStatusResponse {
             ok: true,
             round,
@@ -1491,6 +2407,8 @@ impl TrainRoundCoordinator {
             evicted_node_ids: evicted,
             pending_node_ids: pending,
             deltas,
+            async_deltas,
+            async_node_ids,
         })
     }
 
@@ -1527,6 +2445,21 @@ impl TrainRoundCoordinator {
         total_sample_count: u64,
         bytes: &[u8],
     ) -> Result<StoredRoundCheckpointMeta, String> {
+        self.store_checkpoint_with_commit(round, contributor_node_ids, total_sample_count, bytes, &[], None)
+    }
+
+    /// Crash-safe checkpoint commit: writes canonical uncompressed `merged-round-{r}.bin`,
+    /// atomically drains exact `consumed_async_keys` (`"nodeId:sourceRound"`) from
+    /// `pending-async-deltas.json`, and ingests optional async & monotonic telemetry.
+    pub fn store_checkpoint_with_commit(
+        &self,
+        round: u32,
+        contributor_node_ids: Vec<String>,
+        total_sample_count: u64,
+        bytes: &[u8],
+        consumed_async_keys: &[String],
+        telemetry: Option<&AsyncCommitTelemetry>,
+    ) -> Result<StoredRoundCheckpointMeta, String> {
         let round_dir = self.storage_dir.join(format!("round-{round}"));
         fs::create_dir_all(&round_dir).map_err(|e| format!("Failed creating checkpoint dir: {e}"))?;
         let cp_path = round_dir.join(format!("merged-round-{round}.bin"));
@@ -1536,6 +2469,24 @@ impl TrainRoundCoordinator {
             let _ = fs::remove_file(&cp_path);
         }
         fs::rename(&tmp_path, &cp_path).map_err(|e| format!("Failed committing checkpoint: {e}"))?;
+        let existing_sidecar = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&round)
+            .and_then(|m| {
+                if m.zstd_sidecar_path.as_ref().is_some_and(|p| p.is_file()) {
+                    Some((
+                        m.zstd_sidecar_path.clone(),
+                        m.zstd_wire_sha256.clone(),
+                        m.zstd_byte_length,
+                    ))
+                } else {
+                    None
+                }
+            });
+        let (zstd_sidecar_path, zstd_wire_sha256, zstd_byte_length) = existing_sidecar
+            .unwrap_or((None, None, None));
         let meta = StoredRoundCheckpointMeta {
             round,
             sha256: hex::encode(Sha256::digest(bytes)),
@@ -1544,6 +2495,9 @@ impl TrainRoundCoordinator {
             total_sample_count,
             created_utc: Utc::now(),
             file_path: cp_path,
+            zstd_sidecar_path,
+            zstd_wire_sha256,
+            zstd_byte_length,
         };
         if let Ok(meta_json) = serde_json::to_string_pretty(&meta) {
             let _ = write_json_atomic(
@@ -1553,8 +2507,122 @@ impl TrainRoundCoordinator {
         }
         {
             let mut ckpts = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+            if round == 0 {
+                // Publishing a fresh Round 0 base checkpoint prunes stale prior-session checkpoints > 0.
+                ckpts.retain(|&r, _| r == 0);
+            }
             ckpts.insert(round, meta.clone());
             self.bound_checkpoints_locked(&mut ckpts);
+        }
+        if round == 0 {
+            let mut q = self
+                .pending_async_deltas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !q.is_empty() {
+                q.clear();
+                self.persist_pending_async_deltas(&q);
+            }
+        }
+        if !consumed_async_keys.is_empty() {
+            let drain_set: BTreeSet<&str> = consumed_async_keys
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut q = self
+                .pending_async_deltas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let before = q.len();
+            q.retain(|item| {
+                let key_match = item
+                    .async_key
+                    .as_deref()
+                    .is_some_and(|k| drain_set.contains(k));
+                let fallback_key = item
+                    .source_round
+                    .map(|sr| format!("{}:{sr}", item.node_id));
+                let fallback_match = fallback_key
+                    .as_deref()
+                    .is_some_and(|k| drain_set.contains(k));
+                !(key_match || fallback_match)
+            });
+            if q.len() != before {
+                self.persist_pending_async_deltas(&q);
+            }
+        }
+        if let Some(tel) = telemetry {
+            {
+                let mut stats = self.async_telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(acc) = tel.async_accepted_count {
+                    stats.accepted_count = stats.accepted_count.max(acc);
+                }
+                if let Some(stale) = tel.async_rejected_stale_count {
+                    stats.rejected_stale_count = stats.rejected_stale_count.max(stale);
+                }
+                if let Some(cos_rej) = tel.async_rejected_cosine_count {
+                    stats.rejected_cosine_count = stats.rejected_cosine_count.max(cos_rej);
+                }
+                if let Some(tau) = tel.last_staleness_tau {
+                    stats.last_staleness_tau = Some(tau);
+                }
+                if let Some(ratio) = tel.delta_compression_ratio {
+                    if ratio.is_finite() && ratio > 0.0 {
+                        stats.delta_compression_ratio = Some(ratio);
+                    }
+                }
+            }
+            let valid_cur_sps = tel
+                .current_stack_sps
+                .filter(|v| v.is_finite() && *v > 0.0);
+            if let Some(base_sps) = tel.baseline_stack_sps.filter(|v| v.is_finite() && *v > 0.0) {
+                if valid_cur_sps.is_some() {
+                    self.set_monotonic_baseline_floor(base_sps);
+                } else {
+                    self.record_monotonic_solo_baseline(base_sps);
+                }
+            }
+            if let Some(cur_sps) = valid_cur_sps {
+                let mut peer_map: BTreeMap<String, (GuardLadderLevel, f64)> = BTreeMap::new();
+                if !tel.peer_contributions.is_empty() {
+                    let (round_plan, coord_node_id) = {
+                        let rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
+                        let rs = rounds.get(&round);
+                        (
+                            rs.map(|r| r.plan.clone()),
+                            rs.map(|r| r.coordinator_node_id.clone()),
+                        )
+                    };
+                    for (nid, &contrib) in &tel.peer_contributions {
+                        // NEVER feed the coordinator/server node itself into MonotonicSpeedupGuard!
+                        if coord_node_id
+                            .as_deref()
+                            .is_some_and(|cid| !cid.is_empty() && cid.eq_ignore_ascii_case(nid))
+                        {
+                            continue;
+                        }
+                        let is_server_stage0 = round_plan
+                            .as_ref()
+                            .and_then(|p| p.pipeline_stages.first())
+                            .is_some_and(|s0| s0.node_id.eq_ignore_ascii_case(nid));
+                        if is_server_stage0 {
+                            continue;
+                        }
+                        let lvl = round_plan
+                            .as_ref()
+                            .and_then(|p| p.participants.iter().find(|pp| pp.node_id == *nid))
+                            .map(|pp| match pp.sync_coupling {
+                                SyncCoupling::SynchronousWired => GuardLadderLevel::SyncWired,
+                                SyncCoupling::BoundedAsyncWifi => GuardLadderLevel::BoundedAsync,
+                                SyncCoupling::Tier3Offload => GuardLadderLevel::Tier3Offload,
+                            })
+                            .unwrap_or(GuardLadderLevel::BoundedAsync);
+                        peer_map.insert(nid.clone(), (lvl, contrib));
+                    }
+                }
+                let _ = self.record_monotonic_warm_round(cur_sps, &peer_map);
+            }
         }
         if round > 0 {
             let mut rounds = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
@@ -1565,6 +2633,102 @@ impl TrainRoundCoordinator {
         }
         let _ = self.gc_old_round_dirs(KEEP_FINALIZED_ROUND_DIRS);
         Ok(meta)
+    }
+
+    /// Stores optional compressed `merged-round-{r}.bin.zst` sidecar beside canonical `.bin`.
+    /// Validates RFC 8878 Zstd 4-byte magic (`[0x28, 0xB5, 0x2F, 0xFD]`) and optional wire SHA-256.
+    pub fn store_checkpoint_sidecar_zstd(
+        &self,
+        round: u32,
+        zstd_bytes: &[u8],
+        raw_sha256: Option<&str>,
+        expected_wire_sha256: Option<&str>,
+    ) -> Result<(PathBuf, String, String, u64), String> {
+        if !is_valid_zstd_magic(zstd_bytes) {
+            return Err(format!(
+                "Invalid Zstd frame magic for checkpoint sidecar round {round} (expected 28 B5 2F FD)"
+            ));
+        }
+        let wire_sha = hex::encode(Sha256::digest(zstd_bytes));
+        if let Some(exp) = expected_wire_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            if !wire_sha.eq_ignore_ascii_case(exp) {
+                return Err(format!(
+                    "Checkpoint zstd sidecar SHA-256 mismatch for round {round}"
+                ));
+            }
+        }
+        let round_dir = self.storage_dir.join(format!("round-{round}"));
+        fs::create_dir_all(&round_dir).map_err(|e| format!("Failed creating checkpoint dir: {e}"))?;
+        let sidecar_path = round_dir.join(format!("merged-round-{round}.bin.zst"));
+        let tmp_path = round_dir.join(format!("merged-round-{round}.bin.zst.tmp"));
+        fs::write(&tmp_path, zstd_bytes)
+            .map_err(|e| format!("Failed writing checkpoint sidecar: {e}"))?;
+        if sidecar_path.exists() {
+            let _ = fs::remove_file(&sidecar_path);
+        }
+        fs::rename(&tmp_path, &sidecar_path)
+            .map_err(|e| format!("Failed committing checkpoint sidecar: {e}"))?;
+
+        let mut canonical_raw_sha = raw_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+        let mut raw_len: u64 = 0;
+        {
+            let mut ckpts = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(meta) = ckpts.get_mut(&round) {
+                meta.zstd_sidecar_path = Some(sidecar_path.clone());
+                meta.zstd_wire_sha256 = Some(wire_sha.clone());
+                meta.zstd_byte_length = Some(zstd_bytes.len() as u64);
+                if canonical_raw_sha.is_empty() {
+                    canonical_raw_sha = meta.sha256.clone();
+                }
+                raw_len = meta.byte_length;
+                if let Ok(meta_json) = serde_json::to_string_pretty(meta) {
+                    let _ = write_json_atomic(
+                        &round_dir.join(format!("merged-round-{round}.meta.json")),
+                        &meta_json,
+                    );
+                }
+            }
+        }
+        if raw_len > 0 && !zstd_bytes.is_empty() {
+            let ratio = ((raw_len as f64 / zstd_bytes.len() as f64) * 100.0).round() / 100.0;
+            self.async_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delta_compression_ratio = Some(ratio);
+        }
+        Ok((
+            sidecar_path,
+            wire_sha,
+            canonical_raw_sha,
+            zstd_bytes.len() as u64,
+        ))
+    }
+
+    /// Returns `(sidecar_path, wire_sha256)` if `merged-round-{round}.bin.zst` exists for `round`.
+    pub fn get_checkpoint_zstd_sidecar(&self, round: u32) -> Option<(PathBuf, String)> {
+        if let Some(meta) = self.get_checkpoint(round) {
+            if let (Some(p), Some(sha)) = (meta.zstd_sidecar_path, meta.zstd_wire_sha256) {
+                if p.is_file() && !sha.trim().is_empty() {
+                    return Some((p, sha));
+                }
+            }
+        }
+        let sidecar_path = self
+            .storage_dir
+            .join(format!("round-{round}"))
+            .join(format!("merged-round-{round}.bin.zst"));
+        if !sidecar_path.is_file() {
+            return None;
+        }
+        let bytes = fs::read(&sidecar_path).ok()?;
+        if !is_valid_zstd_magic(&bytes) {
+            return None;
+        }
+        Some((sidecar_path, hex::encode(Sha256::digest(&bytes))))
     }
 
     pub fn get_checkpoint(&self, round: u32) -> Option<StoredRoundCheckpointMeta> {
@@ -1606,6 +2770,9 @@ impl TrainRoundCoordinator {
                 total_sample_count: 0,
                 created_utc: Utc::now(),
                 file_path: cp_bin_path,
+                zstd_sidecar_path: None,
+                zstd_wire_sha256: None,
+                zstd_byte_length: None,
             })
         })?;
         self.checkpoints
@@ -2040,19 +3207,19 @@ mod tests {
         let list = coord2.list_round_workunits(13);
         assert_eq!(list[0].status, "fallback_local");
 
-        // Rolling disk GC keeps last 5 finalized round dirs and preserves Round 0
-        for r in 1..=8u32 {
+        // Rolling disk GC keeps last KEEP_FINALIZED_ROUND_DIRS (8) finalized round dirs and preserves Round 0
+        for r in 1..=11u32 {
             let _ = coord2.store_checkpoint(r, vec!["server-pc".into()], 10, b"ckpt").unwrap();
         }
         assert!(tmp.path().join("round-0").exists());
         assert!(!tmp.path().join("round-1").exists());
         assert!(!tmp.path().join("round-2").exists());
         assert!(!tmp.path().join("round-3").exists());
-        for r in 4..=8u32 {
+        for r in 4..=11u32 {
             assert!(tmp.path().join(format!("round-{r}")).exists(), "round-{r} must be kept");
         }
         // Rollback overwrite succeeds
-        let overwritten = coord2.store_checkpoint(8, vec!["server-pc".into()], 10, b"rollback-8").unwrap();
+        let overwritten = coord2.store_checkpoint(11, vec!["server-pc".into()], 10, b"rollback-11").unwrap();
         assert_ne!(overwritten.sha256, hex::encode(Sha256::digest(b"ckpt")));
     }
 
@@ -2138,5 +3305,517 @@ mod tests {
         let b_host = fs::read_to_string(&s_host.0).unwrap();
         assert!(!b_srv.trim().is_empty() && !b_host.trim().is_empty());
         assert_ne!(b_srv, b_host);
+    }
+
+    #[test]
+    fn hybrid_disjoint_shards_zero_overlap_and_no_exhausted_duplicate_fallback() {
+        let tmp = tempdir().unwrap();
+        let ds_path = tmp.path().join("dataset.jsonl");
+        let lines: Vec<String> = (0..20)
+            .map(|i| format!(r#"{{"id":{i},"text":"row-{i}"}}"#))
+            .collect();
+        fs::write(&ds_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let coord = TrainRoundCoordinator::new(tmp.path());
+        let reg = ClusterLeaseRegistry::new(60);
+        let t0 = Utc::now();
+
+        let mut server = make_node("srv-wired", "server", 24_576, 65_536);
+        server.link_class = WireLinkClass::EthernetDirect;
+        server.preferred_ip = "192.168.137.1".into();
+
+        let mut wired2 = make_node("wired-2", "host", 16_384, 32_768);
+        wired2.link_class = WireLinkClass::EthernetDirect;
+        wired2.preferred_ip = "192.168.137.2".into();
+
+        let mut wifi1 = make_node("wifi-1", "host", 16_384, 32_768);
+        wifi1.link_class = WireLinkClass::LanWifi;
+        wifi1.preferred_ip = "192.168.1.44".into();
+        wifi1.estimated_bandwidth_mbps = 250.0;
+
+        let mut wifi2 = make_node("wifi-2", "host", 16_384, 32_768);
+        wifi2.link_class = WireLinkClass::LanWifi;
+        wifi2.preferred_ip = "192.168.1.45".into();
+        wifi2.estimated_bandwidth_mbps = 250.0;
+
+        reg.upsert_heartbeat(t0, wired2, None, Some(12)).unwrap();
+        reg.upsert_heartbeat(t0, wifi1, None, Some(25)).unwrap();
+        reg.upsert_heartbeat(t0, wifi2, None, Some(25)).unwrap();
+
+        let mut req = make_req(1, "sess-disjoint", vec![]);
+        req.coordinator_node_id = Some("srv-wired".into());
+        req.dataset_path = Some(ds_path.to_string_lossy().to_string());
+        req.total_samples = 20;
+        req.parallelism_mode = Some("hybrid".into());
+        req.pipeline_stage0_supported = Some(true);
+        let r1 = coord.begin_round(req, server.clone(), &reg, t0);
+
+        assert_eq!(r1.plan.parallelism_mode, ParallelismMode::Hybrid);
+        // Wired expected_trainers NEVER include Wi-Fi replicas!
+        assert!(r1.expected_trainer_node_ids.iter().all(|id| !id.starts_with("wifi-")));
+        assert!(r1.async_trainer_node_ids.contains(&"wifi-1".to_string()));
+        assert!(r1.async_trainer_node_ids.contains(&"wifi-2".to_string()));
+
+        // Verify 0.00% overlapping lines across Stage-0 + wifi-1 + wifi-2
+        let mut seen_rows: BTreeSet<String> = BTreeSet::new();
+        for nid in ["srv-wired", "wifi-1", "wifi-2"] {
+            let (p, _, cnt) = coord.get_shard_file(1, nid).expect("disjoint shard");
+            assert!(cnt > 0);
+            let txt = fs::read_to_string(&p).unwrap();
+            for line in txt.lines().filter(|l| !l.trim().is_empty()) {
+                assert!(
+                    seen_rows.insert(line.to_string()),
+                    "duplicate row leaked across disjoint shards: {line}"
+                );
+            }
+        }
+        assert_eq!(seen_rows.len(), 20);
+
+        // Exhausted tiny 2-line dataset across 4 nodes: NEVER duplicates `&dataset_lines[..min(2)]`!
+        let tiny_ds = tmp.path().join("tiny.jsonl");
+        fs::write(&tiny_ds, "{\"id\":0}\n{\"id\":1}\n").unwrap();
+        let mut req_tiny = make_req(2, "sess-disjoint", vec![]);
+        req_tiny.coordinator_node_id = Some("srv-wired".into());
+        req_tiny.dataset_path = Some(tiny_ds.to_string_lossy().to_string());
+        req_tiny.total_samples = 2;
+        req_tiny.parallelism_mode = Some("data_parallel".into());
+        let r2 = coord.begin_round(req_tiny, server, &reg, t0);
+
+        let mut tiny_seen: BTreeSet<String> = BTreeSet::new();
+        let mut got_shard = 0usize;
+        for nid in ["srv-wired", "wired-2", "wifi-1", "wifi-2"] {
+            if let Some((p, _, _)) = coord.get_shard_file(2, nid) {
+                got_shard += 1;
+                for line in fs::read_to_string(&p).unwrap().lines().filter(|l| !l.trim().is_empty()) {
+                    assert!(
+                        tiny_seen.insert(line.to_string()),
+                        "exhausted dataset duplicated line {line} onto {nid}"
+                    );
+                }
+            }
+        }
+        assert_eq!(tiny_seen.len(), 2);
+        assert!(got_shard <= 2);
+        // Trailing peers that received no lines were placed in Standby
+        let standby_count = r2
+            .plan
+            .participants
+            .iter()
+            .filter(|p| matches!(p.work_unit, WorkUnitSpec::Standby))
+            .count();
+        assert!(standby_count >= 2);
+    }
+
+    #[test]
+    fn crash_safe_bounded_async_tau_0_1_2_persist_barrier_commit_zstd_magic_and_tau_3_409() {
+        let tmp = tempdir().unwrap();
+        let coord = TrainRoundCoordinator::new(tmp.path());
+        let reg = ClusterLeaseRegistry::new(60);
+        let t0 = Utc::now();
+
+        let mut server = make_node("srv-wired", "server", 24_576, 65_536);
+        server.link_class = WireLinkClass::EthernetDirect;
+        let mut wifi = make_node("wifi-async", "host", 16_384, 32_768);
+        wifi.link_class = WireLinkClass::LanWifi;
+        wifi.preferred_ip = "192.168.1.77".into();
+        wifi.estimated_bandwidth_mbps = 200.0;
+        reg.upsert_heartbeat(t0, wifi, None, Some(25)).unwrap();
+
+        // Store checkpoints for rounds 0, 1, 2, 3 so we can test tau=0, 1, 2, 3
+        let cp0 = coord.store_checkpoint(0, vec!["srv-wired".into()], 8, b"ckpt-r0").unwrap();
+        let cp1 = coord.store_checkpoint(1, vec!["srv-wired".into()], 8, b"ckpt-r1").unwrap();
+        let cp2 = coord.store_checkpoint(2, vec!["srv-wired".into()], 8, b"ckpt-r2").unwrap();
+        let cp3 = coord.store_checkpoint(3, vec!["srv-wired".into()], 8, b"ckpt-r3").unwrap();
+
+        let mut req = make_req(4, "sess-async", vec![]);
+        req.coordinator_node_id = Some("srv-wired".into());
+        req.parallelism_mode = Some("data_parallel".into());
+        let r4 = coord.begin_round(req, server, &reg, t0);
+        assert_eq!(r4.expected_trainer_node_ids, vec!["srv-wired".to_string()]);
+        assert_eq!(r4.async_trainer_node_ids, vec!["wifi-async".to_string()]);
+
+        // Wired barrier completes immediately once srv-wired submits (NEVER stalls on silent wifi-async!)
+        coord.submit_delta(4, "srv-wired", 8, Some(2.0), None, b"wired-delta-r4").unwrap();
+        let b_no_wifi = coord.evaluate_barrier(4, &reg, t0).unwrap();
+        assert!(b_no_wifi.ready, "wired barrier must not wait on Wi-Fi peer");
+        assert!(b_no_wifi.async_deltas.is_empty());
+
+        // Valid 4-byte RFC 8878 Zstd magic frame
+        let mut zstd_payload = ZSTD_FRAME_MAGIC.to_vec();
+        zstd_payload.extend_from_slice(b"compressed-lora-delta-bytes");
+        let wire_sha = hex::encode(Sha256::digest(&zstd_payload));
+
+        // Corrupt magic rejected with BadRequest
+        let bad_magic = b"NOTZSTD_PAYLOAD";
+        let bad_res = coord.submit_delta_checked(
+            4,
+            "wifi-async",
+            8,
+            None,
+            "safetensors+zstd",
+            bad_magic,
+            &RoundDeltaMetadata {
+                base_checkpoint_sha256: Some(cp3.sha256.clone()),
+                sync_mode: Some("async_bounded".into()),
+                ..RoundDeltaMetadata::default()
+            },
+        );
+        assert!(matches!(bad_res, Err(RoundDeltaError::BadRequest(_))));
+
+        // Decompression bomb > 512 MiB rawBytes rejected
+        let bomb_res = coord.submit_delta_checked(
+            4,
+            "wifi-async",
+            8,
+            Some(&wire_sha),
+            "safetensors+zstd",
+            &zstd_payload,
+            &RoundDeltaMetadata {
+                base_checkpoint_sha256: Some(cp3.sha256.clone()),
+                raw_bytes: Some(MAX_DECOMPRESSED_DELTA_BYTES + 1),
+                sync_mode: Some("async_bounded".into()),
+                ..RoundDeltaMetadata::default()
+            },
+        );
+        assert!(matches!(bomb_res, Err(RoundDeltaError::BadRequest(_))));
+
+        // tau = 3 (cp0 vs latest cp3) -> ConflictWithHint (HTTP 409 + latestCheckpointRound/Sha256)
+        let stale_err = coord
+            .submit_delta_checked(
+                1,
+                "wifi-async",
+                8,
+                Some(&wire_sha),
+                "safetensors+zstd",
+                &zstd_payload,
+                &RoundDeltaMetadata {
+                    base_checkpoint_sha256: Some(cp0.sha256.clone()),
+                    base_checkpoint_round: Some(0),
+                    sync_mode: Some("async_bounded".into()),
+                    ..RoundDeltaMetadata::default()
+                },
+            )
+            .expect_err("tau=3 must be rejected with 409 hint");
+        match stale_err {
+            RoundDeltaError::ConflictWithHint {
+                staleness_tau,
+                latest_checkpoint_round,
+                latest_checkpoint_sha256,
+                ..
+            } => {
+                assert_eq!(staleness_tau, Some(3));
+                assert_eq!(latest_checkpoint_round, Some(3));
+                assert_eq!(latest_checkpoint_sha256.as_deref(), Some(cp3.sha256.as_str()));
+            }
+            other => panic!("expected ConflictWithHint, got {other:?}"),
+        }
+
+        // Unknown base checkpoint SHA -> ConflictWithHint
+        let unk_err = coord
+            .submit_delta_checked(
+                4,
+                "wifi-async",
+                8,
+                Some(&wire_sha),
+                "safetensors+zstd",
+                &zstd_payload,
+                &RoundDeltaMetadata {
+                    base_checkpoint_sha256: Some("0".repeat(64)),
+                    sync_mode: Some("async_bounded".into()),
+                    ..RoundDeltaMetadata::default()
+                },
+            )
+            .expect_err("unknown base SHA must return 409 hint");
+        assert!(matches!(unk_err, RoundDeltaError::ConflictWithHint { .. }));
+
+        // tau = 2 (cp1), tau = 1 (cp2), tau = 0 (cp3) ALL accepted!
+        for (src_r, cp, exp_tau) in [(2u32, &cp1, 2u32), (3u32, &cp2, 1u32), (4u32, &cp3, 0u32)] {
+            let ok = coord
+                .submit_delta_checked(
+                    src_r,
+                    "wifi-async",
+                    8,
+                    Some(&wire_sha),
+                    "safetensors+zstd",
+                    &zstd_payload,
+                    &RoundDeltaMetadata {
+                        base_checkpoint_sha256: Some(cp.sha256.clone()),
+                        base_checkpoint_round: Some(cp.round),
+                        payload_kind: Some("delta".into()),
+                        wire_dtype: Some("bf16".into()),
+                        raw_bytes: Some(128),
+                        sync_mode: Some("async_bounded".into()),
+                        ..RoundDeltaMetadata::default()
+                    },
+                )
+                .expect("0 <= tau <= 2 must be accepted");
+            assert!(ok.is_async);
+            assert_eq!(ok.staleness_tau, Some(exp_tau));
+        }
+
+        // Verify live HTTP ingress does NOT pre-increment accepted_count before Python's cosine gate
+        assert_eq!(
+            coord.async_telemetry_snapshot().accepted_count,
+            0,
+            "HTTP ingress must not pre-increment accepted_count before cosine gate commit"
+        );
+
+        // Simulate coordinator crash + fresh reload from disk: pending-async-deltas.json persists!
+        let reloaded = TrainRoundCoordinator::new(tmp.path());
+        let b1 = reloaded.evaluate_barrier(4, &reg, t0).unwrap();
+        assert_eq!(b1.async_deltas.len(), 3, "reloaded barrier must attach all 3 eligible async deltas");
+        // Calling evaluate_barrier again MUST NOT drain them (crash-safe idempotent read!)
+        let b2 = reloaded.evaluate_barrier(4, &reg, t0).unwrap();
+        assert_eq!(b2.async_deltas.len(), 3);
+
+        // Drain atomically ONLY on store_checkpoint_with_commit
+        let keys: Vec<String> = b2.async_deltas.iter().filter_map(|d| d.async_key.clone()).collect();
+        assert_eq!(keys.len(), 3);
+        let telem = AsyncCommitTelemetry {
+            async_accepted_count: Some(2),
+            async_rejected_stale_count: Some(0),
+            async_rejected_cosine_count: Some(1),
+            last_staleness_tau: Some(2),
+            delta_compression_ratio: Some(2.1),
+            ..AsyncCommitTelemetry::default()
+        };
+        let cp4 = reloaded
+            .store_checkpoint_with_commit(
+                4,
+                vec!["srv-wired".into(), "wifi-async".into()],
+                24,
+                b"merged-r4-canonical",
+                &keys,
+                Some(&telem),
+            )
+            .unwrap();
+        let b3 = reloaded.evaluate_barrier(4, &reg, t0).unwrap();
+        assert!(b3.async_deltas.is_empty(), "consumed async keys must be drained atomically on commit");
+
+        let snap_tel = reloaded.async_telemetry_snapshot();
+        assert_eq!(snap_tel.accepted_count, 2);
+        assert_eq!(snap_tel.rejected_cosine_count, 1);
+        assert_eq!(snap_tel.last_staleness_tau, Some(2));
+        assert_eq!(snap_tel.delta_compression_ratio, Some(2.1));
+
+        // Second commit carrying the same cumulative session counters must NOT double-count rejected_cosine_count
+        let _ = reloaded
+            .store_checkpoint_with_commit(
+                5,
+                vec!["srv-wired".into()],
+                8,
+                b"merged-r5-canonical",
+                &[],
+                Some(&telem),
+            )
+            .unwrap();
+        let snap_tel2 = reloaded.async_telemetry_snapshot();
+        assert_eq!(snap_tel2.accepted_count, 2);
+        assert_eq!(snap_tel2.rejected_cosine_count, 1);
+
+        // Sidecar zstd store + fetch
+        let mut sidecar = ZSTD_FRAME_MAGIC.to_vec();
+        sidecar.extend_from_slice(b"zstd-merged-r4");
+        let (_, sc_sha, r_sha, _) = reloaded
+            .store_checkpoint_sidecar_zstd(4, &sidecar, Some(&cp4.sha256), None)
+            .expect("valid sidecar");
+        assert_eq!(r_sha, cp4.sha256);
+        let (sc_path, fetched_sha) = reloaded.get_checkpoint_zstd_sidecar(4).expect("sidecar present");
+        assert_eq!(fetched_sha, sc_sha);
+        assert!(sc_path.is_file());
+    }
+
+    #[test]
+    fn monotonic_speedup_guard_2_warm_round_ladder_and_planner_overrides() {
+        let mut guard = MonotonicSpeedupGuard::default();
+        guard.record_solo_baseline(10.0);
+        let mut peers = BTreeSet::new();
+        peers.insert("peer-x".to_string());
+        guard.note_topology_peers(&peers);
+
+        let mut contrib = BTreeMap::new();
+        contrib.insert("peer-x".to_string(), (GuardLadderLevel::SyncWired, -0.5));
+
+        // 1st warm round <= baseline: no step-down yet
+        let t1 = guard.record_warm_round(9.5, &contrib);
+        assert!(t1.is_empty());
+
+        // 2nd consecutive warm round <= baseline: steps SyncWired -> BoundedAsync!
+        let t2 = guard.record_warm_round(9.4, &contrib);
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].1, GuardLadderLevel::BoundedAsync);
+        let (ov1, sb1) = guard.planner_overrides();
+        assert_eq!(ov1["peer-x"].0, SyncCoupling::BoundedAsyncWifi);
+        assert!(sb1.is_empty());
+
+        // 2 more non-positive warm rounds: BoundedAsync -> Tier3Offload
+        contrib.insert("peer-x".to_string(), (GuardLadderLevel::BoundedAsync, 0.0));
+        assert!(guard.record_warm_round(9.8, &contrib).is_empty());
+        let t4 = guard.record_warm_round(9.9, &contrib);
+        assert_eq!(t4[0].1, GuardLadderLevel::Tier3Offload);
+        let (ov2, _) = guard.planner_overrides();
+        assert_eq!(ov2["peer-x"].0, SyncCoupling::Tier3Offload);
+
+        // 2 more non-positive warm rounds: Tier3Offload -> Standby
+        contrib.insert("peer-x".to_string(), (GuardLadderLevel::Tier3Offload, -0.1));
+        assert!(guard.record_warm_round(9.9, &contrib).is_empty());
+        let t6 = guard.record_warm_round(9.9, &contrib);
+        assert_eq!(t6[0].1, GuardLadderLevel::Standby);
+        let (_, sb3) = guard.planner_overrides();
+        assert!(sb3.contains_key("peer-x"));
+
+        // Positive speedup round reflects positive monotonic_speedup_pct
+        let mut good_contrib = BTreeMap::new();
+        good_contrib.insert("peer-good".to_string(), (GuardLadderLevel::BoundedAsync, 4.0));
+        assert!(guard.record_warm_round(14.0, &good_contrib).is_empty());
+        let _ = guard.record_warm_round(14.0, &good_contrib);
+        let snap = guard.snapshot();
+        assert_eq!(snap.baseline_stack_sps, Some(10.0));
+        assert_eq!(snap.current_stack_sps, Some(14.0));
+        assert_eq!(snap.monotonic_speedup_pct, Some(40.0));
+    }
+
+    #[test]
+    fn fresh_session_round1_purges_prior_round14_never_demotes_server_and_resets_guard_on_session_end() {
+        let tmp = tempdir().unwrap();
+        // 1. Seed a stale prior-session round-14 checkpoint on disk, then reload coordinator.
+        {
+            let old = TrainRoundCoordinator::new(tmp.path());
+            let _ = old
+                .store_checkpoint(14, vec!["node-serverpc".into()], 16, b"yesterday-r14")
+                .unwrap();
+        }
+        let coord = TrainRoundCoordinator::new(tmp.path());
+        assert!(coord.get_checkpoint(14).is_some(), "reloaded stale r14 checkpoint");
+
+        let reg = ClusterLeaseRegistry::new(60);
+        let t0 = Utc::now();
+        let mut server = make_node("node-serverpc", "server", 24_576, 65_536);
+        server.link_class = WireLinkClass::EthernetDirect;
+        let mut wifi = make_node("node-wifi-soak", "host", 16_384, 32_768);
+        wifi.link_class = WireLinkClass::LanWifi;
+        wifi.preferred_ip = "192.168.1.28".into();
+        wifi.estimated_bandwidth_mbps = 250.0;
+        reg.upsert_heartbeat(t0, wifi, None, Some(25)).unwrap();
+
+        // 2. Publish fresh Round 0 base checkpoint + begin Round 1 of Session A.
+        let cp0 = coord
+            .store_checkpoint(0, vec!["node-serverpc".into()], 0, b"fresh-base-r0")
+            .unwrap();
+        let mut req1 = make_req(1, "sess-stageb-a", vec![]);
+        req1.coordinator_node_id = Some("node-serverpc".into());
+        req1.parallelism_mode = Some("data_parallel".into());
+        let r1 = coord.begin_round(req1, server.clone(), &reg, t0);
+        assert_eq!(r1.expected_trainer_node_ids, vec!["node-serverpc".to_string()]);
+        assert_eq!(r1.async_trainer_node_ids, vec!["node-wifi-soak".to_string()]);
+
+        // Round 1 Wi-Fi async delta anchored on cp0 MUST succeed with tau=0 (NEVER 409 tau=14!).
+        let mut zstd_delta = ZSTD_FRAME_MAGIC.to_vec();
+        zstd_delta.extend_from_slice(b"stageb-r1-async-delta");
+        let wsha = hex::encode(Sha256::digest(&zstd_delta));
+        let ok = coord
+            .submit_delta_checked(
+                1,
+                "node-wifi-soak",
+                8,
+                Some(&wsha),
+                "safetensors+zstd",
+                &zstd_delta,
+                &RoundDeltaMetadata {
+                    base_checkpoint_round: Some(0),
+                    base_checkpoint_sha256: Some(cp0.sha256.clone()),
+                    payload_kind: Some("delta".into()),
+                    wire_dtype: Some("bf16".into()),
+                    raw_bytes: Some(128),
+                    sync_mode: Some("async_bounded".into()),
+                    ..RoundDeltaMetadata::default()
+                },
+            )
+            .expect("Round 1 async delta must not be poisoned by stale round-14 checkpoint");
+        assert!(ok.is_async);
+        assert_eq!(ok.staleness_tau, Some(0));
+
+        // 3. Feed BOTH node-serverpc and node-wifi-soak as non-positive across 2 warm rounds:
+        //    node-wifi-soak steps down to Tier3Offload, while node-serverpc is NEVER demoted!
+        let mut bad_peers = BTreeMap::new();
+        bad_peers.insert("node-serverpc".to_string(), -2.0);
+        bad_peers.insert("node-wifi-soak".to_string(), -0.5);
+        let bad_tel = AsyncCommitTelemetry {
+            async_accepted_count: Some(1),
+            baseline_stack_sps: Some(10.0),
+            current_stack_sps: Some(8.5),
+            peer_contributions: bad_peers,
+            ..AsyncCommitTelemetry::default()
+        };
+        let _ = coord
+            .store_checkpoint_with_commit(1, vec!["node-serverpc".into()], 8, b"cp1", &[], Some(&bad_tel))
+            .unwrap();
+        let mut req2 = make_req(2, "sess-stageb-a", vec![]);
+        req2.coordinator_node_id = Some("node-serverpc".into());
+        req2.parallelism_mode = Some("data_parallel".into());
+        let _ = coord.begin_round(req2, server.clone(), &reg, t0);
+        let _ = coord
+            .store_checkpoint_with_commit(2, vec!["node-serverpc".into()], 8, b"cp2", &[], Some(&bad_tel))
+            .unwrap();
+
+        let mut req3 = make_req(3, "sess-stageb-a", vec![]);
+        req3.coordinator_node_id = Some("node-serverpc".into());
+        req3.parallelism_mode = Some("data_parallel".into());
+        let r3 = coord.begin_round(req3, server.clone(), &reg, t0);
+        assert!(
+            r3.expected_trainer_node_ids.contains(&"node-serverpc".to_string()),
+            "coordinator server node-serverpc MUST NEVER be demoted by MonotonicSpeedupGuard!"
+        );
+        let srv_p3 = r3.plan.participants.iter().find(|p| p.node_id == "node-serverpc").unwrap();
+        assert_eq!(srv_p3.sync_coupling, SyncCoupling::SynchronousWired);
+        assert_ne!(srv_p3.fit.tier, TrainingTier::EvalOffload);
+        let wifi_p3 = r3.plan.participants.iter().find(|p| p.node_id == "node-wifi-soak").unwrap();
+        assert_eq!(wifi_p3.fit.tier, TrainingTier::EvalOffload);
+
+        // 4. End Session A and start brand-new Session B at Round 1:
+        //    monotonic_guard & async_telemetry must reset cleanly (no tier3 leak!).
+        assert!(coord.clear_active_session_scoped(Some("sess-stageb-a")));
+        assert_eq!(coord.async_telemetry_snapshot().accepted_count, 0);
+        assert!(coord.monotonic_guard_snapshot().peers.is_empty());
+
+        let _ = coord
+            .store_checkpoint(0, vec!["node-serverpc".into()], 0, b"sess-b-r0")
+            .unwrap();
+        let mut req_b1 = make_req(1, "sess-stageb-b", vec![]);
+        req_b1.coordinator_node_id = Some("node-serverpc".into());
+        req_b1.parallelism_mode = Some("data_parallel".into());
+        let rb1 = coord.begin_round(req_b1, server, &reg, t0);
+        assert_eq!(rb1.expected_trainer_node_ids, vec!["node-serverpc".to_string()]);
+        assert_eq!(rb1.async_trainer_node_ids, vec!["node-wifi-soak".to_string()]);
+        let wifi_b1 = rb1.plan.participants.iter().find(|p| p.node_id == "node-wifi-soak").unwrap();
+        assert_eq!(wifi_b1.sync_coupling, SyncCoupling::BoundedAsyncWifi);
+        assert_ne!(wifi_b1.fit.tier, TrainingTier::EvalOffload);
+
+        // 5. Multi-node commit with baseline=10.0 and current=14.5 MUST report exact +45.0%
+        //    (never halved to +22.5% by polluting recent_stack_sps with baseline_stack_sps!).
+        let mut good_peers = BTreeMap::new();
+        good_peers.insert("node-wifi-soak".to_string(), 4.5);
+        let good_tel = AsyncCommitTelemetry {
+            async_accepted_count: Some(1),
+            baseline_stack_sps: Some(10.0),
+            current_stack_sps: Some(14.5),
+            peer_contributions: good_peers,
+            ..AsyncCommitTelemetry::default()
+        };
+        let _ = coord
+            .store_checkpoint_with_commit(1, vec!["node-serverpc".into(), "node-wifi-soak".into()], 16, b"sess-b-cp1", &[], Some(&good_tel))
+            .unwrap();
+        let snap1 = coord.monotonic_guard_snapshot();
+        assert_eq!(snap1.baseline_stack_sps, Some(10.0));
+        assert_eq!(snap1.current_stack_sps, Some(14.5));
+        assert_eq!(snap1.monotonic_speedup_pct, Some(45.0));
+
+        // Second commit with same (10.0, 14.5) keeps rolling window strictly [14.5, 14.5] -> +45.0%
+        let _ = coord
+            .store_checkpoint_with_commit(2, vec!["node-serverpc".into(), "node-wifi-soak".into()], 16, b"sess-b-cp2", &[], Some(&good_tel))
+            .unwrap();
+        let snap2 = coord.monotonic_guard_snapshot();
+        assert_eq!(snap2.current_stack_sps, Some(14.5));
+        assert_eq!(snap2.monotonic_speedup_pct, Some(45.0));
     }
 }
