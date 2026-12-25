@@ -845,19 +845,19 @@ public sealed class AutoUpdateService : IDisposable
                         AddFile(archive, f, $"local-aide/engine/{rel}");
                     }
                 }
-                // 7b. Optional RPC-enabled llama.cpp core engine files (matching same build ABI)
-                // so a paired ServerPC built without -DGGML_RPC=ON upgrades cleanly over LAN.
+                // 7b. Optional ggml-rpc & OpenMP runtime files (ggml-rpc.dll, rpc-server.exe, ggml-rpc-server.exe, libomp.dll)
+                // placed under engine-runtime/ so older appliers never invoke blocking llama-server probes.
                 string userEngineDir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                     "local-aide", "engine");
                 if (Directory.Exists(userEngineDir)
                     && File.Exists(Path.Combine(userEngineDir, "ggml-rpc.dll")))
                 {
-                    foreach (string rpcFile in new[] { "ggml-rpc.dll", "rpc-server.exe", "ggml-rpc-server.exe" })
+                    foreach (string rpcFile in new[] { "ggml-rpc.dll", "rpc-server.exe", "ggml-rpc-server.exe", "libomp.dll" })
                     {
                         string rp = Path.Combine(userEngineDir, rpcFile);
                         if (File.Exists(rp))
-                            AddFile(archive, rp, $"engine-rpc/{rpcFile}");
+                            AddFile(archive, rp, $"engine-runtime/{rpcFile}");
                     }
                 }
 
@@ -1479,8 +1479,8 @@ if ($engEntry) {{
     }}
 }}
 
-# 4b. Install missing ggml-rpc backend files (fast zero-spawn copy; never blocks Oflo.exe relaunch)
-$rpcStageDir = Join-Path $extractDir 'engine-rpc'
+# 4b. Install missing ggml-rpc & OpenMP runtime files (fast zero-spawn copy; never blocks Oflo.exe relaunch)
+$rpcStageDir = Join-Path $extractDir 'engine-runtime'
 if (Test-Path -LiteralPath $rpcStageDir) {{
     $userEngineDir = Join-Path $env:USERPROFILE 'local-aide\engine'
     $rpcDstDirs = @($userEngineDir)
@@ -1491,12 +1491,12 @@ if (Test-Path -LiteralPath $rpcStageDir) {{
     foreach ($dstDir in $rpcDstDirs) {{
         if (-not (Test-Path -LiteralPath $dstDir)) {{ continue }}
         foreach ($rf in Get-ChildItem -LiteralPath $rpcStageDir -File) {{
-            $isRpcHelper = $rf.Name -in @('ggml-rpc.dll','rpc-server.exe','ggml-rpc-server.exe')
+            $isRpcHelper = $rf.Name -in @('ggml-rpc.dll','rpc-server.exe','ggml-rpc-server.exe','libomp.dll')
             if (-not $isRpcHelper) {{ continue }}
             $dstFile = Join-Path $dstDir $rf.Name
             if (-not (Test-Path -LiteralPath $dstFile)) {{
                 $okRpc = Copy-WithRetry $rf.FullName $dstFile
-                Write-ApplyLog ""Synced engine-rpc $($rf.Name) -> $dstDir : ok=$okRpc""
+                Write-ApplyLog ""Synced engine-runtime $($rf.Name) -> $dstDir : ok=$okRpc""
             }}
         }}
     }}
