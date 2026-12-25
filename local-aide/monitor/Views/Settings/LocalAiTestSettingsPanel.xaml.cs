@@ -194,17 +194,62 @@ public partial class LocalAiTestSettingsPanel : UserControl
         _ = ProbeTargetAsync(cfg, target);
     }
 
+    internal static (string PillText, bool IsOnline, bool IsWarning, string StatusNote) ClassifyTargetAvailability(
+        bool routerOnline,
+        bool openAiModelsOnline,
+        bool ofloMonitorOnline,
+        bool isRemoteHost,
+        string hostLabel)
+    {
+        if (routerOnline)
+            return ("ONLINE", true, false, "Oflo router online");
+        if (openAiModelsOnline && (!isRemoteHost || ofloMonitorOnline))
+            return ("ONLINE", true, false, "Local AI endpoint online");
+        if (openAiModelsOnline)
+            return (
+                "OLLAMA ONLY",
+                false,
+                true,
+                $"Oflo on {hostLabel} is offline · Raw Ollama answering on :11434 (open Oflo on ServerPC for GPU cluster & stats)");
+        return (
+            "SERVER OFFLINE",
+            false,
+            false,
+            isRemoteHost
+                ? $"ServerPC ({hostLabel}) is offline · Open Oflo on ServerPC to reconnect"
+                : "Local AI engine is stopped · Start Oflo engine or pick a model in MODELS & SLOTS");
+    }
+
     private async Task ProbeTargetAsync(OfloConfig cfg, InferenceTargetInfo target)
     {
         string activeModel = target.ConfiguredModelTag;
         string engineLabel = "";
         string poolSummary = cfg.Role == OfloRole.Cluster ? "Cluster Mode" : cfg.Role.ToString();
-        bool online = false;
+        bool routerOnline = false;
+        bool openAiModelsOnline = false;
+        bool ofloMonitorOnline = !target.IsRemoteHost;
 
         try
         {
             using var probeCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            // 1. Try Oflo Rust jstack-router /router/status
+            // 1. Check Oflo Monitor :11435 on remote host so TEST status matches main dashboard & sidebar 1:1
+            if (target.IsRemoteHost && cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+            {
+                int monPort = cfg.LanHost.MonitorPort is >= 1024 and <= 65535 ? cfg.LanHost.MonitorPort : 11435;
+                try
+                {
+                    using var infoResp = await SharedHttp
+                        .GetAsync($"http://{cfg.LanHost.Ip.Trim()}:{monPort}/oflo/info", probeCts.Token)
+                        .ConfigureAwait(false);
+                    ofloMonitorOnline = infoResp.IsSuccessStatusCode;
+                }
+                catch
+                {
+                    ofloMonitorOnline = false;
+                }
+            }
+
+            // 2. Try Oflo Rust jstack-router /router/status
             try
             {
                 using var resp = await SharedHttp.GetAsync(target.RouterStatusUrl, probeCts.Token).ConfigureAwait(false);
@@ -212,7 +257,7 @@ public partial class LocalAiTestSettingsPanel : UserControl
                 {
                     string json = await resp.Content.ReadAsStringAsync(probeCts.Token).ConfigureAwait(false);
                     using var doc = JsonDocument.Parse(json);
-                    online = true;
+                    routerOnline = true;
                     if (doc.RootElement.TryGetProperty("model", out var mEl) && mEl.ValueKind == JsonValueKind.String)
                     {
                         string m = (mEl.GetString() ?? "").Trim();
@@ -224,8 +269,8 @@ public partial class LocalAiTestSettingsPanel : UserControl
             }
             catch { }
 
-            // 2. Fallback to OpenAI-compatible /v1/models (works on llama-server and Ollama)
-            if (!online || string.IsNullOrWhiteSpace(activeModel))
+            // 3. Fallback to OpenAI-compatible /v1/models (detects raw Ollama even when Oflo on ServerPC is closed)
+            if (!routerOnline || string.IsNullOrWhiteSpace(activeModel))
             {
                 try
                 {
@@ -234,7 +279,7 @@ public partial class LocalAiTestSettingsPanel : UserControl
                     {
                         string json = await resp.Content.ReadAsStringAsync(probeCts.Token).ConfigureAwait(false);
                         using var doc = JsonDocument.Parse(json);
-                        online = true;
+                        openAiModelsOnline = true;
                         if (string.IsNullOrWhiteSpace(activeModel)
                             && doc.RootElement.TryGetProperty("data", out var dataEl)
                             && dataEl.ValueKind == JsonValueKind.Array
@@ -245,15 +290,15 @@ public partial class LocalAiTestSettingsPanel : UserControl
                             activeModel = (idEl.GetString() ?? "").Trim();
                         }
                         if (string.IsNullOrWhiteSpace(engineLabel))
-                            engineLabel = "OpenAI-compat";
+                            engineLabel = "Ollama";
                     }
                 }
                 catch { }
             }
 
-            // 3. Read live cluster pool topology if available from StatsPoller
+            // 4. Read live cluster pool topology if available from StatsPoller
             var clusterSnap = App.Instance?.StatsPoller?.LatestClusterStatus;
-            if (clusterSnap != null && clusterSnap.Active)
+            if (clusterSnap != null && clusterSnap.Active && ofloMonitorOnline)
             {
                 string mode = string.IsNullOrWhiteSpace(clusterSnap.OrchestratorPhase)
                     ? clusterSnap.InferencePoolMode.ToString()
@@ -263,19 +308,29 @@ public partial class LocalAiTestSettingsPanel : UserControl
                     : "";
                 poolSummary = $"Cluster {mode}{devs}";
             }
+            else if (target.IsRemoteHost && !ofloMonitorOnline)
+            {
+                poolSummary = "Oflo ServerPC Offline";
+            }
         }
         catch { }
+
+        var (pillText, isOnline, isWarn, statusNote) = ClassifyTargetAvailability(
+            routerOnline,
+            openAiModelsOnline,
+            ofloMonitorOnline,
+            target.IsRemoteHost,
+            target.HostLabel);
 
         _resolvedModelTag = activeModel;
         await Dispatcher.InvokeAsync(() =>
         {
             string modelDisplay = string.IsNullOrWhiteSpace(activeModel) ? "auto-detect" : activeModel;
             string engPart = string.IsNullOrWhiteSpace(engineLabel) ? "" : $" · Engine: {engineLabel}";
-            TargetClusterInfoText.Text = $"Model: {modelDisplay}{engPart} · {poolSummary}";
-            if (online)
-                SetStatusPill("ONLINE", isOk: true, isWarn: false);
-            else
-                SetStatusPill("OFFLINE", isOk: false, isWarn: false);
+            TargetClusterInfoText.Text = isOnline
+                ? $"Model: {modelDisplay}{engPart} · {poolSummary}"
+                : $"{statusNote} · Model: {modelDisplay}";
+            SetStatusPill(pillText, isOk: isOnline, isWarn: isWarn);
         });
     }
 
@@ -284,9 +339,9 @@ public partial class LocalAiTestSettingsPanel : UserControl
         StatusPillText.Text = text;
         if (isWarn)
         {
-            StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
-            StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
-            StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "TintWarningBg");
+            StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+            StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
         }
         else if (isOk)
         {
@@ -296,9 +351,9 @@ public partial class LocalAiTestSettingsPanel : UserControl
         }
         else
         {
-            StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
-            StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "SignalError");
-            StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "SignalError");
+            StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "TintDangerBg");
+            StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "SignalDanger");
+            StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
         }
     }
 

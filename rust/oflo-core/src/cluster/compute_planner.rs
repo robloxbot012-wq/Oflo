@@ -5244,4 +5244,131 @@ mod tests {
         assert_eq!(forced.pool_mode, InferencePoolMode::WiredRpc);
         assert_eq!(forced.device_order, vec!["CUDA0", "RPC0"]);
     }
+
+    #[test]
+    fn six_mode_matrix_wifi_lan_ethernet_training_and_model_parallelization() {
+        use crate::cluster::lease::resolve_lease_ttl_for_link;
+        let model = ModelArchitectureSpec::infer_from_tag_and_bytes(
+            "qwen4-35b-a3b:iq4xs",
+            "sha256-matrix",
+            32_034_705_728,
+        );
+
+        let links = [
+            (WireLinkClass::LanWifi, "192.168.1.29", "192.168.1.28", 350.0, 25u64, SyncCoupling::BoundedAsyncWifi),
+            (WireLinkClass::EthernetSwitch, "192.168.1.29", "192.168.1.30", 1000.0, 12u64, SyncCoupling::SynchronousWired),
+            (WireLinkClass::EthernetDirect, "192.168.137.1", "192.168.137.2", 2500.0, 12u64, SyncCoupling::SynchronousWired),
+        ];
+
+        for (link, server_ip, worker_ip, bw_mbps, expected_ttl, expected_coupling) in links {
+            assert_eq!(resolve_lease_ttl_for_link(link, None, 12), expected_ttl);
+
+            let server = ClusterNodeCapability {
+                node_id: "server-pc".into(),
+                host_name: "ServerPC".into(),
+                role: "server".into(),
+                online: true,
+                contribute_hardware: true,
+                training_venv_ready: true,
+                unsloth_available: true,
+                llama_cpp_ready: true,
+                rpc_server_ready: true,
+                vram_total_mb: 24_467,
+                vram_free_mb: 23_600,
+                ram_total_mb: 65_536,
+                ram_free_mb: 48_000,
+                gpu_name: "RTX PRO 4000 Blackwell".into(),
+                gpu_bw_gbps: Some(672.0),
+                link_class: link,
+                preferred_ip: server_ip.into(),
+                estimated_bandwidth_mbps: bw_mbps,
+                ..ClusterNodeCapability::default()
+            };
+            let worker = ClusterNodeCapability {
+                node_id: "host-pc".into(),
+                host_name: "HostPC".into(),
+                role: "host".into(),
+                online: true,
+                contribute_hardware: true,
+                training_venv_ready: true,
+                unsloth_available: true,
+                llama_cpp_ready: true,
+                rpc_server_ready: true,
+                rpc_server_port: 50052,
+                vram_total_mb: 16_303,
+                vram_free_mb: 14_200,
+                ram_total_mb: 32_768,
+                ram_free_mb: 20_000,
+                gpu_name: "NVIDIA GeForce RTX 5080".into(),
+                gpu_bw_gbps: Some(960.0),
+                link_class: link,
+                preferred_ip: worker_ip.into(),
+                estimated_bandwidth_mbps: bw_mbps,
+                ..ClusterNodeCapability::default()
+            };
+
+            // 1. Training mode (Wi-Fi -> BoundedAsyncWifi, LAN/Ethernet -> SynchronousWired)
+            let train_plan = plan_training_round_with_options(
+                "sess-matrix",
+                1,
+                &format!("http://{server_ip}:11438"),
+                &[server.clone(), worker.clone()],
+                &model,
+                16,
+                32,
+                Vec::new(),
+                2048,
+                8,
+                20,
+                80,
+                &BTreeMap::new(),
+                &RoundPlanOptions::default(),
+            );
+            assert_eq!(train_plan.participants.len(), 2, "Both GPUs must train in {link:?}");
+            let w_part = train_plan
+                .participants
+                .iter()
+                .find(|p| p.node_id == "host-pc")
+                .expect("worker participant present");
+            assert_eq!(w_part.sync_coupling, expected_coupling);
+            assert!(
+                matches!(
+                    w_part.work_unit,
+                    WorkUnitSpec::TrainShard { .. }
+                        | WorkUnitSpec::TrainPipelineStage { .. }
+                        | WorkUnitSpec::TrainEvalOffload { .. }
+                ),
+                "Worker must receive active training work unit in {link:?}, got {:?}",
+                w_part.work_unit
+            );
+
+            // 2. Model Parallelization / Inference Pool (all 3 transports split 30.5 GB model across CUDA0 + RPC0)
+            let inf_plan = plan_inference_pool_with_options(
+                1,
+                server_ip,
+                "tok",
+                &server,
+                std::slice::from_ref(&worker),
+                "qwen4-35b-a3b:iq4xs",
+                "sha256-matrix",
+                30_550,
+                2048,
+                3,
+                32768,
+                &InferencePoolOptions {
+                    model_layers: Some(48),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(inf_plan.pool_mode, InferencePoolMode::WiredRpc, "Expected WiredRpc in {link:?}");
+            assert_eq!(inf_plan.device_order, vec!["CUDA0", "RPC0"]);
+            assert_eq!(inf_plan.rpc_endpoints, vec![format!("{worker_ip}:50052")]);
+            assert_eq!(inf_plan.split_mode.as_deref(), Some("layer"));
+            assert_eq!(inf_plan.tensor_split.len(), 2);
+            assert_eq!(inf_plan.per_node_layers.len(), 2);
+            assert_eq!(inf_plan.node_activities.len(), 2);
+            assert!(inf_plan.node_activities[0].precise_activity.contains("Pipeline Stage 1/2"));
+            assert!(inf_plan.node_activities[1].precise_activity.contains("Pipeline Stage 2/2"));
+        }
+    }
 }

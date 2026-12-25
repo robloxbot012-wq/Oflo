@@ -435,6 +435,40 @@ public sealed record WorkflowClusterGpuCard(
             return cards;
         }
 
+        if (status != null && status.Peers is { Count: > 0 })
+        {
+            foreach (var p in status.Peers)
+            {
+                string comp = string.IsNullOrWhiteSpace(p.HostName) ? p.NodeId : p.HostName;
+                var firstGpu = p.Gpus is { Count: > 0 } ? p.Gpus[0] : null;
+                string gpuName = !string.IsNullOrWhiteSpace(firstGpu?.Name) ? firstGpu!.Name : "Local GPU";
+                long totalMb = firstGpu?.VramTotalMb > 0 ? firstGpu.VramTotalMb : p.VramTotalMb;
+                long usedMb = firstGpu != null && firstGpu.VramTotalMb > 0
+                    ? Math.Max(0, firstGpu.VramTotalMb - firstGpu.VramFreeMb)
+                    : 0;
+                double vramPct = totalMb > 0 ? Math.Clamp((usedMb * 100.0) / totalMb, 0.0, 100.0) : 0.0;
+                bool contrib = p.ContributeHostHardware;
+                string precise = !contrib
+                    ? "Standby · Contribute OFF"
+                    : (!status.IsCoordinator && !status.Active
+                        ? "Host PC Ready · Waiting for ServerPC"
+                        : "Cluster Node Ready · Idle");
+                cards.Add(new WorkflowClusterGpuCard(
+                    NodeId: p.NodeId,
+                    ComputerName: comp,
+                    GpuName: gpuName,
+                    VramTotalMb: totalMb,
+                    LinkBadge: NormalizeLinkBadge(p.LinkClass.ToString()),
+                    PreciseActivity: precise,
+                    ExpectedVramLoadPct: Math.Round(vramPct, 1),
+                    ExpectedComputeLoadPct: 0.0,
+                    LiveGpuUtilPct: null,
+                    IsContributing: contrib));
+            }
+            if (cards.Count > 0)
+                return cards;
+        }
+
         if (localFallbackGpu != null && localFallbackGpu.Available && !string.IsNullOrWhiteSpace(localFallbackGpu.Name))
         {
             long totalMb = Math.Max(0, localFallbackGpu.VramTotalMb);

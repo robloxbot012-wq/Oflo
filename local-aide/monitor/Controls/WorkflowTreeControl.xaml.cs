@@ -132,7 +132,7 @@ public partial class WorkflowTreeControl : UserControl
         {
             string reason = snap.LocalSlots.First(s => s.IsLocked).LockReason;
             SlotLockoutBanner.Visibility = Visibility.Visible;
-            SlotLockoutText.Text = $"[ LOCKED: {reason} — LOCAL CALLS FAIL-OPEN TO CLOUD ]";
+            SlotLockoutText.Text = $"[ PAUSED: {reason} · Local AI inference paused until ready ]";
         }
         else
         {

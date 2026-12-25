@@ -3076,6 +3076,74 @@ public sealed class ClusterUiAndProxyTests
         Assert.True(generalIdx > testIdx, "Expected TEST tab right before GENERAL");
     }
 
+    [Fact]
+    public void StatusConsistency_PlainEnglishOfflineAlert_AndLocalGpuFallbackCard()
+    {
+        // 1. TEST tab never claims green ONLINE when Oflo on ServerPC is offline and only raw Ollama answers :11434
+        var ollamaOnly = LocalAiTestSettingsPanel.ClassifyTargetAvailability(
+            routerOnline: false,
+            openAiModelsOnline: true,
+            ofloMonitorOnline: false,
+            isRemoteHost: true,
+            hostLabel: "ServerPC (192.168.137.1:11434)");
+        Assert.Equal("OLLAMA ONLY", ollamaOnly.PillText);
+        Assert.False(ollamaOnly.IsOnline);
+        Assert.True(ollamaOnly.IsWarning);
+
+        var fullOffline = LocalAiTestSettingsPanel.ClassifyTargetAvailability(
+            routerOnline: false,
+            openAiModelsOnline: false,
+            ofloMonitorOnline: false,
+            isRemoteHost: true,
+            hostLabel: "ServerPC (192.168.137.1:11434)");
+        Assert.Equal("SERVER OFFLINE", fullOffline.PillText);
+        Assert.False(fullOffline.IsOnline);
+        Assert.False(fullOffline.IsWarning);
+
+        var routerUp = LocalAiTestSettingsPanel.ClassifyTargetAvailability(
+            routerOnline: true,
+            openAiModelsOnline: true,
+            ofloMonitorOnline: true,
+            isRemoteHost: true,
+            hostLabel: "ServerPC (192.168.137.1:11434)");
+        Assert.Equal("ONLINE", routerUp.PillText);
+        Assert.True(routerUp.IsOnline);
+
+        // 2. No confusing "fail-open to cloud" wording in workflow alerts
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
+        string coordCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "JStackWorkflowCoordinator.cs"));
+        string treeCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Controls", "WorkflowTreeControl.xaml.cs"));
+        Assert.DoesNotContain("Routing fail-open to cloud", coordCs, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("FAIL-OPEN TO CLOUD", treeCs, StringComparison.OrdinalIgnoreCase);
+
+        // 3. When ServerPC is offline, Workflow GPU card still surfaces local Host PC GPU from LatestLocalClusterStatus.Peers
+        const string localWorkerJson = @"{
+            ""active"": false,
+            ""daemonOnline"": true,
+            ""isCoordinator"": false,
+            ""nodeMode"": ""host"",
+            ""contributeHostHardware"": true,
+            ""peers"": [{
+                ""nodeId"": ""node-desktop-host"",
+                ""hostName"": ""DESKTOP-HOST"",
+                ""lanIp"": ""192.168.137.2"",
+                ""contributeHostHardware"": true,
+                ""linkClass"": ""wiredEthernet"",
+                ""vramTotalMb"": 16303,
+                ""gpus"": [{ ""index"": 0, ""name"": ""NVIDIA GeForce RTX 5080"", ""vramTotalMb"": 16303, ""vramFreeMb"": 14000 }]
+            }]
+        }";
+        var localSnap = JsonSerializer.Deserialize<ClusterStatusSnapshot>(localWorkerJson, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true
+        });
+        var cards = WorkflowClusterGpuCard.BuildFromClusterStatus(localSnap);
+        Assert.Single(cards);
+        Assert.Equal("DESKTOP-HOST", cards[0].ComputerName);
+        Assert.Equal("NVIDIA GeForce RTX 5080", cards[0].GpuName);
+        Assert.Contains("Waiting for ServerPC", cards[0].PreciseActivity);
+    }
+
     private sealed class LoopbackRerouteHandler : HttpMessageHandler
     {
         private readonly int _localPort;

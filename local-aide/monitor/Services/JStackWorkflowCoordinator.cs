@@ -949,13 +949,13 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         if (string.Equals(trainState, "paused_rejections", StringComparison.OrdinalIgnoreCase))
             return new SupervisorAlertTrigger("REJECTION PAUSE", "Continuous LoRA paused after max rejections", "danger", 3);
         if (trainingLockout)
-            return new SupervisorAlertTrigger("TRAINING LOCKOUT", "Local slots routed to cloud during LoRA", "warning", 3);
+            return new SupervisorAlertTrigger("TRAINING LOCKOUT", "Local AI paused while GPU training runs", "warning", 3);
         if (quietLockout)
             return new SupervisorAlertTrigger("SCHEDULE LOCKOUT", "Scheduled training window active", "warning", 3);
         if (string.Equals(sup.LocalAideCircuit.State, "open", StringComparison.OrdinalIgnoreCase))
             return new SupervisorAlertTrigger("LOCAL CB OPEN", $"Cooldown {sup.LocalAideCircuit.RemainingSec}s ({sup.LocalAideCircuit.LastError})", "danger", 3);
         if (!serverOnline)
-            return new SupervisorAlertTrigger("HOST OFFLINE", "Routing fail-open to cloud", "danger", 3);
+            return new SupervisorAlertTrigger("SERVER OFFLINE", "Local AI server disconnected · Open Oflo on ServerPC to reconnect", "danger", 3);
         if (sup.LastHookBlock != null && sup.LastHookAgeSec >= 0 && sup.LastHookAgeSec <= 120)
             return new SupervisorAlertTrigger($"GUARD: {sup.LastHookBlock.Hook.ToUpperInvariant()}", sup.LastHookBlock.Reason, "warning", 4);
         return null;

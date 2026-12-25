@@ -601,6 +601,7 @@ public sealed class StatsPoller : IDisposable
                     }
                     else if (!string.IsNullOrWhiteSpace(res.Error))
                     {
+                        LatestClusterStatus = null;
                         LastClusterDaemonError = res.Error;
                     }
                 }
