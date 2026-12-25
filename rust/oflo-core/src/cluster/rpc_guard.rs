@@ -302,7 +302,22 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                     }
                 }
                 accepted = listener.accept() => {
-                    let Ok((mut inbound, peer)) = accepted else { break; };
+                    let (mut inbound, peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::Interrupted
+                            ) {
+                                continue;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
                     let cur = policy_rx.borrow().clone();
                     match is_peer_allowed_any(peer.ip(), &cur.coordinator_ips, bind_link_class, cur.lease_expires_at, Instant::now()) {
                         Ok(()) => {

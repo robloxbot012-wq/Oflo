@@ -523,7 +523,7 @@ pub fn build_llama_server_args(
         "--log-verbosity".into(),
         log_verbosity.to_string(),
         "-ngl".into(),
-        "99".into(),
+        "999".into(),
         "-np".into(),
         n_parallel.to_string(),
         "-c".into(),
@@ -537,7 +537,7 @@ pub fn build_llama_server_args(
         "--cache-type-k".into(),
         kv_type.to_string(),
         "--cache-type-v".into(),
-        kv_type.to_string(),
+        if flash_attn { kv_type.to_string() } else { "f16".into() },
         "--context-shift".into(),
         "--keep".into(),
         "4".into(),
@@ -850,8 +850,18 @@ pub async fn wait_for_health_or_exit(
         .unwrap_or_else(|_| reqwest::Client::new());
     let deadline = Instant::now() + max_wait;
     while Instant::now() < deadline {
+        if let Some(p) = pid {
+            if !is_process_alive(p) {
+                return Err(format!("Process PID {p} exited before {url} became healthy."));
+            }
+        }
         if let Ok(resp) = client.get(url).send().await {
             if resp.status().is_success() {
+                if let Some(p) = pid {
+                    if !is_process_alive(p) {
+                        return Err(format!("Process PID {p} exited (port likely held by another process) before {url} became healthy."));
+                    }
+                }
                 return Ok(true);
             }
         }
@@ -926,7 +936,18 @@ fn kill_single_llama_pid(pid: u32, stopped: &mut Vec<String>, warnings: &mut Vec
             .stderr(Stdio::null());
         hide_window(&mut graceful);
         let ok = graceful.status().is_ok_and(|s| s.success());
-        if !ok {
+        let mut exited = false;
+        if ok {
+            let grace_deadline = std::time::Instant::now() + Duration::from_millis(1200);
+            while std::time::Instant::now() < grace_deadline {
+                if !is_process_alive(pid) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+        if !exited {
             let mut forced = Command::new("taskkill");
             forced
                 .args(["/F", "/T", "/PID", &pid.to_string()])
@@ -1862,6 +1883,18 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
             let cfg_file = config_path_for_restart.clone();
             async move {
                 let model_path = resolve_reconfigure_model_path(&ed, &cfg_val)?;
+                let engine_host = cfg_val
+                    .get("engineHost")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_ENGINE_HOST)
+                    .to_string();
+                let engine_port = cfg_val
+                    .get("enginePort")
+                    .and_then(Value::as_u64)
+                    .map(|p| p as u16)
+                    .unwrap_or(DEFAULT_ENGINE_PORT);
                 let router_port = cfg_val
                     .get("routerPort")
                     .and_then(Value::as_u64)
@@ -1881,7 +1914,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     // Release VRAM and :11434 if Ollama grabbed the port after an earlier solo fallback.
                     stop_ollama_if_squatting_router_port();
                 }
-                let _ = stop_llama_server_only(&sd);
+                let _ = stop_llama_server_only_on_port(&sd, engine_port);
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let log_path = sd.join("llama-server-prod.log");
                 let log_start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
@@ -1889,8 +1922,8 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     &sd,
                     &llama_exe,
                     &cfg_val,
-                    DEFAULT_ENGINE_HOST,
-                    DEFAULT_ENGINE_PORT,
+                    &engine_host,
+                    engine_port,
                     &model_path,
                 )?;
                 // Start jstack-router immediately alongside llama-server so :11434 responds in <200ms
@@ -1903,7 +1936,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                 )
                 .await;
                 match wait_for_health_or_exit(
-                    &format!("http://{DEFAULT_ENGINE_HOST}:{DEFAULT_ENGINE_PORT}/health"),
+                    &format!("http://{engine_host}:{engine_port}/health"),
                     Some(pid),
                     load_timeout,
                 )

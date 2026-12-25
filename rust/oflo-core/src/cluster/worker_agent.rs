@@ -2080,7 +2080,7 @@ impl WorkerAgent {
         let mut h = self.handles.lock().await;
         let mut ok = true;
         if let Some(ref sg) = h.slot_guard {
-            if !sg.renew_lease(ttl) {
+            if !sg.renew_lease(ttl) || !sg.is_child_alive() {
                 ok = false;
             }
         }
@@ -2448,10 +2448,26 @@ impl WorkerAgent {
             }
         }
         let _ = self.configure_child_io_and_window(&mut cmd, WORKER_RPC_LOG_FILE, &rpc_exe, &rpc_args);
-        let child = match ZeroZombieChildGuard::spawn(cmd) {
+        let mut child = match ZeroZombieChildGuard::spawn(cmd) {
             Ok(c) => c,
-            Err(e) => { self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning rpc-server: {e}"))); return false; }
+            Err(e) => {
+                self.handles.lock().await.rpc_retry_not_before =
+                    Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+                self.set_phase(WorkerPhase::Error, Some(format!("Failed spawning rpc-server: {e}")));
+                return false;
+            }
         };
+        // Brief health verify so an immediately crashing rpc-server never enters a 0ms wake spin-loop.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if !child.is_alive() {
+            self.handles.lock().await.rpc_retry_not_before =
+                Some(Instant::now() + Duration::from_secs(RPC_MISSING_BACKOFF_SEC));
+            self.set_phase(
+                WorkerPhase::Error,
+                Some("rpc-server exited immediately after launch (check worker-rpc.log)".to_string()),
+            );
+            return false;
+        }
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), rpc_guard_port);
         let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rpc_backend_port);
         let bind_link_class = Self::resolve_active_link_class(cfg);

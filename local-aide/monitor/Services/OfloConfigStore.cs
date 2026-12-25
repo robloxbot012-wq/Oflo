@@ -162,6 +162,30 @@ public sealed class OfloConfigStore
         return Path.Combine(ResolveRepoRoot(), "local-aide", "engine");
     }
 
+    private OfloConfig? _cachedConfig;
+    private DateTime _cachedConfigMtimeUtc = DateTime.MinValue;
+    private long _cachedConfigLength = -1;
+
+    private string ReadTextSharedWithRetry(string path)
+    {
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var sr = new StreamReader(fs, Encoding.UTF8);
+                return sr.ReadToEnd();
+            }
+            catch (IOException) when (attempt < 3)
+            {
+                System.Threading.Thread.Sleep(25 * (attempt + 1));
+            }
+        }
+        using var finalFs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var finalSr = new StreamReader(finalFs, Encoding.UTF8);
+        return finalSr.ReadToEnd();
+    }
+
     public OfloConfig Load()
     {
         lock (_gate)
@@ -170,12 +194,52 @@ public sealed class OfloConfigStore
             {
                 if (File.Exists(_configPath))
                 {
-                    string raw = File.ReadAllText(_configPath);
+                    var fi = new FileInfo(_configPath);
+                    if (_cachedConfig != null
+                        && fi.LastWriteTimeUtc == _cachedConfigMtimeUtc
+                        && fi.Length == _cachedConfigLength)
+                    {
+                        return _cachedConfig;
+                    }
+
+                    string raw = ReadTextSharedWithRetry(_configPath);
                     var loaded = JsonSerializer.Deserialize<OfloConfig>(raw, JsonOpts);
-                    if (loaded != null) return Sanitize(loaded);
+                    if (loaded != null)
+                    {
+                        var sanitized = Sanitize(loaded);
+                        _cachedConfig = sanitized;
+                        _cachedConfigMtimeUtc = fi.LastWriteTimeUtc;
+                        _cachedConfigLength = fi.Length;
+                        return sanitized;
+                    }
                 }
             }
-            catch { }
+            catch (JsonException)
+            {
+                // Self-healing fallback: restore last-known-good backup if oflo-config.json was corrupted.
+                string bakPath = _configPath + ".bak";
+                try
+                {
+                    if (File.Exists(bakPath))
+                    {
+                        string bakRaw = ReadTextSharedWithRetry(bakPath);
+                        var recovered = JsonSerializer.Deserialize<OfloConfig>(bakRaw, JsonOpts);
+                        if (recovered != null)
+                        {
+                            var sanitized = Sanitize(recovered);
+                            WriteAtomicFile(_configPath, JsonSerializer.Serialize(sanitized, JsonOpts));
+                            _cachedConfig = sanitized;
+                            return sanitized;
+                        }
+                    }
+                }
+                catch { }
+            }
+            catch
+            {
+                if (_cachedConfig != null)
+                    return _cachedConfig;
+            }
 
             return BootstrapDefaultConfig();
         }
@@ -202,7 +266,17 @@ public sealed class OfloConfigStore
                 saved = prev with { ConfigVersion = preservedVersion };
                 if (preservedVersion != prev.ConfigVersion)
                 {
-                    WriteAtomicFile(_configPath, JsonSerializer.Serialize(saved, JsonOpts));
+                    string preservedJson = JsonSerializer.Serialize(saved, JsonOpts);
+                    WriteAtomicFile(_configPath, preservedJson);
+                    try { WriteAtomicFile(_configPath + ".bak", preservedJson); } catch { }
+                    try
+                    {
+                        var fi = new FileInfo(_configPath);
+                        _cachedConfig = saved;
+                        _cachedConfigMtimeUtc = fi.LastWriteTimeUtc;
+                        _cachedConfigLength = fi.Length;
+                    }
+                    catch { _cachedConfig = saved; }
                 }
                 return (saved, false);
             }
@@ -215,7 +289,17 @@ public sealed class OfloConfigStore
                 UpdatedUtc = DateTimeOffset.UtcNow
             };
 
-            WriteAtomicFile(_configPath, JsonSerializer.Serialize(saved, JsonOpts));
+            string serialized = JsonSerializer.Serialize(saved, JsonOpts);
+            WriteAtomicFile(_configPath, serialized);
+            try { WriteAtomicFile(_configPath + ".bak", serialized); } catch { }
+            try
+            {
+                var fi = new FileInfo(_configPath);
+                _cachedConfig = saved;
+                _cachedConfigMtimeUtc = fi.LastWriteTimeUtc;
+                _cachedConfigLength = fi.Length;
+            }
+            catch { _cachedConfig = saved; }
 
             if (projectCompatFiles)
             {
@@ -527,7 +611,7 @@ public sealed class OfloConfigStore
         try
         {
             if (!File.Exists(_configPath)) return null;
-            return JsonSerializer.Deserialize<OfloConfig>(File.ReadAllText(_configPath), JsonOpts);
+            return JsonSerializer.Deserialize<OfloConfig>(ReadTextSharedWithRetry(_configPath), JsonOpts);
         }
         catch { return null; }
     }

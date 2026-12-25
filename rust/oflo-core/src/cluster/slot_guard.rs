@@ -116,6 +116,14 @@ impl SlotGuardHandle {
         *guard = Some(child);
     }
 
+    pub fn is_child_alive(&self) -> bool {
+        let mut guard = self.state.child_guard.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(child) => child.is_alive(),
+            None => true,
+        }
+    }
+
     pub fn is_deadman_triggered(&self) -> bool {
         self.state.deadman_triggered.load(Ordering::SeqCst)
     }
@@ -141,9 +149,7 @@ impl SlotGuardHandle {
             let _ = tx.send(());
         }
         self.watchdog_task.abort();
-        if let Some(st) = self.server_task.take() {
-            let _ = st.await;
-        }
+        // Terminate child BEFORE awaiting server_task so active streaming handlers close immediately.
         if let Some(mut child) = self
             .state
             .child_guard
@@ -152,6 +158,12 @@ impl SlotGuardHandle {
             .take()
         {
             child.terminate_now();
+        }
+        if let Some(st) = self.server_task.take() {
+            let abort_h = st.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), st).await.is_err() {
+                abort_h.abort();
+            }
         }
     }
 }

@@ -290,23 +290,44 @@ public sealed class LanStatsServer : IDisposable
 
     public void Start()
     {
-        try
+        if (!TryBindAndStartListenerOnce())
         {
-            var listener = new TcpListener(IPAddress.Any, _port);
-            listener.Start();
-            Volatile.Write(ref _listener, listener);
-            _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
-        }
-        catch (Exception ex)
-        {
-            Volatile.Write(ref _listener, null);
-            RecordRecoveryError("Start(TcpListener)", ex);
+            // Self-healing listener recovery: retry binding every 2s if port was briefly busy during restart.
+            _ = Task.Run(() => EnsureListenerBoundLoopAsync(_cts.Token));
         }
         if (_enableBackgroundServices)
         {
             _ = Task.Run(() => HardwarePollLoopAsync(_cts.Token));
             _ = Task.Run(() => AutoResumeContinuousIfArmedAsync(_cts.Token));
             _ = Task.Run(() => IdleResumeWatchdogLoopAsync(_cts.Token));
+        }
+    }
+
+    private bool TryBindAndStartListenerOnce()
+    {
+        try
+        {
+            var listener = new TcpListener(IPAddress.Any, _port);
+            listener.Start();
+            Volatile.Write(ref _listener, listener);
+            _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Volatile.Write(ref _listener, null);
+            RecordRecoveryError("Start(TcpListener)", ex);
+            return false;
+        }
+    }
+
+    private async Task EnsureListenerBoundLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && Volatile.Read(ref _listener) == null)
+        {
+            try { await Task.Delay(2000, ct); } catch { break; }
+            if (ct.IsCancellationRequested || Volatile.Read(ref _listener) != null) break;
+            if (TryBindAndStartListenerOnce()) break;
         }
     }
 
@@ -1061,7 +1082,11 @@ public sealed class LanStatsServer : IDisposable
             foreach (var p in peers)
             {
                 if (p == null || !p.Online || !p.ContributeHostHardware) continue;
-                if (!string.Equals(p.Role, "server", StringComparison.OrdinalIgnoreCase))
+                bool isSelfServer = p.IsCoordinator
+                    || string.Equals(p.NodeMode, "server", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.Role, "server", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.Role, "coordinator", StringComparison.OrdinalIgnoreCase);
+                if (!isSelfServer)
                     return true;
             }
         }
@@ -4238,19 +4263,33 @@ public sealed class LanStatsServer : IDisposable
                 }
                 catch { }
 
-                // Check llama-server directly for loaded model + loading state
+                // Check llama-server directly for loaded model + loading state.
+                // Never claim online when jstack-router is alive but llama-server (:11436) is dead.
                 if (!string.Equals(routerEngine, "ollama", StringComparison.OrdinalIgnoreCase))
                 {
+                    bool engineAlive = false;
                     try
                     {
                         using var healthCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                         healthCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
                         using var healthResp = await _http.GetAsync("http://127.0.0.1:11436/health", healthCts.Token);
-                        loadingNow = (int)healthResp.StatusCode == 503;
+                        int code = (int)healthResp.StatusCode;
+                        if (healthResp.IsSuccessStatusCode)
+                        {
+                            engineAlive = true;
+                            loadingNow = false;
+                        }
+                        else if (code == 503)
+                        {
+                            engineAlive = true;
+                            loadingNow = true;
+                        }
                     }
                     catch { }
 
-                    discoveredModels = await TryReadLlamaServerModelsAsync(ct);
+                    onlineNow = engineAlive;
+                    if (engineAlive && !loadingNow)
+                        discoveredModels = await TryReadLlamaServerModelsAsync(ct);
                 }
             }
         }

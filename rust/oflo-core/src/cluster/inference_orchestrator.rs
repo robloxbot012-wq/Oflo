@@ -82,6 +82,7 @@ pub enum TransitionReason {
     PeerUnhealthy,
     DraftDemoted,
     TrainingResumed,
+    PeriodicHealthCheck,
 }
 
 /// Explicit typed state machine preventing illegal combinations (e.g., running RPC reload
@@ -627,10 +628,22 @@ impl InferenceOrchestratorActor {
             last_failed_at: None,
         };
         let join = tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    OrchestratorEvent::Shutdown => break,
-                    other => actor.handle_event(other).await,
+            let mut health_tick = tokio::time::interval(Duration::from_secs(10));
+            health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            health_tick.tick().await; // skip immediate tick at t=0
+            loop {
+                tokio::select! {
+                    ev_opt = rx.recv() => {
+                        match ev_opt {
+                            Some(OrchestratorEvent::Shutdown) | None => break,
+                            Some(other) => actor.handle_event(other).await,
+                        }
+                    }
+                    _ = health_tick.tick() => {
+                        actor.handle_event(OrchestratorEvent::ReconcileRequested(
+                            TransitionReason::PeriodicHealthCheck,
+                        )).await;
+                    }
                 }
             }
         });
@@ -789,8 +802,14 @@ impl InferenceOrchestratorActor {
             .cloned()
             .unwrap_or_default();
 
-        // Idempotency check: identical topology fingerprint never triggers redundant reloads.
-        if !previous.applied_fingerprint.is_empty()
+        // Self-healing liveness probe: detect a dead llama-server (e.g. after AutoUpdate restart
+        // or GPU crash) even when topology fingerprint is unchanged or rpc_endpoints is empty!
+        let engine_healthy = self.hooks.verify_engine_props_healthy().await.is_ok();
+
+        // Idempotency check: identical topology fingerprint never triggers redundant reloads
+        // as long as the inference engine itself is alive.
+        if engine_healthy
+            && !previous.applied_fingerprint.is_empty()
             && previous.applied_fingerprint == plan.desired_topology_fingerprint
         {
             let mut updated = previous;
@@ -804,7 +823,8 @@ impl InferenceOrchestratorActor {
         let stale_disk_rpc = previous.applied_fingerprint.is_empty()
             && plan.rpc_endpoints.is_empty()
             && engine_config_has_stale_rpc(&input.state_dir, &input.engine_dir);
-        let need_restart = requires_llama_server_restart(&previous, &plan) || stale_disk_rpc;
+        let need_restart =
+            requires_llama_server_restart(&previous, &plan) || stale_disk_rpc || !engine_healthy;
 
         // Zero-restart fast path for Solo <-> ParallelSlots <-> SpeculativeDraft transitions.
         if !need_restart {

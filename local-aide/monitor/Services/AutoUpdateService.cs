@@ -1345,15 +1345,28 @@ function Write-ApplyLog([string]$msg) {{
 
 Write-ApplyLog ""Starting apply to v$newVersion (parentPid=$parentPid, primaryExe=$primaryExe, targets=$($targets.Count))""
 
-# 1. Wait cleanly for the running Oflo.exe process to exit, then force-stop any lingering instances
+# 1. Wait cleanly for the running Oflo.exe process to exit, then force-stop lingering UI processes.
+# Preserve jstack-router / llama-server across C#-only UI updates when staged jstack-router.exe hash matches!
+$stagedRouterExe = Get-ChildItem -LiteralPath $extractDir -Filter 'jstack-router.exe' -Recurse -File | Select-Object -First 1
+$installedRouterExe = Join-Path $localAideBinDir 'jstack-router.exe'
+$routerNeedsUpdate = $true
+try {{
+    if ($stagedRouterExe -and (Test-Path -LiteralPath $installedRouterExe)) {{
+        $h1 = (Get-FileHash -LiteralPath $stagedRouterExe.FullName -Algorithm SHA256).Hash
+        $h2 = (Get-FileHash -LiteralPath $installedRouterExe -Algorithm SHA256).Hash
+        if ($h1 -eq $h2) {{ $routerNeedsUpdate = $false }}
+    }}
+}} catch {{ }}
+
 for ($i = 0; $i -lt 30; $i++) {{
     if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 300
 }}
-foreach ($p in @('Oflo','LocalAideMonitor','jstack-router','oflo-verifyd','oflo-node')) {{
+$stopEarly = if ($routerNeedsUpdate) {{ @('Oflo','LocalAideMonitor','jstack-router','oflo-verifyd','oflo-node') }} else {{ @('Oflo','LocalAideMonitor','oflo-verifyd','oflo-node') }}
+foreach ($p in $stopEarly) {{
     Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }}
-Start-Sleep -Milliseconds 700
+Start-Sleep -Milliseconds 500
 
 function Copy-WithRetry([string]$src, [string]$dst, [switch]$KillOfloOnLock) {{
     $parent = Split-Path -Parent $dst
@@ -1398,15 +1411,16 @@ if ($stagedExe) {{
     Write-ApplyLog ""ERROR: No Oflo.exe found under $extractDir""
 }}
 
-# 3. Stop running Oflo cluster sidecars/router (never IDE stdio MCP servers) and update all Rust binaries
+# 3. Stop running Oflo cluster sidecars (and jstack-router only when updated) and update all Rust binaries
 try {{
     Get-CimInstance Win32_Process -Filter ""Name='oflo-mcp.exe'"" -ErrorAction SilentlyContinue |
         Where-Object {{ $_.CommandLine -match '\b(cluster-daemon|worker)\b' }} |
         ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
-    foreach ($pn in @('jstack-router','oflo-node','oflo-verifyd')) {{
+    $stopRust = if ($routerNeedsUpdate) {{ @('jstack-router','oflo-node','oflo-verifyd') }} else {{ @('oflo-node','oflo-verifyd') }}
+    foreach ($pn in $stopRust) {{
         Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }}
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 300
 }} catch {{ }}
 $rustBinNames = @('oflo-mcp.exe','jstack-router.exe','jstack-fast.exe','oflo-verifyd.exe','oflo-node.exe','jstack_graph_engine.dll')
 $rustBinDirs = New-Object System.Collections.Generic.List[string]

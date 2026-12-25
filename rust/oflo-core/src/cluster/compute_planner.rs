@@ -245,26 +245,28 @@ impl ModelArchitectureSpec {
             }
         }
 
-        let quant_bits: f64 = if low.contains("iq4_xs") || low.contains("iq4xs") {
-            4.05
+        let (quant_bits, quant_explicit): (f64, bool) = if low.contains("iq4_xs") || low.contains("iq4xs") {
+            (4.05, true)
         } else if low.contains("q4_0") || low.contains("q40") {
-            4.15
+            (4.15, true)
         } else if low.contains("q4_k") || low.contains("q4km") || low.contains("q4ks") || low.contains("q4_") {
-            4.5
+            (4.5, true)
         } else if low.contains("q3_k") || low.contains("q3km") || low.contains("iq3") {
-            3.5
+            (3.5, true)
         } else if low.contains("q2_k") || low.contains("iq2") {
-            2.6
+            (2.6, true)
         } else if low.contains("q5_k") || low.contains("q5km") || low.contains("q5_0") {
-            5.5
+            (5.5, true)
         } else if low.contains("q6_k") || low.contains("q6k") {
-            6.5
-        } else if low.contains("q8_0") || low.contains("q8") {
-            8.0
+            (6.5, true)
+        } else if low.contains("q8_0") || low.contains("q8") || low.contains("fp8") || low.contains("f8") {
+            (8.0, true)
         } else if low.contains("bf16") || low.contains("fp16") || low.contains("f16") {
-            16.0
+            (16.0, true)
+        } else if low.contains("fp32") || low.contains("f32") {
+            (32.0, true)
         } else {
-            4.0
+            (4.0, false)
         };
 
         let parsed_params_from_tag = param_count_b > 0.0;
@@ -297,14 +299,14 @@ impl ModelArchitectureSpec {
         let intermediate_size = if num_experts > 1 { (hidden_size / 2).max(1024) } else { hidden_size * 3 };
 
         // Realistic quantized weight footprint (e.g., 35B + iq4xs -> ~0.56 B/param ~= 19,596 MiB).
-        // When param count is known from the model tag, cap inflated multi-blob Ollama manifest sizes
-        // (>115% of expected weights) so secondary blobs do not falsely exclude Tier-2 CpuOffload nodes.
+        // When both param count AND quant are explicitly parsed from the tag, cap inflated multi-blob
+        // Ollama manifest sizes (>115% of expected weights) so auxiliary blobs do not falsely force RPC.
         let expected_weights_mb = (param_count_b * 1024.0 * (quant_bits / 8.0) * 1.08)
             .round()
             .max(256.0) as u64;
         let gguf_size_mb = if size_bytes > 0 {
             let raw_mb = (size_bytes / (1024 * 1024)).max(256);
-            if parsed_params_from_tag && raw_mb > (expected_weights_mb.saturating_mul(115) / 100) {
+            if parsed_params_from_tag && quant_explicit && raw_mb > (expected_weights_mb.saturating_mul(115) / 100) {
                 expected_weights_mb
             } else {
                 raw_mb

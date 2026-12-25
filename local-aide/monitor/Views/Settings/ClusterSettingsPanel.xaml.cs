@@ -2677,6 +2677,10 @@ public partial class ClusterSettingsPanel : UserControl
             await EnsureActiveAndPollStatusAsync();
             SetFeedback("Refreshed LAN Cluster status, NICs, pairing state, and fastest-drive telemetry.", isError: false);
         }
+        catch (Exception ex)
+        {
+            SetFeedback($"Refresh failed: {ex.Message}", isError: true);
+        }
         finally
         {
             RefreshClusterBtn.IsEnabled = true;
@@ -2724,6 +2728,10 @@ public partial class ClusterSettingsPanel : UserControl
             {
                 owned?.Dispose();
             }
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Rebalance failed: {ex.Message}", isError: true);
         }
         finally
         {

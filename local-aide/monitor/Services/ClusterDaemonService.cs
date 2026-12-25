@@ -27,6 +27,9 @@ public sealed class ClusterDaemonService : IDisposable
     private Process? _daemonProcess;
     private string _activeLaunchSignature = "";
     private bool _disposed;
+    private volatile bool _intentionalStop;
+    private int _crashRestartStreak;
+    private int _crashRestartInFlight;
 
     public Func<string?>? RustMcpExeResolverOverride { get; set; }
     internal string? BaseUrlOverride { get; set; }
@@ -255,12 +258,20 @@ public sealed class ClusterDaemonService : IDisposable
 
             try
             {
+                _intentionalStop = false;
                 _daemonProcess = Process.Start(psi);
                 if (_daemonProcess == null)
                 {
                     LastError = $"Failed to spawn oflo-mcp.exe {(isServer ? "cluster-daemon" : "worker")}.";
                     return (false, LastError);
                 }
+                var watchedProc = _daemonProcess;
+                try
+                {
+                    watchedProc.EnableRaisingEvents = true;
+                    watchedProc.Exited += (_, _) => OnDaemonProcessExitedUnexpectedly(watchedProc);
+                }
+                catch { }
                 _activeLaunchSignature = desiredSig;
             }
             catch (Exception ex)
@@ -275,6 +286,7 @@ public sealed class ClusterDaemonService : IDisposable
             await Task.Delay(40, ct);
             if (await ProbeHealthAsync(ct))
             {
+                Interlocked.Exchange(ref _crashRestartStreak, 0);
                 LastError = "";
                 return (true, $"Started oflo-mcp cluster-daemon on 127.0.0.1:{DaemonPort}.");
             }
@@ -576,8 +588,43 @@ public sealed class ClusterDaemonService : IDisposable
         catch { }
     }
 
+    private void OnDaemonProcessExitedUnexpectedly(Process exitedProc)
+    {
+        if (_disposed || _intentionalStop) return;
+        lock (_procLock)
+        {
+            if (!ReferenceEquals(_daemonProcess, exitedProc)) return;
+        }
+        if (Interlocked.CompareExchange(ref _crashRestartInFlight, 1, 0) != 0) return;
+
+        int streak = Interlocked.Increment(ref _crashRestartStreak);
+        int delayMs = streak switch
+        {
+            1 => 800,
+            2 => 2000,
+            3 => 5000,
+            _ => 10000
+        };
+        LastError = $"Cluster daemon exited unexpectedly; auto-restarting in {delayMs}ms (attempt #{streak}).";
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs).ConfigureAwait(false);
+                if (_disposed || _intentionalStop) return;
+                await EnsureClusterActiveAsync(_configStore.Load()).ConfigureAwait(false);
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _crashRestartInFlight, 0);
+            }
+        });
+    }
+
     public void Stop()
     {
+        _intentionalStop = true;
         Process? proc;
         lock (_procLock)
         {

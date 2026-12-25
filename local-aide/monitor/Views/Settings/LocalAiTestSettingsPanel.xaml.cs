@@ -36,7 +36,12 @@ public partial class LocalAiTestSettingsPanel : UserControl
         double? ReportedTokPerSec,
         bool IsDone);
 
-    private static readonly HttpClient SharedHttp = new()
+    private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
+    {
+        ConnectTimeout = TimeSpan.FromSeconds(5),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
+    })
     {
         Timeout = Timeout.InfiniteTimeSpan
     };
@@ -557,6 +562,12 @@ public partial class LocalAiTestSettingsPanel : UserControl
             else
             {
                 await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                // On net6.0-windows, StreamReader.ReadLineAsync() ignores CancellationToken; disposing the stream on cancel aborts immediately.
+                using var cancelReg = ct.Register(() =>
+                {
+                    try { stream.Dispose(); } catch { }
+                    try { resp.Dispose(); } catch { }
+                });
                 using var reader = new StreamReader(stream, Encoding.UTF8);
 
                 while (!ct.IsCancellationRequested)

@@ -28,7 +28,7 @@
   "clusterTraining": {
     "enabled": false,
     "contributeHostHardware": true,
-    "networkLinkMode": "ethernet",
+    "networkLinkMode": "lan",
     "syncStrategy": "diLoCo",
     "parallelismMode": "auto",
     "requireCluster": false,

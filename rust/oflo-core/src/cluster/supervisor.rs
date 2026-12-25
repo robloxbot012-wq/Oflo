@@ -5280,6 +5280,7 @@ async fn handle_cluster_heartbeat(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let should_reconcile = prev_lease.is_none()
+        || prev_lease.as_ref().is_some_and(|l| l.lease_state != rec.lease_state)
         || prev_phase != Some(incoming_phase)
         || prev_rpc_ready != Some(incoming_rpc_ready)
         || st

@@ -58,6 +58,8 @@ public sealed class StatsPoller : IDisposable
     private long _lastSyncedRemoteConfigVersion = 0;
     private volatile string? _lastRemoteHostIp;
     private int _consecutiveRemoteFailures = 0;
+    private DateTime _firstRemoteFailureUtc = DateTime.MinValue;
+    private DateTime _lastPrimaryFailbackProbeUtc = DateTime.MinValue;
     private int _clusterStatusMissStreak = 0;
     private StatsSnapshot? _lastRemoteSnap;
     private DateTime _lastRemoteSnapUtc = DateTime.MinValue;
@@ -561,10 +563,25 @@ public sealed class StatsPoller : IDisposable
             }
         }
 
-        // Primary configured Server PC IP first (e.g. Ethernet 192.168.137.1)
-        TryAdd(cfg.LanHost?.Ip);
-        // Last responsive IP (fast path during active failover)
-        TryAdd(_lastRemoteHostIp);
+        // Active failover fast path: prefer last working IP during failover, probing primary LanHost.Ip every 20s for failback.
+        string configuredPrimary = (cfg.LanHost?.Ip ?? "").Trim();
+        string lastWorking = (_lastRemoteHostIp ?? "").Trim();
+        bool inFailover = !string.IsNullOrEmpty(lastWorking)
+            && !string.IsNullOrEmpty(configuredPrimary)
+            && !string.Equals(lastWorking, configuredPrimary, StringComparison.OrdinalIgnoreCase);
+        bool dueForPrimaryProbe = (DateTime.UtcNow - _lastPrimaryFailbackProbeUtc).TotalSeconds >= 20.0;
+        if (inFailover && !dueForPrimaryProbe)
+        {
+            TryAdd(lastWorking);
+            TryAdd(configuredPrimary);
+        }
+        else
+        {
+            if (inFailover)
+                _lastPrimaryFailbackProbeUtc = DateTime.UtcNow;
+            TryAdd(configuredPrimary);
+            TryAdd(lastWorking);
+        }
         TryAdd(_activeServerHost);
 
         // Alternate Server PC endpoints reported by Rust cluster daemon (e.g. Wi-Fi 192.168.1.29)
@@ -2041,6 +2058,7 @@ public sealed class StatsPoller : IDisposable
                     if (remote != null)
                     {
                         _consecutiveRemoteFailures = 0;
+                        _firstRemoteFailureUtc = DateTime.MinValue;
                         _lastRemoteHostIp = candidateIp;
                         _activeServerHost = candidateIp;
                         remote.Source = $"lan-host ({candidateIp})";
@@ -2055,11 +2073,13 @@ public sealed class StatsPoller : IDisposable
                 catch { }
             }
 
+            if (_consecutiveRemoteFailures == 0)
+                _firstRemoteFailureUtc = DateTime.UtcNow;
             _consecutiveRemoteFailures++;
             if (_lastRemoteSnap != null
                 && _lastReportedContributeState == contributeHost
                 && _consecutiveRemoteFailures < 5
-                && (DateTime.UtcNow - _lastRemoteSnapUtc).TotalSeconds < 15)
+                && (DateTime.UtcNow - _firstRemoteFailureUtc).TotalSeconds < 25)
             {
                 return _lastRemoteSnap;
             }
