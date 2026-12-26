@@ -12,6 +12,9 @@
     <AssemblyVersion>3.0.0.0</AssemblyVersion>
     <FileVersion>3.0.0.0</FileVersion>
     <InformationalVersion>3.0.0</InformationalVersion>
+    <TieredPGO>true</TieredPGO>
+    <TieredCompilation>true</TieredCompilation>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
     <ApplicationIcon Condition="Exists('..\monitor\Assets\app.ico')">..\monitor\Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
 

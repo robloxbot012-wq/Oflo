@@ -75,6 +75,7 @@ use uuid::Uuid;
 
 const DEFAULT_CLUSTER_BODY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CLUSTER_DELTA_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_NODE_UPDATE_PUSH_BYTES: usize = 350 * 1024 * 1024;
 pub const HOST_CONTRIBUTION_TTL_SECS: i64 = 30;
 pub const CLUSTER_TRAINING_STALE_TIMEOUT_SECS: i64 = 20 * 60;
 
@@ -947,6 +948,8 @@ pub struct ClusterSupervisorState {
     pub training_lock_override: Option<Arc<dyn Fn() -> TrainingLockState + Send + Sync>>,
     /// Injectable override for deterministic unit tests (isolating planner tests from host GPU load).
     pub local_capability_override: Mutex<Option<ClusterNodeCapability>>,
+    /// Guard preventing concurrent remote OfloNode self-updates on `:11438`.
+    pub node_update_in_progress: std::sync::atomic::AtomicBool,
 }
 
 impl ClusterSupervisorState {
@@ -1045,6 +1048,7 @@ impl ClusterSupervisorState {
             wired_link_local_nic_override: None,
             training_lock_override: None,
             local_capability_override: Mutex::new(None),
+            node_update_in_progress: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -3852,6 +3856,13 @@ pub fn build_cluster_router(state: Arc<ClusterSupervisorState>) -> Router {
             post(handle_node_sm_restore),
         )
         .route("/oflo/node/restore", post(handle_node_sm_restore))
+        // Paired LAN/Ethernet-Direct remote OfloNode auto-update endpoints (authenticated via paired Bearer token)
+        .route("/oflo/node/update/status", get(handle_node_update_status))
+        .route(
+            "/oflo/node/update/push",
+            post(handle_node_update_push)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_NODE_UPDATE_PUSH_BYTES)),
+        )
         // Native Rust backend control/supervision routes on :11438
         .route("/oflo/backend/telemetry", get(handle_backend_telemetry))
         .route(
@@ -6939,6 +6950,655 @@ async fn handle_node_status(
         return resp;
     }
     Json(st.build_node_appliance_status()).into_response()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeUpdatePersistedState {
+    #[serde(default)]
+    installed_version: String,
+    #[serde(default)]
+    installed_sha256: String,
+    #[serde(default)]
+    last_source: String,
+    #[serde(default)]
+    last_status: String,
+    #[serde(default)]
+    last_error: String,
+    #[serde(default)]
+    last_updated_utc: String,
+}
+
+fn read_node_update_state(state_dir: &Path) -> NodeUpdatePersistedState {
+    let p = state_dir.join("autoupdate-node-state.json");
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+fn resolve_node_install_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if parent.join("OfloNode.exe").is_file() || parent.join("oflo-node.exe").is_file() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("OfloNode")
+}
+
+fn is_standalone_node_installation(install_dir: &Path, state_dir: &Path) -> bool {
+    if install_dir.join("OfloNode.exe").is_file() {
+        return true;
+    }
+    if std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("oflo-node.exe")))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    std::fs::read_to_string(state_dir.join("oflo-config.json"))
+        .ok()
+        .is_some_and(|raw| raw.contains("\"role\": \"Node\"") || raw.contains("\"role\":\"Node\""))
+}
+
+async fn handle_node_update_status(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+) -> Response {
+    if let Err(resp) = guard_cluster_req_scoped(&st, addr.ip(), &headers, AuthScope::WorkerWake) {
+        return resp;
+    }
+    let install_dir = resolve_node_install_dir();
+    let persisted = read_node_update_state(st.config_store.state_dir());
+    let app_version = if !persisted.installed_version.trim().is_empty() {
+        persisted.installed_version.clone()
+    } else {
+        std::env::var("OFLO_NODE_APP_VERSION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "3.0.0".to_string())
+    };
+    let is_node = is_standalone_node_installation(&install_dir, st.config_store.state_dir());
+    Json(json!({
+        "ok": true,
+        "app": if is_node { "OfloNode" } else { "Oflo" },
+        "standaloneNode": is_node,
+        "appVersion": app_version,
+        "installedSha256": persisted.installed_sha256,
+        "updating": st.node_update_in_progress.load(std::sync::atomic::Ordering::SeqCst),
+        "autoUpdateEnabled": true,
+        "installDir": install_dir.to_string_lossy(),
+        "lastSource": persisted.last_source,
+        "lastStatus": persisted.last_status,
+        "lastError": persisted.last_error,
+        "lastUpdatedUtc": persisted.last_updated_utc,
+    }))
+    .into_response()
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn build_node_apply_script(
+    extract_dir: &Path,
+    install_dir: &Path,
+    state_dir: &Path,
+    cleanup_dir: &Path,
+    target_version: &str,
+    sha256_hex: &str,
+    source_label: &str,
+) -> String {
+    let primary_exe = install_dir.join("OfloNode.exe");
+    format!(
+        r#"$ErrorActionPreference = 'Continue'
+$extractDir = {extract_dir}
+$primaryDir = {primary_dir}
+$primaryExe = {primary_exe}
+$stateDir = {state_dir}
+$cleanupDir = {cleanup_dir}
+$newVersion = {new_version}
+$newSha = {new_sha}
+$sourceLabel = {source_label}
+$logPath = Join-Path $stateDir 'autoupdate-node-apply.log'
+$stateJsonPath = Join-Path $stateDir 'autoupdate-node-state.json'
+try {{ New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }} catch {{ }}
+
+function Write-ApplyLog([string]$msg) {{
+    try {{
+        Add-Content -LiteralPath $logPath -Value "[$([DateTimeOffset]::UtcNow.ToString('o'))] $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+    }} catch {{ }}
+}}
+
+function Stop-NodeWorkers {{
+    foreach ($pn in @('OfloNode','oflo-node','oflo-verifyd','llama-server','rpc-server','ggml-rpc-server')) {{
+        Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }}
+}}
+
+function Copy-WithRetry([string]$src, [string]$dst) {{
+    $parent = Split-Path -Parent $dst
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}
+    $tmpDst = "$dst.updating.$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+    for ($a = 1; $a -le 24; $a++) {{
+        try {{
+            Copy-Item -LiteralPath $src -Destination $tmpDst -Force
+            Move-Item -LiteralPath $tmpDst -Destination $dst -Force
+            return $true
+        }} catch {{
+            try {{ if (Test-Path -LiteralPath $tmpDst) {{ Remove-Item -LiteralPath $tmpDst -Force -ErrorAction SilentlyContinue }} }} catch {{ }}
+            if ($a % 4 -eq 0) {{ Stop-NodeWorkers }}
+            if ($a -eq 24) {{ Write-ApplyLog "Copy failed after 24 attempts: $src -> $dst ($($_.Exception.Message))" }}
+            Start-Sleep -Milliseconds 500
+        }}
+    }}
+    return $false
+}}
+
+function Launch-NodeExe([string]$exePath, [string]$workDir) {{
+    $cmdLine = '"' + $exePath + '" --minimized'
+    try {{
+        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $workDir }}
+        if ($null -ne $cim -and $cim.ReturnValue -eq 0) {{
+            Write-ApplyLog "Relaunched via Win32_Process: $cmdLine (pid=$($cim.ProcessId))"
+            return $true
+        }}
+    }} catch {{ }}
+    try {{
+        Start-Process -FilePath $exePath -ArgumentList '--minimized' -WorkingDirectory $workDir
+        Write-ApplyLog "Relaunched via Start-Process: $cmdLine"
+        return $true
+    }} catch {{
+        Write-ApplyLog "Relaunch failed: $($_.Exception.Message)"
+        return $false
+    }}
+}}
+
+Write-ApplyLog "Starting OfloNode apply v$newVersion (sha=$newSha, source=$sourceLabel, primaryDir=$primaryDir)"
+Start-Sleep -Milliseconds 1200
+Stop-NodeWorkers
+Start-Sleep -Milliseconds 800
+
+$targets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+[void]$targets.Add($primaryExe)
+try {{
+    $wsh = New-Object -ComObject WScript.Shell
+    foreach ($lnkDir in @(
+        (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'),
+        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
+    )) {{
+        if (-not (Test-Path -LiteralPath $lnkDir)) {{ continue }}
+        Get-ChildItem -LiteralPath $lnkDir -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {{
+            try {{
+                $t = $wsh.CreateShortcut($_.FullName).TargetPath
+                if ($t -and ([System.IO.Path]::GetFileName($t) -ieq 'OfloNode.exe')) {{ [void]$targets.Add($t) }}
+            }} catch {{ }}
+        }}
+    }}
+}} catch {{ }}
+
+# Save rollback backups before mutating primary install
+$uiBak = "$primaryExe.rollback.bak"
+$daemonPrimary = Join-Path $primaryDir 'oflo-node.exe'
+$daemonBak = "$daemonPrimary.rollback.bak"
+if (Test-Path -LiteralPath $primaryExe) {{ Copy-Item -LiteralPath $primaryExe -Destination $uiBak -Force -ErrorAction SilentlyContinue }}
+if (Test-Path -LiteralPath $daemonPrimary) {{ Copy-Item -LiteralPath $daemonPrimary -Destination $daemonBak -Force -ErrorAction SilentlyContinue }}
+
+$stagedUi = Get-ChildItem -LiteralPath $extractDir -Filter 'OfloNode.exe' -Recurse -File | Select-Object -First 1
+$stagedDaemon = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-node.exe' -Recurse -File | Select-Object -First 1
+$stagedVerifyd = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-verifyd.exe' -Recurse -File | Select-Object -First 1
+$stagedIcon = Get-ChildItem -LiteralPath $extractDir -Filter 'app.ico' -Recurse -File | Select-Object -First 1
+$smEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'server-mode.ps1' -Recurse -File | Select-Object -First 1
+$trainEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'cluster_worker_runner.py' -Recurse -File | Select-Object -First 1
+
+$allOk = $true
+foreach ($targetExe in $targets) {{
+    $dir = Split-Path -Parent $targetExe
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    if ($stagedUi) {{
+        $okUi = Copy-WithRetry $stagedUi.FullName $targetExe
+        if (-not $okUi) {{ $allOk = $false }}
+        Write-ApplyLog "Replaced OfloNode.exe target $targetExe : ok=$okUi"
+    }}
+    if ($stagedDaemon) {{
+        $okD = Copy-WithRetry $stagedDaemon.FullName (Join-Path $dir 'oflo-node.exe')
+        if (-not $okD) {{ $allOk = $false }}
+    }}
+    if ($stagedVerifyd) {{ [void](Copy-WithRetry $stagedVerifyd.FullName (Join-Path $dir 'oflo-verifyd.exe')) }}
+    if ($stagedIcon) {{ [void](Copy-WithRetry $stagedIcon.FullName (Join-Path $dir 'app.ico')) }}
+    if ($smEntry) {{
+        $smDst = Join-Path $dir 'server-mode'
+        New-Item -ItemType Directory -Path $smDst -Force | Out-Null
+        Get-ChildItem -LiteralPath $smEntry.DirectoryName | ForEach-Object {{
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $smDst $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+    if ($trainEntry) {{
+        $trDst = Join-Path $dir 'local-aide\training-staging'
+        New-Item -ItemType Directory -Path $trDst -Force | Out-Null
+        Get-ChildItem -LiteralPath $trainEntry.DirectoryName | ForEach-Object {{
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $trDst $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+}}
+
+$uk = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OfloNode'
+if (Test-Path -LiteralPath $uk) {{
+    Set-ItemProperty -Path $uk -Name 'DisplayVersion' -Value $newVersion -ErrorAction SilentlyContinue
+}}
+
+$launched = $false
+if (Test-Path -LiteralPath $primaryExe) {{
+    $launched = Launch-NodeExe $primaryExe $primaryDir
+}}
+
+# 12-second post-launch health guard: verify daemon :11438 comes up healthy or automatically roll back!
+$healthy = $false
+if ($launched -and $allOk) {{
+    for ($h = 0; $h -lt 24; $h++) {{
+        Start-Sleep -Milliseconds 500
+        try {{
+            $r = Invoke-RestMethod -Uri 'http://127.0.0.1:11438/oflo/node/status' -TimeoutSec 2 -ErrorAction Stop
+            if ($null -ne $r) {{ $healthy = $true; break }}
+        }} catch {{ }}
+    }}
+}}
+
+if ($healthy) {{
+    $stateObj = @{{
+        installedVersion = $newVersion
+        installedSha256 = $newSha
+        lastSource = $sourceLabel
+        lastStatus = "Updated to v$newVersion ($sourceLabel)"
+        lastError = ''
+        lastUpdatedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+    }}
+    try {{ ($stateObj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $stateJsonPath -Encoding UTF8 }} catch {{ }}
+    Remove-Item -LiteralPath $uiBak,$daemonBak -Force -ErrorAction SilentlyContinue
+    Write-ApplyLog "Health check passed! Apply complete for OfloNode v$newVersion"
+}} else {{
+    Write-ApplyLog "WARNING: New OfloNode v$newVersion failed post-launch health check (allOk=$allOk launched=$launched); rolling back!"
+    Stop-NodeWorkers
+    Start-Sleep -Milliseconds 600
+    if (Test-Path -LiteralPath $uiBak) {{ [void](Copy-WithRetry $uiBak $primaryExe) }}
+    if (Test-Path -LiteralPath $daemonBak) {{ [void](Copy-WithRetry $daemonBak $daemonPrimary) }}
+    if (Test-Path -LiteralPath $primaryExe) {{ [void](Launch-NodeExe $primaryExe $primaryDir) }}
+    $failObj = @{{
+        installedVersion = ''
+        installedSha256 = ''
+        lastSource = $sourceLabel
+        lastStatus = "Rolled back failed update v$newVersion"
+        lastError = 'post_launch_health_check_failed'
+        lastUpdatedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+    }}
+    try {{ ($failObj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $stateJsonPath -Encoding UTF8 }} catch {{ }}
+}}
+
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
+"#,
+        extract_dir = ps_single_quote(&extract_dir.to_string_lossy()),
+        primary_dir = ps_single_quote(&install_dir.to_string_lossy()),
+        primary_exe = ps_single_quote(&primary_exe.to_string_lossy()),
+        state_dir = ps_single_quote(&state_dir.to_string_lossy()),
+        cleanup_dir = ps_single_quote(&cleanup_dir.to_string_lossy()),
+        new_version = ps_single_quote(target_version),
+        new_sha = ps_single_quote(sha256_hex),
+        source_label = ps_single_quote(source_label),
+    )
+}
+
+async fn handle_node_update_push(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<ClusterSupervisorState>>,
+    body: Body,
+) -> Response {
+    if let Err(resp) = guard_cluster_req_scoped(&st, addr.ip(), &headers, AuthScope::WorkerWake) {
+        return resp;
+    }
+
+    let install_dir = resolve_node_install_dir();
+    if !is_standalone_node_installation(&install_dir, st.config_store.state_dir()) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "restartInitiated": false,
+                "deferred": false,
+                "error": "not_standalone_oflo_node",
+                "message": "This peer is running full Oflo (not standalone OfloNode); push offload-win-x64.zip to :11435/oflo/update/push instead."
+            })),
+        )
+            .into_response();
+    }
+
+    let force = headers
+        .get("x-oflo-update-force")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("1") || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if !force {
+        let phase = st
+            .local_worker_phase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        if matches!(
+            phase,
+            WorkerPhase::Training | WorkerPhase::UploadingDelta | WorkerPhase::PullingShard
+        ) {
+            return Json(json!({
+                "ok": true,
+                "restartInitiated": false,
+                "deferred": true,
+                "message": "Deferred OfloNode remote update while cluster training is active."
+            }))
+            .into_response();
+        }
+    }
+
+    if st
+        .node_update_in_progress
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Json(json!({
+            "ok": true,
+            "restartInitiated": false,
+            "deferred": false,
+            "updating": true,
+            "message": "OfloNode remote update already in progress."
+        }))
+        .into_response();
+    }
+
+    struct InProgressGuard<'a> {
+        flag: &'a std::sync::atomic::AtomicBool,
+        keep_set: bool,
+    }
+    impl<'a> Drop for InProgressGuard<'a> {
+        fn drop(&mut self) {
+            if !self.keep_set {
+                self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    let mut guard = InProgressGuard {
+        flag: &st.node_update_in_progress,
+        keep_set: false,
+    };
+
+    let target_version = headers
+        .get("x-oflo-update-version")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_start_matches('v').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "3.0.0".to_string());
+    let expected_sha = headers
+        .get("x-oflo-update-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let nonce: u64 = rand::random();
+    let work_dir = std::env::temp_dir().join(format!("oflonode-lan-push-{nonce:016x}"));
+    let zip_path = work_dir.join("oflo-node-win-x64.zip");
+    let extract_dir = work_dir.join("extracted");
+    if let Err(e) = tokio::fs::create_dir_all(&extract_dir).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "temp_dir_failed", "message": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let mut total_bytes: usize = 0;
+    let mut hasher = Sha256::new();
+    let write_res: Result<(), (StatusCode, &'static str, String)> = async {
+        let raw_file = tokio::fs::File::create(&zip_path)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "disk_create_failed", e.to_string()))?;
+        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, raw_file);
+        let mut stream = body.into_data_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res
+                .map_err(|e| (StatusCode::BAD_REQUEST, "stream_read_error", e.to_string()))?;
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_NODE_UPDATE_PUSH_BYTES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "update_archive_too_large",
+                    "OfloNode update archive exceeds 350 MB limit.".to_string(),
+                ));
+            }
+            hasher.update(&chunk);
+            writer
+                .write_all(&chunk)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "disk_write_failed", e.to_string()))?;
+        }
+        writer
+            .flush()
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "disk_flush_failed", e.to_string()))?;
+        Ok(())
+    }
+    .await;
+
+    if let Err((status, code, msg)) = write_res {
+        let _ = std::fs::remove_dir_all(&work_dir);
+        return (status, Json(json!({ "ok": false, "error": code, "message": msg }))).into_response();
+    }
+
+    if total_bytes == 0 {
+        let _ = std::fs::remove_dir_all(&work_dir);
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "empty_update_archive", "message": "Empty update archive payload." })),
+        )
+            .into_response();
+    }
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if !expected_sha.is_empty() && !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        let _ = std::fs::remove_dir_all(&work_dir);
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "ok": false,
+                "error": "sha256_mismatch",
+                "message": format!("SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
+            })),
+        )
+            .into_response();
+    }
+
+    let state_dir = st.config_store.state_dir().to_path_buf();
+    let zip_clone = zip_path.clone();
+    let extract_clone = extract_dir.clone();
+    let work_clone = work_dir.clone();
+    let install_clone = install_dir.clone();
+    let ver_clone = target_version.clone();
+    let sha_clone = actual_sha.clone();
+
+    let verify_and_launch = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut expand = Command::new("powershell.exe");
+        expand
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Expand-Archive -LiteralPath $env:OFLO_NODE_ZIP -DestinationPath $env:OFLO_NODE_EXT -Force",
+            ])
+            .env("OFLO_NODE_ZIP", &zip_clone)
+            .env("OFLO_NODE_EXT", &extract_clone);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            expand.creation_flags(0x0800_0000);
+        }
+        let ex_out = expand
+            .output()
+            .map_err(|e| format!("Expand-Archive spawn failed: {e}"))?;
+        if !ex_out.status.success() {
+            return Err(format!(
+                "Expand-Archive failed: {}",
+                String::from_utf8_lossy(&ex_out.stderr).trim()
+            ));
+        }
+
+        // Locate OfloNode.exe and oflo-node.exe recursively
+        fn find_file_named(root: &Path, target_lower: &str) -> Option<PathBuf> {
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().eq_ignore_ascii_case(target_lower))
+                            .unwrap_or(false)
+                        {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        let staged_ui = find_file_named(&extract_clone, "oflonode.exe")
+            .ok_or_else(|| "Archive missing OfloNode.exe".to_string())?;
+        let staged_daemon = find_file_named(&extract_clone, "oflo-node.exe")
+            .ok_or_else(|| "Archive missing oflo-node.exe".to_string())?;
+
+        if std::fs::metadata(&staged_ui).map(|m| m.len()).unwrap_or(0) < 512 * 1024 {
+            return Err("Staged OfloNode.exe is unexpectedly small/corrupt".to_string());
+        }
+        if std::fs::metadata(&staged_daemon).map(|m| m.len()).unwrap_or(0) < 256 * 1024 {
+            return Err("Staged oflo-node.exe is unexpectedly small/corrupt".to_string());
+        }
+
+        // Pre-flight dual self-test BEFORE touching live binaries!
+        for (label, bin) in [("oflo-node.exe", &staged_daemon), ("OfloNode.exe", &staged_ui)] {
+            let mut st_cmd = Command::new(bin);
+            st_cmd.arg("--self-test").env("LOCAL_AIDE_STATE_DIR", &state_dir);
+            if let Some(p) = bin.parent() {
+                st_cmd.current_dir(p);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                st_cmd.creation_flags(0x0800_0000);
+            }
+            let out = st_cmd
+                .output()
+                .map_err(|e| format!("Failed running {label} --self-test: {e}"))?;
+            if !out.status.success() {
+                let err_txt = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "Staged {label} --self-test failed (exit {:?}): {}",
+                    out.status.code(),
+                    err_txt.trim()
+                ));
+            }
+        }
+
+        let script_path = work_clone.join("apply-oflonode-update.ps1");
+        let script = build_node_apply_script(
+            &extract_clone,
+            &install_clone,
+            &state_dir,
+            &work_clone,
+            &ver_clone,
+            &sha_clone,
+            "lan-push",
+        );
+        std::fs::write(&script_path, script.as_bytes())
+            .map_err(|e| format!("Failed writing applier script: {e}"))?;
+
+        let mut apply_cmd = Command::new("powershell.exe");
+        apply_cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW (0x08000000) | DETACHED_PROCESS (0x00000008)
+            apply_cmd.creation_flags(0x0800_0008);
+        }
+        apply_cmd
+            .spawn()
+            .map_err(|e| format!("Failed launching OfloNode applier: {e}"))?;
+        Ok(())
+    })
+    .await;
+
+    match verify_and_launch {
+        Ok(Ok(())) => {
+            guard.keep_set = true;
+            Json(json!({
+                "ok": true,
+                "restartInitiated": true,
+                "deferred": false,
+                "targetVersion": target_version,
+                "sha256": actual_sha,
+                "message": format!("Verified OfloNode v{target_version} ({:.1} MB) — applying with rollback protection and restarting...", total_bytes as f64 / (1024.0 * 1024.0))
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "ok": false,
+                    "restartInitiated": false,
+                    "deferred": false,
+                    "error": "verification_failed",
+                    "message": err
+                })),
+            )
+                .into_response()
+        }
+        Err(join_err) => {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "restartInitiated": false,
+                    "deferred": false,
+                    "error": "internal_apply_error",
+                    "message": join_err.to_string()
+                })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn handle_node_join(
@@ -11107,6 +11767,82 @@ mod tests {
             .as_f64()
             .expect("deltaCompressionRatio");
         assert!(ratio > 1.5, "expected sidecar/delta compression ratio > 1.5, got {ratio}");
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn node_remote_update_status_and_push_validate_sha_and_empty_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_store = Arc::new(OfloConfigStore::new(dir.path(), None));
+        std::fs::write(
+            dir.path().join("oflo-config.json"),
+            r#"{"schemaVersion":2,"role":"Node"}"#,
+        )
+        .unwrap();
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&cfg_store)));
+        let sm = Arc::new(ServerModeController::new(None, Some(dir.path().to_path_buf())));
+        let sup = Arc::new(ClusterSupervisorState::new(cfg_store, pairing, sm));
+
+        let (addr, tx, handle) =
+            start_cluster_daemon(Arc::clone(&sup), IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                .await
+                .unwrap();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. GET /oflo/node/update/status returns standaloneNode=true & autoUpdateEnabled=true
+        let st_resp: serde_json::Value = client
+            .get(format!("{base}/oflo/node/update/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_resp["ok"], true);
+        assert_eq!(st_resp["app"], "OfloNode");
+        assert_eq!(st_resp["standaloneNode"], true);
+        assert_eq!(st_resp["autoUpdateEnabled"], true);
+
+        // 2. POST /oflo/node/update/push with empty body -> 400 Bad Request
+        let empty_resp = client
+            .post(format!("{base}/oflo/node/update/push"))
+            .header("X-Oflo-Update-Version", "3.0.0")
+            .body(Vec::<u8>::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. POST /oflo/node/update/push with SHA-256 mismatch -> 422 Unprocessable Entity
+        let bad_sha_resp = client
+            .post(format!("{base}/oflo/node/update/push"))
+            .header("X-Oflo-Update-Version", "3.0.0")
+            .header("X-Oflo-Update-Sha256", "0".repeat(64))
+            .body(b"not-a-valid-zip-payload".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sha_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!sup.node_update_in_progress.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 4. Training active without force defers cleanly with 200 OK { deferred: true }
+        *sup.local_worker_phase.lock().unwrap() = (WorkerPhase::Training, None, None);
+        let def_resp: serde_json::Value = client
+            .post(format!("{base}/oflo/node/update/push"))
+            .header("X-Oflo-Update-Version", "3.0.1")
+            .body(b"payload".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(def_resp["ok"], true);
+        assert_eq!(def_resp["deferred"], true);
+        assert_eq!(def_resp["restartInitiated"], false);
 
         let _ = tx.send(());
         let _ = handle.await;

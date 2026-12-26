@@ -51,6 +51,20 @@ public sealed record OfloUpdateApplyResponse(
     [property: JsonPropertyName("error")] string Error = ""
 );
 
+public sealed record OfloNodeUpdateStatusResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("app")] string App = "",
+    [property: JsonPropertyName("standaloneNode")] bool StandaloneNode = false,
+    [property: JsonPropertyName("appVersion")] string AppVersion = "",
+    [property: JsonPropertyName("installedSha256")] string InstalledSha256 = "",
+    [property: JsonPropertyName("updating")] bool Updating = false,
+    [property: JsonPropertyName("autoUpdateEnabled")] bool AutoUpdateEnabled = true,
+    [property: JsonPropertyName("installDir")] string InstallDir = "",
+    [property: JsonPropertyName("lastSource")] string LastSource = "",
+    [property: JsonPropertyName("lastStatus")] string LastStatus = "",
+    [property: JsonPropertyName("lastError")] string LastError = ""
+);
+
 public sealed record OfloRevokeResponse(
     [property: JsonPropertyName("ok")] bool Ok,
     [property: JsonPropertyName("revokedClients")] int RevokedClients,
@@ -1323,6 +1337,104 @@ public sealed class OfloControlClient : IDisposable
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return OfloApiResult<OfloUpdateApplyResponse>.Fail(408, $"Update push to {baseUri}/oflo/update/push timed out.");
+        }
+        catch (Exception ex)
+        {
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(0, ex.Message);
+        }
+    }
+
+    public Task<OfloApiResult<OfloNodeUpdateStatusResponse>> GetNodeUpdateStatusAsync(
+        string peerIp,
+        int clusterPort = 11438,
+        string? bearerTokenOverride = null,
+        CancellationToken ct = default)
+    {
+        return SendJsonCoreAsync<OfloNodeUpdateStatusResponse>(
+            HttpMethod.Get,
+            "/oflo/node/update/status",
+            bodyObj: null,
+            includeBearer: true,
+            hostIpOverride: peerIp,
+            monitorPortOverride: clusterPort > 0 ? clusterPort : 11438,
+            bearerTokenOverride: bearerTokenOverride,
+            allowEthernetDirectLinkLocal: true,
+            timeout: DefaultRequestTimeout,
+            ct: ct);
+    }
+
+    public async Task<OfloApiResult<OfloUpdateApplyResponse>> PushNodeUpdateArchiveAsync(
+        string zipPath,
+        string targetVersion,
+        string sha256Hex,
+        string peerIp,
+        int clusterPort = 11438,
+        bool force = false,
+        string? bearerTokenOverride = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(400, "OfloNode update archive does not exist.");
+
+        if (!TryResolveTarget(
+                peerIp,
+                clusterPort > 0 ? clusterPort : 11438,
+                bearerTokenOverride,
+                allowEthernetDirectLinkLocal: true,
+                out var baseUri,
+                out _,
+                out _,
+                out var token,
+                out var policyError))
+        {
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(403, policyError);
+        }
+
+        if (string.IsNullOrWhiteSpace(token))
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(401, "Cluster bearer token is missing.");
+
+        var fi = new FileInfo(zipPath);
+        if (fi.Length <= 0)
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(400, "OfloNode update archive is empty.");
+
+        using var fileStream = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        using var content = new StreamContent(fileStream, 81920);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/zip");
+        content.Headers.ContentLength = fi.Length;
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri!, "/oflo/node/update/push"))
+        {
+            Content = content
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        req.Headers.TryAddWithoutValidation("X-Oflo-Update-Version", targetVersion ?? "");
+        if (!string.IsNullOrWhiteSpace(sha256Hex))
+            req.Headers.TryAddWithoutValidation("X-Oflo-Update-Sha256", sha256Hex.Trim());
+        req.Headers.TryAddWithoutValidation("X-Oflo-Update-Force", force ? "1" : "0");
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(UpdatePushTimeout);
+
+        try
+        {
+            using var resp = await _http.SendAsync(req, timeoutCts.Token);
+            int statusCode = (int)resp.StatusCode;
+            string rawBody = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string errMsg = ExtractErrorMessage(rawBody, $"HTTP {statusCode} ({resp.ReasonPhrase})");
+                return OfloApiResult<OfloUpdateApplyResponse>.Fail(statusCode, errMsg);
+            }
+            if (string.IsNullOrWhiteSpace(rawBody))
+                return OfloApiResult<OfloUpdateApplyResponse>.Fail(statusCode, "Empty response from OfloNode.");
+            var data = JsonSerializer.Deserialize<OfloUpdateApplyResponse>(rawBody, JsonOpts);
+            if (data == null)
+                return OfloApiResult<OfloUpdateApplyResponse>.Fail(statusCode, "Failed to deserialize OfloNode update response.");
+            return OfloApiResult<OfloUpdateApplyResponse>.Success(data, statusCode);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return OfloApiResult<OfloUpdateApplyResponse>.Fail(408, $"OfloNode update push to {baseUri}/oflo/node/update/push timed out.");
         }
         catch (Exception ex)
         {

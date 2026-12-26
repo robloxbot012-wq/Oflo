@@ -494,4 +494,42 @@ public sealed class NodeApplianceTests
         Assert.Equal("3.0.0", report.Version);
         Assert.Equal("3.0.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
     }
+
+    [Fact]
+    public void NodeAutoUpdate_ParsesSha256SumsAndDetectsSemVerAndSameVersionHotfix()
+    {
+        string sums =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  offload-win-x64.zip\n" +
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  oflo-node-win-x64.zip\n";
+        Assert.Equal(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            NodeAutoUpdateService.ParseSha256ForAsset(sums, "oflo-node-win-x64.zip"));
+        Assert.Equal("", NodeAutoUpdateService.ParseSha256ForAsset(sums, "missing.zip"));
+
+        var now = DateTimeOffset.UtcNow;
+        var baseState = new NodeAutoUpdateState(
+            InstalledVersion: "3.0.0",
+            InstalledSha256: "1111111111111111111111111111111111111111111111111111111111111111");
+
+        // Newer SemVer triggers update
+        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v3.0.1", "3.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
+
+        // Same-version hotfix with new SHA-256 triggers update
+        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v3.0.0", "3.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
+
+        // Same-version with identical SHA-256 is skipped
+        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v3.0.0", "3.0.0", baseState.InstalledSha256, baseState, now));
+
+        // Older version is rejected even with different SHA-256
+        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v2.9.9", "3.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
+
+        // Recently failed SHA-256 respects 30-min cooldown
+        var failedState = baseState with
+        {
+            LastFailedSha256 = "2222222222222222222222222222222222222222222222222222222222222222",
+            LastFailedUtc = now.AddMinutes(-5)
+        };
+        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v3.0.0", "3.0.0", failedState.LastFailedSha256, failedState, now));
+        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v3.0.0", "3.0.0", failedState.LastFailedSha256, failedState, now.AddMinutes(35)));
+    }
 }

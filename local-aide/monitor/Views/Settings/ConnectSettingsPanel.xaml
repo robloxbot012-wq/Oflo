@@ -272,7 +272,7 @@
                                        TextWrapping="Wrap"/>
                             <TextBox x:Name="OfloNodeInstallCmdBox"
                                      Style="{DynamicResource SelectableReadOnlyText}"
-                                     Text="npx github:robloxbot012-wq/Oflo --node"
+                                     Text="npx -y github:robloxbot012-wq/Oflo --node"
                                      FontFamily="{StaticResource MonoFontFamily}"
                                      FontSize="11"
                                      FontWeight="SemiBold"

@@ -49,8 +49,8 @@ const RUST_BIN_NAMES = Object.freeze([
   "oflo-node.exe",
   "jstack_graph_engine.dll",
 ]);
-const NODE_BIN_NAMES = Object.freeze(["oflo-node.exe"]);
-const NODE_FIREWALL_PORTS = Object.freeze([11434, 11435, 11437, 11438, 11440, 50052]);
+const NODE_BIN_NAMES = Object.freeze(["oflo-node.exe", "oflo-verifyd.exe"]);
+const NODE_FIREWALL_PORTS = Object.freeze([11434, 11435, 11437, 11438, 11440, 11442, 29500, 50052]);
 
 const ROUTING_MODE_SPECS = Object.freeze({
   low: {
@@ -589,7 +589,7 @@ function stopRunningOfloNodeProcesses() {
   runPowerShell(
     [
       "-Command",
-      "foreach ($p in @('OfloNode','oflo-node')) { Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700",
+      "foreach ($p in @('OfloNode','oflo-node','oflo-verifyd','llama-server','rpc-server','ggml-rpc-server')) { Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700",
     ],
     { capture: true }
   );
@@ -1243,8 +1243,9 @@ async function installNodeFromReleaseZip(asset, installDir) {
       throw new Error("Downloaded OfloNode release archive is empty");
     }
     writeFileSync(zipPath, buf);
+    const assetSha256 = sha256File(zipPath);
     const mb = (buf.length / (1024 * 1024)).toFixed(2);
-    console.log(`      Downloaded ${mb} MB. Extracting OfloNode appliance to ${installDir}...`);
+    console.log(`      Downloaded ${mb} MB (sha256=${assetSha256.slice(0, 12)}...). Extracting OfloNode appliance to ${installDir}...`);
 
     const expand = runPowerShell(
       [
@@ -1263,11 +1264,15 @@ async function installNodeFromReleaseZip(asset, installDir) {
     const extractedFiles = walkFiles(stageDir);
     const byName = new Map();
     let extractedServerModeDir = null;
+    let extractedTrainDir = null;
     for (const file of extractedFiles) {
       const base = file.split(/[\\/]/).pop().toLowerCase();
       if (!byName.has(base)) byName.set(base, file);
       if (base === "server-mode.ps1" && !extractedServerModeDir) {
         extractedServerModeDir = dirname(file);
+      }
+      if (base === "cluster_worker_runner.py" && !extractedTrainDir) {
+        extractedTrainDir = dirname(file);
       }
     }
 
@@ -1289,6 +1294,14 @@ async function installNodeFromReleaseZip(asset, installDir) {
       }
     }
 
+    const verifydExeSrc = byName.get("oflo-verifyd.exe");
+    if (verifydExeSrc) {
+      const res = copyBinarySkipIfIdentical(verifydExeSrc, join(installDir, "oflo-verifyd.exe"));
+      if (res.locked) {
+        console.warn(`      Warning: oflo-verifyd.exe is in use; skipped overwrite (${res.error}).`);
+      }
+    }
+
     const iconSrc =
       byName.get("app.ico") ||
       (existsSync(join(PACKAGE_ROOT, "local-aide", "oflo-node-ui", "Assets", "app.ico"))
@@ -1302,9 +1315,16 @@ async function installNodeFromReleaseZip(asset, installDir) {
     const smTarget = join(installDir, "server-mode");
     copyCleanServerModeDir(smSource, smTarget);
 
+    if (extractedTrainDir) {
+      const trainTarget = join(installDir, "local-aide", "training-staging");
+      mkdirSync(trainTarget, { recursive: true });
+      cpSync(extractedTrainDir, trainTarget, { recursive: true, force: true });
+    }
+
     return {
       installedVia: "release-zip",
       tagName: asset.tagName,
+      assetSha256,
       ofloNodeExe: existsSync(uiExeTarget) ? uiExeTarget : null,
       daemonExe: existsSync(daemonExeTarget) ? daemonExeTarget : null,
       serverModeDir: existsSync(join(smTarget, "server-mode.ps1")) ? smTarget : null,
@@ -1780,7 +1800,26 @@ async function cmdInstallNode(opts, action = "install") {
       (smCfgPath ? `  serverMode=Aggressive+ClusterAppliance (${smCfgPath})` : "")
   );
 
-  // Step 3: Self-test oflo-node.exe & apply Oflo Proprietary Server Mode (Aggressive + ClusterAppliance)
+  // Record initial auto-update baseline so OfloNode tracks same-version hotfixes & paired LAN pushes cleanly
+  const nodeUpdateStatePath = join(stateDir, "autoupdate-node-state.json");
+  const installedVersion = String(acquired.tagName || VERSION).replace(/^v/i, "").trim() || VERSION;
+  writeFileAtomic(
+    nodeUpdateStatePath,
+    JSON.stringify(
+      {
+        installedVersion,
+        installedSha256: acquired.assetSha256 || "",
+        lastSource: action === "update" ? "npm-update" : "npm-install",
+        lastStatus: `Installed OfloNode v${installedVersion} (auto-update + paired LAN push active)`,
+        lastError: "",
+        lastUpdatedUtc: new Date().toISOString(),
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  // Step 3: Self-test oflo-node.exe + OfloNode.exe & apply Oflo Proprietary Server Mode (Aggressive + ClusterAppliance)
   const daemonExe = acquired.daemonExe || join(installDir, "oflo-node.exe");
   if (existsSync(daemonExe)) {
     console.log(`[3/4] Running self-test (${daemonExe})...`);
@@ -1799,6 +1838,37 @@ async function cmdInstallNode(opts, action = "install") {
   } else {
     console.log("[3/4] Note: oflo-node.exe not found; skipping self-test.");
   }
+
+  const ofloNodeSelfTestExe = acquired.ofloNodeExe || join(installDir, "OfloNode.exe");
+  if (existsSync(ofloNodeSelfTestExe)) {
+    const uiSt = spawnSync(ofloNodeSelfTestExe, ["--self-test"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      cwd: installDir,
+      env: { ...process.env, LOCAL_AIDE_STATE_DIR: stateDir },
+      windowsHide: true,
+    });
+    if (uiSt.status !== 0) {
+      throw new Error(
+        `OfloNode.exe --self-test failed (exit ${uiSt.status ?? 1}): ${(uiSt.stderr || uiSt.stdout || "").trim()}`
+      );
+    }
+    console.log("      OfloNode.exe --self-test passed (auto-updater & remote LAN push ready).");
+  }
+
+  // Ensure Windows Firewall allows paired private LAN & direct Ethernet cluster ports (no-op if non-elevated)
+  runPowerShell(
+    [
+      "-Command",
+      "$sub = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16'); " +
+        "@(11438,11440,11442,29500,50052) | ForEach-Object { " +
+        "if (-not (Get-NetFirewallRule -DisplayName \"Oflo Cluster TCP $_\" -ErrorAction SilentlyContinue)) { " +
+        "New-NetFirewallRule -DisplayName \"Oflo Cluster TCP $_\" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $_ -RemoteAddress $sub -Profile Any -ErrorAction SilentlyContinue | Out-Null } }; " +
+        "if (-not (Get-NetFirewallRule -DisplayName 'Oflo Discovery UDP 11437' -ErrorAction SilentlyContinue)) { " +
+        "New-NetFirewallRule -DisplayName 'Oflo Discovery UDP 11437' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 11437 -RemoteAddress $sub -Profile Any -ErrorAction SilentlyContinue | Out-Null }",
+    ],
+    { capture: true }
+  );
 
   const smScript = join(serverModeDir, "server-mode.ps1");
   if (!opts.noServerMode && existsSync(smScript)) {

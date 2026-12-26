@@ -3,39 +3,72 @@ using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace OfloNode.Services;
 
+public sealed record NodeAutoUpdateState(
+    [property: JsonPropertyName("installedVersion")] string InstalledVersion = "",
+    [property: JsonPropertyName("installedSha256")] string InstalledSha256 = "",
+    [property: JsonPropertyName("lastSource")] string LastSource = "",
+    [property: JsonPropertyName("lastStatus")] string LastStatus = "",
+    [property: JsonPropertyName("lastError")] string LastError = "",
+    [property: JsonPropertyName("lastFailedSha256")] string LastFailedSha256 = "",
+    [property: JsonPropertyName("lastFailedUtc")] DateTimeOffset? LastFailedUtc = null,
+    [property: JsonPropertyName("lastUpdatedUtc")] string LastUpdatedUtc = "");
+
 /// <summary>
-/// Built-in automatic self-updater for the standalone OfloNode Cluster Appliance.
-/// Checks GitHub Releases for <c>oflo-node-win-x64.zip</c>, verifies the downloaded
-/// <c>OfloNode.exe --self-test</c> before replacing, then overwrites every taskbar-pinned
-/// and installed <c>OfloNode.exe</c> + <c>oflo-node.exe</c> + <c>server-mode/</c> in place
-/// and relaunches cleanly.
+/// Built-in fault-tolerant automatic self-updater for the standalone OfloNode Cluster Appliance.
+/// Supports:
+/// - GitHub Releases polling (API + web-redirect fallback) with <c>SHA256SUMS.txt</c> digest verification
+///   so both newer SemVer tags AND same-version hotfix refreshes update automatically;
+/// - 3x download retry with exponential backoff;
+/// - Active cluster training deferral check via <c>127.0.0.1:11438/oflo/node/status</c>;
+/// - Dual pre-flight self-test (<c>oflo-node.exe --self-test</c> + <c>OfloNode.exe --self-test</c>);
+/// - Atomic replacement across all installed/pinned paths + <c>.rollback.bak</c> 12s post-launch health guard
+///   that automatically restores the previous known-good build if the new build fails to boot.
 /// </summary>
 public sealed class NodeAutoUpdateService : IDisposable
 {
     public const string DefaultReleaseApiUrl = "https://api.github.com/repos/robloxbot012-wq/Oflo/releases/latest";
     public const string DefaultAssetName = "oflo-node-win-x64.zip";
+    public const string DefaultChecksumsAssetName = "SHA256SUMS.txt";
     private static readonly Regex SemVerRegex = new(@"(\d+)\.(\d+)\.(\d+)", RegexOptions.Compiled);
+    private static readonly TimeSpan FailedCooldown = TimeSpan.FromMinutes(30);
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
 
     private readonly HttpClient _http;
     private readonly Action _requestShutdown;
     private readonly string _currentVersion;
+    private readonly string _stateDir;
+    private readonly string _statePath;
     private CancellationTokenSource? _cts;
     private bool _disposed;
 
     public string CurrentVersion => _currentVersion;
+    public string StatePath => _statePath;
 
-    public NodeAutoUpdateService(Action? requestShutdown = null, string? currentVersionOverride = null)
+    public NodeAutoUpdateService(
+        Action? requestShutdown = null,
+        string? currentVersionOverride = null,
+        string? stateDirOverride = null)
     {
         _requestShutdown = requestShutdown ?? (() => { });
         _currentVersion = !string.IsNullOrWhiteSpace(currentVersionOverride)
             ? currentVersionOverride.Trim()
             : ResolveCurrentVersion();
+        _stateDir = !string.IsNullOrWhiteSpace(stateDirOverride)
+            ? stateDirOverride
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "local-aide", "state");
+        _statePath = Path.Combine(_stateDir, "autoupdate-node-state.json");
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
     }
 
@@ -72,6 +105,97 @@ public sealed class NodeAutoUpdateService : IDisposable
     public static bool IsNewerVersion(string? remote, string? current)
         => TryParseSemVer(remote, out var r) && TryParseSemVer(current, out var c) && r > c;
 
+    public static bool IsSameOrNewerVersion(string? remote, string? current)
+        => TryParseSemVer(remote, out var r) && TryParseSemVer(current, out var c) && r >= c;
+
+    public static string ParseSha256ForAsset(string? sumsText, string assetName)
+    {
+        if (string.IsNullOrWhiteSpace(sumsText) || string.IsNullOrWhiteSpace(assetName))
+            return "";
+        foreach (string rawLine in sumsText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = rawLine.Trim();
+            if (line.Length < 65) continue;
+            var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) continue;
+            string hash = parts[0].Trim().ToLowerInvariant();
+            string name = parts[^1].Trim().TrimStart('*');
+            if (hash.Length == 64 && Regex.IsMatch(hash, "^[0-9a-f]{64}$")
+                && name.Equals(assetName, StringComparison.OrdinalIgnoreCase))
+            {
+                return hash;
+            }
+        }
+        return "";
+    }
+
+    public static string ComputeFileSha256(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var sha = SHA256.Create();
+        return Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
+    }
+
+    public NodeAutoUpdateState LoadState()
+    {
+        try
+        {
+            if (File.Exists(_statePath))
+            {
+                string raw = File.ReadAllText(_statePath, Encoding.UTF8).TrimStart('\uFEFF');
+                return JsonSerializer.Deserialize<NodeAutoUpdateState>(raw, JsonOpts) ?? new NodeAutoUpdateState();
+            }
+        }
+        catch { }
+        return new NodeAutoUpdateState();
+    }
+
+    public void SaveState(NodeAutoUpdateState state)
+    {
+        try
+        {
+            Directory.CreateDirectory(_stateDir);
+            string tmp = $"{_statePath}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(state, JsonOpts), new UTF8Encoding(false));
+            File.Move(tmp, _statePath, overwrite: true);
+        }
+        catch { }
+    }
+
+    public static bool ShouldApplyRelease(
+        string remoteTag,
+        string currentVersion,
+        string? remoteAssetSha256,
+        NodeAutoUpdateState state,
+        DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(remoteTag) || !IsSameOrNewerVersion(remoteTag, currentVersion))
+            return false;
+
+        string cleanSha = (remoteAssetSha256 ?? "").Trim().ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(cleanSha)
+            && !string.IsNullOrWhiteSpace(state.LastFailedSha256)
+            && cleanSha.Equals(state.LastFailedSha256, StringComparison.OrdinalIgnoreCase)
+            && state.LastFailedUtc.HasValue
+            && nowUtc - state.LastFailedUtc.Value < FailedCooldown)
+        {
+            return false;
+        }
+
+        if (IsNewerVersion(remoteTag, currentVersion))
+            return true;
+
+        // Same-version hotfix refresh detection (e.g. v3.0.0 asset updated with newer SHA-256)
+        if (!string.IsNullOrWhiteSpace(cleanSha)
+            && !string.IsNullOrWhiteSpace(state.InstalledSha256)
+            && !cleanSha.Equals(state.InstalledSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     public void StartBackgroundLoop()
     {
         if (_disposed || _cts != null) return;
@@ -79,7 +203,7 @@ public sealed class NodeAutoUpdateService : IDisposable
         var ct = _cts.Token;
         _ = Task.Run(async () =>
         {
-            try { await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false); }
+            try { await Task.Delay(TimeSpan.FromSeconds(8), ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { return; }
 
             while (!ct.IsCancellationRequested)
@@ -87,10 +211,36 @@ public sealed class NodeAutoUpdateService : IDisposable
                 try { await CheckAndApplyAsync(ct).ConfigureAwait(false); }
                 catch { }
 
-                try { await Task.Delay(TimeSpan.FromMinutes(15), ct).ConfigureAwait(false); }
+                try { await Task.Delay(TimeSpan.FromMinutes(10), ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
         }, ct);
+    }
+
+    private async Task<bool> IsLocalNodeTrainingActiveAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:11438/oflo/node/status");
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(2));
+            using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return false;
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false));
+            if (doc.RootElement.TryGetProperty("trainingActive", out var ta) && ta.ValueKind == JsonValueKind.True)
+                return true;
+            if (doc.RootElement.TryGetProperty("workerPhase", out var wp))
+            {
+                string phase = (wp.GetString() ?? "").Trim();
+                if (phase.Equals("training", StringComparison.OrdinalIgnoreCase)
+                    || phase.Equals("syncing", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
     }
 
     public async Task<bool> CheckAndApplyAsync(CancellationToken ct = default)
@@ -101,6 +251,7 @@ public sealed class NodeAutoUpdateService : IDisposable
 
         string tag = "";
         string? downloadUrl = null;
+        string? checksumsUrl = null;
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
@@ -118,11 +269,11 @@ public sealed class NodeAutoUpdateService : IDisposable
                     foreach (var a in assets.EnumerateArray())
                     {
                         string name = a.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+                        string? url = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
                         if (name.Equals(DefaultAssetName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            downloadUrl = a.TryGetProperty("browser_download_url", out var uEl) ? uEl.GetString() : null;
-                            break;
-                        }
+                            downloadUrl = url;
+                        else if (name.Equals(DefaultChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
+                            checksumsUrl = url;
                     }
                 }
             }
@@ -143,12 +294,39 @@ public sealed class NodeAutoUpdateService : IDisposable
                 if (tagMatch.Success)
                 {
                     tag = Uri.UnescapeDataString(tagMatch.Groups[1].Value).Trim();
-                    downloadUrl = $"https://github.com/{slug}/releases/download/{Uri.EscapeDataString(tag)}/{DefaultAssetName}";
+                    string escTag = Uri.EscapeDataString(tag);
+                    downloadUrl = $"https://github.com/{slug}/releases/download/{escTag}/{DefaultAssetName}";
+                    checksumsUrl ??= $"https://github.com/{slug}/releases/download/{escTag}/{DefaultChecksumsAssetName}";
                 }
             }
         }
 
-        if (string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(downloadUrl) || !IsNewerVersion(tag, _currentVersion))
+        if (string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(downloadUrl))
+            return false;
+
+        string expectedSha = "";
+        if (!string.IsNullOrWhiteSpace(checksumsUrl))
+        {
+            try
+            {
+                using var shaReq = new HttpRequestMessage(HttpMethod.Get, checksumsUrl);
+                shaReq.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
+                using var shaResp = await _http.SendAsync(shaReq, ct).ConfigureAwait(false);
+                if (shaResp.IsSuccessStatusCode)
+                {
+                    expectedSha = ParseSha256ForAsset(
+                        await shaResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false),
+                        DefaultAssetName);
+                }
+            }
+            catch { }
+        }
+
+        var prevState = LoadState();
+        if (!ShouldApplyRelease(tag, _currentVersion, expectedSha, prevState, DateTimeOffset.UtcNow))
+            return false;
+
+        if (await IsLocalNodeTrainingActiveAsync(ct).ConfigureAwait(false))
             return false;
 
         string latestVer = TryParseSemVer(tag, out var parsed) ? $"{parsed.Major}.{parsed.Minor}.{parsed.Build}" : tag.TrimStart('v');
@@ -159,33 +337,72 @@ public sealed class NodeAutoUpdateService : IDisposable
 
         try
         {
-            using (var dlReq = new HttpRequestMessage(HttpMethod.Get, downloadUrl))
+            bool downloaded = false;
+            for (int attempt = 1; attempt <= 3; attempt++)
             {
-                dlReq.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
-                using var dlResp = await _http.SendAsync(dlReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                if (!dlResp.IsSuccessStatusCode) return false;
-                await using var net = await dlResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                await using var fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
-                await net.CopyToAsync(fs, ct).ConfigureAwait(false);
+                try
+                {
+                    using var dlReq = new HttpRequestMessage(HttpMethod.Get, downloadUrl);
+                    dlReq.Headers.TryAddWithoutValidation("User-Agent", $"OfloNode/{_currentVersion}");
+                    using var dlResp = await _http.SendAsync(dlReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    if (!dlResp.IsSuccessStatusCode)
+                        throw new InvalidOperationException($"HTTP {(int)dlResp.StatusCode}");
+                    await using var net = await dlResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    await using var fs = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
+                    await net.CopyToAsync(fs, ct).ConfigureAwait(false);
+                    await fs.FlushAsync(ct).ConfigureAwait(false);
+                    downloaded = true;
+                    break;
+                }
+                catch when (attempt < 3 && !ct.IsCancellationRequested)
+                {
+                    await Task.Delay(1500 * attempt, ct).ConfigureAwait(false);
+                }
+            }
+            if (!downloaded) return false;
+
+            string actualSha = ComputeFileSha256(zipPath);
+            if (!string.IsNullOrWhiteSpace(expectedSha)
+                && !actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                SaveState(prevState with
+                {
+                    LastFailedSha256 = expectedSha,
+                    LastFailedUtc = DateTimeOffset.UtcNow,
+                    LastError = $"SHA-256 mismatch ({actualSha} != {expectedSha})"
+                });
+                return false;
             }
 
             ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
             string? stagedExe = Directory.EnumerateFiles(extractDir, "OfloNode.exe", SearchOption.AllDirectories).FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(stagedExe) || new FileInfo(stagedExe).Length < 1024 * 1024)
+            string? stagedDaemon = Directory.EnumerateFiles(extractDir, "oflo-node.exe", SearchOption.AllDirectories).FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(stagedExe) || new FileInfo(stagedExe).Length < 512 * 1024)
                 return false;
 
-            var stPsi = new ProcessStartInfo
+            foreach (string? testBin in new[] { stagedDaemon, stagedExe })
             {
-                FileName = stagedExe,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(stagedExe) ?? extractDir
-            };
-            stPsi.ArgumentList.Add("--self-test");
-            using (var st = Process.Start(stPsi))
-            {
+                if (string.IsNullOrWhiteSpace(testBin)) continue;
+                var stPsi = new ProcessStartInfo
+                {
+                    FileName = testBin,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = Path.GetDirectoryName(testBin) ?? extractDir
+                };
+                stPsi.ArgumentList.Add("--self-test");
+                stPsi.Environment["LOCAL_AIDE_STATE_DIR"] = _stateDir;
+                using var st = Process.Start(stPsi);
                 if (st == null || !st.WaitForExit(90_000) || st.ExitCode != 0)
+                {
+                    SaveState(prevState with
+                    {
+                        LastFailedSha256 = actualSha,
+                        LastFailedUtc = DateTimeOffset.UtcNow,
+                        LastError = $"Self-test failed on {Path.GetFileName(testBin)}"
+                    });
                     return false;
+                }
             }
 
             string primaryExe = Environment.ProcessPath
@@ -204,9 +421,11 @@ $extractDir = {Q(extractDir)}
 $primaryExe = {Q(primaryExe)}
 $primaryDir = {Q(primaryDir)}
 $newVersion = {Q(latestVer)}
+$newSha = {Q(actualSha)}
 $cleanupDir = {Q(workDir)}
-$stateDir = Join-Path $env:USERPROFILE 'local-aide\state'
+$stateDir = {Q(_stateDir)}
 $logPath = Join-Path $stateDir 'autoupdate-node-apply.log'
+$stateJsonPath = Join-Path $stateDir 'autoupdate-node-state.json'
 try {{ New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }} catch {{ }}
 
 function Write-ApplyLog([string]$msg) {{
@@ -215,39 +434,58 @@ function Write-ApplyLog([string]$msg) {{
     }} catch {{ }}
 }}
 
+function Stop-NodeWorkers {{
+    foreach ($pn in @('OfloNode','oflo-node','oflo-verifyd','llama-server','rpc-server','ggml-rpc-server')) {{
+        Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }}
+}}
+
 function Copy-WithRetry([string]$src, [string]$dst) {{
     $parent = Split-Path -Parent $dst
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null }}
     $tmpDst = ""$dst.updating.$([Guid]::NewGuid().ToString('N').Substring(0,8))""
-    for ($a = 1; $a -le 20; $a++) {{
+    for ($a = 1; $a -le 24; $a++) {{
         try {{
             Copy-Item -LiteralPath $src -Destination $tmpDst -Force
             Move-Item -LiteralPath $tmpDst -Destination $dst -Force
             return $true
         }} catch {{
             try {{ if (Test-Path -LiteralPath $tmpDst) {{ Remove-Item -LiteralPath $tmpDst -Force -ErrorAction SilentlyContinue }} }} catch {{ }}
-            if ($a % 4 -eq 0) {{
-                foreach ($pn in @('OfloNode','oflo-node','oflo-verifyd')) {{
-                    Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-                }}
-            }}
-            if ($a -eq 20) {{ Write-ApplyLog ""Copy failed after 20 attempts: $src -> $dst ($($_.Exception.Message))"" }}
+            if ($a % 4 -eq 0) {{ Stop-NodeWorkers }}
+            if ($a -eq 24) {{ Write-ApplyLog ""Copy failed after 24 attempts: $src -> $dst ($($_.Exception.Message))"" }}
             Start-Sleep -Milliseconds 500
         }}
     }}
     return $false
 }}
 
-Write-ApplyLog ""Starting OfloNode apply to v$newVersion (parentPid=$parentPid, primaryExe=$primaryExe)""
+function Launch-NodeExe([string]$exePath, [string]$workDir) {{
+    $cmdLine = {(startedMinimized ? "'\"' + $exePath + '\" --minimized'" : "'\"' + $exePath + '\"'")}
+    try {{
+        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $workDir }}
+        if ($null -ne $cim -and $cim.ReturnValue -eq 0) {{
+            Write-ApplyLog ""Relaunched via Win32_Process: $cmdLine (pid=$($cim.ProcessId))""
+            return $true
+        }}
+    }} catch {{ }}
+    try {{
+        {(startedMinimized ? "Start-Process -FilePath $exePath -ArgumentList '--minimized' -WorkingDirectory $workDir" : "Start-Process -FilePath $exePath -WorkingDirectory $workDir")}
+        Write-ApplyLog ""Relaunched via Start-Process: $cmdLine""
+        return $true
+    }} catch {{
+        Write-ApplyLog ""Relaunch failed: $($_.Exception.Message)""
+        return $false
+    }}
+}}
+
+Write-ApplyLog ""Starting OfloNode apply to v$newVersion (sha=$newSha, parentPid=$parentPid, primaryExe=$primaryExe)""
 
 for ($i = 0; $i -lt 30; $i++) {{
     if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 300
 }}
-foreach ($p in @('OfloNode','oflo-node','oflo-verifyd')) {{
-    Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-}}
-Start-Sleep -Milliseconds 700
+Stop-NodeWorkers
+Start-Sleep -Milliseconds 800
 
 $targets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 [void]$targets.Add($primaryExe)
@@ -267,20 +505,32 @@ try {{
     }}
 }} catch {{ }}
 
+$uiBak = ""$primaryExe.rollback.bak""
+$daemonPrimary = Join-Path $primaryDir 'oflo-node.exe'
+$daemonBak = ""$daemonPrimary.rollback.bak""
+if (Test-Path -LiteralPath $primaryExe) {{ Copy-Item -LiteralPath $primaryExe -Destination $uiBak -Force -ErrorAction SilentlyContinue }}
+if (Test-Path -LiteralPath $daemonPrimary) {{ Copy-Item -LiteralPath $daemonPrimary -Destination $daemonBak -Force -ErrorAction SilentlyContinue }}
+
 $stagedUi = Get-ChildItem -LiteralPath $extractDir -Filter 'OfloNode.exe' -Recurse -File | Select-Object -First 1
 $stagedDaemon = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-node.exe' -Recurse -File | Select-Object -First 1
 $stagedVerifyd = Get-ChildItem -LiteralPath $extractDir -Filter 'oflo-verifyd.exe' -Recurse -File | Select-Object -First 1
 $stagedIcon = Get-ChildItem -LiteralPath $extractDir -Filter 'app.ico' -Recurse -File | Select-Object -First 1
 $smEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'server-mode.ps1' -Recurse -File | Select-Object -First 1
+$trainEntry = Get-ChildItem -LiteralPath $extractDir -Filter 'cluster_worker_runner.py' -Recurse -File | Select-Object -First 1
 
+$allOk = $true
 foreach ($targetExe in $targets) {{
     $dir = Split-Path -Parent $targetExe
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     if ($stagedUi) {{
         $okUi = Copy-WithRetry $stagedUi.FullName $targetExe
+        if (-not $okUi) {{ $allOk = $false }}
         Write-ApplyLog ""Replaced OfloNode.exe target $targetExe : ok=$okUi""
     }}
-    if ($stagedDaemon) {{ [void](Copy-WithRetry $stagedDaemon.FullName (Join-Path $dir 'oflo-node.exe')) }}
+    if ($stagedDaemon) {{
+        $okD = Copy-WithRetry $stagedDaemon.FullName (Join-Path $dir 'oflo-node.exe')
+        if (-not $okD) {{ $allOk = $false }}
+    }}
     if ($stagedVerifyd) {{ [void](Copy-WithRetry $stagedVerifyd.FullName (Join-Path $dir 'oflo-verifyd.exe')) }}
     if ($stagedIcon) {{ [void](Copy-WithRetry $stagedIcon.FullName (Join-Path $dir 'app.ico')) }}
     if ($smEntry) {{
@@ -290,6 +540,13 @@ foreach ($targetExe in $targets) {{
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $smDst $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
         }}
     }}
+    if ($trainEntry) {{
+        $trDst = Join-Path $dir 'local-aide\training-staging'
+        New-Item -ItemType Directory -Path $trDst -Force | Out-Null
+        Get-ChildItem -LiteralPath $trainEntry.DirectoryName | ForEach-Object {{
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $trDst $_.Name) -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+    }}
 }}
 
 $uk = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OfloNode'
@@ -297,20 +554,56 @@ if (Test-Path -LiteralPath $uk) {{
     Set-ItemProperty -Path $uk -Name 'DisplayVersion' -Value $newVersion -ErrorAction SilentlyContinue
 }}
 
+$launched = $false
 if (Test-Path -LiteralPath $primaryExe) {{
-    $cmdLine = {(startedMinimized ? "'\"' + $primaryExe + '\" --minimized'" : "'\"' + $primaryExe + '\"'")}
-    try {{
-        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = $cmdLine; CurrentDirectory = $primaryDir }}
-        if ($null -eq $cim -or $cim.ReturnValue -ne 0) {{ throw ""Win32_Process Create returned $($cim.ReturnValue)"" }}
-        Write-ApplyLog ""Relaunched via Win32_Process: $cmdLine (pid=$($cim.ProcessId))""
-    }} catch {{
-        {(startedMinimized ? "Start-Process -FilePath $primaryExe -ArgumentList '--minimized' -WorkingDirectory $primaryDir" : "Start-Process -FilePath $primaryExe -WorkingDirectory $primaryDir")}
-        Write-ApplyLog ""Relaunched via Start-Process: $cmdLine""
+    $launched = Launch-NodeExe $primaryExe $primaryDir
+}}
+
+$healthy = $false
+if ($launched -and $allOk) {{
+    for ($h = 0; $h -lt 24; $h++) {{
+        Start-Sleep -Milliseconds 500
+        try {{
+            $r = Invoke-RestMethod -Uri 'http://127.0.0.1:11438/oflo/node/status' -TimeoutSec 2 -ErrorAction Stop
+            if ($null -ne $r) {{ $healthy = $true; break }}
+        }} catch {{ }}
     }}
 }}
+
+if ($healthy) {{
+    $stateObj = @{{
+        installedVersion = $newVersion
+        installedSha256 = $newSha
+        lastSource = 'github-release'
+        lastStatus = ""Updated to v$newVersion (GitHub Releases)""
+        lastError = ''
+        lastUpdatedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+    }}
+    try {{ ($stateObj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $stateJsonPath -Encoding UTF8 }} catch {{ }}
+    Remove-Item -LiteralPath $uiBak,$daemonBak -Force -ErrorAction SilentlyContinue
+    Write-ApplyLog ""Apply complete & verified healthy for OfloNode v$newVersion""
+}} else {{
+    Write-ApplyLog ""WARNING: New OfloNode v$newVersion failed post-launch health check; rolling back!""
+    Stop-NodeWorkers
+    Start-Sleep -Milliseconds 600
+    if (Test-Path -LiteralPath $uiBak) {{ [void](Copy-WithRetry $uiBak $primaryExe) }}
+    if (Test-Path -LiteralPath $daemonBak) {{ [void](Copy-WithRetry $daemonBak $daemonPrimary) }}
+    if (Test-Path -LiteralPath $primaryExe) {{ [void](Launch-NodeExe $primaryExe $primaryDir) }}
+    $failObj = @{{
+        installedVersion = ''
+        installedSha256 = ''
+        lastSource = 'github-release'
+        lastStatus = ""Rolled back failed update v$newVersion""
+        lastError = 'post_launch_health_check_failed'
+        lastFailedSha256 = $newSha
+        lastFailedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+        lastUpdatedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+    }}
+    try {{ ($failObj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $stateJsonPath -Encoding UTF8 }} catch {{ }}
+}}
+
 Start-Sleep -Seconds 2
 Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
-Write-ApplyLog ""Apply complete for OfloNode v$newVersion""
 ";
             File.WriteAllText(scriptPath, ps, new UTF8Encoding(false));
 

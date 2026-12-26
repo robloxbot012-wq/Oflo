@@ -310,6 +310,7 @@ public partial class App : System.Windows.Application
                 controlClient: ctrlClient);
 
             var res = await updater.SyncPairedServerUpdateAsync(forcePush: forcePush).ConfigureAwait(false);
+            int nodesPushed = await updater.SyncPairedClusterNodesUpdateAsync(forcePush: forcePush).ConfigureAwait(false);
             var payload = new
             {
                 ok = res.Ok,
@@ -319,7 +320,8 @@ public partial class App : System.Windows.Application
                 hostVersion = res.HostVersion,
                 serverVersion = res.ServerVersion,
                 serverLabel = res.ServerLabel,
-                message = res.Message,
+                clusterNodesPushed = nodesPushed,
+                message = nodesPushed > 0 ? $"{res.Message} (+ {nodesPushed} paired OfloNode PC(s) updated)" : res.Message,
                 timestampUtc = DateTimeOffset.UtcNow.ToString("o")
             };
             File.WriteAllText(statusPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));

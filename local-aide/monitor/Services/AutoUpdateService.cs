@@ -382,6 +382,7 @@ public sealed class AutoUpdateService : IDisposable
                         if (!localRes.RestartInitiated)
                         {
                             await SyncPairedServerUpdateAsync(forcePush: false, ct).ConfigureAwait(false);
+                            await SyncPairedClusterNodesUpdateAsync(forcePush: false, ct).ConfigureAwait(false);
                         }
                     }
                 }
@@ -404,6 +405,7 @@ public sealed class AutoUpdateService : IDisposable
                 if (!_disposed && _isAutoUpdateEnabled())
                 {
                     await SyncPairedServerUpdateAsync(forcePush: false).ConfigureAwait(false);
+                    await SyncPairedClusterNodesUpdateAsync(forcePush: false).ConfigureAwait(false);
                 }
             }
             catch { }
@@ -1043,6 +1045,237 @@ public sealed class AutoUpdateService : IDisposable
                 try { if (Directory.Exists(tempBundleDir)) Directory.Delete(tempBundleDir, recursive: true); } catch { }
             }
             _peerSyncGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Automatically discovers paired standalone OfloNode cluster PCs from the active cluster daemon
+    /// (:11438/oflo/cluster/status) and pushes the latest verified <c>oflo-node-win-x64.zip</c> over LAN/Ethernet
+    /// whenever a paired node is running an older version or mismatched SHA-256 (works even if the cluster PC has zero internet).
+    /// </summary>
+    public async Task<int> SyncPairedClusterNodesUpdateAsync(bool forcePush = false, CancellationToken ct = default)
+    {
+        if (_disposed || _configStore == null || _controlClient == null)
+            return 0;
+
+        int pushedCount = 0;
+        try
+        {
+            var cfg = _configStore.Load();
+            if (cfg.Role != OfloRole.Cluster && cfg.Role != OfloRole.Host)
+                return 0;
+
+            var secrets = _configStore.LoadSecrets();
+            bool isServer = cfg.Role == OfloRole.Host || OfloConfigStore.IsClusterServer(cfg);
+            string token = isServer
+                ? (secrets.HostAuthToken ?? "").Trim()
+                : (!string.IsNullOrWhiteSpace(secrets.PairedHostToken) ? secrets.PairedHostToken.Trim() : (secrets.HostAuthToken ?? "").Trim());
+            if (string.IsNullOrWhiteSpace(token))
+                return 0;
+
+            string coordIp = isServer ? "127.0.0.1" : (cfg.LanHost?.Ip ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(coordIp))
+                return 0;
+
+            var peerIps = await DiscoverPairedClusterNodeIpsAsync(coordIp, 11438, token, ct).ConfigureAwait(false);
+            if (peerIps.Count == 0)
+                return 0;
+
+            var candidateNodes = new List<(string Ip, OfloNodeUpdateStatusResponse Status)>();
+            foreach (string ip in peerIps)
+            {
+                var st = await _controlClient.GetNodeUpdateStatusAsync(ip, 11438, token, ct).ConfigureAwait(false);
+                if (st.Ok && st.Data != null && st.Data.StandaloneNode && !st.Data.Updating)
+                {
+                    candidateNodes.Add((ip, st.Data));
+                }
+            }
+            if (candidateNodes.Count == 0)
+                return 0;
+
+            var (nodeZipPath, nodeZipVer, nodeZipSha) = await ResolveOrCacheNodeUpdateZipAsync(ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(nodeZipPath) || !File.Exists(nodeZipPath) || string.IsNullOrWhiteSpace(nodeZipSha))
+                return 0;
+
+            foreach (var (ip, remote) in candidateNodes)
+            {
+                string remoteVer = NormalizeSemVer(remote.AppVersion);
+                bool versionNewer = IsNewerVersion(nodeZipVer, remoteVer);
+                bool shaChanged = !string.IsNullOrWhiteSpace(remote.InstalledSha256)
+                    && !nodeZipSha.Equals(remote.InstalledSha256.Trim(), StringComparison.OrdinalIgnoreCase)
+                    && !IsNewerVersion(remoteVer, nodeZipVer);
+                bool unrecordedSha = string.IsNullOrWhiteSpace(remote.InstalledSha256)
+                    && (versionNewer || forcePush);
+
+                if (!forcePush && !versionNewer && !shaChanged && !unrecordedSha)
+                    continue;
+
+                var pushRes = await _controlClient.PushNodeUpdateArchiveAsync(
+                    zipPath: nodeZipPath,
+                    targetVersion: nodeZipVer,
+                    sha256Hex: nodeZipSha,
+                    peerIp: ip,
+                    clusterPort: 11438,
+                    force: forcePush,
+                    bearerTokenOverride: token,
+                    ct: ct).ConfigureAwait(false);
+                if (pushRes.Ok && pushRes.Data != null && pushRes.Data.Ok && pushRes.Data.RestartInitiated)
+                    pushedCount++;
+            }
+        }
+        catch { }
+        return pushedCount;
+    }
+
+    private async Task<List<string>> DiscoverPairedClusterNodeIpsAsync(
+        string coordIp,
+        int clusterPort,
+        string bearerToken,
+        CancellationToken ct)
+    {
+        var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"http://{coordIp}:{clusterPort}/oflo/cluster/status");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {bearerToken}");
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(3));
+            using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return new List<string>();
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false));
+            var root = doc.RootElement;
+
+            void TryAddIp(string? raw)
+            {
+                string ip = (raw ?? "").Trim();
+                if (string.IsNullOrWhiteSpace(ip)
+                    || ip.Equals("127.0.0.1", StringComparison.Ordinal)
+                    || ip.Equals("::1", StringComparison.Ordinal)
+                    || ip.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+                    return;
+                ips.Add(ip);
+            }
+
+            if (root.TryGetProperty("peers", out var peersEl) && peersEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var p in peersEl.EnumerateArray())
+                {
+                    if (p.TryGetProperty("online", out var onEl) && onEl.ValueKind == JsonValueKind.False)
+                        continue;
+                    if (p.TryGetProperty("preferredIp", out var pip)) TryAddIp(pip.GetString());
+                    else if (p.TryGetProperty("ip", out var ipEl)) TryAddIp(ipEl.GetString());
+                }
+            }
+            if (root.TryGetProperty("leases", out var leasesEl) && leasesEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var l in leasesEl.EnumerateArray())
+                {
+                    if (l.TryGetProperty("endpointIp", out var ep)) TryAddIp(ep.GetString());
+                    else if (l.TryGetProperty("preferredIp", out var pip)) TryAddIp(pip.GetString());
+                }
+            }
+        }
+        catch { }
+        return ips.ToList();
+    }
+
+    private async Task<(string ZipPath, string Version, string Sha256)> ResolveOrCacheNodeUpdateZipAsync(CancellationToken ct)
+    {
+        // 1. Prefer fresh local release-dist archive from this build/checkout if available
+        string? installRoot = DeriveInstallRootFromExe(Environment.ProcessPath);
+        if (!string.IsNullOrWhiteSpace(installRoot))
+        {
+            string localReleaseZip = Path.Combine(installRoot, "release-dist", $"v{_currentVersion}", "oflo-node-win-x64.zip");
+            if (File.Exists(localReleaseZip) && new FileInfo(localReleaseZip).Length > 1024 * 1024)
+            {
+                return (localReleaseZip, _currentVersion, ComputeFileSha256Safe(localReleaseZip));
+            }
+        }
+
+        // 2. Fall back to cached/downloaded official GitHub Release oflo-node-win-x64.zip
+        try
+        {
+            string cacheDir = Path.Combine(_stateDir, "node-update-cache");
+            Directory.CreateDirectory(cacheDir);
+
+            string? webLatestUrl = TryDeriveGitHubWebLatestUrl(_releaseApiUrl);
+            string tag = $"v{_currentVersion}";
+            string dlUrl = $"https://github.com/robloxbot012-wq/Oflo/releases/download/{tag}/oflo-node-win-x64.zip";
+            string sumsUrl = $"https://github.com/robloxbot012-wq/Oflo/releases/download/{tag}/SHA256SUMS.txt";
+
+            if (!string.IsNullOrWhiteSpace(webLatestUrl))
+            {
+                string repoBase = webLatestUrl[..webLatestUrl.IndexOf("/releases/latest", StringComparison.OrdinalIgnoreCase)];
+                using var req = new HttpRequestMessage(HttpMethod.Get, webLatestUrl);
+                req.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                string finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? "";
+                var m = Regex.Match(finalUrl, @"/releases/tag/([^/?#]+)", RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    tag = Uri.UnescapeDataString(m.Groups[1].Value).Trim();
+                    string esc = Uri.EscapeDataString(tag);
+                    dlUrl = $"{repoBase}/releases/download/{esc}/oflo-node-win-x64.zip";
+                    sumsUrl = $"{repoBase}/releases/download/{esc}/SHA256SUMS.txt";
+                }
+            }
+
+            string targetVer = NormalizeSemVer(tag);
+            if (targetVer == "0.0.0") targetVer = _currentVersion;
+
+            string expectedSha = "";
+            try
+            {
+                using var sr = new HttpRequestMessage(HttpMethod.Get, sumsUrl);
+                sr.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+                using var sresp = await _http.SendAsync(sr, ct).ConfigureAwait(false);
+                if (sresp.IsSuccessStatusCode)
+                {
+                    string body = await sresp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    foreach (string line in body.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var parts = line.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length >= 2 && parts[^1].TrimStart('*').Equals("oflo-node-win-x64.zip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            expectedSha = parts[0].Trim().ToLowerInvariant();
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            string cachedZip = Path.Combine(cacheDir, $"oflo-node-win-x64-{targetVer}.zip");
+            if (File.Exists(cachedZip) && new FileInfo(cachedZip).Length > 1024 * 1024)
+            {
+                string curSha = ComputeFileSha256Safe(cachedZip);
+                if (string.IsNullOrWhiteSpace(expectedSha) || curSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+                    return (cachedZip, targetVer, curSha);
+            }
+
+            string tmpZip = cachedZip + $".{Guid.NewGuid():N}.tmp";
+            using (var dlReq = new HttpRequestMessage(HttpMethod.Get, dlUrl))
+            {
+                dlReq.Headers.TryAddWithoutValidation("User-Agent", $"Oflo/{_currentVersion}");
+                using var dlResp = await _http.SendAsync(dlReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (!dlResp.IsSuccessStatusCode) return ("", "", "");
+                await using var net = await dlResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                await using var fs = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
+                await net.CopyToAsync(fs, ct).ConfigureAwait(false);
+            }
+
+            string actualSha = ComputeFileSha256Safe(tmpZip);
+            if (!string.IsNullOrWhiteSpace(expectedSha) && !actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(tmpZip); } catch { }
+                return ("", "", "");
+            }
+            File.Move(tmpZip, cachedZip, overwrite: true);
+            return (cachedZip, targetVer, actualSha);
+        }
+        catch
+        {
+            return ("", "", "");
         }
     }
 
