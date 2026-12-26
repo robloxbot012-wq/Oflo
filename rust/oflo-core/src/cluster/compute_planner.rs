@@ -2790,6 +2790,50 @@ pub struct InferencePoolPlan {
     pub reason: String,
 }
 
+/// Roofline guard preventing automatic `SpeculativeDraft` selection on model architectures where
+/// cross-PC speculative verification is empirically slower than solo decode:
+/// - Hybrid recurrent SSM / Gated DeltaNet models (`qwen4`, `qwen3.5`, `jamba`, `mamba`, `rwkv`,
+///   `bamba`) where any rejected draft token requires a second forward pass to replay recurrent state.
+/// - Sparse MoE models (`>= 16` experts or active parameter ratio `<= 0.35`, e.g. `35b-a3b`,
+///   `30b-a3b`, `mixtral:8x7b`, `deepseek`, `glm-4.5-air`, `gpt-oss`, `llama4`) where batch-of-`k`
+///   verification activates 3-5x more unique experts than solo 1-token decode.
+///
+/// Dense pure-Transformer models remain auto-enabled, and an explicit non-empty `draft_model_hint`
+/// always allows manual opt-in.
+pub fn speculative_draft_beats_solo(model_tag: &str, opts: &InferencePoolOptions) -> bool {
+    if opts
+        .draft_model_hint
+        .as_deref()
+        .is_some_and(|h| !h.trim().is_empty())
+    {
+        return true;
+    }
+    let lower = model_tag.to_ascii_lowercase();
+    let is_hybrid_recurrent = lower.contains("qwen4")
+        || lower.contains("qwen3.5")
+        || lower.contains("qwen35")
+        || lower.contains("jamba")
+        || lower.contains("mamba")
+        || lower.contains("rwkv")
+        || lower.contains("bamba")
+        || lower.contains("granite-hybrid");
+    if is_hybrid_recurrent {
+        return false;
+    }
+    let arch = ModelArchitectureSpec::infer_from_tag_and_bytes(model_tag, "", 0);
+    if opts.is_moe || arch.is_moe() {
+        let active_ratio = if arch.param_count_b > 0.0 {
+            arch.active_param_count_b / arch.param_count_b
+        } else {
+            1.0
+        };
+        if arch.num_experts >= 16 || active_ratio <= 0.35 {
+            return false;
+        }
+    }
+    true
+}
+
 fn find_compatible_draft_model<'a>(
     worker: &'a ClusterNodeCapability,
     target_model_tag: &str,
@@ -3127,6 +3171,7 @@ pub fn plan_inference_pool_with_options(
                 });
             } else if draft_assignment.is_none()
                 && !opts.draft_demoted
+                && speculative_draft_beats_solo(model_tag, opts)
                 && w.llama_cpp_ready
                 && find_compatible_draft_model(w, model_tag, opts.draft_model_hint.as_deref())
                     .is_some()
@@ -3292,6 +3337,7 @@ pub fn plan_inference_pool_with_options(
 
             if draft_assignment.is_none()
                 && !opts.draft_demoted
+                && speculative_draft_beats_solo(model_tag, opts)
                 && w.llama_cpp_ready
                 && find_compatible_draft_model(w, model_tag, opts.draft_model_hint.as_deref())
                     .is_some()
@@ -5509,5 +5555,34 @@ mod tests {
         let q_draft = find_compatible_draft_model(&worker, "qwen4-35b-a3b:iq4xs", None)
             .expect("Qwen4 must match Qwen3.5 draft");
         assert_eq!(q_draft.tag, "qwen3.5-0.8b:q4_k_m");
+    }
+
+    #[test]
+    fn roofline_guard_blocks_auto_speculative_on_hybrid_and_sparse_moe_but_allows_dense() {
+        let default_opts = InferencePoolOptions::default();
+        let moe_opts = InferencePoolOptions {
+            is_moe: true,
+            ..Default::default()
+        };
+        assert!(!speculative_draft_beats_solo("qwen4-35b-a3b:iq4xs", &moe_opts));
+        assert!(!speculative_draft_beats_solo("qwen3.5-27b:q4_k_m", &default_opts));
+        assert!(!speculative_draft_beats_solo("qwen3-30b-a3b:q4_k_m", &moe_opts));
+        assert!(!speculative_draft_beats_solo("deepseek-v2-lite-16b-a2.4b:q4_k_m", &moe_opts));
+        assert!(!speculative_draft_beats_solo("glm-4.5-air-106b-a12b:mxfp4", &moe_opts));
+        assert!(!speculative_draft_beats_solo("mixtral:8x7b-q4_k_m", &moe_opts));
+
+        // Dense pure-Transformer models remain auto-enabled
+        assert!(speculative_draft_beats_solo("qwen3-32b:q4_k_m", &default_opts));
+        assert!(speculative_draft_beats_solo("muse-glimmer-1.5:q8_0", &default_opts));
+        assert!(speculative_draft_beats_solo("gemma-3-27b:q4_k_m", &default_opts));
+        assert!(speculative_draft_beats_solo("llama-3.3-70b:q4_k_m", &default_opts));
+
+        // Explicit manual draft_model_hint override always opts in
+        let manual_opts = InferencePoolOptions {
+            is_moe: true,
+            draft_model_hint: Some("qwen3.5-0.8b".to_string()),
+            ..Default::default()
+        };
+        assert!(speculative_draft_beats_solo("qwen4-35b-a3b:iq4xs", &manual_opts));
     }
 }
