@@ -160,6 +160,11 @@ Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "local-aide\scripts") -DstDir (Jo
 # Complete LoRA & DiLoCo cluster training stack (ALL scripts, configs, benchmarks, gold.jsonl, setup-venv.ps1, requirements)
 Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "local-aide\training-staging") -DstDir (Join-Path $stageOflo "local-aide\training-staging")
 
+# Hardware-agnostic containerized multi-PC training cluster stack
+if (Test-Path -LiteralPath (Join-Path $RepoRoot "training-cluster")) {
+    Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "training-cluster") -DstDir (Join-Path $stageOflo "training-cluster") -ExcludeDirs @(".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist", "build")
+}
+
 # Bundled Graphify AST engine (runtime package + metadata + license)
 Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "graphify\graphify") -DstDir (Join-Path $stageOflo "graphify\graphify")
 foreach ($gf in @("pyproject.toml", "LICENSE", "LICENSE-MIT", "NOTICE", "README.md")) {
@@ -202,6 +207,9 @@ $nodeTrainFiles = @(
 )
 foreach ($ntf in $nodeTrainFiles) {
     [void](Copy-FileSafe (Join-Path $RepoRoot "local-aide\training-staging\$ntf") (Join-Path $stageNode "local-aide\training-staging\$ntf"))
+}
+if (Test-Path -LiteralPath (Join-Path $RepoRoot "training-cluster")) {
+    Copy-TreeFiltered -SrcDir (Join-Path $RepoRoot "training-cluster") -DstDir (Join-Path $stageNode "training-cluster") -ExcludeDirs @(".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", "dist", "build")
 }
 [void](Copy-FileSafe (Join-Path $RepoRoot "scripts\install-dependencies.ps1") (Join-Path $stageNode "scripts\install-dependencies.ps1"))
 foreach ($rf in @("Install-Oflo-Dependencies.bat", "DEPENDENCIES.md", "LICENSE")) {

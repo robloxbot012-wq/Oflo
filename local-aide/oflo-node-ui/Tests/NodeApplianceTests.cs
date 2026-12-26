@@ -398,7 +398,7 @@ public sealed class NodeApplianceTests
             ""nodeId"": ""node-wifi-laptop"",
             ""machineName"": ""WIFI-LAPTOP"",
             ""daemonOnline"": true,
-            ""daemonVersion"": ""3.0.0"",
+            ""daemonVersion"": ""5.0.0"",
             ""operatingState"": ""ElasticHelper"",
             ""workerPhase"": ""training"",
             ""assignedTrainingTier"": ""full_gpu"",
@@ -489,10 +489,10 @@ public sealed class NodeApplianceTests
         Assert.DoesNotContain("zstd", wiredLine);
         Assert.Contains("TRAINING · TRAIN:FULL GPU · GPU 95% · 3.2/s · 0.5 ms", wiredLine);
 
-        // Version 3.0.0 metadata check
+        // Version 5.0.0 metadata check
         var report = NodeSelfTestRunner.Run(includeWindowSmoke: false);
-        Assert.Equal("3.0.0", report.Version);
-        Assert.Equal("3.0.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
+        Assert.Equal("5.0.0", report.Version);
+        Assert.Equal("5.0.0", NodeApplianceStatus.CreateDefaultStandby().DaemonVersion);
     }
 
     [Fact]
@@ -508,20 +508,20 @@ public sealed class NodeApplianceTests
 
         var now = DateTimeOffset.UtcNow;
         var baseState = new NodeAutoUpdateState(
-            InstalledVersion: "3.0.0",
+            InstalledVersion: "5.0.0",
             InstalledSha256: "1111111111111111111111111111111111111111111111111111111111111111");
 
         // Newer SemVer triggers update
-        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v3.0.1", "3.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
+        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v5.0.1", "5.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
 
         // Same-version hotfix with new SHA-256 triggers update
-        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v3.0.0", "3.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
+        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v5.0.0", "5.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
 
         // Same-version with identical SHA-256 is skipped
-        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v3.0.0", "3.0.0", baseState.InstalledSha256, baseState, now));
+        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v5.0.0", "5.0.0", baseState.InstalledSha256, baseState, now));
 
         // Older version is rejected even with different SHA-256
-        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v2.9.9", "3.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
+        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v4.9.9", "5.0.0", "2222222222222222222222222222222222222222222222222222222222222222", baseState, now));
 
         // Recently failed SHA-256 respects 30-min cooldown
         var failedState = baseState with
@@ -529,7 +529,7 @@ public sealed class NodeApplianceTests
             LastFailedSha256 = "2222222222222222222222222222222222222222222222222222222222222222",
             LastFailedUtc = now.AddMinutes(-5)
         };
-        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v3.0.0", "3.0.0", failedState.LastFailedSha256, failedState, now));
-        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v3.0.0", "3.0.0", failedState.LastFailedSha256, failedState, now.AddMinutes(35)));
+        Assert.False(NodeAutoUpdateService.ShouldApplyRelease("v5.0.0", "5.0.0", failedState.LastFailedSha256, failedState, now));
+        Assert.True(NodeAutoUpdateService.ShouldApplyRelease("v5.0.0", "5.0.0", failedState.LastFailedSha256, failedState, now.AddMinutes(35)));
     }
 }

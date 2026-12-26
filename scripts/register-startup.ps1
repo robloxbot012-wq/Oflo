@@ -14,7 +14,7 @@ $BundledIcon = Join-Path $InstallDir 'app.ico'
 $AssetIcon   = Join-Path $RepoRoot 'local-aide\monitor\Assets\app.ico'
 $IconPath    = if (Test-Path -LiteralPath $BundledIcon) { $BundledIcon } elseif (Test-Path -LiteralPath $AssetIcon) { $AssetIcon } else { $ExePath }
 $AppUserModelId = 'Oflo.Desktop'
-$DisplayVersion = '3.0.0'
+$DisplayVersion = '5.0.0'
 $PkgJson = Join-Path $RepoRoot 'package.json'
 if (Test-Path -LiteralPath $PkgJson) {
     try {

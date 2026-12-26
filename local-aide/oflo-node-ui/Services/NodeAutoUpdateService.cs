@@ -85,7 +85,7 @@ public sealed class NodeAutoUpdateService : IDisposable
                 return $"{av.Major}.{av.Minor}.{Math.Max(0, av.Build)}";
         }
         catch { }
-        return "3.0.0";
+        return "5.0.0";
     }
 
     public static bool TryParseSemVer(string? raw, out Version parsed)
@@ -185,7 +185,7 @@ public sealed class NodeAutoUpdateService : IDisposable
         if (IsNewerVersion(remoteTag, currentVersion))
             return true;
 
-        // Same-version hotfix refresh detection (e.g. v3.0.0 asset updated with newer SHA-256)
+        // Same-version hotfix refresh detection (e.g. v5.0.0 asset updated with newer SHA-256)
         if (!string.IsNullOrWhiteSpace(cleanSha)
             && !string.IsNullOrWhiteSpace(state.InstalledSha256)
             && !cleanSha.Equals(state.InstalledSha256, StringComparison.OrdinalIgnoreCase))
