@@ -300,6 +300,8 @@ pub async fn start_slot_guard(cfg: SlotGuardConfig) -> io::Result<SlotGuardHandl
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .no_proxy()
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(16)
         .build()

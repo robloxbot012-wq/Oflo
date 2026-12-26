@@ -585,6 +585,25 @@ pub fn build_llama_server_args(
         a.push("-tb".into());
         a.push(tb.to_string());
     }
+    let prio = cfg.get("prio").and_then(Value::as_i64).unwrap_or(2);
+    a.push("--prio".into());
+    a.push(prio.to_string());
+    let prio_batch = cfg.get("prioBatch").and_then(Value::as_i64).unwrap_or(prio);
+    a.push("--prio-batch".into());
+    a.push(prio_batch.to_string());
+    let poll = cfg.get("poll").and_then(Value::as_i64).unwrap_or(100);
+    if poll >= 0 {
+        a.push("--poll".into());
+        a.push(poll.to_string());
+    }
+    let cache_reuse = cfg
+        .get("cacheReuse")
+        .and_then(Value::as_i64)
+        .unwrap_or(256);
+    if cache_reuse > 0 {
+        a.push("--cache-reuse".into());
+        a.push(cache_reuse.to_string());
+    }
     if let Some(spec) = cfg.get("specType").and_then(Value::as_str) {
         if !spec.is_empty() && spec != "none" {
             a.push("--spec-type".into());
@@ -838,12 +857,27 @@ pub fn stage_model_shards_atomic(
 // Native Rust Engine Stack Lifecycle (Start / Stop / Health Probe / Atomic Switch)
 // ============================================================================
 
+fn shared_health_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .no_proxy()
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 /// Probes an HTTP health endpoint once (`2xx` => `true`).
 pub async fn probe_http_health(url: &str, timeout: Duration) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(timeout).build() else {
-        return false;
-    };
-    match client.get(url).send().await {
+    match shared_health_http_client()
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+    {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
     }
@@ -855,10 +889,7 @@ pub async fn wait_for_health_or_exit(
     pid: Option<u32>,
     max_wait: Duration,
 ) -> Result<bool, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = shared_health_http_client();
     let deadline = Instant::now() + max_wait;
     while Instant::now() < deadline {
         if let Some(p) = pid {
@@ -866,7 +897,7 @@ pub async fn wait_for_health_or_exit(
                 return Err(format!("Process PID {p} exited before {url} became healthy."));
             }
         }
-        if let Ok(resp) = client.get(url).send().await {
+        if let Ok(resp) = client.get(url).timeout(Duration::from_secs(2)).send().await {
             if resp.status().is_success() {
                 if let Some(p) = pid {
                     if !is_process_alive(p) {
@@ -939,40 +970,38 @@ fn kill_single_llama_pid(pid: u32, stopped: &mut Vec<String>, warnings: &mut Vec
     }
     #[cfg(windows)]
     {
-        let mut graceful = Command::new("taskkill");
-        graceful
-            .args(["/PID", &pid.to_string(), "/T"])
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+        // Fast native Win32 terminate (<5 ms) instead of spawning 2x taskkill + 1200ms poll loop.
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+        if !handle.is_null() {
+            let term_ok = unsafe { TerminateProcess(handle, 1) } != 0;
+            if term_ok {
+                let wait_rc = unsafe { WaitForSingleObject(handle, 1500) };
+                unsafe { CloseHandle(handle) };
+                if wait_rc == WAIT_OBJECT_0 || !is_process_alive(pid) {
+                    stopped.push(format!("llama-server(pid={pid})"));
+                    return;
+                }
+            } else {
+                unsafe { CloseHandle(handle) };
+            }
+        }
+        // Fallback for process trees if direct handle open failed (e.g. elevated/child tree).
+        let mut forced = Command::new("taskkill");
+        forced
+            .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        hide_window(&mut graceful);
-        let ok = graceful.status().is_ok_and(|s| s.success());
-        let mut exited = false;
-        if ok {
-            let grace_deadline = std::time::Instant::now() + Duration::from_millis(1200);
-            while std::time::Instant::now() < grace_deadline {
-                if !is_process_alive(pid) {
-                    exited = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(80));
-            }
-        }
-        if !exited {
-            let mut forced = Command::new("taskkill");
-            forced
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            hide_window(&mut forced);
-            match forced.status() {
-                Ok(st) if st.success() => stopped.push(format!("llama-server(pid={pid})")),
-                Ok(_) => {}
-                Err(e) => warnings.push(format!("taskkill pid {pid}: {e}")),
-            }
-        } else {
-            stopped.push(format!("llama-server(pid={pid})"));
+        hide_window(&mut forced);
+        match forced.status() {
+            Ok(st) if st.success() => stopped.push(format!("llama-server(pid={pid})")),
+            Ok(_) => {}
+            Err(e) => warnings.push(format!("taskkill pid {pid}: {e}")),
         }
     }
     #[cfg(not(windows))]
@@ -1346,6 +1375,13 @@ pub fn spawn_llama_server_configured(
             ls_cmd.current_dir(&use_dir);
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW (0x08000000) | HIGH_PRIORITY_CLASS (0x00000080)
+        ls_cmd.creation_flags(0x0800_0000 | 0x0000_0080);
+    }
+    #[cfg(not(windows))]
     hide_window(&mut ls_cmd);
 
     let ls_child = ls_cmd

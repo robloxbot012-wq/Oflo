@@ -1,6 +1,6 @@
 use crate::dialect::arg_val;
 use rayon::prelude::*;
-use regex::{Regex, RegexBuilder};
+use regex::{RegexBuilder, RegexSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -31,26 +31,27 @@ fn is_code_ext(path: &Path) -> bool {
     )
 }
 
-fn symbol_regexes() -> &'static [Regex] {
-    static RXS: OnceLock<Vec<Regex>> = OnceLock::new();
+fn symbol_regex_set() -> &'static RegexSet {
+    static RXS: OnceLock<RegexSet> = OnceLock::new();
     RXS.get_or_init(|| {
-        vec![
-            Regex::new(r"^\s*(export\s+)?(async\s+)?function\s+([A-Za-z0-9_$]+)\s*\([^)]*\)").unwrap(),
-            Regex::new(r"^\s*(export\s+)?(default\s+)?(abstract\s+)?(class|interface|type|enum|struct|trait)\s+([A-Za-z0-9_$]+)").unwrap(),
-            Regex::new(r"^\s*(export\s+)?const\s+([A-Za-z0-9_$]+)\s*(?::[^=]+)?=\s*(async\s+)?(\([^)]*\)|[A-Za-z0-9_$]+)(?:\s*:\s*[^=>{]+)?\s*=>").unwrap(),
-            Regex::new(r"^\s*(async\s+)?def\s+([A-Za-z0-9_]+)\s*\([^)]*\)").unwrap(),
-            Regex::new(r"^\s*function\s+([A-Za-z0-9_-]+)\s*(\([^)]*\))?").unwrap(),
-            Regex::new(r"(?i)^\s*param\s*\(").unwrap(),
-            Regex::new(r"^\s*(pub(?:\([^)]*\))?\s+)?(async\s+)?fn\s+([A-Za-z0-9_]+)").unwrap(),
-            Regex::new(r"^\s*func\s+(\([^)]+\)\s*)?([A-Za-z0-9_]+)\s*\(").unwrap(),
-            Regex::new(r"^\s*(public|private|protected|internal)\s+(static\s+)?(async\s+)?[A-Za-z0-9_<>\[\]\?]+\s+([A-Za-z0-9_]+)\s*\(").unwrap(),
-            Regex::new(r"^\s*#{1,3}\s+.+").unwrap(),
-        ]
+        RegexSet::new([
+            r"^\s*(export\s+)?(async\s+)?function\s+([A-Za-z0-9_$]+)\s*\([^)]*\)",
+            r"^\s*(export\s+)?(default\s+)?(abstract\s+)?(class|interface|type|enum|struct|trait)\s+([A-Za-z0-9_$]+)",
+            r"^\s*(export\s+)?const\s+([A-Za-z0-9_$]+)\s*(?::[^=]+)?=\s*(async\s+)?(\([^)]*\)|[A-Za-z0-9_$]+)(?:\s*:\s*[^=>{]+)?\s*=>",
+            r"^\s*(async\s+)?def\s+([A-Za-z0-9_]+)\s*\([^)]*\)",
+            r"^\s*function\s+([A-Za-z0-9_-]+)\s*(\([^)]*\))?",
+            r"(?i)^\s*param\s*\(",
+            r"^\s*(pub(?:\([^)]*\))?\s+)?(async\s+)?fn\s+([A-Za-z0-9_]+)",
+            r"^\s*func\s+(\([^)]+\)\s*)?([A-Za-z0-9_]+)\s*\(",
+            r"^\s*(public|private|protected|internal)\s+(static\s+)?(async\s+)?[A-Za-z0-9_<>\[\]\?]+\s+([A-Za-z0-9_]+)\s*\(",
+            r"^\s*#{1,3}\s+.+",
+        ])
+        .unwrap()
     })
 }
 
 fn matches_symbol(line: &str) -> bool {
-    symbol_regexes().iter().any(|re| re.is_match(line))
+    symbol_regex_set().is_match(line)
 }
 
 fn cap_output_bytes(s: &str, max_bytes: usize) -> String {
@@ -105,10 +106,11 @@ pub fn extract_skeleton(path: &Path, max_lines: usize, max_bytes: usize) -> Stri
         Ok(t) => t,
         Err(e) => return format!("=== {} (read error: {e}) ===", path.display()),
     };
-    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let mut out = vec![format!("=== SKELETON: {} ({} lines) ===", path.display(), lines.len())];
+    let line_count = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut out = vec![format!("=== SKELETON: {} ({} lines) ===", path.display(), line_count)];
     let mut count = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.trim_end_matches('\r');
         if matches_symbol(line) {
             out.push(format!("L{}: {}", idx + 1, slice_chars(line.trim_end(), 100)));
             count += 1;
@@ -120,7 +122,8 @@ pub fn extract_skeleton(path: &Path, max_lines: usize, max_bytes: usize) -> Stri
     }
     if count == 0 {
         out.push("(no top-level symbols matched; preview first 15 lines)".into());
-        for (idx, line) in lines.iter().take(15).enumerate() {
+        for (idx, raw_line) in text.split('\n').take(15).enumerate() {
+            let line = raw_line.trim_end_matches('\r');
             out.push(format!("L{}: {}", idx + 1, slice_chars(line.trim_end(), 100)));
         }
     }
@@ -156,12 +159,13 @@ pub fn build_repo_map(root_dir: &Path, max_files: usize, max_bytes: usize) -> St
                 return None;
             }
             let text = fs::read_to_string(f).ok()?;
-            let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-            let mut syms = Vec::new();
-            for (idx, l) in lines.iter().enumerate() {
+            let line_count = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+            let mut syms = Vec::with_capacity(6);
+            for (idx, raw_l) in text.split('\n').enumerate() {
                 if syms.len() >= 6 {
                     break;
                 }
+                let l = raw_l.trim_end_matches('\r');
                 if matches_symbol(l) {
                     syms.push(format!("L{}:{}", idx + 1, slice_chars(l.trim(), 60)));
                 }
@@ -171,9 +175,9 @@ pub fn build_repo_map(root_dir: &Path, max_files: usize, max_bytes: usize) -> St
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| f.to_string_lossy().into_owned());
             if syms.is_empty() {
-                Some(format!("{rel} ({}L)", lines.len()))
+                Some(format!("{rel} ({line_count}L)"))
             } else {
-                Some(format!("{rel} ({}L) -> {}", lines.len(), syms.join(" | ")))
+                Some(format!("{rel} ({line_count}L) -> {}", syms.join(" | ")))
             }
         })
         .collect();
@@ -192,6 +196,16 @@ pub fn parallel_search(root_dir: &Path, pattern: &str, max_matches: usize, max_b
         Ok(r) => r,
         Err(e) => return format!("Invalid regex pattern: {e}"),
     };
+    let whole_bytes_rx = if !pattern.contains('$') {
+        regex::bytes::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .multi_line(true)
+            .unicode(false)
+            .build()
+            .ok()
+    } else {
+        None
+    };
 
     let files: Vec<PathBuf> = WalkDir::new(root_dir)
         .into_iter()
@@ -205,7 +219,7 @@ pub fn parallel_search(root_dir: &Path, pattern: &str, max_matches: usize, max_b
             true
         })
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file() && e.metadata().map(|m| m.len() <= 2 * 1024 * 1024).unwrap_or(false))
+        .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
         .collect();
 
@@ -213,11 +227,23 @@ pub fn parallel_search(root_dir: &Path, pattern: &str, max_matches: usize, max_b
         .par_iter()
         .flat_map_iter(|f| {
             let mut local = Vec::new();
+            let Ok(meta) = fs::metadata(f) else { return local; };
+            if meta.len() > 2 * 1024 * 1024 {
+                return local;
+            }
             let Ok(bytes) = fs::read(f) else { return local; };
-            if bytes.iter().take(512).any(|&b| b == 0) {
+            if bytes[..bytes.len().min(512)].contains(&0) {
                 return local; // binary file
             }
+            if let Some(ref brx) = whole_bytes_rx {
+                if !brx.is_match(&bytes) {
+                    return local;
+                }
+            }
             let text = String::from_utf8_lossy(&bytes);
+            if whole_bytes_rx.is_none() && !rx.is_match(&text) && !pattern.contains('^') && !pattern.contains('$') {
+                return local;
+            }
             let rel = f
                 .strip_prefix(root_dir)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))

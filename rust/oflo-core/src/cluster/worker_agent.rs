@@ -2730,6 +2730,11 @@ impl WorkerAgent {
             .map(|h| h.has_mtp_tensors)
             .unwrap_or(false);
         let spec_type = crate::gguf::resolve_optimal_spec_type(has_mtp_tensors);
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        let decode_threads = (logical_cpus / 2).clamp(4, 16);
+        let batch_threads = logical_cpus.clamp(4, 32);
         let mut llama_args = vec![
             "--host".to_string(),
             "127.0.0.1".to_string(),
@@ -2743,6 +2748,29 @@ impl WorkerAgent {
             parallel_slots.max(1).to_string(),
             "-c".to_string(),
             ctx_size.max(2048).to_string(),
+            "-b".to_string(),
+            "2048".to_string(),
+            "-ub".to_string(),
+            "1024".to_string(),
+            "-cb".to_string(),
+            "-kvu".to_string(),
+            "--context-shift".to_string(),
+            "--keep".to_string(),
+            "4".to_string(),
+            "--slot-prompt-similarity".to_string(),
+            "0.5".to_string(),
+            "--cache-reuse".to_string(),
+            "256".to_string(),
+            "-t".to_string(),
+            decode_threads.to_string(),
+            "-tb".to_string(),
+            batch_threads.to_string(),
+            "--prio".to_string(),
+            "2".to_string(),
+            "--prio-batch".to_string(),
+            "2".to_string(),
+            "--poll".to_string(),
+            "100".to_string(),
             "--flash-attn".to_string(),
             "on".to_string(),
             "--cache-type-k".to_string(),
@@ -2765,11 +2793,11 @@ impl WorkerAgent {
             llama_args.push("off".to_string());
         } else {
             // Let llama.cpp's MoE-aware --fit on keep ALL attention + KV + maximum MoE layers
-            // on GPU while spilling only minimal excess routed experts to system RAM.
+            // on GPU while keeping 768 MiB headroom (instead of wasting 1536 MiB).
             llama_args.push("--fit".to_string());
             llama_args.push("on".to_string());
             llama_args.push("--fit-target".to_string());
-            llama_args.push("1536".to_string());
+            llama_args.push("768".to_string());
         }
         let mut cmd = Command::new(&llama_exe);
         cmd.args(&llama_args)

@@ -1243,8 +1243,22 @@ public sealed class OllamaCatalogService
     public static string ResolveOllamaExe()
         => ResolveValidatedOllamaExe() ?? "ollama";
 
+    private static long _cachedLocalGpuTotalVramMb;
+
     public static long ProbeLocalGpuTotalVramMb()
     {
+        long cached = Volatile.Read(ref _cachedLocalGpuTotalVramMb);
+        if (cached > 0) return cached;
+        try
+        {
+            var nvml = LanStatsServer.QueryNvidiaSmi();
+            if (nvml.Available && nvml.VramTotalMb > 0)
+            {
+                Volatile.Write(ref _cachedLocalGpuTotalVramMb, nvml.VramTotalMb);
+                return nvml.VramTotalMb;
+            }
+        }
+        catch { }
         try
         {
             var psi = new ProcessStartInfo
@@ -1263,7 +1277,11 @@ public sealed class OllamaCatalogService
             string first = outStr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
             if (double.TryParse(first, System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out double mb) && mb > 0)
-                return (long)Math.Round(mb);
+            {
+                long rounded = (long)Math.Round(mb);
+                Volatile.Write(ref _cachedLocalGpuTotalVramMb, rounded);
+                return rounded;
+            }
         }
         catch { }
         return 0;

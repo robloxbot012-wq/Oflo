@@ -47,16 +47,24 @@ function Copy-BinarySafe {
 }
 
 Write-Host "[build-rust] Building JStack / Oflo Rust workspace ($Profile): oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-node..." -ForegroundColor Cyan
+$prevRustFlags = $env:RUSTFLAGS
+if (-not $DebugBuild -and [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+    # Portable x86-64-v3 (AVX2 + FMA + BMI2) boosts SIMD scanning, JSON, hashing, and sampling across modern CPUs.
+    $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+}
 $cargoArgs = @('build', '--manifest-path', $RustManifest, '--workspace')
 if (-not $DebugBuild) {
     $cargoArgs += '--release'
 }
 & cargo @cargoArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "cargo build failed for rust/Cargo.toml (exit $LASTEXITCODE)"
+$cargoExit = $LASTEXITCODE
+if ($cargoExit -ne 0) {
+    $env:RUSTFLAGS = $prevRustFlags
+    throw "cargo build failed for rust/Cargo.toml (exit $cargoExit)"
 }
 
 if (-not (Test-Path -LiteralPath $RustEngineManifest)) {
+    $env:RUSTFLAGS = $prevRustFlags
     throw "Rust graph engine manifest not found at $RustEngineManifest"
 }
 
@@ -66,8 +74,10 @@ if (-not $DebugBuild) {
     $engineArgs += '--release'
 }
 & cargo @engineArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "cargo build failed for local-aide/monitor/rust-engine/Cargo.toml (exit $LASTEXITCODE)"
+$engExit = $LASTEXITCODE
+$env:RUSTFLAGS = $prevRustFlags
+if ($engExit -ne 0) {
+    throw "cargo build failed for local-aide/monitor/rust-engine/Cargo.toml (exit $engExit)"
 }
 if (-not (Test-Path -LiteralPath $RustEngineDll)) {
     throw "Expected native engine DLL not found at $RustEngineDll"

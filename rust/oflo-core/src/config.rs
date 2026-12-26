@@ -17,6 +17,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
+
+type CachedConfigEntry = (Option<SystemTime>, u64, OfloConfig);
 
 /// Single authoritative configuration store for Oflo (`oflo-config.json` + DPAPI `oflo-secrets.bin`).
 ///
@@ -31,6 +34,7 @@ use std::sync::Mutex;
 /// - Client-safe remote merge (`merge_remote_host_config`) preserving Client-local settings.
 pub struct OfloConfigStore {
     gate: Mutex<()>,
+    config_cache: Mutex<Option<CachedConfigEntry>>,
     state_dir: PathBuf,
     config_path: PathBuf,
     secrets_path: PathBuf,
@@ -44,6 +48,7 @@ impl OfloConfigStore {
         let secrets_path = state_dir.join("oflo-secrets.bin");
         Self {
             gate: Mutex::new(()),
+            config_cache: Mutex::new(None),
             state_dir,
             config_path,
             secrets_path,
@@ -167,10 +172,25 @@ impl OfloConfigStore {
     }
 
     fn load_unlocked(&self) -> Option<OfloConfig> {
+        let meta = fs::metadata(&self.config_path).ok()?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        {
+            let guard = self.config_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cm, cl, ref cfg)) = *guard {
+                if cm == mtime && cl == len {
+                    return Some(cfg.clone());
+                }
+            }
+        }
         let raw = fs::read_to_string(&self.config_path).ok()?;
         let cleaned = raw.trim_start_matches('\u{feff}');
         let loaded: OfloConfig = serde_json::from_str(cleaned).ok()?;
-        Some(Self::sanitize(loaded, None))
+        let sanitized = Self::sanitize(loaded, None);
+        if let Ok(mut guard) = self.config_cache.lock() {
+            *guard = Some((mtime, len, sanitized.clone()));
+        }
+        Some(sanitized)
     }
 
     fn bootstrap_default_config(&self) -> OfloConfig {
@@ -219,6 +239,13 @@ impl OfloConfigStore {
         let json = serde_json::to_string_pretty(&candidate)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         write_atomic(&self.config_path, &(json + "\n"))?;
+        if let Ok(meta) = fs::metadata(&self.config_path) {
+            if let Ok(mut guard) = self.config_cache.lock() {
+                *guard = Some((meta.modified().ok(), meta.len(), candidate.clone()));
+            }
+        } else if let Ok(mut guard) = self.config_cache.lock() {
+            *guard = None;
+        }
 
         if project_compat_files {
             self.project_compatibility_files_unlocked(&candidate);

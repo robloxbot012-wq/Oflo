@@ -6,12 +6,25 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::copy_bidirectional_with_sizes;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
 
-/// 64 KiB bidirectional copy buffers eliminate syscall churn on 2.5 Gbps Ethernet
+/// 512 KiB bidirectional copy buffers minimize syscall overhead on 2.5 Gbps Ethernet
 /// tensor streaming while still flushing every small RPC frame immediately.
-const RPC_COPY_BUF_BYTES: usize = 64 * 1024;
+const RPC_COPY_BUF_BYTES: usize = 512 * 1024;
+const RPC_SOCKET_BUF_BYTES: u32 = 512 * 1024;
+
+async fn connect_rpc_backend(addr: SocketAddr) -> io::Result<TcpStream> {
+    let sock = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_recv_buffer_size(RPC_SOCKET_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(RPC_SOCKET_BUF_BYTES);
+    sock.connect(addr).await
+}
 
 /// Enables `TCP_NODELAY` on an RPC socket so small ggml-rpc control/tensor frames
 /// are transmitted immediately without Nagle + delayed-ACK stalls.
@@ -329,7 +342,7 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
                             tokio::spawn(async move {
                                 m.active_streams.fetch_add(1, Ordering::Relaxed);
                                 let outbound_res = tokio::select! {
-                                    res = TcpStream::connect(backend_addr) => Some(res),
+                                    res = connect_rpc_backend(backend_addr) => Some(res),
                                     _ = cancel_deadman.wait_for(|&dead| dead) => None,
                                     _ = cancel_policy.wait_for(|p| p.shutdown || p.coordinator_ips != cur.coordinator_ips) => None,
                                 };

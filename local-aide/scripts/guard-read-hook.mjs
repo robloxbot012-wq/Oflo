@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { extname, isAbsolute, join, resolve } from "node:path";
 import { isPathExempt } from "./path-policy.mjs";
 import { isOllamaReachable, resolveStateDir } from "./runtime-config.mjs";
@@ -19,6 +19,32 @@ const BINARY_EXTS = new Set([
 const DOC_EXTS = new Set([".md", ".mdc", ".txt"]);
 
 const mode = argVal("--mode", "read");
+
+function countFileLinesFast(filePath, fileSize, stopAfter) {
+  if (fileSize <= 0) return 0;
+  const fd = openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(16384);
+    let lines = 0;
+    let lastByte = 0;
+    let totalRead = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      totalRead += n;
+      lastByte = buf[n - 1];
+      let idx = -1;
+      while ((idx = buf.indexOf(0x0a, idx + 1)) !== -1 && idx < n) {
+        lines++;
+        if (stopAfter > 0 && lines > stopAfter) return lines;
+      }
+    }
+    if (totalRead > 0 && lastByte !== 0x0a) lines++;
+    return lines;
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function hasRecentLocalCall(stateDir, convKey) {
   const now = Date.now();
@@ -88,8 +114,7 @@ runHookMain(
     let lineCount = MAX_FULL_LINES + 1;
     try {
       if (st.size <= 5 * 1024 * 1024) {
-        const text = readFileSync(filePath, "utf8");
-        lineCount = text.replace(/\r?\n$/, "").split(/\r?\n/).length;
+        lineCount = countFileLinesFast(filePath, st.size, MAX_FULL_LINES + 1);
       }
     } catch {}
 

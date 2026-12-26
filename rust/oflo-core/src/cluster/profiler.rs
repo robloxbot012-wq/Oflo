@@ -606,9 +606,31 @@ pub async fn probe_peer_link(
     })
 }
 
-/// Probes all live GPUs via a single `nvidia-smi` invocation, returning
-/// `(gpus, vram_total_mb, vram_free_mb, avg_gpu_util_pct, primary_gpu_name)`.
+/// Probes all live GPUs via a single `nvidia-smi` invocation, cached for 2 seconds to avoid
+/// spawning a child process on every heartbeat/status call.
+/// Returns `(gpus, vram_total_mb, vram_free_mb, avg_gpu_util_pct, primary_gpu_name)`.
 pub fn probe_live_gpus_telemetry() -> (Vec<GpuDeviceSpec>, u64, u64, f64, String) {
+    type GpuTelemetrySnapshot = (Vec<GpuDeviceSpec>, u64, u64, f64, String);
+    static GPU_TELEMETRY_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(Instant, GpuTelemetrySnapshot)>>,
+    > = std::sync::OnceLock::new();
+    let cache_lock = GPU_TELEMETRY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache_lock.lock() {
+        if let Some((ts, ref snap)) = *guard {
+            if ts.elapsed() < Duration::from_secs(2) {
+                return snap.clone();
+            }
+        }
+    }
+
+    let result = probe_live_gpus_telemetry_uncached();
+    if let Ok(mut guard) = cache_lock.lock() {
+        *guard = Some((Instant::now(), result.clone()));
+    }
+    result
+}
+
+fn probe_live_gpus_telemetry_uncached() -> (Vec<GpuDeviceSpec>, u64, u64, f64, String) {
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=index,name,utilization.gpu,memory.total,memory.free,clocks.max.memory",
@@ -808,10 +830,11 @@ pub fn build_local_node_capability(
         .unwrap_or(0.0);
 
     let mode_ifaces = lan_policy::get_local_cluster_interfaces(transport_mode, preferred_nic_name);
-    let all_ifaces = lan_policy::get_local_cluster_interfaces(
-        ClusterTransportMode::Auto,
-        preferred_nic_name,
-    );
+    let all_ifaces = if transport_mode == ClusterTransportMode::Auto {
+        mode_ifaces.clone()
+    } else {
+        lan_policy::get_local_cluster_interfaces(ClusterTransportMode::Auto, preferred_nic_name)
+    };
     let all_cluster_ips: Vec<String> = all_ifaces
         .iter()
         .map(|c| c.iface.address.to_string())

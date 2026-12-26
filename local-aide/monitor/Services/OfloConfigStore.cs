@@ -492,6 +492,10 @@ public sealed class OfloConfigStore
         return SaveConfig(updated, projectCompatFiles).Config;
     }
 
+    private OfloSecrets? _cachedSecrets;
+    private DateTime _cachedSecretsMtimeUtc = DateTime.MinValue;
+    private long _cachedSecretsLength = -1;
+
     public OfloSecrets LoadSecrets()
     {
         lock (_gate)
@@ -500,10 +504,26 @@ public sealed class OfloConfigStore
             {
                 try
                 {
-                    if (!File.Exists(_secretsPath)) return new OfloSecrets();
+                    if (!File.Exists(_secretsPath))
+                    {
+                        _cachedSecrets = null;
+                        _cachedSecretsLength = -1;
+                        return new OfloSecrets();
+                    }
+                    var fi = new FileInfo(_secretsPath);
+                    if (_cachedSecrets != null
+                        && fi.Length == _cachedSecretsLength
+                        && fi.LastWriteTimeUtc == _cachedSecretsMtimeUtc)
+                    {
+                        return _cachedSecrets;
+                    }
                     byte[] encrypted = File.ReadAllBytes(_secretsPath);
                     byte[] plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
-                    return JsonSerializer.Deserialize<OfloSecrets>(Encoding.UTF8.GetString(plain), JsonOpts) ?? new OfloSecrets();
+                    var decoded = JsonSerializer.Deserialize<OfloSecrets>(Encoding.UTF8.GetString(plain), JsonOpts) ?? new OfloSecrets();
+                    _cachedSecrets = decoded;
+                    _cachedSecretsLength = fi.Length;
+                    _cachedSecretsMtimeUtc = fi.LastWriteTimeUtc;
+                    return decoded;
                 }
                 catch (IOException) when (attempt < 3)
                 {
@@ -522,6 +542,8 @@ public sealed class OfloConfigStore
     {
         lock (_gate)
         {
+            _cachedSecrets = null;
+            _cachedSecretsLength = -1;
             Directory.CreateDirectory(_stateDir);
             byte[] plain = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(secrets, JsonOpts));
             byte[] encrypted = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);

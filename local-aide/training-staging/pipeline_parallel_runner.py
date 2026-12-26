@@ -2139,13 +2139,32 @@ def _normalize_microbatch(mb: Mapping[str, Any], *, require_labels: bool = True)
 def _local_grad_sq_norm(params: Sequence[Any]) -> Tuple[float, bool]:
     import torch
 
+    grads = [g.detach() for p in params if (g := getattr(p, "grad", None)) is not None]
+    if not grads:
+        return 0.0, False
+
+    if hasattr(torch, "_foreach_norm"):
+        try:
+            by_dev: Dict[Any, List[Any]] = {}
+            for g in grads:
+                by_dev.setdefault((g.device, g.dtype), []).append(g)
+            sq = 0.0
+            for group in by_dev.values():
+                norms = torch._foreach_norm(group, 2.0)
+                stacked = torch.stack([n.to(dtype=torch.float64) for n in norms])
+                sq_t = stacked.pow(2).sum()
+                val = float(sq_t.item())
+                if not math.isfinite(val):
+                    return 0.0, True
+                sq += val
+            return sq, False
+        except Exception:
+            pass
+
     sq = 0.0
     non_finite = False
-    for p in params:
-        g = getattr(p, "grad", None)
-        if g is None:
-            continue
-        g_fp = g.detach().float()
+    for g in grads:
+        g_fp = g.float()
         if not bool(torch.isfinite(g_fp).all().item()):
             non_finite = True
             break
@@ -2156,10 +2175,23 @@ def _local_grad_sq_norm(params: Sequence[Any]) -> Tuple[float, bool]:
 def _scale_local_grads_(params: Sequence[Any], clip_coef: float) -> None:
     if clip_coef >= 1.0:
         return
-    for p in params:
-        g = getattr(p, "grad", None)
-        if g is not None:
-            g.mul_(clip_coef)
+    import torch
+
+    grads = [g for p in params if (g := getattr(p, "grad", None)) is not None]
+    if not grads:
+        return
+    if hasattr(torch, "_foreach_mul_"):
+        try:
+            by_dev: Dict[Any, List[Any]] = {}
+            for g in grads:
+                by_dev.setdefault((g.device, g.dtype), []).append(g)
+            for group in by_dev.values():
+                torch._foreach_mul_(group, clip_coef)
+            return
+        except Exception:
+            pass
+    for g in grads:
+        g.mul_(clip_coef)
 
 
 def _set_optimizer_lr(optimizer: Any, lr: Optional[float]) -> None:

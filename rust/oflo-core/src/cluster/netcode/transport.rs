@@ -211,6 +211,18 @@ pub async fn verify_tokenizer_parity(
 // 1. HttpVerifydBackend (First-Class Loopback oflo-verifyd :11441)
 // ============================================================================
 
+fn build_netcode_http_client(timeout: Duration) -> Result<reqwest::Client, NetcodeError> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .tcp_nodelay(true)
+        .http1_only()
+        .no_proxy()
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_max_idle_per_host(4)
+        .build()
+        .map_err(|e| NetcodeError::Transport(e.to_string()))
+}
+
 pub struct HttpVerifydBackend {
     base_url: String,
     client: reqwest::Client,
@@ -219,10 +231,7 @@ pub struct HttpVerifydBackend {
 impl HttpVerifydBackend {
     pub fn new(port: u16) -> Result<Self, NetcodeError> {
         let p = if port > 0 { port } else { 11441 };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| NetcodeError::Transport(e.to_string()))?;
+        let client = build_netcode_http_client(Duration::from_secs(30))?;
         Ok(Self {
             base_url: format!("http://127.0.0.1:{p}"),
             client,
@@ -236,10 +245,7 @@ impl HttpVerifydBackend {
                 "oflo-verifyd MUST be loopback-only (refused '{raw}')"
             )));
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| NetcodeError::Transport(e.to_string()))?;
+        let client = build_netcode_http_client(Duration::from_secs(30))?;
         Ok(Self {
             base_url: raw,
             client,
@@ -649,10 +655,7 @@ pub struct StockLlamaFallbackBackend {
 impl StockLlamaFallbackBackend {
     pub fn new(port: u16) -> Result<Self, NetcodeError> {
         let p = if port > 0 { port } else { 11436 };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| NetcodeError::Transport(e.to_string()))?;
+        let client = build_netcode_http_client(Duration::from_secs(30))?;
         Ok(Self {
             base_url: format!("http://127.0.0.1:{p}"),
             client,
@@ -822,10 +825,7 @@ impl HttpDraftHelperBackend {
                 "Refusing untrusted Elastic Helper IP '{norm}' on link class {link_class:?}"
             )));
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(2500))
-            .build()
-            .map_err(|e| NetcodeError::Transport(e.to_string()))?;
+        let client = build_netcode_http_client(Duration::from_millis(2500))?;
         Ok(Self {
             helper_id: helper_id.into(),
             base_url: format!("http://{norm}:{port}"),

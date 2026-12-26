@@ -3,7 +3,16 @@ use crate::models::{GgufHeaderInfo, ModelCapabilityFlags};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+type GgufHeaderCacheEntry = (u64, Option<SystemTime>, Option<GgufHeaderInfo>);
+
+fn gguf_header_cache() -> &'static Mutex<FxHashMap<PathBuf, GgufHeaderCacheEntry>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<PathBuf, GgufHeaderCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
 
 const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
 
@@ -95,14 +104,33 @@ pub fn resolve_optimal_spec_type(has_mtp_tensors: bool) -> &'static str {
 /// Streaming GGUF v2/v3 header & tensor-name classifier.
 /// Seeks past multi-MB `tokenizer.*` arrays without allocating strings so tensor tables
 /// (MTP draft heads, hybrid SSM / `linear_attn` layers) parse in <2 ms even on 15 MB headers.
+/// Results are cached in-process keyed by `(path, len, mtime)` for sub-microsecond warm hits.
 pub fn read_gguf_header_from_path(path: &Path) -> Option<GgufHeaderInfo> {
-    if !path.is_file() {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
         return None;
     }
+    let total_len = meta.len();
+    let mtime = meta.modified().ok();
+    {
+        let cache = gguf_header_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_len, cached_mtime, cached_info)) = cache.get(path) {
+            if *cached_len == total_len && *cached_mtime == mtime {
+                return cached_info.clone();
+            }
+        }
+    }
     let file = File::open(path).ok()?;
-    let total_len = file.metadata().ok()?.len();
     let mut reader = BufReader::with_capacity(65536, file);
-    read_gguf_header(&mut reader, total_len)
+    let parsed = read_gguf_header(&mut reader, total_len);
+    {
+        let mut cache = gguf_header_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (total_len, mtime, parsed.clone()));
+    }
+    parsed
 }
 
 pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Option<GgufHeaderInfo> {
@@ -183,17 +211,22 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
     let mut routed_expert_bytes: u64 = 0;
     let mut non_expert_bytes: u64 = 0;
 
+    let mut cur_pos = reader.stream_position().ok()?;
     for _ in 0..tensor_count {
-        let pos = reader.stream_position().ok()?;
-        if pos >= total_len {
+        if cur_pos >= total_len {
             break;
         }
         let name = read_gguf_string(reader, 256).ok()?;
         let n_dims = read_u32(reader).ok()?;
+        let name_bytes = name.len() as u64;
+        cur_pos = cur_pos.saturating_add(8 + name_bytes + 4);
         let need_bytes = (n_dims as u64).saturating_mul(8).saturating_add(12);
-        let cur = reader.stream_position().ok()?;
-        if n_dims > 16 || cur.saturating_add(need_bytes) > total_len {
-            break;
+        if n_dims > 16 || cur_pos.saturating_add(need_bytes) > total_len {
+            let exact = reader.stream_position().ok()?;
+            if n_dims > 16 || exact.saturating_add(need_bytes) > total_len {
+                break;
+            }
+            cur_pos = exact;
         }
         let mut n_elem: u64 = if n_dims == 0 { 0 } else { 1 };
         for _ in 0..n_dims {
@@ -202,6 +235,7 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
         }
         let ggml_type = read_u32(reader).ok()?;
         let _offset = read_u64(reader).ok()?;
+        cur_pos = cur_pos.saturating_add(need_bytes);
         let tensor_bytes = ggml_tensor_nbytes(n_elem, ggml_type);
 
         let name_lower = name.to_ascii_lowercase();

@@ -760,8 +760,12 @@ impl ClusterRouterBridge {
                 }
             }
 
-            // Stream each verified speculative delta batch live (1 /detokenize call per batch)
-            while let Some(batch) = delta_rx.recv().await {
+            // Stream each verified speculative delta batch live (coalescing queued batches
+            // into a single /detokenize HTTP call whenever the consumer lags behind)
+            while let Some(mut batch) = delta_rx.recv().await {
+                while let Ok(more) = delta_rx.try_recv() {
+                    batch.extend(more);
+                }
                 let remaining = requested_max.saturating_sub(emitted_count);
                 if remaining == 0 || batch.is_empty() {
                     continue;
@@ -1067,9 +1071,10 @@ impl ClusterRouterBridge {
                     Err(_) => break,
                 };
                 buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(nl) = buf.find('\n') {
-                    let raw_line = buf[..nl].trim().to_string();
-                    buf.drain(..=nl);
+                let mut consumed = 0usize;
+                while let Some(rel_nl) = buf[consumed..].find('\n') {
+                    let raw_line = buf[consumed..consumed + rel_nl].trim();
+                    consumed += rel_nl + 1;
                     let Some(data) = raw_line.strip_prefix("data:") else {
                         continue;
                     };
@@ -1115,6 +1120,9 @@ impl ClusterRouterBridge {
                             return;
                         }
                     }
+                }
+                if consumed > 0 {
+                    buf.drain(..consumed);
                 }
             }
 

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+pub const STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -970,21 +970,31 @@ pub async fn download_file_resumable<F: FnMut(u64, u64)>(
     if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
         return Err(format!("HTTP {status} downloading '{url}'"));
     }
-    let mut file = if status == StatusCode::PARTIAL_CONTENT && resume_offset > 0 {
+    let is_partial_resume = status == StatusCode::PARTIAL_CONTENT && resume_offset > 0;
+    let raw_file = if is_partial_resume {
         tokio::fs::OpenOptions::new().create(true).append(true).open(&part_path).await.map_err(|e| e.to_string())?
     } else {
         tokio::fs::File::create(&part_path).await.map_err(|e| e.to_string())?
     };
-    let mut written = if status == StatusCode::PARTIAL_CONTENT { resume_offset } else { 0 };
+    let mut file = tokio::io::BufWriter::with_capacity(STREAM_CHUNK_BYTES, raw_file);
+    let mut written = if is_partial_resume { resume_offset } else { 0 };
+    let mut inline_hasher = (!is_partial_resume).then(Sha256::new);
     use tokio::io::AsyncWriteExt;
     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Stream read error: {e}"))? {
+        if let Some(ref mut h) = inline_hasher {
+            h.update(&chunk);
+        }
         file.write_all(&chunk).await.map_err(|e| format!("Disk write error: {e}"))?;
         written += chunk.len() as u64;
         on_progress(written, expected_total_bytes);
     }
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
-    let (actual_sha, actual_len) = streaming_file_sha256(&part_path).map_err(|e| e.to_string())?;
+    let (actual_sha, actual_len) = if let Some(h) = inline_hasher {
+        (hex::encode(h.finalize()), written)
+    } else {
+        streaming_file_sha256(&part_path).map_err(|e| e.to_string())?
+    };
     if !actual_sha.eq_ignore_ascii_case(expected_sha256)
         || (expected_total_bytes > 0 && actual_len != expected_total_bytes)
     {

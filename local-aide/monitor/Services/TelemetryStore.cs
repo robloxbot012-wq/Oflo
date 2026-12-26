@@ -270,6 +270,10 @@ public sealed class TelemetryStore
         return Math.Max(0L, ev.PromptTokens - Math.Max(0L, ev.CompletionTokens));
     }
 
+    private DateTime _cachedSlotsCfgMtimeUtc;
+    private long _cachedSlotsCfgLen = -1;
+    private int _cachedMaxSlots = 5;
+
     public void ReloadFromDisk()
     {
         lock (_lock)
@@ -279,11 +283,20 @@ public sealed class TelemetryStore
                 var len = new FileInfo(_telemetryPath).Length;
                 if (len != _lastTelemetryFileLen)
                 {
+                    long prevLen = _lastTelemetryFileLen;
+                    bool incremental = len > prevLen && prevLen > 0;
+                    if (!incremental && len < prevLen)
+                    {
+                        _seenKeys.Clear();
+                        _events.Clear();
+                    }
                     _lastTelemetryFileLen = len;
                     try
                     {
                         using var fs = new FileStream(_telemetryPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        using var sr = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: true);
+                        if (incremental)
+                            fs.Seek(prevLen, SeekOrigin.Begin);
+                        using var sr = new StreamReader(fs, Utf8NoBom, detectEncodingFromByteOrderMarks: !incremental);
                         string? rawLine;
                         while ((rawLine = sr.ReadLine()) != null)
                         {
@@ -314,14 +327,22 @@ public sealed class TelemetryStore
             string ofloPath = Path.Combine(_stateDir, "oflo-config.json");
             if (File.Exists(ofloPath))
             {
+                var fi = new FileInfo(ofloPath);
+                if (fi.Length == _cachedSlotsCfgLen && fi.LastWriteTimeUtc == _cachedSlotsCfgMtimeUtc)
+                    return _cachedMaxSlots;
+                int slots = 5;
                 using var doc = JsonDocument.Parse(StripUtf8Bom(File.ReadAllText(ofloPath, Encoding.UTF8)));
                 if (doc.RootElement.TryGetProperty("slots", out var slotsEl) && slotsEl.ValueKind == JsonValueKind.Object)
                 {
                     if (slotsEl.TryGetProperty("resolvedCount", out var rc) && rc.TryGetInt32(out int resolved) && resolved is >= 1 and <= 8)
-                        return resolved;
-                    if (slotsEl.TryGetProperty("manualCount", out var mc) && mc.TryGetInt32(out int manual) && manual is >= 1 and <= 8)
-                        return manual;
+                        slots = resolved;
+                    else if (slotsEl.TryGetProperty("manualCount", out var mc) && mc.TryGetInt32(out int manual) && manual is >= 1 and <= 8)
+                        slots = manual;
                 }
+                _cachedSlotsCfgLen = fi.Length;
+                _cachedSlotsCfgMtimeUtc = fi.LastWriteTimeUtc;
+                _cachedMaxSlots = slots;
+                return slots;
             }
         }
         catch { }

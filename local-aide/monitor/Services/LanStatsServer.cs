@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -8,6 +9,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -4506,8 +4508,120 @@ public sealed class LanStatsServer : IDisposable
         return list;
     }
 
+    private static class NvmlNative
+    {
+        private const int NVML_SUCCESS = 0;
+        private const uint NVML_TEMPERATURE_GPU = 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NvmlUtilization
+        {
+            public uint Gpu;
+            public uint Memory;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NvmlMemory
+        {
+            public ulong Total;
+            public ulong Free;
+            public ulong Used;
+        }
+
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int nvmlInit_v2();
+
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int nvmlDeviceGetHandleByIndex_v2(uint index, out IntPtr device);
+
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int nvmlDeviceGetName(IntPtr device, byte[] name, uint length);
+
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int nvmlDeviceGetUtilizationRates(IntPtr device, out NvmlUtilization utilization);
+
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int nvmlDeviceGetMemoryInfo(IntPtr device, out NvmlMemory memory);
+
+        [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int nvmlDeviceGetTemperature(IntPtr device, uint sensorType, out uint temp);
+
+        private static readonly object _initLock = new();
+        private static int _state; // 0 = uninit, 1 = ready, -1 = unavailable
+        private static IntPtr _device0;
+        private static string _deviceName = "";
+
+        private static bool EnsureInitialized()
+        {
+            int cur = Volatile.Read(ref _state);
+            if (cur != 0) return cur == 1;
+            lock (_initLock)
+            {
+                if (_state != 0) return _state == 1;
+                try
+                {
+                    if (nvmlInit_v2() != NVML_SUCCESS || nvmlDeviceGetHandleByIndex_v2(0, out var dev) != NVML_SUCCESS || dev == IntPtr.Zero)
+                    {
+                        Volatile.Write(ref _state, -1);
+                        return false;
+                    }
+                    _device0 = dev;
+                    var nameBuf = new byte[128];
+                    if (nvmlDeviceGetName(dev, nameBuf, (uint)nameBuf.Length) == NVML_SUCCESS)
+                    {
+                        int nul = Array.IndexOf(nameBuf, (byte)0);
+                        _deviceName = Encoding.ASCII.GetString(nameBuf, 0, nul >= 0 ? nul : nameBuf.Length).Trim();
+                    }
+                    Volatile.Write(ref _state, 1);
+                    return true;
+                }
+                catch
+                {
+                    Volatile.Write(ref _state, -1);
+                    return false;
+                }
+            }
+        }
+
+        public static bool TryQueryGpu(out GpuInfo info)
+        {
+            info = new GpuInfo();
+            if (!EnsureInitialized()) return false;
+            try
+            {
+                if (nvmlDeviceGetMemoryInfo(_device0, out var mem) != NVML_SUCCESS || mem.Total == 0)
+                    return false;
+                int smiUtil = nvmlDeviceGetUtilizationRates(_device0, out var util) == NVML_SUCCESS
+                    ? (int)util.Gpu
+                    : 0;
+                double tempC = nvmlDeviceGetTemperature(_device0, NVML_TEMPERATURE_GPU, out var temp) == NVML_SUCCESS
+                    ? temp
+                    : 0.0;
+                int pdhUtil = WindowsGpuEngineMonitor.SampleMaxEngineUtilizationPct();
+                int effectiveUtil = Math.Clamp(pdhUtil >= 0 ? Math.Max(smiUtil, pdhUtil) : smiUtil, 0, 100);
+                info = new GpuInfo
+                {
+                    Available = true,
+                    Name = _deviceName,
+                    UtilizationPct = effectiveUtil,
+                    VramUsedMb = (int)Math.Round(mem.Used / (1024.0 * 1024.0)),
+                    VramTotalMb = (int)Math.Round(mem.Total / (1024.0 * 1024.0)),
+                    TempC = Math.Round(tempC, 1)
+                };
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
     internal static GpuInfo QueryNvidiaSmi()
     {
+        if (NvmlNative.TryQueryGpu(out var nvmlInfo))
+            return nvmlInfo;
+
         try
         {
             var psi = new ProcessStartInfo
@@ -4566,6 +4680,7 @@ public sealed class LanStatsServer : IDisposable
             try
             {
                 var client = await listener.AcceptTcpClientAsync(ct);
+                try { client.NoDelay = true; } catch { }
                 _ = Task.Run(() => HandleClientAsync(client), ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -4709,14 +4824,24 @@ public sealed class LanStatsServer : IDisposable
     private static async Task WriteStreamJsonErrorAsync(Stream clientStream, string status, string json, CancellationToken ct)
     {
         var bodyBytes = Encoding.UTF8.GetBytes(json);
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(160);
         sb.Append("HTTP/1.1 ").Append(status).Append("\r\n");
         sb.Append("Content-Type: application/json; charset=utf-8\r\n");
         sb.Append("Content-Length: ").Append(bodyBytes.Length).Append("\r\n");
         sb.Append("Connection: close\r\n\r\n");
         var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
-        await clientStream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
-        await clientStream.WriteAsync(bodyBytes, ct).ConfigureAwait(false);
+        int totalLen = headerBytes.Length + bodyBytes.Length;
+        byte[] pooled = ArrayPool<byte>.Shared.Rent(totalLen);
+        try
+        {
+            Buffer.BlockCopy(headerBytes, 0, pooled, 0, headerBytes.Length);
+            Buffer.BlockCopy(bodyBytes, 0, pooled, headerBytes.Length, bodyBytes.Length);
+            await clientStream.WriteAsync(pooled.AsMemory(0, totalLen), ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pooled);
+        }
     }
 
     private static bool TryGetHeaderValues(HttpResponseMessage resp, string name, out string joined)
@@ -6419,7 +6544,7 @@ public sealed class LanStatsServer : IDisposable
         IReadOnlyDictionary<string, string>? extraHeaders = null)
     {
         var bodyBytes = Encoding.UTF8.GetBytes(json);
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(256);
         sb.Append("HTTP/1.1 ").Append(status).Append("\r\n");
         sb.Append("Content-Type: application/json; charset=utf-8\r\n");
         sb.Append("Content-Length: ").Append(bodyBytes.Length).Append("\r\n");
@@ -6433,8 +6558,18 @@ public sealed class LanStatsServer : IDisposable
         }
         sb.Append("Connection: close\r\n\r\n");
         var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
-        await stream.WriteAsync(headerBytes, 0, headerBytes.Length);
-        await stream.WriteAsync(bodyBytes, 0, bodyBytes.Length);
+        int totalLen = headerBytes.Length + bodyBytes.Length;
+        byte[] pooled = ArrayPool<byte>.Shared.Rent(totalLen);
+        try
+        {
+            Buffer.BlockCopy(headerBytes, 0, pooled, 0, headerBytes.Length);
+            Buffer.BlockCopy(bodyBytes, 0, pooled, headerBytes.Length, bodyBytes.Length);
+            await stream.WriteAsync(pooled.AsMemory(0, totalLen)).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pooled);
+        }
     }
 
     public void Dispose()

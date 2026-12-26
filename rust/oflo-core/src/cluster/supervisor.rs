@@ -3204,14 +3204,7 @@ impl ClusterSupervisorState {
         if url.trim().is_empty() {
             return false;
         }
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        client
+        shared_router_push_client()
             .post(&url)
             .json(&payload)
             .send()
@@ -5356,9 +5349,7 @@ async fn handle_cluster_heartbeat(
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if !url.trim().is_empty() {
-            if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
-                let _ = client.post(&url).json(&router_payload).send().await;
-            }
+            let _ = shared_router_push_client().post(&url).json(&router_payload).send().await;
         }
     });
 
@@ -7275,7 +7266,33 @@ struct BackendGpuTelemetryEntry {
     power_limit_w: Option<f64>,
 }
 
+fn shared_router_push_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .no_proxy()
+            .pool_max_idle_per_host(4)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 fn query_nvidia_smi_telemetry() -> Vec<BackendGpuTelemetryEntry> {
+    type GpuTelemCache = (std::time::Instant, Vec<BackendGpuTelemetryEntry>);
+    static TELEM_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<GpuTelemCache>>> =
+        std::sync::OnceLock::new();
+    let lock = TELEM_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(2) {
+                return cached.clone();
+            }
+        }
+    }
+
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
@@ -7292,6 +7309,36 @@ fn query_nvidia_smi_telemetry() -> Vec<BackendGpuTelemetryEntry> {
     if !output.status.success() {
         return Vec::new();
     }
+
+    // Hoist `nvidia-smi pmon -c 1 -s u` once outside the per-GPU loop so multi-GPU rigs
+    // never spawn N child processes per telemetry poll.
+    let mut pmon_sm_by_gpu: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+    let mut pmon_cmd = Command::new("nvidia-smi");
+    pmon_cmd.args(["pmon", "-c", "1", "-s", "u"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        pmon_cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(po) = pmon_cmd.output() {
+        if po.status.success() {
+            for pl in String::from_utf8_lossy(&po.stdout).lines() {
+                let t = pl.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                let cols: Vec<&str> = t.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    if let (Ok(gidx), Ok(sm)) = (cols[0].parse::<u32>(), cols[3].parse::<f64>()) {
+                        if sm.is_finite() && sm > 0.0 {
+                            *pmon_sm_by_gpu.entry(gidx).or_insert(0.0) += sm;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let text = String::from_utf8_lossy(&output.stdout);
     let mut gpus = Vec::new();
     for line in text.lines() {
@@ -7312,34 +7359,10 @@ fn query_nvidia_smi_telemetry() -> Vec<BackendGpuTelemetryEntry> {
         let power_draw_w = parts.get(6).and_then(|s| s.trim().parse::<f64>().ok());
         let power_limit_w = parts.get(7).and_then(|s| s.trim().parse::<f64>().ok());
         // On Windows WDDM Blackwell/RTX GPUs, nvidia-smi utilization.gpu can stall on the 3D ring (e.g. 6%)
-        // while CUDA compute engines run at 99-100%; merge active pmon SM% when available.
-        let mut pmon_cmd = Command::new("nvidia-smi");
-        pmon_cmd.args(["pmon", "-c", "1", "-s", "u"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            pmon_cmd.creation_flags(0x0800_0000);
-        }
-        if let Ok(po) = pmon_cmd.output() {
-            if po.status.success() {
-                let mut sm_sum = 0.0f64;
-                for pl in String::from_utf8_lossy(&po.stdout).lines() {
-                    let t = pl.trim();
-                    if t.is_empty() || t.starts_with('#') {
-                        continue;
-                    }
-                    let cols: Vec<&str> = t.split_whitespace().collect();
-                    if cols.len() >= 4 {
-                        if let (Ok(gidx), Ok(sm)) = (cols[0].parse::<u32>(), cols[3].parse::<f64>()) {
-                            if gidx == index && sm.is_finite() && sm > 0.0 {
-                                sm_sum += sm;
-                            }
-                        }
-                    }
-                }
-                if sm_sum > utilization_pct {
-                    utilization_pct = sm_sum.min(100.0);
-                }
+        // while CUDA compute engines run at 99-100%; merge hoisted pmon SM% when available.
+        if let Some(&sm_sum) = pmon_sm_by_gpu.get(&index) {
+            if sm_sum > utilization_pct {
+                utilization_pct = sm_sum.min(100.0);
             }
         }
         gpus.push(BackendGpuTelemetryEntry {
@@ -7352,6 +7375,9 @@ fn query_nvidia_smi_telemetry() -> Vec<BackendGpuTelemetryEntry> {
             power_draw_w,
             power_limit_w,
         });
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), gpus.clone()));
     }
     gpus
 }

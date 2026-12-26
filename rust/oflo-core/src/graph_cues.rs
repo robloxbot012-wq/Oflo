@@ -243,6 +243,7 @@ pub struct GraphCueReader {
     file_len: u64,
     header: GcueHeader,
     file_dir: Vec<FileDirEntry>,
+    token_dir: Vec<TokenDirEntry>,
     idx_to_dir_pos: Vec<Option<usize>>,
     sidecar: HashMap<String, SidecarEntry>,
 }
@@ -377,6 +378,23 @@ impl GraphCueReader {
             file_dir.push(entry);
         }
 
+        let mut raw_tdir = vec![0u8; tdir_bytes as usize];
+        if tdir_bytes > 0 {
+            f.seek(SeekFrom::Start(header.token_dir_offset))
+                .map_err(|e| format!("seek token_dir failed: {e}"))?;
+            f.read_exact(&mut raw_tdir)
+                .map_err(|e| format!("read token_dir failed: {e}"))?;
+        }
+        let mut token_dir = Vec::with_capacity(header.token_count as usize);
+        for i in 0..(header.token_count as usize) {
+            let base = i * GCUE_TOKEN_DIR_ENTRY_SIZE;
+            token_dir.push(TokenDirEntry {
+                token_hash: read_u64_le(&raw_tdir, base),
+                posting_offset: read_u64_le(&raw_tdir, base + 8),
+                posting_count: read_u16_le(&raw_tdir, base + 16),
+            });
+        }
+
         let sidecar = sidecar_path.map(load_sidecar_map).unwrap_or_default();
 
         Ok(Self {
@@ -384,6 +402,7 @@ impl GraphCueReader {
             file_len,
             header,
             file_dir,
+            token_dir,
             idx_to_dir_pos,
             sidecar,
         })
@@ -471,52 +490,15 @@ impl GraphCueReader {
         })
     }
 
-    fn read_token_dir_entry(&self, idx: u32) -> Option<TokenDirEntry> {
-        if idx >= self.header.token_count {
-            return None;
-        }
-        let off = self
-            .header
-            .token_dir_offset
-            .checked_add(u64::from(idx) * (GCUE_TOKEN_DIR_ENTRY_SIZE as u64))?;
-        if off.checked_add(GCUE_TOKEN_DIR_ENTRY_SIZE as u64)? > self.file_len {
-            return None;
-        }
-        let mut buf = [0u8; GCUE_TOKEN_DIR_ENTRY_SIZE];
-        {
-            let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            f.seek(SeekFrom::Start(off)).ok()?;
-            f.read_exact(&mut buf).ok()?;
-        }
-        Some(TokenDirEntry {
-            token_hash: read_u64_le(&buf, 0),
-            posting_offset: read_u64_le(&buf, 8),
-            posting_count: read_u16_le(&buf, 16),
-        })
-    }
-
     fn lookup_token_postings(&self, token_hash: u64) -> Vec<(u32, u16)> {
-        let n = self.header.token_count;
-        if n == 0 {
+        if self.token_dir.is_empty() {
             return Vec::new();
         }
-        // Lower-bound binary search directly on disk via Seek+Read (O(log T) seeks)
-        let mut lo: u32 = 0;
-        let mut hi: u32 = n;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match self.read_token_dir_entry(mid) {
-                Some(entry) if entry.token_hash < token_hash => lo = mid + 1,
-                Some(_) => hi = mid,
-                None => return Vec::new(),
-            }
-        }
+        let start = self
+            .token_dir
+            .partition_point(|entry| entry.token_hash < token_hash);
         let mut postings = Vec::new();
-        let mut idx = lo;
-        while idx < n {
-            let Some(entry) = self.read_token_dir_entry(idx) else {
-                break;
-            };
+        for entry in &self.token_dir[start..] {
             if entry.token_hash != token_hash {
                 break;
             }
@@ -542,7 +524,6 @@ impl GraphCueReader {
                     }
                 }
             }
-            idx += 1;
         }
         postings
     }

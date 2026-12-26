@@ -16,6 +16,7 @@ namespace LocalAideMonitor.Controls;
 public partial class SupervisorRailControl : UserControl
 {
     private OfloConfigStore? _subscribedStore;
+    private SupervisorRailState? _lastRenderedState;
     public event Action? OpenTrainingScheduleRequested;
 
     public SupervisorRailControl()
@@ -154,9 +155,55 @@ public partial class SupervisorRailControl : UserControl
         }
     }
 
+    private static bool AreStatesEquivalent(SupervisorRailState? a, SupervisorRailState b)
+    {
+        if (a is null) return false;
+        if (ReferenceEquals(a, b)) return true;
+        if (a.TotalHookBlocks != b.TotalHookBlocks
+            || a.LastHookAgeSec != b.LastHookAgeSec
+            || !Equals(a.LastHookBlock, b.LastHookBlock)
+            || !Equals(a.LocalAideCircuit, b.LocalAideCircuit)
+            || a.TrainingLockout != b.TrainingLockout
+            || a.QuietHoursLockout != b.QuietHoursLockout
+            || a.ServerOnline != b.ServerOnline
+            || !string.Equals(a.ServerHost, b.ServerHost, StringComparison.Ordinal)
+            || !string.Equals(a.ActiveLoraVersion, b.ActiveLoraVersion, StringComparison.Ordinal)
+            || !string.Equals(a.TrainingState, b.TrainingState, StringComparison.Ordinal)
+            || !string.Equals(a.RejectionStreak, b.RejectionStreak, StringComparison.Ordinal)
+            || !string.Equals(a.GpuSummary, b.GpuSummary, StringComparison.Ordinal)
+            || a.RouterQueueDepth != b.RouterQueueDepth
+            || a.ToolCacheFiles != b.ToolCacheFiles
+            || !Equals(a.ActiveAlert, b.ActiveAlert)
+            || a.OffloadedCallsToday != b.OffloadedCallsToday
+            || a.SavedTokensToday != b.SavedTokensToday
+            || a.AvoidedCloudUsdToday != b.AvoidedCloudUsdToday
+            || !string.Equals(a.ActiveModelDisplay, b.ActiveModelDisplay, StringComparison.Ordinal)
+            || !string.Equals(a.ActiveSlotsSummary, b.ActiveSlotsSummary, StringComparison.Ordinal)
+            || !string.Equals(a.RouterStatusLabel, b.RouterStatusLabel, StringComparison.Ordinal)
+            || a.GraphifyAutoEnabled != b.GraphifyAutoEnabled
+            || !string.Equals(a.GraphifyStatusLabel, b.GraphifyStatusLabel, StringComparison.Ordinal)
+            || !string.Equals(a.GraphifySummary, b.GraphifySummary, StringComparison.Ordinal)
+            || !string.Equals(a.ConnectedHarnessesSummary, b.ConnectedHarnessesSummary, StringComparison.Ordinal)
+            || !string.Equals(a.MtpSummary, b.MtpSummary, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (ReferenceEquals(a.BlocksByHook, b.BlocksByHook)) return true;
+        if (a.BlocksByHook.Count != b.BlocksByHook.Count) return false;
+        foreach (var kv in a.BlocksByHook)
+        {
+            if (!b.BlocksByHook.TryGetValue(kv.Key, out var val) || val != kv.Value)
+                return false;
+        }
+        return true;
+    }
+
     public void Render(SupervisorRailState state)
     {
         EnsureConfigStoreSubscription();
+        if (AreStatesEquivalent(_lastRenderedState, state))
+            return;
+        _lastRenderedState = state;
         UpdateRoutingModePills();
 
         // Section 1 — OFFLOAD GUARD

@@ -13,6 +13,9 @@
     <FileVersion>3.0.0.0</FileVersion>
     <InformationalVersion>3.0.0</InformationalVersion>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <TieredPGO>true</TieredPGO>
+    <TieredCompilation>true</TieredCompilation>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="6.0.36" />

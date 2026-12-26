@@ -497,6 +497,16 @@ impl Default for RoutingModeCache {
     }
 }
 
+struct ActiveModelCache {
+    manifest_mtime: Option<SystemTime>,
+    manifest_len: Option<u64>,
+    active_mtime: Option<SystemTime>,
+    active_len: Option<u64>,
+    digest: String,
+    version: String,
+    size_bytes: u64,
+}
+
 struct AppState {
     cfg: EngineConfig,
     config_dir: PathBuf,
@@ -510,6 +520,7 @@ struct AppState {
     client: reqwest::Client,
     vram_cache: Mutex<Option<VramCache>>,
     routing_cache: Mutex<RoutingModeCache>,
+    active_model_cache: Mutex<Option<ActiveModelCache>>,
     mtp_cache: Mutex<Option<MtpTelemetryCache>>,
     response_cache: Arc<ResponseCache>,
     cluster_bridge: Arc<ClusterRouterBridge>,
@@ -912,75 +923,129 @@ struct ActiveModelInfo {
 
 fn read_active_model_info(state: &AppState) -> ActiveModelInfo {
     let manifest_path = state.config_dir.join("active-shards.manifest.json");
-    if let Ok(raw) = fs::read_to_string(&manifest_path) {
-        if let Ok(m) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-            let digest = m
-                .get("digest")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim_start_matches("sha256:")
-                .trim()
-                .to_string();
-            if !digest.is_empty() {
-                let size_bytes = m
-                    .get("totalBytes")
-                    .and_then(|x| x.as_u64())
-                    .filter(|&n| n > 0)
-                    .unwrap_or(21_474_836_480);
-                let version = m
-                    .get("version")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("active")
-                    .to_string();
+    let manifest_meta = fs::metadata(&manifest_path).ok();
+    let manifest_mtime = manifest_meta.as_ref().and_then(|m| m.modified().ok());
+    let manifest_len = manifest_meta.as_ref().map(|m| m.len());
+
+    let default_am = default_active_model_file();
+    let active_path_str = if !state.cfg.active_model_file.is_empty() {
+        state.cfg.active_model_file.as_str()
+    } else {
+        default_am.as_str()
+    };
+    let active_meta = if !active_path_str.is_empty() {
+        fs::metadata(active_path_str).ok()
+    } else {
+        None
+    };
+    let active_mtime = active_meta.as_ref().and_then(|m| m.modified().ok());
+    let active_len = active_meta.as_ref().map(|m| m.len());
+
+    {
+        let cache = state
+            .active_model_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref c) = *cache {
+            if c.manifest_mtime == manifest_mtime
+                && c.manifest_len == manifest_len
+                && c.active_mtime == active_mtime
+                && c.active_len == active_len
+            {
                 return ActiveModelInfo {
-                    digest,
-                    version,
-                    size_bytes,
+                    digest: c.digest.clone(),
+                    version: c.version.clone(),
+                    size_bytes: c.size_bytes,
                 };
             }
         }
     }
-    let default_am = default_active_model_file();
-    let candidates = [
-        state.cfg.active_model_file.as_str(),
-        default_am.as_str(),
-    ];
-    for p in candidates {
-        if p.is_empty() {
-            continue;
-        }
-        if let Ok(raw) = fs::read_to_string(p) {
-            if let Ok(j) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                let digest = j
+
+    let resolved = (|| {
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            if let Ok(m) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                let digest = m
                     .get("digest")
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .trim_start_matches("sha256:")
                     .trim()
                     .to_string();
-                if digest.is_empty() {
-                    continue;
+                if !digest.is_empty() {
+                    let size_bytes = m
+                        .get("totalBytes")
+                        .and_then(|x| x.as_u64())
+                        .filter(|&n| n > 0)
+                        .unwrap_or(21_474_836_480);
+                    let version = m
+                        .get("version")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("active")
+                        .to_string();
+                    return ActiveModelInfo {
+                        digest,
+                        version,
+                        size_bytes,
+                    };
                 }
-                let blob = Path::new(&state.cfg.ollama_blobs_dir).join(format!("sha256-{digest}"));
-                let size_bytes = fs::metadata(&blob).map(|m| m.len()).unwrap_or(21_474_836_480);
-                let version = j
-                    .get("version")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("active")
-                    .to_string();
-                return ActiveModelInfo {
-                    digest,
-                    version,
-                    size_bytes,
-                };
             }
         }
-    }
-    ActiveModelInfo {
-        digest: String::new(),
-        version: "unknown".to_string(),
-        size_bytes: 0,
-    }
+        let candidates = [state.cfg.active_model_file.as_str(), default_am.as_str()];
+        for p in candidates {
+            if p.is_empty() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(p) {
+                if let Ok(j) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                    let digest = j
+                        .get("digest")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim_start_matches("sha256:")
+                        .trim()
+                        .to_string();
+                    if digest.is_empty() {
+                        continue;
+                    }
+                    let blob =
+                        Path::new(&state.cfg.ollama_blobs_dir).join(format!("sha256-{digest}"));
+                    let size_bytes = fs::metadata(&blob)
+                        .map(|m| m.len())
+                        .unwrap_or(21_474_836_480);
+                    let version = j
+                        .get("version")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("active")
+                        .to_string();
+                    return ActiveModelInfo {
+                        digest,
+                        version,
+                        size_bytes,
+                    };
+                }
+            }
+        }
+        ActiveModelInfo {
+            digest: String::new(),
+            version: "unknown".to_string(),
+            size_bytes: 0,
+        }
+    })();
+
+    let mut cache = state
+        .active_model_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *cache = Some(ActiveModelCache {
+        manifest_mtime,
+        manifest_len,
+        active_mtime,
+        active_len,
+        digest: resolved.digest.clone(),
+        version: resolved.version.clone(),
+        size_bytes: resolved.size_bytes,
+    });
+    resolved
 }
 
 fn sample_vram_bytes(state: &AppState) -> u64 {
@@ -1240,6 +1305,8 @@ fn build_upstream_client() -> reqwest::Client {
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(32)
         .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .no_proxy()
         .build()
         .expect("failed to construct reqwest client")
 }
@@ -2230,9 +2297,10 @@ async fn handle_ollama_common_inner(
                         }
                     };
                     buf.push_str(&String::from_utf8_lossy(&chunk));
-                    while let Some(nl) = buf.find('\n') {
-                        let raw_line = buf[..nl].trim().to_string();
-                        buf.drain(..=nl);
+                    let mut consumed = 0usize;
+                    while let Some(rel_nl) = buf[consumed..].find('\n') {
+                        let raw_line = buf[consumed..consumed + rel_nl].trim();
+                        consumed += rel_nl + 1;
                         let Some(data) = raw_line.strip_prefix("data:") else {
                             continue;
                         };
@@ -2332,6 +2400,9 @@ async fn handle_ollama_common_inner(
                                 return;
                             }
                         }
+                    }
+                    if consumed > 0 {
+                        buf.drain(..consumed);
                     }
                 }
 
@@ -2538,9 +2609,11 @@ fn forward_openai_pool_response(
 
                 let mut inspect_sse = |bytes: &Bytes| {
                     sse_buf.push_str(&String::from_utf8_lossy(bytes));
-                    while let Some(nl) = sse_buf.find('\n') {
-                        let line = sse_buf[..nl].trim().to_string();
-                        sse_buf.drain(..=nl);
+                    let mut consumed = 0usize;
+                    while let Some(rel_nl) = sse_buf[consumed..].find('\n') {
+                        let line_end = consumed + rel_nl;
+                        let line = sse_buf[consumed..line_end].trim();
+                        consumed = line_end + 1;
                         let Some(data) = line.strip_prefix("data:") else {
                             continue;
                         };
@@ -2549,23 +2622,30 @@ fn forward_openai_pool_response(
                             continue;
                         }
                         sse_token_chunks += 1;
-                        if let Ok(evt) = serde_json::from_str::<Value>(data) {
-                            if let Some(tps) = evt
-                                .get("timings")
-                                .and_then(|t| t.get("predicted_per_second"))
-                                .and_then(Value::as_f64)
-                                .filter(|v| v.is_finite() && *v > 0.0)
-                            {
-                                measured_tps = Some(tps);
-                            }
-                            if let Some(ct) = evt
-                                .get("usage")
-                                .and_then(|u| u.get("completion_tokens"))
-                                .and_then(Value::as_u64)
-                            {
-                                reported_completion_tokens = Some(ct);
+                        // Fast-path: skip full JSON DOM parse on token chunks (~99% of lines)
+                        // unless timings/usage metadata is present!
+                        if data.contains("\"timings\"") || data.contains("\"usage\"") {
+                            if let Ok(evt) = serde_json::from_str::<Value>(data) {
+                                if let Some(tps) = evt
+                                    .get("timings")
+                                    .and_then(|t| t.get("predicted_per_second"))
+                                    .and_then(Value::as_f64)
+                                    .filter(|v| v.is_finite() && *v > 0.0)
+                                {
+                                    measured_tps = Some(tps);
+                                }
+                                if let Some(ct) = evt
+                                    .get("usage")
+                                    .and_then(|u| u.get("completion_tokens"))
+                                    .and_then(Value::as_u64)
+                                {
+                                    reported_completion_tokens = Some(ct);
+                                }
                             }
                         }
+                    }
+                    if consumed > 0 {
+                        sse_buf.drain(..consumed);
                     }
                 };
 
@@ -3015,6 +3095,7 @@ async fn main() {
         client,
         vram_cache: Mutex::new(None),
         routing_cache: Mutex::new(RoutingModeCache::default()),
+        active_model_cache: Mutex::new(None),
         mtp_cache: Mutex::new(None),
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
@@ -3095,6 +3176,7 @@ mod tests {
             client: build_upstream_client(),
             vram_cache: Mutex::new(None),
             routing_cache: Mutex::new(RoutingModeCache::default()),
+            active_model_cache: Mutex::new(None),
             mtp_cache: Mutex::new(None),
             response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
             cluster_bridge: ClusterRouterBridge::inactive(),
@@ -3483,6 +3565,7 @@ llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 55
             client: build_upstream_client(),
             vram_cache: Mutex::new(None),
             routing_cache: Mutex::new(RoutingModeCache::default()),
+            active_model_cache: Mutex::new(None),
             mtp_cache: Mutex::new(None),
             response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
             cluster_bridge,

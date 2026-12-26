@@ -552,23 +552,35 @@ public sealed class ClusterDaemonService : IDisposable
     {
         try
         {
-            // Fast native check (<2 ms): skip spawning PowerShell entirely when no orphan sidecar exists.
-            var mcpProcs = Process.GetProcessesByName("oflo-mcp");
-            var nodeProcs = Process.GetProcessesByName("oflo-node");
-            bool hasMcp = mcpProcs.Length > 0;
-            foreach (var mp in mcpProcs) { try { mp.Dispose(); } catch { } }
+            // Fast native check (<1 ms): skip PowerShell CIM scan completely if nothing is bound to the daemon port.
+            bool portBound = false;
+            try
+            {
+                foreach (var ep in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (ep.Port == port) { portBound = true; break; }
+                }
+            }
+            catch { portBound = true; }
 
-            // Kill any legacy oflo-node directly in-process (zero PowerShell overhead).
+            var nodeProcs = Process.GetProcessesByName("oflo-node");
             foreach (var np in nodeProcs)
             {
                 try { if (!np.HasExited) np.Kill(entireProcessTree: true); } catch { }
                 finally { try { np.Dispose(); } catch { } }
             }
 
+            if (!portBound)
+                return;
+
+            var mcpProcs = Process.GetProcessesByName("oflo-mcp");
+            bool hasMcp = mcpProcs.Length > 0;
+            foreach (var mp in mcpProcs) { try { mp.Dispose(); } catch { } }
+
             if (!hasMcp)
                 return;
 
-            // Only invoke PowerShell CIM inspection if an oflo-mcp process actually exists.
+            // Only invoke PowerShell CIM inspection if the daemon port is actually bound and an oflo-mcp process exists.
             var psi = new ProcessStartInfo
             {
                 FileName = "powershell.exe",

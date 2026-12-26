@@ -16,7 +16,7 @@
 import http from "node:http";
 import { readFileSync, writeFileSync, existsSync, openSync, readdirSync, mkdirSync, unlinkSync, linkSync, renameSync, rmSync, statSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
-import { homedir } from "node:os";
+import { constants as osConstants, homedir, setPriority } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -391,7 +391,13 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
   return a;
 }
 
-function boostLlamaPriority() {
+function boostLlamaPriority(pid) {
+  if (Number.isInteger(pid) && pid > 0) {
+    try {
+      setPriority(pid, osConstants.priority.PRIORITY_HIGH);
+      return;
+    } catch {}
+  }
   stopProcessByMatch(
     "Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.PriorityClass = 'High' } catch {} }"
   );
@@ -454,7 +460,7 @@ async function startLlamaProd(cfg) {
   const cuda = resolveCudaRuntimeEnv(cfg);
   const { pid: lsPid, child: lsChild } = spawnDetached(cfg.engineExe, lsArgs, cuda.env, "llama-server-prod.log", cuda.cwd);
   if (!(await waitForUrlOrProcessExit(`http://127.0.0.1:${ePort}/health`, lsPid, 90))) throw new Error(`Prod llama-server failed to become healthy on :${ePort}`);
-  boostLlamaPriority();
+  boostLlamaPriority(lsPid);
   const routerPref = String(getArg("--router", cfg.routerImpl || "rust")).toLowerCase();
   const rustRouterBin = routerPref !== "node" ? resolveRustRouterBin() : null;
   const { pid: routerPid, child: routerChild } = rustRouterBin

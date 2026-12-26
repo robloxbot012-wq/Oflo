@@ -1236,13 +1236,22 @@ def evaluate_testing_loss(
                     shift_labels = lbl[:, 1:].contiguous()
                     if shift_logits.numel() == 0 or shift_labels.numel() == 0:
                         continue
-                    tok_losses = loss_fct(
-                        shift_logits.view(-1, shift_logits.size(-1)).float(),
-                        shift_labels.view(-1),
-                    ).view(shift_labels.shape)
                     valid_mask = shift_labels != -100
-                    row_nlls = (tok_losses * valid_mask).sum(dim=1).detach().cpu().tolist()
+                    flat_mask = valid_mask.view(-1)
                     row_toks = valid_mask.sum(dim=1).detach().cpu().tolist()
+                    if any(int(tc) > 0 for tc in row_toks):
+                        active_logits = shift_logits.view(-1, shift_logits.size(-1))[flat_mask].float()
+                        active_labels = shift_labels.view(-1)[flat_mask]
+                        active_losses = loss_fct(active_logits, active_labels)
+                        tok_losses = torch.zeros(
+                            flat_mask.shape,
+                            dtype=active_losses.dtype,
+                            device=active_losses.device,
+                        )
+                        tok_losses[flat_mask] = active_losses
+                        row_nlls = tok_losses.view(shift_labels.shape).sum(dim=1).detach().cpu().tolist()
+                    else:
+                        row_nlls = [0.0] * int(shift_labels.size(0))
 
                 for (tid, cat, _, _), nll_val, tok_cnt in zip(chunk, row_nlls, row_toks):
                     tc = int(tok_cnt)

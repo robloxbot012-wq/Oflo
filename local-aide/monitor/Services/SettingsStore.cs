@@ -64,6 +64,12 @@ public sealed class SettingsStore
     private readonly string _stateDir;
     private readonly string _settingsPath;
     private readonly string _secretsPath;
+    private DateTime _cachedSettingsMtimeUtc;
+    private long _cachedSettingsLen = -1;
+    private AppSettings? _cachedSettings;
+    private DateTime _cachedSecretsMtimeUtc;
+    private long _cachedSecretsLen = -1;
+    private ApiSecrets? _cachedSecrets;
 
     public SettingsStore(string stateDir)
     {
@@ -80,9 +86,24 @@ public sealed class SettingsStore
         {
             try
             {
-                if (!File.Exists(_settingsPath)) return AppSettings.Default;
-                var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(_settingsPath), JsonOpts);
-                return loaded ?? AppSettings.Default;
+                if (!File.Exists(_settingsPath))
+                {
+                    _cachedSettings = null;
+                    _cachedSettingsLen = -1;
+                    return AppSettings.Default;
+                }
+                var fi = new FileInfo(_settingsPath);
+                if (_cachedSettings != null
+                    && fi.Length == _cachedSettingsLen
+                    && fi.LastWriteTimeUtc == _cachedSettingsMtimeUtc)
+                {
+                    return _cachedSettings;
+                }
+                var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(_settingsPath), JsonOpts) ?? AppSettings.Default;
+                _cachedSettings = loaded;
+                _cachedSettingsLen = fi.Length;
+                _cachedSettingsMtimeUtc = fi.LastWriteTimeUtc;
+                return loaded;
             }
             catch
             {
@@ -105,6 +126,10 @@ public sealed class SettingsStore
                     try
                     {
                         File.Move(tmp, _settingsPath, overwrite: true);
+                        var fi = new FileInfo(_settingsPath);
+                        _cachedSettings = settings;
+                        _cachedSettingsLen = fi.Length;
+                        _cachedSettingsMtimeUtc = fi.LastWriteTimeUtc;
                         return;
                     }
                     catch (IOException) when (attempt < 3)
@@ -126,10 +151,26 @@ public sealed class SettingsStore
         {
             try
             {
-                if (!File.Exists(_secretsPath)) return new ApiSecrets();
+                if (!File.Exists(_secretsPath))
+                {
+                    _cachedSecrets = null;
+                    _cachedSecretsLen = -1;
+                    return new ApiSecrets();
+                }
+                var fi = new FileInfo(_secretsPath);
+                if (_cachedSecrets != null
+                    && fi.Length == _cachedSecretsLen
+                    && fi.LastWriteTimeUtc == _cachedSecretsMtimeUtc)
+                {
+                    return _cachedSecrets;
+                }
                 byte[] encrypted = File.ReadAllBytes(_secretsPath);
                 byte[] plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
-                return JsonSerializer.Deserialize<ApiSecrets>(Encoding.UTF8.GetString(plain), JsonOpts) ?? new ApiSecrets();
+                var decoded = JsonSerializer.Deserialize<ApiSecrets>(Encoding.UTF8.GetString(plain), JsonOpts) ?? new ApiSecrets();
+                _cachedSecrets = decoded;
+                _cachedSecretsLen = fi.Length;
+                _cachedSecretsMtimeUtc = fi.LastWriteTimeUtc;
+                return decoded;
             }
             catch
             {
@@ -142,6 +183,8 @@ public sealed class SettingsStore
     {
         lock (_gate)
         {
+            _cachedSecrets = null;
+            _cachedSecretsLen = -1;
             Directory.CreateDirectory(_stateDir);
             byte[] plain = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(secrets, JsonOpts));
             byte[] encrypted = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
