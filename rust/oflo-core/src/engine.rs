@@ -374,12 +374,16 @@ pub fn build_engine_plan_with_options(
     );
     eng_obj.insert(
         "specType".into(),
-        json!(if capabilities.supports_draft_mtp {
-            "draft-mtp"
-        } else {
-            "none"
-        }),
+        json!(crate::gguf::resolve_optimal_spec_type(
+            capabilities.supports_draft_mtp
+        )),
     );
+    if capabilities.supports_draft_mtp && !eng_obj.contains_key("specDraftNMax") {
+        eng_obj.insert(
+            "specDraftNMax".into(),
+            json!(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX),
+        );
+    }
     eng_obj.insert(
         "ollamaModelsDir".into(),
         json!(models_dir.to_string_lossy()),
@@ -585,14 +589,21 @@ pub fn build_llama_server_args(
         if !spec.is_empty() && spec != "none" {
             a.push("--spec-type".into());
             a.push(spec.to_string());
-            if let Some(dmax) = cfg
+            let dmax = cfg
                 .get("specDraftNMax")
                 .or_else(|| cfg.get("specDraftMax"))
                 .and_then(Value::as_i64)
                 .filter(|&n| n > 0)
-            {
+                .or_else(|| {
+                    if spec.contains("draft-mtp") {
+                        Some(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX as i64)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(n) = dmax {
                 a.push("--spec-draft-n-max".into());
-                a.push(dmax.to_string());
+                a.push(n.to_string());
             }
         }
     }

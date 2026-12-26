@@ -351,6 +351,20 @@ public sealed class RouterSlotInfo
     [JsonPropertyName("hasPrefix")] public bool HasPrefix { get; set; }
 }
 
+public sealed class RouterMtpTelemetry
+{
+    [JsonPropertyName("active")] public bool Active { get; set; }
+    [JsonPropertyName("specType")] public string SpecType { get; set; } = "";
+    [JsonPropertyName("draftTokensTotal")] public long DraftTokensTotal { get; set; }
+    [JsonPropertyName("acceptedTokensTotal")] public long AcceptedTokensTotal { get; set; }
+    [JsonPropertyName("draftStepsTotal")] public long DraftStepsTotal { get; set; }
+    [JsonPropertyName("acceptRatePct")] public double AcceptRatePct { get; set; }
+    [JsonPropertyName("tokensPerStep")] public double TokensPerStep { get; set; }
+    [JsonPropertyName("pos0AcceptPct")] public double Pos0AcceptPct { get; set; }
+    [JsonPropertyName("backendsWithMtp")] public int BackendsWithMtp { get; set; }
+    [JsonPropertyName("totalBackends")] public int TotalBackends { get; set; }
+}
+
 public sealed class RouterStatusSnapshot
 {
     [JsonPropertyName("engine")] public string Engine { get; set; } = "";
@@ -362,6 +376,7 @@ public sealed class RouterStatusSnapshot
     [JsonPropertyName("slots")] public List<RouterSlotInfo> Slots { get; set; } = new();
     [JsonPropertyName("loadMode")] public string LoadMode { get; set; } = "";
     [JsonPropertyName("cacheRamMiB")] public int CacheRamMiB { get; set; }
+    [JsonPropertyName("mtp")] public RouterMtpTelemetry? Mtp { get; set; }
 }
 
 public sealed class PauseForQueryState

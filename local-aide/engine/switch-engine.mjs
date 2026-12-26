@@ -370,10 +370,14 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
   if (Number(cfg.threadsBatch || 0) > 0) a.push("-tb", String(Number(cfg.threadsBatch)));
   if (Number.isFinite(Number(cfg.prio))) a.push("--prio", String(Number(cfg.prio)));
   if (Number.isFinite(Number(cfg.poll))) a.push("--poll", String(Number(cfg.poll)));
-  if (cfg.specType && String(cfg.specType) !== "none" && cfg.capabilities?.supportsDraftMtp !== false) {
-    a.push("--spec-type", String(cfg.specType));
-    const draftMax = Number(cfg.specDraftNMax ?? cfg.specDraftMax ?? 0);
-    if (draftMax > 0) a.push("--spec-draft-n-max", String(draftMax));
+  if (cfg.specType && String(cfg.specType) !== "none") {
+    const specStr = String(cfg.specType);
+    const wantsDraftMtp = specStr.includes("draft-mtp");
+    if (!wantsDraftMtp || cfg.capabilities?.supportsDraftMtp !== false) {
+      a.push("--spec-type", specStr);
+      const draftMax = Number(cfg.specDraftNMax ?? cfg.specDraftMax ?? (wantsDraftMtp ? 3 : 0));
+      if (draftMax > 0) a.push("--spec-draft-n-max", String(draftMax));
+    }
   }
   if (Number(cfg.cacheReuse || 0) > 0) a.push("--cache-reuse", String(cfg.cacheReuse));
   const cacheRamMiB = Number.isFinite(Number(cfg.cacheRamMiB)) ? Number(cfg.cacheRamMiB) : 0;

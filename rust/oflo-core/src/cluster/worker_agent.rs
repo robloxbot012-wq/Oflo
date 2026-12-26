@@ -2121,7 +2121,10 @@ impl WorkerAgent {
             return false;
         }
         let local_draft_port = draft_port.saturating_add(4);
-        let llama_args = vec![
+        let draft_has_mtp = crate::gguf::read_gguf_header_from_path(&model_path)
+            .map(|h| h.has_mtp_tensors)
+            .unwrap_or(false);
+        let mut llama_args = vec![
             "--host".to_string(),
             "127.0.0.1".to_string(),
             "--port".to_string(),
@@ -2141,6 +2144,12 @@ impl WorkerAgent {
             "--cache-type-v".to_string(),
             "q8_0".to_string(),
         ];
+        if draft_has_mtp {
+            llama_args.push("--spec-type".to_string());
+            llama_args.push("draft-mtp".to_string());
+            llama_args.push("--spec-draft-n-max".to_string());
+            llama_args.push(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX.to_string());
+        }
         let mut cmd = Command::new(&llama_exe);
         cmd.args(&llama_args).env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
         if let Some(parent) = llama_exe.parent() {
@@ -2717,6 +2726,10 @@ impl WorkerAgent {
             self.set_phase(WorkerPhase::SyncingModel, Some(format!("Waiting for cached GGUF for digest '{model_digest}'")));
             return false;
         };
+        let has_mtp_tensors = crate::gguf::read_gguf_header_from_path(&model_path)
+            .map(|h| h.has_mtp_tensors)
+            .unwrap_or(false);
+        let spec_type = crate::gguf::resolve_optimal_spec_type(has_mtp_tensors);
         let mut llama_args = vec![
             "--host".to_string(),
             "127.0.0.1".to_string(),
@@ -2736,9 +2749,15 @@ impl WorkerAgent {
             "q8_0".to_string(),
             "--cache-type-v".to_string(),
             "q8_0".to_string(),
+            "--spec-type".to_string(),
+            spec_type.to_string(),
             "--slots".to_string(),
             "--metrics".to_string(),
         ];
+        if has_mtp_tensors {
+            llama_args.push("--spec-draft-n-max".to_string());
+            llama_args.push(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX.to_string());
+        }
         if gpu_layers >= 99 {
             llama_args.push("-ngl".to_string());
             llama_args.push("999".to_string());

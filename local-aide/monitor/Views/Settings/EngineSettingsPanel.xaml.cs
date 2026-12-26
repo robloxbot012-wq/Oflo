@@ -697,7 +697,8 @@ public partial class EngineSettingsPanel : UserControl
         {
             selected.Capabilities.CanStageForLlamaServer ? "llama-server" : "ollama fallback"
         };
-        if (selected.Capabilities.SupportsDraftMtp) capTags.Add("draft-mtp");
+        if (selected.Capabilities.SupportsDraftMtp) capTags.Add("draft-mtp (MTP)");
+        else if (selected.Capabilities.CanStageForLlamaServer) capTags.Add("ngram-simple (MTP)");
         if (selected.Capabilities.IsMoe) capTags.Add("MoE");
         if (selected.Gguf != null && selected.Gguf.KvLayerCount > 0 && selected.Gguf.KvLayerCount < selected.Gguf.BlockCount)
             capTags.Add($"hybrid {selected.Gguf.KvLayerCount}/{selected.Gguf.BlockCount} KV layers");

@@ -166,6 +166,11 @@ public static class OllamaModelClassifier
             int ctxLen = (int)GetIntKv(intKvs, $"{prefix}.context_length", 32768);
             int expertCount = (int)GetIntKv(intKvs, $"{prefix}.expert_count", 0);
             int expertUsed = (int)GetIntKv(intKvs, $"{prefix}.expert_used_count", 0);
+            long nextnLayers = GetIntKv(intKvs, $"{prefix}.nextn_predict_layers", 0);
+            if (nextnLayers <= 0) nextnLayers = GetIntKv(intKvs, $"{prefix}.num_nextn_predict_layers", 0);
+            if (nextnLayers <= 0) nextnLayers = GetIntKv(intKvs, $"{prefix}.mtp_layers", 0);
+            if (nextnLayers <= 0) nextnLayers = GetIntKv(intKvs, $"{prefix}.mtp_num_hidden_layers", 0);
+            if (nextnLayers > 0) hasMtp = true;
 
             // Compute exact full-attention KV layer count (for hybrid architectures like Qwen4 DeltaNet)
             int kvLayerCount = blockCount;
@@ -275,7 +280,11 @@ public static class OllamaModelClassifier
         || key.EndsWith(".attention.key_length", StringComparison.OrdinalIgnoreCase)
         || key.EndsWith(".attention.value_length", StringComparison.OrdinalIgnoreCase)
         || key.EndsWith(".expert_count", StringComparison.OrdinalIgnoreCase)
-        || key.EndsWith(".expert_used_count", StringComparison.OrdinalIgnoreCase);
+        || key.EndsWith(".expert_used_count", StringComparison.OrdinalIgnoreCase)
+        || key.EndsWith(".nextn_predict_layers", StringComparison.OrdinalIgnoreCase)
+        || key.EndsWith(".num_nextn_predict_layers", StringComparison.OrdinalIgnoreCase)
+        || key.EndsWith(".mtp_layers", StringComparison.OrdinalIgnoreCase)
+        || key.EndsWith(".mtp_num_hidden_layers", StringComparison.OrdinalIgnoreCase);
 
     private static long GetIntKv(Dictionary<string, long> map, string key, long fallback)
         => map.TryGetValue(key, out long val) && val > 0 ? val : fallback;

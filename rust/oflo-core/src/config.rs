@@ -437,14 +437,20 @@ impl OfloConfigStore {
                     obj.insert(
                         "specType".to_string(),
                         Value::String(
-                            if cfg.active_model.capabilities.supports_draft_mtp {
-                                "draft-mtp"
-                            } else {
-                                "none"
-                            }
+                            crate::gguf::resolve_optimal_spec_type(
+                                cfg.active_model.capabilities.supports_draft_mtp,
+                            )
                             .to_string(),
                         ),
                     );
+                    if cfg.active_model.capabilities.supports_draft_mtp
+                        && !obj.contains_key("specDraftNMax")
+                    {
+                        obj.insert(
+                            "specDraftNMax".to_string(),
+                            Value::from(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX),
+                        );
+                    }
                     if !cfg.active_model.gguf_paths.is_empty() {
                         obj.insert(
                             "modelShardPaths".to_string(),

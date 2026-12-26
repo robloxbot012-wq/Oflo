@@ -235,8 +235,13 @@ public partial class SupervisorRailControl : UserControl
         string modelDisplay = string.IsNullOrWhiteSpace(state.ActiveModelDisplay)
             ? "none"
             : state.ActiveModelDisplay.Trim();
-        ActiveModelText.Text = modelDisplay;
-        ActiveModelText.ToolTip = modelDisplay;
+        string mtpBadge = string.IsNullOrWhiteSpace(state.MtpSummary) ? "" : $" · {state.MtpSummary.Trim()}";
+        ActiveModelText.Text = string.Equals(modelDisplay, "none", StringComparison.OrdinalIgnoreCase)
+            ? modelDisplay
+            : $"{modelDisplay}{mtpBadge}";
+        ActiveModelText.ToolTip = string.IsNullOrWhiteSpace(mtpBadge)
+            ? modelDisplay
+            : $"{modelDisplay}\nMulti-Token Prediction: {state.MtpSummary.Trim()}";
         ActiveModelText.SetResourceReference(TextBlock.ForegroundProperty,
             string.Equals(modelDisplay, "none", StringComparison.OrdinalIgnoreCase) ? "TextSecondary" : "TextPrimary");
 

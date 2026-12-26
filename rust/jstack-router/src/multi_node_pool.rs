@@ -767,6 +767,22 @@ impl MultiNodeSlotPool {
         Self::build_stats(&inner)
     }
 
+    /// Returns `(node_id, base_url, auth_token)` for primary and all live cluster worker backends
+    /// so `/router/status` can aggregate live MTP Prometheus counters across every GPU in the pool.
+    pub fn backend_endpoints(&self) -> Vec<(String, String, Option<String>)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(1 + inner.workers.len());
+        out.push((
+            inner.primary.node_id.clone(),
+            inner.primary.base_url.clone(),
+            inner.primary.auth_token(),
+        ));
+        for w in &inner.workers {
+            out.push((w.node_id.clone(), w.base_url.clone(), w.auth_token()));
+        }
+        out
+    }
+
     pub fn primary_slot_snapshot(&self) -> (usize, usize, Vec<PoolSlotStatusDto>) {
         let primary = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

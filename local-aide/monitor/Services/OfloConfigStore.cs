@@ -927,7 +927,9 @@ public sealed class OfloConfigStore
                         obj["modelQuant"] = cfg.ActiveModel.Quant;
                         obj["modelDigest"] = cfg.ActiveModel.Digest;
                         obj["mode"] = string.IsNullOrWhiteSpace(cfg.ActiveModel.EngineMode) ? "llama-server" : cfg.ActiveModel.EngineMode;
-                        obj["specType"] = cfg.ActiveModel.Capabilities.SupportsDraftMtp ? "draft-mtp" : "none";
+                        obj["specType"] = cfg.ActiveModel.Capabilities.SupportsDraftMtp ? "draft-mtp" : "ngram-simple";
+                        if (cfg.ActiveModel.Capabilities.SupportsDraftMtp && obj["specDraftNMax"] == null)
+                            obj["specDraftNMax"] = 3;
                         if (cfg.ActiveModel.GgufPaths.Length > 0)
                         {
                             var arr = new JsonArray();

@@ -82,6 +82,8 @@ struct EngineConfig {
     #[serde(default)]
     cache_ram_mib: i64,
     #[serde(default)]
+    spec_type: String,
+    #[serde(default)]
     cluster: Option<ClusterRuntimeConfig>,
 }
 
@@ -124,9 +126,51 @@ impl Default for EngineConfig {
             ollama_blobs_dir: default_ollama_blobs_dir(),
             load_mode: default_load_mode(),
             cache_ram_mib: 0,
+            spec_type: String::new(),
             cluster: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedMtpCounters {
+    draft_tokens: u64,
+    accepted_tokens: u64,
+    draft_steps: u64,
+    pos0_accepted: u64,
+}
+
+#[derive(Debug, Clone)]
+struct MtpTelemetryCache {
+    fetched_at: Instant,
+    payload: Value,
+}
+
+fn parse_prometheus_mtp_metrics(raw: &str) -> ParsedMtpCounters {
+    let mut out = ParsedMtpCounters::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(metric) = parts.next() else { continue };
+        let Some(val_str) = parts.next() else { continue };
+        let Ok(val_f) = val_str.parse::<f64>() else { continue };
+        let val = val_f.max(0.0).round() as u64;
+        if metric == "llamacpp:spec_decode_num_draft_tokens_total" {
+            out.draft_tokens = val;
+        } else if metric == "llamacpp:spec_decode_num_accepted_tokens_total" {
+            out.accepted_tokens = val;
+        } else if metric == "llamacpp:spec_decode_num_drafts_total" {
+            out.draft_steps = val;
+        } else if metric.starts_with("llamacpp:spec_decode_num_accepted_tokens_per_pos_total")
+            && metric.contains("position=\"0\"")
+        {
+            out.pos0_accepted = val;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -466,6 +510,7 @@ struct AppState {
     client: reqwest::Client,
     vram_cache: Mutex<Option<VramCache>>,
     routing_cache: Mutex<RoutingModeCache>,
+    mtp_cache: Mutex<Option<MtpTelemetryCache>>,
     response_cache: Arc<ResponseCache>,
     cluster_bridge: Arc<ClusterRouterBridge>,
 }
@@ -1589,6 +1634,102 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
+    {
+        let cache = state.mtp_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref c) = *cache {
+            if c.fetched_at.elapsed() < Duration::from_secs(2) {
+                return c.payload.clone();
+            }
+        }
+    }
+    let endpoints = state.multi_node_pool.backend_endpoints();
+    let total_backends = endpoints.len();
+    let mut futs = Vec::with_capacity(total_backends);
+    for (node_id, base_url, auth_token) in endpoints {
+        let client = state.client.clone();
+        futs.push(async move {
+            let url = format!("{}/metrics", base_url.trim_end_matches('/'));
+            let mut req = client.get(&url).timeout(Duration::from_millis(350));
+            if let Some(tok) = auth_token {
+                if !tok.trim().is_empty() {
+                    req = req.bearer_auth(tok);
+                }
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(body) => (node_id, Some(parse_prometheus_mtp_metrics(&body))),
+                    Err(_) => (node_id, None),
+                },
+                _ => (node_id, None),
+            }
+        });
+    }
+    let results = futures_util::future::join_all(futs).await;
+    let mut draft_tokens: u64 = 0;
+    let mut accepted_tokens: u64 = 0;
+    let mut draft_steps: u64 = 0;
+    let mut pos0_accepted: u64 = 0;
+    let mut backends_with_mtp: usize = 0;
+    for (_, parsed_opt) in results {
+        if let Some(c) = parsed_opt {
+            if c.draft_steps > 0 || c.draft_tokens > 0 {
+                backends_with_mtp += 1;
+            }
+            draft_tokens = draft_tokens.saturating_add(c.draft_tokens);
+            accepted_tokens = accepted_tokens.saturating_add(c.accepted_tokens);
+            draft_steps = draft_steps.saturating_add(c.draft_steps);
+            pos0_accepted = pos0_accepted.saturating_add(c.pos0_accepted);
+        }
+    }
+    let configured_spec = state.cfg.spec_type.trim().to_string();
+    let spec_type = if !configured_spec.is_empty() && configured_spec != "none" {
+        configured_spec
+    } else if draft_steps > 0
+        || state
+            .load_live_oflo_config()
+            .is_some_and(|c| c.active_model.capabilities.supports_draft_mtp)
+    {
+        "draft-mtp".to_string()
+    } else {
+        "ngram-simple".to_string()
+    };
+    let active = spec_type != "none" || draft_steps > 0;
+    let accept_rate_pct = if draft_tokens > 0 {
+        ((accepted_tokens as f64 / draft_tokens as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let tokens_per_step = if draft_steps > 0 {
+        (((1.0 + (accepted_tokens as f64 / draft_steps as f64)) * 100.0).round()) / 100.0
+    } else {
+        0.0
+    };
+    let pos0_accept_pct = if draft_steps > 0 {
+        ((pos0_accepted as f64 / draft_steps as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let payload = json!({
+        "active": active,
+        "specType": spec_type,
+        "draftTokensTotal": draft_tokens,
+        "acceptedTokensTotal": accepted_tokens,
+        "draftStepsTotal": draft_steps,
+        "acceptRatePct": accept_rate_pct,
+        "tokensPerStep": tokens_per_step,
+        "pos0AcceptPct": pos0_accept_pct,
+        "backendsWithMtp": backends_with_mtp,
+        "totalBackends": total_backends,
+    });
+    let mut cache = state.mtp_cache.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some(MtpTelemetryCache {
+        fetched_at: Instant::now(),
+        payload: payload.clone(),
+    });
+    payload
+}
+
 async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
     let lock = get_quiet_or_training_lock(&state.oflo_store);
     let role = state.effective_role();
@@ -1614,6 +1755,7 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
     };
     let (cache_hits, cache_misses, cache_entries, cache_bytes) = state.response_cache.stats();
     let cluster_json = state.cluster_bridge.telemetry_json();
+    let mtp_json = scrape_pool_mtp_telemetry(&state).await;
     json_response(
         StatusCode::OK,
         json!({
@@ -1642,6 +1784,7 @@ async fn handle_router_status(State(state): State<Arc<AppState>>) -> Response {
             "clusterActive": cluster_active || multi_node_active,
             "poolMode": pool_stats.pool_mode,
             "poolBackends": pool_stats.backends,
+            "mtp": mtp_json,
             "cluster": cluster_json
         }),
     )
@@ -2872,6 +3015,7 @@ async fn main() {
         client,
         vram_cache: Mutex::new(None),
         routing_cache: Mutex::new(RoutingModeCache::default()),
+        mtp_cache: Mutex::new(None),
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
     });
@@ -2951,9 +3095,27 @@ mod tests {
             client: build_upstream_client(),
             vram_cache: Mutex::new(None),
             routing_cache: Mutex::new(RoutingModeCache::default()),
+            mtp_cache: Mutex::new(None),
             response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
             cluster_bridge: ClusterRouterBridge::inactive(),
         })
+    }
+
+    #[test]
+    fn parse_prometheus_mtp_metrics_extracts_counters_and_pos0() {
+        let sample = "\
+# HELP llamacpp:spec_decode_num_draft_tokens_total Speculative: Total draft tokens generated
+llamacpp:spec_decode_num_draft_tokens_total 260
+llamacpp:spec_decode_num_accepted_tokens_total 163
+llamacpp:spec_decode_num_drafts_total 87
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"0\"} 82
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 55
+";
+        let c = parse_prometheus_mtp_metrics(sample);
+        assert_eq!(c.draft_tokens, 260);
+        assert_eq!(c.accepted_tokens, 163);
+        assert_eq!(c.draft_steps, 87);
+        assert_eq!(c.pos0_accepted, 82);
     }
 
     #[test]
@@ -3321,6 +3483,7 @@ mod tests {
             client: build_upstream_client(),
             vram_cache: Mutex::new(None),
             routing_cache: Mutex::new(RoutingModeCache::default()),
+            mtp_cache: Mutex::new(None),
             response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
             cluster_bridge,
         })

@@ -254,7 +254,8 @@ public sealed record SupervisorRailState(
     bool GraphifyAutoEnabled = true,
     string GraphifyStatusLabel = "STANDBY",
     string GraphifySummary = "auto-index ready",
-    string ConnectedHarnessesSummary = "0 connected · 0 active");
+    string ConnectedHarnessesSummary = "0 connected · 0 active",
+    string MtpSummary = "");
 
 public sealed record CloudLeadState(
     string ModelDisplay,

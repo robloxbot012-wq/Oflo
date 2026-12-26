@@ -77,6 +77,21 @@ pub fn read_gguf_split_info(path: &Path) -> Option<(u16, u16)> {
     }
 }
 
+/// Default speculative lookahead depth for embedded Multi-Token Prediction (`--spec-type draft-mtp`).
+pub const DEFAULT_MTP_DRAFT_N_MAX: u32 = 3;
+
+/// Selects the optimal zero-extra-VRAM multi-token prediction backend for a model:
+/// - Embedded MTP weights (`blk.*.nextn.*` / `mtp.*` / `nextn_predict_layers > 0`) -> `"draft-mtp"`
+/// - Standard models without embedded MTP heads -> `"ngram-simple"` (measured +10.6% speedup on
+///   code/editing with zero extra VRAM).
+pub fn resolve_optimal_spec_type(has_mtp_tensors: bool) -> &'static str {
+    if has_mtp_tensors {
+        "draft-mtp"
+    } else {
+        "ngram-simple"
+    }
+}
+
 /// Streaming GGUF v2/v3 header & tensor-name classifier.
 /// Seeks past multi-MB `tokenizer.*` arrays without allocating strings so tensor tables
 /// (MTP draft heads, hybrid SSM / `linear_attn` layers) parse in <2 ms even on 15 MB headers.
@@ -287,6 +302,20 @@ pub fn read_gguf_header<R: Read + Seek>(reader: &mut R, total_len: u64) -> Optio
         ],
         0,
     ) as i32;
+
+    let nextn_predict_layers = get_first_int_kv(
+        &int_kvs,
+        &[
+            &format!("{prefix}.nextn_predict_layers"),
+            &format!("{prefix}.num_nextn_predict_layers"),
+            &format!("{prefix}.mtp_layers"),
+            &format!("{prefix}.mtp_num_hidden_layers"),
+        ],
+        0,
+    );
+    if nextn_predict_layers > 0 {
+        has_mtp = true;
+    }
 
     let kv_layer_count = if !linear_layers.is_empty() {
         if !attn_layers.is_empty() {
@@ -637,6 +666,10 @@ fn is_geometry_key(key_lower: &str) -> bool {
         || key_lower.ends_with(".expert_shared_count")
         || key_lower.ends_with(".shared_expert_count")
         || key_lower.ends_with(".num_shared_experts")
+        || key_lower.ends_with(".nextn_predict_layers")
+        || key_lower.ends_with(".num_nextn_predict_layers")
+        || key_lower.ends_with(".mtp_layers")
+        || key_lower.ends_with(".mtp_num_hidden_layers")
 }
 
 fn get_first_int_kv(map: &FxHashMap<String, i64>, keys: &[&str], fallback: i64) -> i64 {
@@ -965,5 +998,27 @@ mod tests {
         assert_eq!(hdr.engram_bytes, 0);
         assert_eq!(hdr.routed_expert_bytes, 128 * 136);
         assert_eq!(hdr.non_expert_bytes, 256 * 256 * 2);
+    }
+
+    #[test]
+    fn gguf_nextn_kv_detects_mtp_without_shard0_tensors_and_resolves_spec_type() {
+        assert_eq!(resolve_optimal_spec_type(true), "draft-mtp");
+        assert_eq!(resolve_optimal_spec_type(false), "ngram-simple");
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+
+        push_kv_str(&mut buf, "general.architecture", "qwen4exp");
+        push_kv_u32(&mut buf, "qwen4exp.block_count", 41);
+        push_kv_u32(&mut buf, "qwen4exp.nextn_predict_layers", 1);
+
+        push_tensor(&mut buf, "blk.0.attn_k.weight", &[256, 256], 1);
+
+        let total = buf.len() as u64;
+        let hdr = read_gguf_header(&mut Cursor::new(buf), total).unwrap();
+        assert!(hdr.has_mtp_tensors, "nextn_predict_layers > 0 must mark has_mtp_tensors=true");
     }
 }

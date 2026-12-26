@@ -599,6 +599,22 @@ public sealed class JStackWorkflowCoordinator : IDisposable
         int connCount = connectedHarnessesCount ?? (ofloConfig?.ConnectedHarnesses?.Count ?? 0);
         string connectedHarnessesSummary = $"{connCount} connected · {activeHarnesses} active";
 
+        string mtpSummary = "";
+        var mtp = stats.RouterStatus?.Mtp;
+        if (mtp != null && mtp.Active)
+        {
+            string modeLabel = string.Equals(mtp.SpecType, "draft-mtp", StringComparison.OrdinalIgnoreCase)
+                ? "MTP"
+                : (string.IsNullOrWhiteSpace(mtp.SpecType) ? "MTP" : mtp.SpecType);
+            mtpSummary = mtp.DraftStepsTotal > 0
+                ? $"{modeLabel} · {mtp.TokensPerStep:0.0} tok/step ({mtp.Pos0AcceptPct:0}% pos-0)"
+                : $"{modeLabel} ready";
+        }
+        else if (ofloConfig?.ActiveModel?.Capabilities?.SupportsDraftMtp == true && stats.ServerOnline)
+        {
+            mtpSummary = "MTP ready";
+        }
+
         var supervisor = new SupervisorRailState(
             TotalHookBlocks: supDto.TotalHookBlocks,
             BlocksByHook: new Dictionary<string, long>(supDto.BlocksByHook),
@@ -625,7 +641,8 @@ public sealed class JStackWorkflowCoordinator : IDisposable
             GraphifyAutoEnabled: graphifyAutoEnabled,
             GraphifyStatusLabel: graphifyStatusLabel,
             GraphifySummary: graphifySummary,
-            ConnectedHarnessesSummary: connectedHarnessesSummary);
+            ConnectedHarnessesSummary: connectedHarnessesSummary,
+            MtpSummary: mtpSummary);
 
         var activeRepoCounts = tabs
             .Where(t => !t.IsFleet && t.IsActive && !string.IsNullOrWhiteSpace(t.WorkspaceRoot))
