@@ -111,14 +111,15 @@ impl OnlineKController {
         }
 
         // Evaluate expected throughput score across candidate k in min_k..=max_k.
-        // Marginal verify cost grows sublinearly with k due to MoE unique-expert dilution (~0.24*k).
+        // Accounts for fixed RPC + verify base latency plus sublinear marginal per-token cost
+        // (~0.06*k) so high acceptance keeps k=6..10 instead of collapsing to k=1.
         let mut best_k = self.min_k;
         let mut best_score = 0.0_f64;
         for k in self.min_k..=self.max_k {
             let e_tok = expected_tokens_per_step(k, self.ema_acceptance_alpha);
-            let dilution_factor = 1.0 + 0.24 * (k as f64);
+            let dilution_factor = 1.0 + 0.06 * (k as f64);
             let est_step_ms =
-                self.ema_verify_ms * dilution_factor + 0.20 * (k as f64) * self.ema_draft_ms_per_tok;
+                self.ema_verify_ms * dilution_factor + 0.25 * (k as f64) * self.ema_draft_ms_per_tok;
             let score = e_tok / est_step_ms.max(0.5);
             if score > best_score {
                 best_score = score;

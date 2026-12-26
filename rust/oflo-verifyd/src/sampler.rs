@@ -562,22 +562,42 @@ where
     let mut bonus_token: Option<i32> = None;
 
     if cfg.is_greedy() {
-        for (j, &draft_tok) in draft_tokens.iter().enumerate() {
-            let mut work = batch_logits[j].clone();
-            state.apply_penalties(&mut work, cfg);
-            let target_tok = greedy_argmax(&work);
-            if draft_tok == target_tok {
-                accepted_len += 1;
-                state.push_token(draft_tok);
-            } else {
-                bonus_token = Some(target_tok);
-                break;
+        let has_penalties = (cfg.repeat_penalty - 1.0).abs() > 1e-6
+            || cfg.frequency_penalty.abs() > 1e-6
+            || cfg.presence_penalty.abs() > 1e-6;
+        if !has_penalties {
+            // Zero-allocation fast path: scan raw 248K logits in-place without cloning Vec<f32>.
+            for (j, &draft_tok) in draft_tokens.iter().enumerate() {
+                let target_tok = greedy_argmax(&batch_logits[j]);
+                if draft_tok == target_tok {
+                    accepted_len += 1;
+                    state.push_token(draft_tok);
+                } else {
+                    bonus_token = Some(target_tok);
+                    break;
+                }
             }
-        }
-        if bonus_token.is_none() {
-            let mut work = batch_logits[k].clone();
-            state.apply_penalties(&mut work, cfg);
-            bonus_token = Some(greedy_argmax(&work));
+            if bonus_token.is_none() {
+                bonus_token = Some(greedy_argmax(&batch_logits[k]));
+            }
+        } else {
+            for (j, &draft_tok) in draft_tokens.iter().enumerate() {
+                let mut work = batch_logits[j].clone();
+                state.apply_penalties(&mut work, cfg);
+                let target_tok = greedy_argmax(&work);
+                if draft_tok == target_tok {
+                    accepted_len += 1;
+                    state.push_token(draft_tok);
+                } else {
+                    bonus_token = Some(target_tok);
+                    break;
+                }
+            }
+            if bonus_token.is_none() {
+                let mut work = batch_logits[k].clone();
+                state.apply_penalties(&mut work, cfg);
+                bonus_token = Some(greedy_argmax(&work));
+            }
         }
     } else {
         for (j, &draft_tok) in draft_tokens.iter().enumerate() {

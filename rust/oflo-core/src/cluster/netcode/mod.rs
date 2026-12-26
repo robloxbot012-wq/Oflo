@@ -400,7 +400,15 @@ impl NetcodeCoordinator {
                     .cloned()
                     .collect();
                 if !live_helpers.is_empty() {
-                    let fanout_budget = (live_helpers.len() * 3).clamp(3, 12);
+                    // For live single-slot HTTP helpers, restrict fanout to 1 per helper so
+                    // Saguaro overlaps ONLY the highest-priority all-accepted branch without
+                    // queueing stale sibling requests behind a single llama-server slot!
+                    let all_remote_http = live_helpers.iter().all(|h| h.is_remote_http());
+                    let fanout_budget = if all_remote_http {
+                        live_helpers.len().clamp(1, 4)
+                    } else {
+                        (live_helpers.len() * 3).clamp(3, 12)
+                    };
                     let plan = plan_saguaro_fanout(
                         &committed_tokens,
                         &draft_tokens,

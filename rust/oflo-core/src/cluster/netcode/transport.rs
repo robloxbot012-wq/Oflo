@@ -853,10 +853,13 @@ impl DraftBackend for HttpDraftHelperBackend {
             let t0 = Instant::now();
             let url = format!("{}/completion", self.base_url);
             let is_greedy = req.sampler_cfg.is_greedy();
+            // Request k+1 tokens: the first k form the draft chain and token k+1 predicts the
+            // all-accepted bonus token so Saguaro pre-speculation overlaps drafting with verify!
+            let request_n_predict = req.k.saturating_add(1);
             let payload = if is_greedy {
                 serde_json::json!({
                     "prompt": req.prefix_tokens,
-                    "n_predict": req.k,
+                    "n_predict": request_n_predict,
                     "temperature": 0.0,
                     "seed": req.seed,
                     "cache_prompt": true,
@@ -873,7 +876,7 @@ impl DraftBackend for HttpDraftHelperBackend {
                 };
                 serde_json::json!({
                     "prompt": req.prefix_tokens,
-                    "n_predict": req.k,
+                    "n_predict": request_n_predict,
                     "temperature": req.sampler_cfg.temperature,
                     "top_k": draft_top_k,
                     "top_p": req.sampler_cfg.top_p,
@@ -905,7 +908,7 @@ impl DraftBackend for HttpDraftHelperBackend {
                 .json()
                 .await
                 .map_err(|e| NetcodeError::Transport(e.to_string()))?;
-            let tokens: Vec<u32> = body
+            let raw_tokens: Vec<u32> = body
                 .get("tokens")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -914,6 +917,13 @@ impl DraftBackend for HttpDraftHelperBackend {
                         .collect()
                 })
                 .unwrap_or_default();
+            let draft_take = raw_tokens.len().min(req.k);
+            let tokens: Vec<u32> = raw_tokens[..draft_take].to_vec();
+            let predicted_bonus_candidates: Vec<u32> = if raw_tokens.len() > req.k {
+                vec![raw_tokens[req.k]]
+            } else {
+                Vec::new()
+            };
 
             let mut dists = Vec::with_capacity(tokens.len());
             let mut alt_tokens = Vec::with_capacity(tokens.len());
@@ -971,7 +981,7 @@ impl DraftBackend for HttpDraftHelperBackend {
                 tokens,
                 dists,
                 alt_tokens,
-                predicted_bonus_candidates: Vec::new(),
+                predicted_bonus_candidates,
                 draft_latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
             })
         })

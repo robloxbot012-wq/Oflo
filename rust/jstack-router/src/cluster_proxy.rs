@@ -449,6 +449,12 @@ impl ClusterRouterBridge {
         let cum_failovers = tel.helper_failovers.saturating_add(next.helper_failovers);
         let cum_engram = tel.engram_prefetches.max(next.engram_prefetches);
         let cum_committed = tel.committed_tokens.saturating_add(next.committed_tokens);
+        let cum_accepted = tel
+            .accepted_draft_tokens
+            .saturating_add(next.accepted_draft_tokens);
+        let cum_rejected = tel
+            .rejected_draft_tokens
+            .saturating_add(next.rejected_draft_tokens);
         let cum_hits = tel.prespec_hits.saturating_add(next.prespec_hits);
         let cum_misses = tel.prespec_misses.saturating_add(next.prespec_misses);
         let hit_rate = if cum_hits + cum_misses > 0 {
@@ -463,6 +469,8 @@ impl ClusterRouterBridge {
             helper_failovers: cum_failovers,
             engram_prefetches: cum_engram,
             committed_tokens: cum_committed,
+            accepted_draft_tokens: cum_accepted,
+            rejected_draft_tokens: cum_rejected,
             prespec_hits: cum_hits,
             prespec_misses: cum_misses,
             prespec_hit_rate: hit_rate,
