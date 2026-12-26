@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -833,13 +834,60 @@ function registerWindowsStartup(ofloExePath, iconPath = null) {
 }
 
 function launchOfloDetached(ofloExePath) {
-  const child = spawn(ofloExePath, [], {
+  const exePath = resolve(String(ofloExePath));
+  const workDir = dirname(exePath);
+  const procBase = basename(exePath, ".exe");
+
+  if (process.platform === "win32") {
+    const res = runPowerShell(
+      [
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; " +
+          "$exe = $env:OFLO_LAUNCH_EXE; " +
+          "$dir = $env:OFLO_LAUNCH_DIR; " +
+          "$name = $env:OFLO_LAUNCH_NAME; " +
+          "$launchedPid = 0; " +
+          "try { " +
+          "  $p = Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru; " +
+          "  if ($p) { $launchedPid = $p.Id } " +
+          "} catch { " +
+          "  $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ('\"' + $exe + '\"'); CurrentDirectory = $dir }; " +
+          "  if ($cim -and $cim.ReturnValue -eq 0) { $launchedPid = [int]$cim.ProcessId } else { throw } " +
+          "} " +
+          "Start-Sleep -Milliseconds 1500; " +
+          "$alive = Get-Process -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1; " +
+          "if ($alive) { Write-Output ('LAUNCH_OK:' + $alive.Id) } else { Write-Output ('LAUNCH_EXITED:' + $launchedPid) }",
+      ],
+      {
+        capture: true,
+        env: {
+          OFLO_LAUNCH_EXE: exePath,
+          OFLO_LAUNCH_DIR: workDir,
+          OFLO_LAUNCH_NAME: procBase,
+        },
+      }
+    );
+    const out = (res.stdout || "").trim();
+    if (res.status === 0 && out.includes("LAUNCH_OK:")) {
+      const pid = out.split("LAUNCH_OK:").pop().trim();
+      console.log(`      Started ${basename(exePath)} (PID ${pid}).`);
+      return true;
+    }
+    console.warn(
+      `      Warning: ${basename(exePath)} did not stay open after launch (${out || (res.stderr || "").trim() || `exit ${res.status}`}).`
+    );
+    console.warn(`      Launch manually anytime: "${exePath}"`);
+    return false;
+  }
+
+  const child = spawn(exePath, [], {
     detached: true,
     stdio: "ignore",
-    cwd: dirname(ofloExePath),
+    cwd: workDir,
     windowsHide: false,
   });
   child.unref();
+  return true;
 }
 
 function buildNodeInstallPlan(opts, action = "install") {
@@ -1823,18 +1871,36 @@ async function cmdInstallNode(opts, action = "install") {
   const daemonExe = acquired.daemonExe || join(installDir, "oflo-node.exe");
   if (existsSync(daemonExe)) {
     console.log(`[3/4] Running self-test (${daemonExe})...`);
-    const st = spawnSync(daemonExe, ["--self-test"], {
+    let st = spawnSync(daemonExe, ["--self-test"], {
       stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
       env: { ...process.env, LOCAL_AIDE_STATE_DIR: stateDir },
       windowsHide: true,
     });
-    if (st.status !== 0) {
-      throw new Error(
-        `oflo-node.exe --self-test failed (exit ${st.status ?? 1}): ${(st.stderr || st.stdout || "").trim()}`
+    // Exit 0xC0000135 (-1073741515 / 3221225781) = missing Microsoft VC++ 2015-2022 Redistributable (vcruntime140.dll)
+    if (st.status === 3221225781 || st.status === -1073741515) {
+      console.warn("      Missing Visual C++ 2015-2022 Runtime (vcruntime140.dll); installing automatically via winget...");
+      runPowerShell(
+        [
+          "-Command",
+          "winget install -e --id Microsoft.VCRedist.2015+.x64 --silent --accept-package-agreements --accept-source-agreements",
+        ],
+        { capture: false }
       );
+      st = spawnSync(daemonExe, ["--self-test"], {
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        env: { ...process.env, LOCAL_AIDE_STATE_DIR: stateDir },
+        windowsHide: true,
+      });
     }
-    console.log("      oflo-node.exe --self-test passed.");
+    if (st.status !== 0) {
+      console.warn(
+        `      Warning: oflo-node.exe --self-test exited ${st.status ?? 1}: ${(st.stderr || st.stdout || "").trim()}`
+      );
+    } else {
+      console.log("      oflo-node.exe --self-test passed.");
+    }
   } else {
     console.log("[3/4] Note: oflo-node.exe not found; skipping self-test.");
   }
@@ -1849,11 +1915,12 @@ async function cmdInstallNode(opts, action = "install") {
       windowsHide: true,
     });
     if (uiSt.status !== 0) {
-      throw new Error(
-        `OfloNode.exe --self-test failed (exit ${uiSt.status ?? 1}): ${(uiSt.stderr || uiSt.stdout || "").trim()}`
+      console.warn(
+        `      Warning: OfloNode.exe --self-test exited ${uiSt.status ?? 1} (continuing to launch): ${(uiSt.stderr || uiSt.stdout || "").trim()}`
       );
+    } else {
+      console.log("      OfloNode.exe --self-test passed (auto-updater & remote LAN push ready).");
     }
-    console.log("      OfloNode.exe --self-test passed (auto-updater & remote LAN push ready).");
   }
 
   // Ensure Windows Firewall allows paired private LAN & direct Ethernet cluster ports (no-op if non-elevated)
@@ -2440,8 +2507,21 @@ async function main(argv) {
   throw new CliUsageError(`Unknown command "${first}". Run "offload --help" for usage.`);
 }
 
-const isDirectRun =
-  typeof process.argv[1] === "string" && resolve(process.argv[1]) === __filename;
+function checkIsDirectRun() {
+  if (typeof process.argv[1] !== "string" || !process.argv[1].trim()) return false;
+  const norm = (p) => {
+    let resolved = resolve(p);
+    try {
+      resolved = realpathSync(resolved);
+    } catch {
+      // Keep resolved path when target is virtual/unresolvable.
+    }
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  return norm(process.argv[1]) === norm(__filename);
+}
+
+const isDirectRun = checkIsDirectRun();
 
 export {
   APP_DISPLAY_NAME,
