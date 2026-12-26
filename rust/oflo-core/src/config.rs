@@ -504,11 +504,7 @@ impl OfloConfigStore {
                     "kvUnifiedPerSlot".to_string(),
                     Value::from(cfg.slots.kv_per_slot_tokens),
                 );
-                let kv = if cfg.slots.kv_cache_type.trim().is_empty() {
-                    "q8_0".to_string()
-                } else {
-                    cfg.slots.kv_cache_type.clone()
-                };
+                let kv = cfg.slots.effective_kv_cache_type().to_string();
                 obj.insert("kvType".to_string(), Value::String(kv));
                 obj.insert(
                     "ollamaModelsDir".to_string(),
@@ -654,7 +650,12 @@ impl OfloConfigStore {
                     (cfg.role == OfloRole::Cluster || cfg.cluster.enabled) && cfg.cluster.training.enabled;
                 let node_mode_str = cfg.cluster.effective_node_mode().as_str().to_string();
                 let net_mode_str = cfg.cluster.network_link_mode.as_str().to_string();
-                let mut ct_obj = Map::new();
+                // Preserve any extra pre-existing fields in clusterTraining instead of wiping them!
+                let mut ct_obj = obj
+                    .get("clusterTraining")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
                 ct_obj.insert("enabled".to_string(), Value::Bool(cluster_train_enabled));
                 ct_obj.insert("nodeMode".to_string(), Value::String(node_mode_str.clone()));
                 ct_obj.insert(
@@ -668,6 +669,35 @@ impl OfloConfigStore {
                 ct_obj.insert(
                     "syncStrategy".to_string(),
                     Value::String(cfg.cluster.training.sync_strategy.as_str().to_string()),
+                );
+                ct_obj.insert(
+                    "parallelismMode".to_string(),
+                    Value::String(cfg.cluster.training.parallelism_mode.as_str().to_string()),
+                );
+                ct_obj.insert(
+                    "requireCluster".to_string(),
+                    Value::Bool(cfg.cluster.training.require_cluster),
+                );
+                if let Some(allow_deg) = cfg.cluster.training.allow_degraded_solo {
+                    ct_obj.insert("allowDegradedSolo".to_string(), Value::Bool(allow_deg));
+                } else {
+                    ct_obj.remove("allowDegradedSolo");
+                }
+                ct_obj.insert(
+                    "freshSession".to_string(),
+                    Value::Bool(cfg.cluster.training.fresh_session),
+                );
+                ct_obj.insert(
+                    "containerEngine".to_string(),
+                    Value::Bool(cfg.cluster.training.container_engine),
+                );
+                ct_obj.insert(
+                    "trainerBackend".to_string(),
+                    Value::String(
+                        crate::cluster::container_train::normalize_trainer_backend(
+                            &cfg.cluster.training.trainer_backend,
+                        ),
+                    ),
                 );
                 ct_obj.insert(
                     "syncEverySteps".to_string(),
@@ -783,7 +813,11 @@ impl OfloConfigStore {
             }
         }
 
-        // Sanitize ClusterTrainingConfig numeric bounds
+        // Sanitize ClusterTrainingConfig numeric bounds & trainer_backend
+        cfg.cluster.training.trainer_backend =
+            crate::cluster::container_train::normalize_trainer_backend(
+                &cfg.cluster.training.trainer_backend,
+            );
         if cfg.cluster.training.sync_every_steps == 0 {
             cfg.cluster.training.sync_every_steps = 8;
         } else {
@@ -1693,6 +1727,98 @@ mod cluster_config_tests {
         assert_eq!(
             resolve_engine_target_mode(&saved_lan.config),
             EngineTargetMode::ClientUnpaired
+        );
+    }
+
+    #[test]
+    fn config_preserves_cluster_training_parallelism_require_cluster_fresh_container_and_backend() {
+        use crate::cluster::models::ParallelismMode;
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let train_dir = tmp.path().join("training");
+        fs::create_dir_all(&train_dir).unwrap();
+        let tr_cfg_path = train_dir.join("config.json");
+        fs::write(
+            &tr_cfg_path,
+            r#"{"clusterTraining":{"customLegacyKey":"preserved"}}"#,
+        )
+        .unwrap();
+
+        let store = OfloConfigStore::new(&state_dir, None);
+
+        // Legacy JSON missing new fields deserializes with containerEngine=true, trainerBackend="native"
+        let legacy_json = r#"{"schemaVersion":2,"role":"Cluster","cluster":{"enabled":true,"training":{"enabled":true}}}"#;
+        let legacy: OfloConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.cluster.training.container_engine);
+        assert_eq!(legacy.cluster.training.trainer_backend, "native");
+        assert_eq!(legacy.cluster.training.parallelism_mode, ParallelismMode::Auto);
+        assert!(!legacy.cluster.training.require_cluster);
+        assert!(!legacy.cluster.training.fresh_session);
+
+        // Saving and projecting MUST preserve all fields without stripping!
+        let mut cfg = legacy;
+        cfg.training_dir = train_dir.to_string_lossy().to_string();
+        cfg.cluster.training.parallelism_mode = ParallelismMode::PipelineModelParallel;
+        cfg.cluster.training.require_cluster = true;
+        cfg.cluster.training.allow_degraded_solo = Some(true);
+        cfg.cluster.training.fresh_session = true;
+        cfg.cluster.training.container_engine = true;
+        cfg.cluster.training.trainer_backend = "llama-factory".to_string();
+
+        let saved = store.save(cfg, true).unwrap();
+        assert_eq!(
+            saved.config.cluster.training.parallelism_mode,
+            ParallelismMode::PipelineModelParallel
+        );
+        assert!(saved.config.cluster.training.require_cluster);
+        assert_eq!(saved.config.cluster.training.allow_degraded_solo, Some(true));
+        assert!(saved.config.cluster.training.fresh_session);
+        assert!(saved.config.cluster.training.container_engine);
+        assert_eq!(saved.config.cluster.training.trainer_backend, "llama_factory");
+
+        // Reload from disk and verify zero field-stripping
+        let reloaded = store.load();
+        assert_eq!(
+            reloaded.cluster.training.parallelism_mode,
+            ParallelismMode::PipelineModelParallel
+        );
+        assert!(reloaded.cluster.training.require_cluster);
+        assert_eq!(reloaded.cluster.training.allow_degraded_solo, Some(true));
+        assert!(reloaded.cluster.training.fresh_session);
+        assert!(reloaded.cluster.training.container_engine);
+        assert_eq!(reloaded.cluster.training.trainer_backend, "llama_factory");
+
+        // Verify training/config.json projection keeps all new fields AND pre-existing custom keys
+        let projected: Value =
+            serde_json::from_str(&fs::read_to_string(&tr_cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            projected["clusterTraining"]["parallelismMode"],
+            Value::String("pipeline_model_parallel".into())
+        );
+        assert_eq!(
+            projected["clusterTraining"]["requireCluster"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            projected["clusterTraining"]["allowDegradedSolo"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            projected["clusterTraining"]["freshSession"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            projected["clusterTraining"]["containerEngine"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            projected["clusterTraining"]["trainerBackend"],
+            Value::String("llama_factory".into())
+        );
+        assert_eq!(
+            projected["clusterTraining"]["customLegacyKey"],
+            Value::String("preserved".into())
         );
     }
 }

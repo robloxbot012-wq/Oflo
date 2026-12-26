@@ -11,8 +11,8 @@ namespace LocalAideMonitor;
 
 public partial class MiniBarWindow : Window
 {
-    private const double CollapsedHeight = 46.0;
-    private const double ExpandedHeight = 96.0;
+    private const double CollapsedHeight = 64.0;
+    private const double ExpandedHeight = 118.0;
 
     private readonly Action _openDashboard;
     private readonly MiniBarDragController _dragController;

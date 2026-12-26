@@ -25,6 +25,8 @@ public partial class WorkflowView : UserControl
 
     public void SetExpandIdleSlots(bool expand) => ChatBody.SetExpandIdleSlots(expand);
 
+    public void UpdateLiveStats(StatsSnapshot snap) => ChatBody.UpdateLiveStats(snap);
+
     public void UpdateClusterStatus(
         ClusterStatusSnapshot? status,
         GpuInfo? localFallbackGpu = null,

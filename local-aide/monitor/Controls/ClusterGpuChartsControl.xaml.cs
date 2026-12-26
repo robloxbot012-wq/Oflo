@@ -273,7 +273,7 @@ public partial class ClusterGpuChartsControl : UserControl
             SingleGpuCanvas.Visibility = Visibility.Visible;
             MultiNodeScroller.Visibility = Visibility.Collapsed;
             NodeCountBadge.Visibility = Visibility.Collapsed;
-            HeaderTitleText.Text = "GPU & VRAM USAGE (REAL-TIME • 2M)";
+            HeaderTitleText.Text = "GPU & VRAM · 2m";
 
             var g = _lastSnap.Gpu ?? new GpuInfo();
             double vramPct = (g.Available && g.VramTotalMb > 0) ? (g.VramUsedMb * 100.0 / g.VramTotalMb) : 0;
@@ -351,9 +351,9 @@ public partial class ClusterGpuChartsControl : UserControl
             var card = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(7, 5, 7, 5),
-                Margin = new Thickness(3),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(9, 7, 9, 7),
+                Margin = new Thickness(4),
                 MinHeight = isCompactScroll ? 104 : 84,
                 Height = isCompactScroll ? 108 : double.NaN
             };
@@ -437,9 +437,9 @@ public partial class ClusterGpuChartsControl : UserControl
             var errBanner = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(4, 2, 4, 2),
-                Margin = new Thickness(0, 3, 0, 0),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(6, 3, 6, 3),
+                Margin = new Thickness(0, 4, 0, 0),
                 Visibility = Visibility.Collapsed,
                 Child = errText
             };

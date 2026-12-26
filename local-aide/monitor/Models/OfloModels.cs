@@ -29,6 +29,13 @@ public enum SlotAllocationMode
     Manual
 }
 
+[JsonConverter(typeof(CamelCaseEnumConverter<ContextWindowMode>))]
+public enum ContextWindowMode
+{
+    Auto,
+    Manual
+}
+
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum VramFitStatus
 {
@@ -313,11 +320,28 @@ public sealed record SlotConfig(
     [property: JsonPropertyName("ctxTotalTokens")] int CtxTotalTokens,
     [property: JsonPropertyName("kvCacheType")] string KvCacheType,
     [property: JsonPropertyName("fitStatus")] VramFitStatus FitStatus,
-    [property: JsonPropertyName("rationale")] string Rationale
+    [property: JsonPropertyName("rationale")] string Rationale,
+    [property: JsonPropertyName("resolvedKvCacheType")] string ResolvedKvCacheType = "",
+    [property: JsonPropertyName("contextMode")] ContextWindowMode ContextMode = ContextWindowMode.Auto,
+    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null
 )
 {
+    [JsonIgnore]
+    public string EffectiveKvCacheType =>
+        Domain.VramSlotCalculator.ResolveConcreteKvFallback(ResolvedKvCacheType, KvCacheType);
+
     public static SlotConfig DefaultAuto { get; } = new(
-        SlotAllocationMode.Auto, 4, 4, 32768, 131072, "q8_0", VramFitStatus.UnknownHardware, "Pending GPU VRAM probe");
+        SlotAllocationMode.Auto,
+        4,
+        4,
+        32768,
+        131072,
+        "auto",
+        VramFitStatus.UnknownHardware,
+        "Pending GPU VRAM probe",
+        ResolvedKvCacheType: "q8_0",
+        ContextMode: ContextWindowMode.Auto,
+        ManualContextTokens: null);
 }
 
 public sealed record SlotOptionPreview(

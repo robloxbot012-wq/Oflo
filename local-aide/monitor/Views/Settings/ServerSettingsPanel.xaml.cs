@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Services;
@@ -25,6 +26,7 @@ public partial class ServerSettingsPanel : UserControl
     private DateTime _lastLiveSnapshotRenderUtc = DateTime.MinValue;
 
     private ServerModeLevel _selectedLevel = ServerModeLevel.Medium;
+    private bool _targetPairedMainServer;
     private bool _hasPendingLocalEdits;
     private ServerModeSnapshot? _lastSnap;
     private ServerModeSnapshot? _lastMetricsSnap;
@@ -244,6 +246,18 @@ public partial class ServerSettingsPanel : UserControl
     public ServerSettingsPanel()
     {
         InitializeComponent();
+        ServerTargetSegmented.SetItems("This PC", "Main Server");
+        ServerTargetSegmented.SelectIndex(0, raiseEvent: false);
+        ServerTargetSegmented.SelectionChanged += idx =>
+        {
+            _targetPairedMainServer = idx == 1;
+            var store = _configStore ?? App.Instance?.OfloConfigStore;
+            if (store != null)
+            {
+                var cfg = store.Load();
+                _ = RefreshStatusAsync(cfg);
+            }
+        };
         UpdateLevelCardVisuals();
         Unloaded += (_, _) => UnsubscribeLiveEvents();
     }
@@ -351,6 +365,25 @@ public partial class ServerSettingsPanel : UserControl
 
     private void SyncStateFromConfig(OfloConfig cfg)
     {
+        bool hasPairedServer = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+        bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
+        bool canShowTargetToggle = isClusterHost && hasPairedServer;
+        if (ServerTargetSegmented != null)
+        {
+            ServerTargetSegmented.Visibility = canShowTargetToggle ? Visibility.Visible : Visibility.Collapsed;
+            if (!canShowTargetToggle)
+                _targetPairedMainServer = cfg.Role == OfloRole.Client && hasPairedServer;
+            else
+                ServerTargetSegmented.SelectIndex(_targetPairedMainServer ? 1 : 0, raiseEvent: false);
+        }
+
+        bool runsLocally = ShouldRunServerModeLocally(cfg) && !_targetPairedMainServer;
+        bool canManage = runsLocally || hasPairedServer;
+        if (ClientManagedCard != null)
+            ClientManagedCard.Visibility = canManage ? Visibility.Collapsed : Visibility.Visible;
+        if (ServerLocalHostPanel != null)
+            ServerLocalHostPanel.Visibility = canManage ? Visibility.Visible : Visibility.Collapsed;
+
         _selectedLevel = (cfg.ServerMode ?? ServerModeConfig.Default).ParsedLevel;
         _hasPendingLocalEdits = false;
         UpdateLevelCardVisuals();
@@ -451,6 +484,9 @@ public partial class ServerSettingsPanel : UserControl
             isActiveLive: IsLevelCurrentlyLive(ServerModeLevel.Aggressive),
             activeKey: "SignalWarning", activeTint: "TintWarningBg");
 
+        if (ServerModeTradeoffBanner != null)
+            ServerModeTradeoffBanner.Content = LocalAideMonitor.Domain.OptionTradeoffCatalog.ForServerModeLevel(_selectedLevel, isDesktop: false);
+
         UpdatePrimaryActionButtonLabel();
     }
 
@@ -476,42 +512,24 @@ public partial class ServerSettingsPanel : UserControl
         string activeKey,
         string activeTint)
     {
-        if (isActiveLive)
+        _ = activeKey;
+        _ = activeTint;
+        badge.Visibility = Visibility.Collapsed;
+        if (isActiveLive || selected)
         {
-            cardBtn.SetResourceReference(Control.BackgroundProperty, activeTint);
-            cardBtn.SetResourceReference(Control.BorderBrushProperty, activeKey);
-            cardBtn.BorderThickness = new Thickness(2);
-            cardBtn.Padding = new Thickness(9, 7, 9, 7);
-            badge.SetResourceReference(Border.BackgroundProperty, activeTint);
-            badge.SetResourceReference(Border.BorderBrushProperty, activeKey);
-            badgeText.Text = "[ ACTIVE ]";
-            badgeText.SetResourceReference(TextBlock.ForegroundProperty, activeKey);
-            title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
-            tagline.SetResourceReference(TextBlock.ForegroundProperty, activeKey);
-        }
-        else if (selected)
-        {
-            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceControl");
+            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceControlHover");
             cardBtn.SetResourceReference(Control.BorderBrushProperty, "BorderActive");
-            cardBtn.BorderThickness = new Thickness(2);
-            cardBtn.Padding = new Thickness(9, 7, 9, 7);
-            badge.SetResourceReference(Border.BackgroundProperty, "TerminalInvertBg");
-            badge.SetResourceReference(Border.BorderBrushProperty, "BorderActive");
-            badgeText.Text = "[ SELECTED ]";
-            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TerminalInvertFg");
+            cardBtn.BorderThickness = new Thickness(1.5);
+            cardBtn.Padding = new Thickness(11.5, 9.5, 11.5, 9.5);
             title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
             tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
         else
         {
-            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceWindow");
-            cardBtn.SetResourceReference(Control.BorderBrushProperty, "BorderHairline");
+            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceControl");
+            cardBtn.SetResourceReference(Control.BorderBrushProperty, "GlassCardBorder");
             cardBtn.BorderThickness = new Thickness(1);
-            cardBtn.Padding = new Thickness(10, 8, 10, 8);
-            badge.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
-            badge.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
-            badgeText.Text = "[ SELECT ]";
-            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
+            cardBtn.Padding = new Thickness(12, 10, 12, 10);
             title.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
             tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
         }
@@ -520,7 +538,7 @@ public partial class ServerSettingsPanel : UserControl
     private void UpdatePrimaryActionButtonLabel()
     {
         if (ApplyServerModeBtn == null) return;
-        ApplyServerModeBtn.Content = IsCurrentlyActive() ? "[ APPLY LEVEL ]" : "[ ENABLE SERVER MODE ]";
+        ApplyServerModeBtn.Content = IsCurrentlyActive() ? "Apply Level" : "Enable Server Mode";
     }
 
     private async void RefreshStatus_Click(object sender, RoutedEventArgs e)
@@ -542,8 +560,9 @@ public partial class ServerSettingsPanel : UserControl
 
     private async Task RefreshStatusAsync(OfloConfig cfg)
     {
-        bool runLocally = ShouldRunServerModeLocally(cfg);
-        var targetMode = runLocally ? EngineTargetMode.LocalEngine : OfloConfigStore.ResolveEngineTargetMode(cfg);
+        bool hasPairedServer = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+        bool runLocally = ShouldRunServerModeLocally(cfg) && !(_targetPairedMainServer && hasPairedServer);
+        var targetMode = runLocally ? EngineTargetMode.LocalEngine : (hasPairedServer ? EngineTargetMode.ClientPaired : EngineTargetMode.ClientUnpaired);
         if (!runLocally && targetMode == EngineTargetMode.ClientUnpaired)
         {
             _lastSnap = null;
@@ -686,12 +705,12 @@ public partial class ServerSettingsPanel : UserControl
 
     private void RenderUnpaired()
     {
-        StatusPillText.Text = "UNPAIRED";
-        StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "TintWarningBg");
-        StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
+        StatusPillText.Text = "Unpaired";
+        StatusPillBorder.Background = Brushes.Transparent;
+        StatusPillBorder.BorderBrush = Brushes.Transparent;
         StatusPillDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "SignalWarning");
         StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
-        ServerTargetSubtitleText.Text = "Pair this Client PC with your GPU Server on CONNECT to manage Server Mode remotely.";
+        ServerTargetSubtitleText.Text = "Pair this Client PC with your GPU Server to manage Server Mode remotely.";
         ApplyServerModeBtn.IsEnabled = false;
         RestoreDesktopBtn.IsEnabled = false;
         UpdateLevelCardVisuals();
@@ -699,8 +718,9 @@ public partial class ServerSettingsPanel : UserControl
 
     private void RenderSnapshot(OfloConfig cfg, ServerModeSnapshot? snap)
     {
-        bool runLocally = ShouldRunServerModeLocally(cfg);
-        var targetMode = runLocally ? EngineTargetMode.LocalEngine : OfloConfigStore.ResolveEngineTargetMode(cfg);
+        bool hasPairedServer = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+        bool runLocally = ShouldRunServerModeLocally(cfg) && !(_targetPairedMainServer && hasPairedServer);
+        var targetMode = runLocally ? EngineTargetMode.LocalEngine : (hasPairedServer ? EngineTargetMode.ClientPaired : EngineTargetMode.ClientUnpaired);
         string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
         string targetLabel = !runLocally && targetMode == EngineTargetMode.ClientPaired
             ? $"Remote GPU Server: {hostName} ({cfg.LanHost!.Ip}:11435)"
@@ -762,13 +782,13 @@ public partial class ServerSettingsPanel : UserControl
                     ? pooledClusterGpu.VramTotalMb / 1024.0
                     : 0;
                 ServerMetricsTitleText.Text = hasMultiNodes
-                    ? $"[ CLUSTER POOL METRICS & GPU CAPACITY ({clusterNodes.Count} PCS · THIS PC CONTRIBUTING) ]"
-                    : $"[ SERVER METRICS & GPU CAPACITY — THIS PC ({cfg.MachineName} · CONTRIBUTING) ]";
+                    ? $"Cluster Pool Metrics & GPU Capacity ({clusterNodes.Count} PCs · Contributing)"
+                    : $"Server Metrics & GPU Capacity · {cfg.MachineName}";
                 ServerMetricsScopeText.Text = hasMultiNodes
-                    ? $"Opted IN to Contribute — pooling Main Server PC ({hostName}) + this PC ({cfg.MachineName}) for {pooledGb:0.0} GB combined VRAM."
+                    ? $"Contributing to cluster pool · combining Main Server ({hostName}) and {cfg.MachineName} for {pooledGb:0.0} GB VRAM."
                     : (cfg.LanHost != null
-                        ? $"Opted IN to Contribute — showing this PC's live GPU & system telemetry (waiting for Main Server PC {hostName} stats)."
-                        : "Opted IN to Contribute — showing this PC's live GPU & system telemetry. Pair with your Main Server PC in CLUSTER to pool GPUs.");
+                        ? $"Contributing to cluster pool · showing live GPU & system telemetry (waiting for Main Server {hostName} stats)."
+                        : "Contributing enabled · pair with your Main Server in Network & Cluster to pool GPUs.");
                 ServerMetricsScopeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
                 ServerMetricsScopeText.Visibility = Visibility.Visible;
             }
@@ -776,11 +796,11 @@ public partial class ServerSettingsPanel : UserControl
             {
                 bool isPaired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
                 ServerMetricsTitleText.Text = isPaired
-                    ? $"[ MAIN SERVER PC METRICS & GPU CAPACITY ({hostName} · THIS PC OPTED OUT) ]"
-                    : "[ SERVER METRICS & GPU CAPACITY — THIS PC OPTED OUT ]";
+                    ? $"Main Server Metrics & GPU Capacity ({hostName})"
+                    : "Server Metrics & GPU Capacity (Opted Out)";
                 ServerMetricsScopeText.Text = isPaired
-                    ? $"Contribute is OFF — local Host PC telemetry hidden; showing only Main Server PC ({cfg.LanHost!.Ip}) + cluster-only nodes."
-                    : "Contribute is OFF — local Host PC telemetry is hidden. Pair with your Main Server PC in CLUSTER, or enable Contribute to view this PC's telemetry.";
+                    ? $"Contribute is off · local GPU telemetry hidden; showing Main Server ({cfg.LanHost!.Ip}) and cluster nodes."
+                    : "Contribute is off · pair with your Main Server in Network & Cluster, or enable Contribute to view local telemetry.";
                 ServerMetricsScopeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
                 ServerMetricsScopeText.Visibility = Visibility.Visible;
             }
@@ -789,25 +809,25 @@ public partial class ServerSettingsPanel : UserControl
                 double pooledGb = pooledClusterGpu != null && pooledClusterGpu.VramTotalMb > 0
                     ? pooledClusterGpu.VramTotalMb / 1024.0
                     : 0;
-                ServerMetricsTitleText.Text = $"[ CLUSTER POOL METRICS & GPU CAPACITY ({clusterNodes.Count} PCS CONTRIBUTING) ]";
-                ServerMetricsScopeText.Text = $"Main Server PC ({cfg.MachineName}) + {clusterNodes.Count - 1} contributing peer(s) pooled ({pooledGb:0.0} GB combined VRAM).";
+                ServerMetricsTitleText.Text = $"Cluster Pool Metrics & GPU Capacity ({clusterNodes.Count} PCs)";
+                ServerMetricsScopeText.Text = $"Main Server ({cfg.MachineName}) plus {clusterNodes.Count - 1} contributing peer(s) ({pooledGb:0.0} GB combined VRAM).";
                 ServerMetricsScopeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
                 ServerMetricsScopeText.Visibility = Visibility.Visible;
             }
             else
             {
-                ServerMetricsTitleText.Text = "[ SERVER METRICS & GPU CAPACITY ]";
+                ServerMetricsTitleText.Text = "Server Metrics & GPU Capacity";
                 ServerMetricsScopeText.Visibility = Visibility.Collapsed;
             }
         }
         if (snap == null)
         {
-            StatusPillText.Text = "UNREACHABLE";
-            StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
-            StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+            StatusPillText.Text = "Offline";
+            StatusPillBorder.Background = Brushes.Transparent;
+            StatusPillBorder.BorderBrush = Brushes.Transparent;
             StatusPillDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
             StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
-            ServerTargetSubtitleText.Text = $"{targetLabel} — Server Mode status unavailable.";
+            ServerTargetSubtitleText.Text = $"{targetLabel} · Server Mode unavailable";
             ApplyServerModeBtn.IsEnabled = false;
             RestoreDesktopBtn.IsEnabled = false;
             UpdateLevelCardVisuals();
@@ -819,40 +839,36 @@ public partial class ServerSettingsPanel : UserControl
 
         string activeLvlLabel = "";
         if (ServerModeConfig.TryParseLevel(snap.ActiveLevel, out var parsedLvl))
-            activeLvlLabel = parsedLvl.ToString().ToUpperInvariant();
+            activeLvlLabel = parsedLvl.ToString();
         else if (!string.IsNullOrWhiteSpace(snap.ActiveProfile) && ServerModeConfig.TryParseLevel(snap.ActiveProfile, out var profLvl))
-            activeLvlLabel = profLvl.ToString().ToUpperInvariant();
+            activeLvlLabel = profLvl.ToString();
         else
-            activeLvlLabel = "MEDIUM";
+            activeLvlLabel = "Medium";
 
+        StatusPillBorder.Background = Brushes.Transparent;
+        StatusPillBorder.BorderBrush = Brushes.Transparent;
         if (isActive)
         {
-            StatusPillText.Text = $"SERVER · {activeLvlLabel}";
-            StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "TintLocalBg");
-            StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+            StatusPillText.Text = $"Server · {activeLvlLabel}";
             StatusPillDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "SignalLocal");
             StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
         }
         else if (notInstalled)
         {
-            StatusPillText.Text = "NOT INSTALLED";
-            StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
-            StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            StatusPillText.Text = "Not Installed";
             StatusPillDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
             StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
         }
         else
         {
-            StatusPillText.Text = "DESKTOP";
-            StatusPillBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
-            StatusPillBorder.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+            StatusPillText.Text = "Desktop";
             StatusPillDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
-            StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+            StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
 
         ServerTargetSubtitleText.Text = notInstalled
-            ? $"{targetLabel} — Server Mode helper not installed on target machine."
-            : $"{targetLabel} · 3-level reversible RAM/CPU/VRAM reclaim";
+            ? $"{targetLabel} · Helper not installed"
+            : $"{targetLabel} · Reversible RAM/CPU/VRAM reclaim";
 
         // GPU capacity & fit recommendation:
         // When in Cluster mode with pooled GPUs (multiple PCs or Cluster Host), prefer pooledClusterGpu
@@ -1023,9 +1039,9 @@ public partial class ServerSettingsPanel : UserControl
             var rowBorder = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(8, 5, 8, 5),
-                Margin = new Thickness(0, 0, 0, 4)
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 0, 0, 5)
             };
             rowBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
             rowBorder.SetResourceReference(Border.BorderBrushProperty, n.IsLocalMachine ? "SignalLocal" : "BorderHairline");
@@ -1109,8 +1125,9 @@ public partial class ServerSettingsPanel : UserControl
         if (store == null || _busy) return;
 
         var cfg = store.Load();
-        bool runLocally = ShouldRunServerModeLocally(cfg);
-        var targetMode = runLocally ? EngineTargetMode.LocalEngine : OfloConfigStore.ResolveEngineTargetMode(cfg);
+        bool hasPairedServer = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+        bool runLocally = ShouldRunServerModeLocally(cfg) && !(_targetPairedMainServer && hasPairedServer);
+        var targetMode = runLocally ? EngineTargetMode.LocalEngine : (hasPairedServer ? EngineTargetMode.ClientPaired : EngineTargetMode.ClientUnpaired);
         if (!runLocally && targetMode == EngineTargetMode.ClientUnpaired)
         {
             SetFeedback("Pair a GPU Server before changing Server Mode.", "SignalDanger");

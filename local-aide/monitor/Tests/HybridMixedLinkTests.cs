@@ -503,7 +503,7 @@ public sealed class HybridMixedLinkTests
             }
         };
 
-        string epSummary = ClusterSettingsPanel.FormatBoundCoordinatorEndpoints(endpoints);
+        string epSummary = NetworkClusterSettingsPanel.FormatBoundCoordinatorEndpoints(endpoints);
         Assert.Contains("ETH DIRECT 192.168.137.1:11438 (Ethernet 2.5GbE)", epSummary);
         Assert.Contains("LAN WI-FI 192.168.1.50:11438 (Wi-Fi 6E)", epSummary);
 
@@ -526,8 +526,8 @@ public sealed class HybridMixedLinkTests
             LastStalenessTau = 1,
             DeltaCompressionRatio = 1.8
         };
-        string wifiHead = ClusterSettingsPanel.FormatPeerCardHeadline(wifiPeer);
-        string wifiDetail = ClusterSettingsPanel.FormatPeerCardDetail(wifiPeer);
+        string wifiHead = NetworkClusterSettingsPanel.FormatPeerCardHeadline(wifiPeer);
+        string wifiDetail = NetworkClusterSettingsPanel.FormatPeerCardDetail(wifiPeer);
         Assert.Contains("[LAN WI-FI]", wifiHead);
         Assert.Contains("[ASYNC τ=1]", wifiHead);
         Assert.Contains("Route 192.168.1.50", wifiDetail);
@@ -551,8 +551,8 @@ public sealed class HybridMixedLinkTests
             RamTotalMb = 65536,
             LeaseRemainingSec = 11
         };
-        string wiredHead = ClusterSettingsPanel.FormatPeerCardHeadline(wiredPeer);
-        string wiredDetail = ClusterSettingsPanel.FormatPeerCardDetail(wiredPeer);
+        string wiredHead = NetworkClusterSettingsPanel.FormatPeerCardHeadline(wiredPeer);
+        string wiredDetail = NetworkClusterSettingsPanel.FormatPeerCardDetail(wiredPeer);
         Assert.Contains("[ETH DIRECT]", wiredHead);
         Assert.Contains("Route 192.168.137.1", wiredDetail);
         Assert.Contains("RTT 0.5 ms", wiredDetail);
@@ -647,7 +647,7 @@ public sealed class HybridMixedLinkTests
         Assert.Contains("<InformationalVersion>3.0.0</InformationalVersion>", ofloCsproj);
 
         string mainXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "MainWindow.xaml"));
-        Assert.Contains("[v3.0.0]", mainXaml);
+        Assert.Contains("v3.0.0", mainXaml);
 
         string settingsXaml = File.ReadAllText(IOPath.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml"));
         Assert.Contains("v3.0.0", settingsXaml);

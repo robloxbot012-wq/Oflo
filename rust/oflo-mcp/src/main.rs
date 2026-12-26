@@ -31,6 +31,7 @@ fn print_usage() {
     eprintln!("  oflo-mcp disconnect <id|all>                    Disconnect harness(es)");
     eprintln!("  oflo-mcp status                                 Inspect Oflo config, LAN routes & environment");
     eprintln!("  oflo-mcp cluster <sim|plan|probe|status|start|stop|rebalance|bench> [--json]");
+    eprintln!("  oflo-mcp train <up|join|status|stop|doctor|export> [flags]");
     eprintln!("  oflo-mcp cluster-daemon [--port 11438]          Run unified LAN Cluster coordinator daemon");
     eprintln!("  oflo-mcp worker [--join <ip>] [--port 11438]    Run headless LAN Cluster worker supervisor");
     eprintln!("  oflo-mcp --self-test                            Run isolated self-test suite");
@@ -103,6 +104,7 @@ fn main() {
             "start-engine" => switch_engine::run_start_engine_cli(&args[1..]).await,
             "agent-worker" => agent_worker::run_worker(&args[1..]).await,
             "cluster" => cluster_cli::run_cluster_cli(&args[1..]).await,
+            "train" => run_train_cli(&args[1..]).await,
             "cluster-daemon" => cluster_cli::run_cluster_daemon_cli(&args[1..], false).await,
             "worker" => cluster_cli::run_cluster_daemon_cli(&args[1..], true).await,
             "eval-ab" => cli::cmd_eval_ab(&args[1..]).await,
@@ -117,6 +119,704 @@ fn main() {
 
     if code != 0 {
         std::process::exit(code);
+    }
+}
+
+fn train_flag_val(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn train_has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn read_token_from_file_or_env(token_file: Option<&str>) -> Option<String> {
+    if let Some(path) = token_file.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if let Some(val) = t.strip_prefix("OFLO_CLUSTER_TOKEN=") {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                } else {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    std::env::var("OFLO_CLUSTER_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn print_train_usage() {
+    eprintln!("Oflo Containerized Distributed Training CLI");
+    eprintln!("Usage:");
+    eprintln!("  oflo-mcp train up --model <id/path> [--workload sft|dpo|grpo] [--trainer-backend native|trl|unsloth|llama_factory|axolotl|torchtune] [--parallelism auto|solo|pipeline_1f1b|weighted_diloco] [--expected-nodes N] [--require-cluster] [--allow-degraded] [--dataset <path>] [--output-dir <dir>] [--steps N] [--native] [--no-drain] [--via-daemon] [--dry-run] [--json]");
+    eprintln!("  oflo-mcp train join --coordinator <host:port> [--node-id <id>] [--advertise-ip <ip>] [--tensor-port 29510] [--token-file <path>] [--native] [--no-drain] [--dry-run] [--json]");
+    eprintln!("  oflo-mcp train status [--url http://127.0.0.1:29520] [--host 127.0.0.1] [--port 11438] [--json]");
+    eprintln!("  oflo-mcp train stop [--url http://127.0.0.1:29520] [--host 127.0.0.1] [--port 11438] [--token-file <path>] [--json]");
+    eprintln!("  oflo-mcp train doctor [--json]");
+    eprintln!("  oflo-mcp train export --base-model <path> --adapter-dir <dir> --output-dir <dir> [--format peft|merged_bf16|gguf|ollama] [--quant bf16|f16|q8_0] [--ollama-tag <tag>] [--ollama-url <url>] [--dry-run] [--json]");
+}
+
+pub async fn run_train_cli(args: &[String]) -> i32 {
+    use oflo_core::cluster::container_train::{
+        build_container_launch_spec, detect_local_hardware, discover_ranked_physical_nics,
+        fetch_remote_telemetry_status, generate_cluster_token_hex,
+        normalize_container_parallelism, normalize_trainer_backend, normalize_workload,
+        post_remote_stop, probe_docker_runtime, resolve_native_python_exe,
+        resolve_training_cluster_dir, run_train_doctor, ContainerLaunchRequest,
+        ContainerLaunchRole, ContainerTrainOrchestrator, LiveContainerProcessLauncher,
+        LiveInferenceDrainHooks, NoopInferenceDrainHooks, DEFAULT_CONTROL_PORT,
+        DEFAULT_TELEMETRY_PORT, DEFAULT_TENSOR_PORT,
+    };
+    use oflo_core::cluster::models::{
+        ClusterTrainingPlanRequest, DEFAULT_CLUSTER_DAEMON_PORT,
+    };
+    use oflo_core::OfloControlClient;
+    use std::path::PathBuf;
+
+    let sub = args.first().map(String::as_str).unwrap_or("help");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let as_json = train_has_flag(rest, "--json");
+    let dry_run = train_has_flag(rest, "--dry-run");
+    let store = Arc::new(OfloConfigStore::new(OfloConfigStore::default_state_dir(), None));
+    let repo_root = store.resolve_repo_root();
+
+    match sub {
+        "help" | "--help" | "-h" => {
+            print_train_usage();
+            0
+        }
+        "doctor" => {
+            let report = run_train_doctor(Some(&repo_root));
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            } else {
+                println!(
+                    "Oflo Training Doctor (ok={}, os={})",
+                    report.ok, report.hardware.os_family
+                );
+                println!(
+                    "  Hardware Backend: {} | Devices: {} | VRAM: {} / {} MB | RAM: {} / {} MB",
+                    report.hardware.primary_backend.as_str(),
+                    report.hardware.devices.len(),
+                    report.hardware.free_vram_mb,
+                    report.hardware.total_vram_mb,
+                    report.hardware.ram_free_mb,
+                    report.hardware.ram_total_mb
+                );
+                for dev in &report.hardware.devices {
+                    println!(
+                        "    [{}] {} ({}) - {} / {} MB free",
+                        dev.device_index,
+                        dev.name,
+                        dev.backend.as_str(),
+                        dev.vram_free_mb,
+                        dev.vram_total_mb
+                    );
+                }
+                println!(
+                    "  Runtime: {} (docker_cli={}, daemon={}, gpu_passthrough={}, image={}[present={}])",
+                    report.docker.recommended_mode.as_str(),
+                    report.docker.docker_cli_found,
+                    report.docker.daemon_reachable,
+                    report.docker.gpu_passthrough_supported,
+                    report.docker.image_tag,
+                    report.docker.image_present
+                );
+                if let Some(ref fb) = report.docker.fallback_reason {
+                    println!("    Fallback Note: {fb}");
+                }
+                println!("  Physical NICs (ranked DirectEthernet > LanEthernet > Wifi):");
+                if report.ranked_nics.is_empty() {
+                    println!("    (none detected; loopback solo only)");
+                } else {
+                    for nic in &report.ranked_nics {
+                        println!(
+                            "    {} [{}] {} ({} Mbps)",
+                            nic.ip,
+                            nic.link_class.as_str(),
+                            nic.adapter_name,
+                            nic.link_speed_mbps
+                        );
+                    }
+                }
+                println!(
+                    "  Firewall ({}, ok={}): {}",
+                    report.firewall.os_family,
+                    report.firewall.ok,
+                    report
+                        .firewall
+                        .checked_ports
+                        .iter()
+                        .map(|p| format!(":{}={}", p.port, if p.ok { "ok" } else { "blocked" }))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                for w in &report.warnings {
+                    println!("  Warning: {w}");
+                }
+            }
+            if report.ok { 0 } else { 1 }
+        }
+        "up" => {
+            let cfg = store.load();
+            let model = train_flag_val(rest, "--model")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    (!cfg.training.base_model_tag.trim().is_empty())
+                        .then(|| cfg.training.base_model_tag.clone())
+                })
+                .or_else(|| {
+                    (!cfg.active_model.tag.trim().is_empty()).then(|| cfg.active_model.tag.clone())
+                })
+                .unwrap_or_default();
+            if model.is_empty() {
+                eprintln!("Error: --model <id/path> is required (or configure an active model in Oflo).");
+                return 2;
+            }
+            let workload = train_flag_val(rest, "--workload")
+                .map(|s| normalize_workload(&s))
+                .unwrap_or_else(|| cfg.training.method.as_key().to_string());
+            let trainer_backend = train_flag_val(rest, "--trainer-backend")
+                .map(|s| normalize_trainer_backend(&s))
+                .unwrap_or_else(|| normalize_trainer_backend(&cfg.cluster.training.trainer_backend));
+            let parallelism = train_flag_val(rest, "--parallelism")
+                .map(|s| normalize_container_parallelism(&s))
+                .unwrap_or_else(|| "auto".to_string());
+            let expected_nodes = train_flag_val(rest, "--expected-nodes")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1)
+                .max(1);
+            let require_cluster = train_has_flag(rest, "--require-cluster") || expected_nodes >= 2;
+            let allow_degraded = train_has_flag(rest, "--allow-degraded");
+            let force_native = train_has_flag(rest, "--native");
+            let no_drain = train_has_flag(rest, "--no-drain");
+
+            if train_has_flag(rest, "--via-daemon") && !dry_run {
+                let host = train_flag_val(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
+                let port = train_flag_val(rest, "--port")
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+                let client = OfloControlClient::new(Some(Arc::clone(&store)));
+                let req = ClusterTrainingPlanRequest {
+                    base_model: Some(model),
+                    method: Some(workload),
+                    parallelism_mode: Some(parallelism),
+                    container_engine: Some(!force_native),
+                    trainer_backend: Some(trainer_backend),
+                    require_cluster: Some(require_cluster),
+                    allow_degraded: Some(allow_degraded),
+                    dataset_path: train_flag_val(rest, "--dataset"),
+                    output_dir: train_flag_val(rest, "--output-dir"),
+                    reward_plugin: train_flag_val(rest, "--reward-plugin"),
+                    ..ClusterTrainingPlanRequest::default()
+                };
+                let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
+                let res = client
+                    .post_cluster_train_start(&req, &host, Some(port), None, allow_ll)
+                    .await;
+                if res.ok {
+                    if let Some(data) = res.data {
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+                        } else {
+                            println!("{}", data.message);
+                        }
+                        return 0;
+                    }
+                }
+                eprintln!("train up --via-daemon failed (HTTP {}): {}", res.status_code, res.error);
+                return 1;
+            }
+
+            let hw = detect_local_hardware();
+            let docker = probe_docker_runtime(hw.primary_backend, true, force_native);
+            let ranked_nics = discover_ranked_physical_nics(
+                cfg.cluster.transport_mode,
+                cfg.cluster.preferred_nic_name.as_deref(),
+            );
+            let advertise_ip = train_flag_val(rest, "--advertise-ip")
+                .or_else(|| ranked_nics.first().map(|n| n.ip.clone()))
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            let control_port = train_flag_val(rest, "--control-port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_CONTROL_PORT);
+            let tensor_port = train_flag_val(rest, "--tensor-port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_TENSOR_PORT);
+            let telemetry_port = train_flag_val(rest, "--telemetry-port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_TELEMETRY_PORT);
+
+            let run_id = format!("cli-{}", uuid::Uuid::new_v4().simple());
+            let train_dir = store.resolve_training_dir(Some(&cfg));
+            let state_dir = train_dir.join("state");
+            let hf_cache_dir = train_dir.join("hf-cache");
+            let output_dir = train_flag_val(rest, "--output-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| train_dir.join("adapters").join(&run_id));
+            let token_file = train_flag_val(rest, "--token-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join(format!("oflo-train-{run_id}.env")));
+            let cluster_token = read_token_from_file_or_env(
+                train_flag_val(rest, "--token-file").as_deref(),
+            )
+            .unwrap_or_else(generate_cluster_token_hex);
+
+            let launch_req = ContainerLaunchRequest {
+                run_id: run_id.clone(),
+                role: ContainerLaunchRole::Coordinator,
+                node_id: format!("coord-{}", cfg.machine_name.to_ascii_lowercase()),
+                model_id: model,
+                workload,
+                trainer_backend,
+                parallelism_mode: parallelism,
+                expected_nodes,
+                require_cluster,
+                allow_degraded,
+                advertise_ip: advertise_ip.clone(),
+                coordinator_endpoint: None,
+                control_port,
+                tensor_port,
+                telemetry_port,
+                host_pid: std::process::id(),
+                token_env_file: token_file.clone(),
+                oflo_state_dir: state_dir.clone(),
+                hf_cache_dir,
+                output_dir,
+                dataset_path: train_flag_val(rest, "--dataset").map(PathBuf::from),
+                reward_plugin: train_flag_val(rest, "--reward-plugin"),
+                steps: train_flag_val(rest, "--steps").and_then(|s| s.parse::<u32>().ok()),
+                max_seq_len: train_flag_val(rest, "--max-seq-len").and_then(|s| s.parse::<u32>().ok()),
+                diloco_sync_steps: train_flag_val(rest, "--diloco-sync-steps")
+                    .and_then(|s| s.parse::<u32>().ok()),
+                hardware_backend: hw.primary_backend,
+                runtime_mode: docker.recommended_mode,
+                image_tag: train_flag_val(rest, "--image").unwrap_or_else(|| docker.image_tag.clone()),
+                training_cluster_src_dir: resolve_training_cluster_dir(Some(&repo_root)),
+                native_python_exe: resolve_native_python_exe(Some(&repo_root)),
+            };
+
+            let spec = build_container_launch_spec(&launch_req);
+            if dry_run {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "dryRun": true,
+                    "runId": run_id,
+                    "hardwareBackend": hw.primary_backend.as_str(),
+                    "runtimeMode": docker.recommended_mode.as_str(),
+                    "advertiseIp": advertise_ip,
+                    "telemetryUrl": format!("http://127.0.0.1:{telemetry_port}"),
+                    "spec": spec,
+                });
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                } else {
+                    println!(
+                        "Dry-run coordinator launch ({}, {}): {} {}",
+                        hw.primary_backend.as_str(),
+                        docker.recommended_mode.as_str(),
+                        spec.program,
+                        spec.args.join(" ")
+                    );
+                }
+                return 0;
+            }
+
+            let drain_hooks: Arc<dyn oflo_core::cluster::container_train::InferenceDrainHooks> =
+                if no_drain {
+                    Arc::new(NoopInferenceDrainHooks)
+                } else {
+                    Arc::new(LiveInferenceDrainHooks::new(cfg.machine_name.clone(), None))
+                };
+            let orch = Arc::new(ContainerTrainOrchestrator::new(
+                drain_hooks,
+                Arc::new(LiveContainerProcessLauncher),
+                true,
+            ));
+            match orch
+                .start_run(launch_req, cluster_token, Vec::new(), None)
+                .await
+            {
+                Ok((launched_spec, drain_receipt)) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "runId": run_id,
+                                "telemetryUrl": format!("http://127.0.0.1:{telemetry_port}"),
+                                "tokenEnvFile": token_file,
+                                "drainReceipt": drain_receipt,
+                                "spec": launched_spec,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "Oflo container training started (runId={run_id}, telemetry=http://127.0.0.1:{telemetry_port}). Press Ctrl+C to stop and restore inference."
+                        );
+                    }
+                    let _ = tokio::signal::ctrl_c().await;
+                    let _ = orch.stop_run("cli_ctrl_c").await;
+                    0
+                }
+                Err(err) => {
+                    eprintln!("train up failed: {err}");
+                    1
+                }
+            }
+        }
+        "join" => {
+            let Some(coordinator) = train_flag_val(rest, "--coordinator").filter(|s| !s.trim().is_empty()) else {
+                eprintln!("Error: --coordinator <host:port> is required for 'oflo-mcp train join'.");
+                return 2;
+            };
+            let cfg = store.load();
+            let force_native = train_has_flag(rest, "--native");
+            let no_drain = train_has_flag(rest, "--no-drain");
+            let hw = detect_local_hardware();
+            let docker = probe_docker_runtime(hw.primary_backend, true, force_native);
+            let ranked_nics = discover_ranked_physical_nics(
+                cfg.cluster.transport_mode,
+                cfg.cluster.preferred_nic_name.as_deref(),
+            );
+            let advertise_ip = train_flag_val(rest, "--advertise-ip")
+                .or_else(|| ranked_nics.first().map(|n| n.ip.clone()))
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            let tensor_port = train_flag_val(rest, "--tensor-port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_TENSOR_PORT);
+            let expected_nodes = train_flag_val(rest, "--expected-nodes")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(2)
+                .max(2);
+            let parallelism = train_flag_val(rest, "--parallelism")
+                .map(|s| normalize_container_parallelism(&s))
+                .unwrap_or_else(|| "auto".to_string());
+            let node_id = train_flag_val(rest, "--node-id")
+                .unwrap_or_else(|| format!("worker-{}", cfg.machine_name.to_ascii_lowercase()));
+            let run_id = format!("join-{}", uuid::Uuid::new_v4().simple());
+            let train_dir = store.resolve_training_dir(Some(&cfg));
+            let state_dir = train_dir.join("state");
+            let token_file = train_flag_val(rest, "--token-file")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join(format!("oflo-join-{run_id}.env")));
+            let token = read_token_from_file_or_env(
+                train_flag_val(rest, "--token-file").as_deref(),
+            )
+            .or_else(|| {
+                let sec = store.load_secrets();
+                (!sec.paired_host_token.trim().is_empty()).then_some(sec.paired_host_token)
+            })
+            .unwrap_or_else(generate_cluster_token_hex);
+
+            let req = ContainerLaunchRequest {
+                run_id: run_id.clone(),
+                role: ContainerLaunchRole::Worker,
+                node_id,
+                model_id: String::new(),
+                workload: "sft".into(),
+                trainer_backend: "native".into(),
+                parallelism_mode: parallelism,
+                expected_nodes,
+                require_cluster: true,
+                allow_degraded: false,
+                advertise_ip: advertise_ip.clone(),
+                coordinator_endpoint: Some(coordinator.clone()),
+                control_port: DEFAULT_CONTROL_PORT,
+                tensor_port,
+                telemetry_port: DEFAULT_TELEMETRY_PORT,
+                host_pid: std::process::id(),
+                token_env_file: token_file.clone(),
+                oflo_state_dir: state_dir,
+                hf_cache_dir: train_dir.join("hf-cache"),
+                output_dir: train_flag_val(rest, "--output-dir")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| train_dir.join("adapters").join(&run_id)),
+                dataset_path: None,
+                reward_plugin: None,
+                steps: None,
+                max_seq_len: None,
+                diloco_sync_steps: None,
+                hardware_backend: hw.primary_backend,
+                runtime_mode: docker.recommended_mode,
+                image_tag: train_flag_val(rest, "--image").unwrap_or_else(|| docker.image_tag.clone()),
+                training_cluster_src_dir: resolve_training_cluster_dir(Some(&repo_root)),
+                native_python_exe: resolve_native_python_exe(Some(&repo_root)),
+            };
+            let spec = build_container_launch_spec(&req);
+            if dry_run {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "dryRun": true,
+                    "coordinator": coordinator,
+                    "advertiseIp": advertise_ip,
+                    "hardwareBackend": hw.primary_backend.as_str(),
+                    "runtimeMode": docker.recommended_mode.as_str(),
+                    "spec": spec,
+                });
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                } else {
+                    println!(
+                        "Dry-run worker join -> {} ({}, {}): {} {}",
+                        coordinator,
+                        hw.primary_backend.as_str(),
+                        docker.recommended_mode.as_str(),
+                        spec.program,
+                        spec.args.join(" ")
+                    );
+                }
+                return 0;
+            }
+
+            let drain_hooks: Arc<dyn oflo_core::cluster::container_train::InferenceDrainHooks> =
+                if no_drain {
+                    Arc::new(NoopInferenceDrainHooks)
+                } else {
+                    Arc::new(LiveInferenceDrainHooks::new(cfg.machine_name.clone(), None))
+                };
+            let orch = Arc::new(ContainerTrainOrchestrator::new(
+                drain_hooks,
+                Arc::new(LiveContainerProcessLauncher),
+                true,
+            ));
+            match orch.start_run(req, token, Vec::new(), None).await {
+                Ok((launched_spec, _)) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "joined": coordinator,
+                                "spec": launched_spec,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!("Joined training coordinator {coordinator}. Press Ctrl+C to stop and restore inference.");
+                    }
+                    let _ = tokio::signal::ctrl_c().await;
+                    let _ = orch.stop_run("cli_join_ctrl_c").await;
+                    0
+                }
+                Err(err) => {
+                    eprintln!("train join failed: {err}");
+                    1
+                }
+            }
+        }
+        "status" => {
+            let url = train_flag_val(rest, "--url")
+                .unwrap_or_else(|| format!("http://127.0.0.1:{DEFAULT_TELEMETRY_PORT}"));
+            if let Ok(snap) = fetch_remote_telemetry_status(&url).await {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+                } else {
+                    println!(
+                        "Container Training [{}]: state={} | workload={} | backend={} | mode={} | step={}/{} | loss={:?} | tok/s={:.1}",
+                        snap.run_id,
+                        snap.state,
+                        snap.workload,
+                        snap.trainer_backend,
+                        snap.parallelism_mode,
+                        snap.step,
+                        snap.total_steps,
+                        snap.loss,
+                        snap.tokens_per_sec
+                    );
+                    if let Some(ref err) = snap.cluster_error {
+                        println!("  CLUSTER ERROR: {err}");
+                    }
+                }
+                return 0;
+            }
+            // Fall back to `:11438/oflo/cluster/train/status`
+            let host = train_flag_val(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
+            let port = train_flag_val(rest, "--port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+            let client = OfloControlClient::new(Some(Arc::clone(&store)));
+            let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
+            let res = client
+                .get_cluster_train_status(&host, Some(port), None, allow_ll)
+                .await;
+            if res.ok {
+                if let Some(st) = res.data {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                    } else {
+                        println!(
+                            "Cluster Training: active={} | model={} | method={} | container={} | backend={} | participants={}",
+                            st.active,
+                            st.base_model,
+                            st.method,
+                            st.container_engine,
+                            st.trainer_backend.as_deref().unwrap_or("native"),
+                            st.participants.len()
+                        );
+                        if let Some(ref err) = st.cluster_error.as_ref().or(st.last_error.as_ref()) {
+                            println!("  CLUSTER ERROR: {err}");
+                        }
+                    }
+                    return 0;
+                }
+            }
+            eprintln!(
+                "train status unavailable on {url} and {host}:{port} (HTTP {}): {}",
+                res.status_code, res.error
+            );
+            1
+        }
+        "stop" => {
+            let url = train_flag_val(rest, "--url")
+                .unwrap_or_else(|| format!("http://127.0.0.1:{DEFAULT_TELEMETRY_PORT}"));
+            let token = read_token_from_file_or_env(train_flag_val(rest, "--token-file").as_deref())
+                .unwrap_or_default();
+            let mut stopped_any = false;
+            if !token.is_empty() && post_remote_stop(&url, &token).await.is_ok() {
+                stopped_any = true;
+            }
+            let host = train_flag_val(rest, "--host").unwrap_or_else(|| "127.0.0.1".into());
+            let port = train_flag_val(rest, "--port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_CLUSTER_DAEMON_PORT);
+            let client = OfloControlClient::new(Some(Arc::clone(&store)));
+            let allow_ll = store.load().cluster.transport_mode.allows_wired_link_local();
+            let res = client
+                .post_cluster_train_stop(&host, Some(port), None, allow_ll)
+                .await;
+            if res.ok {
+                stopped_any = true;
+            }
+            if stopped_any {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "stopped": true,
+                            "daemonStatus": res.data,
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    println!("Container training stop requested cleanly.");
+                }
+                0
+            } else {
+                eprintln!("train stop failed on {url} and {host}:{port}: {}", res.error);
+                1
+            }
+        }
+        "export" => {
+            let Some(base_model) = train_flag_val(rest, "--base-model").filter(|s| !s.trim().is_empty()) else {
+                eprintln!("Error: --base-model <path> is required for 'oflo-mcp train export'.");
+                return 2;
+            };
+            let Some(adapter_dir) = train_flag_val(rest, "--adapter-dir").filter(|s| !s.trim().is_empty()) else {
+                eprintln!("Error: --adapter-dir <dir> is required for 'oflo-mcp train export'.");
+                return 2;
+            };
+            let Some(output_dir) = train_flag_val(rest, "--output-dir").filter(|s| !s.trim().is_empty()) else {
+                eprintln!("Error: --output-dir <dir> is required for 'oflo-mcp train export'.");
+                return 2;
+            };
+            let format = train_flag_val(rest, "--format").unwrap_or_else(|| "peft".to_string());
+            let quant = train_flag_val(rest, "--quant").unwrap_or_else(|| "bf16".to_string());
+            let ollama_tag = train_flag_val(rest, "--ollama-tag");
+            if let Some(ref tag) = ollama_tag {
+                if tag.to_ascii_lowercase().contains("-llama-router") {
+                    eprintln!("Error: Ollama export tag '{tag}' is forbidden (contains reserved '-llama-router' suffix).");
+                    return 2;
+                }
+            }
+
+            let py = resolve_native_python_exe(Some(&repo_root))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| if cfg!(windows) { "python.exe".into() } else { "python3".into() });
+            let mut export_args = vec![
+                "-m".to_string(),
+                "oflo_train.cli".to_string(),
+                "export".to_string(),
+                "--base-model".to_string(),
+                base_model,
+                "--adapter-dir".to_string(),
+                adapter_dir,
+                "--output-dir".to_string(),
+                output_dir,
+                "--format".to_string(),
+                format,
+                "--quant".to_string(),
+                quant,
+            ];
+            if let Some(tag) = ollama_tag {
+                export_args.push("--ollama-tag".to_string());
+                export_args.push(tag);
+            }
+            if let Some(url) = train_flag_val(rest, "--ollama-url") {
+                export_args.push("--ollama-url".to_string());
+                export_args.push(url);
+            }
+            if let Some(script) = train_flag_val(rest, "--convert-script") {
+                export_args.push("--convert-script".to_string());
+                export_args.push(script);
+            }
+
+            if dry_run {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "dryRun": true,
+                    "program": py,
+                    "args": export_args,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                return 0;
+            }
+
+            let mut cmd = std::process::Command::new(&py);
+            cmd.args(&export_args);
+            if let Some(tc_dir) = resolve_training_cluster_dir(Some(&repo_root)) {
+                let src_path = tc_dir.join("src");
+                cmd.env(
+                    "PYTHONPATH",
+                    if src_path.is_dir() { src_path } else { tc_dir },
+                );
+            }
+            match cmd.status() {
+                Ok(st) if st.success() => 0,
+                Ok(st) => st.code().unwrap_or(1),
+                Err(e) => {
+                    eprintln!("train export failed spawning {py}: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("Unknown 'oflo-mcp train' subcommand: {other}");
+            print_train_usage();
+            2
+        }
     }
 }
 
@@ -1106,6 +1806,79 @@ mod tests {
         assert_eq!(
             bench["routerInvariants"]["transportInvariance50Timeouts"]["deltaMu"],
             0.0
+        );
+    }
+
+    #[tokio::test]
+    async fn train_cli_supports_doctor_dry_run_up_join_export_and_guards_llama_router_tag() {
+        assert_eq!(
+            run_train_cli(&["doctor".into(), "--json".into()]).await,
+            0
+        );
+        assert_eq!(
+            run_train_cli(&[
+                "up".into(),
+                "--model".into(),
+                "Qwen/Qwen2.5-7B-Instruct".into(),
+                "--workload".into(),
+                "dpo".into(),
+                "--trainer-backend".into(),
+                "trl".into(),
+                "--parallelism".into(),
+                "pipeline_1f1b".into(),
+                "--expected-nodes".into(),
+                "2".into(),
+                "--dry-run".into(),
+                "--json".into(),
+            ])
+            .await,
+            0
+        );
+        assert_eq!(
+            run_train_cli(&[
+                "join".into(),
+                "--coordinator".into(),
+                "169.254.42.10:29500".into(),
+                "--dry-run".into(),
+                "--json".into(),
+            ])
+            .await,
+            0
+        );
+        assert_eq!(
+            run_train_cli(&[
+                "export".into(),
+                "--base-model".into(),
+                "Qwen/Qwen2.5-7B".into(),
+                "--adapter-dir".into(),
+                "/tmp/adapter".into(),
+                "--output-dir".into(),
+                "/tmp/out".into(),
+                "--format".into(),
+                "gguf".into(),
+                "--dry-run".into(),
+            ])
+            .await,
+            0
+        );
+        // Reject forbidden -llama-router suffix on Ollama export tags
+        assert_eq!(
+            run_train_cli(&[
+                "export".into(),
+                "--base-model".into(),
+                "Qwen/Qwen2.5-7B".into(),
+                "--adapter-dir".into(),
+                "/tmp/adapter".into(),
+                "--output-dir".into(),
+                "/tmp/out".into(),
+                "--format".into(),
+                "ollama".into(),
+                "--ollama-tag".into(),
+                "my-model-llama-router:latest".into(),
+                "--dry-run".into(),
+            ])
+            .await,
+            2
         );
     }
 }

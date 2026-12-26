@@ -11,7 +11,7 @@ public partial class LossHistoryWindow : Window
     public LossHistoryWindow(StatsPoller poller)
     {
         InitializeComponent();
-        ThemeManager.Instance.RegisterWindow(this, BackdropKind.None);
+        ThemeManager.Instance.RegisterWindow(this, BackdropKind.Mica);
         PopupLossView.AttachPoller(poller);
         PopupLossView.ResetCompleted += () => ResetCompleted?.Invoke();
     }

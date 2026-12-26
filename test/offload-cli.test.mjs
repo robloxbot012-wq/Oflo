@@ -634,3 +634,78 @@ test("GitHub release dependency packager and install-dependencies.ps1 -CheckOnly
     assert.ok(ids.has(expectedId), `Missing dependency id in check report: ${expectedId}`);
   }
 });
+
+test("offload train <up|join|status|stop|doctor|export> forwards verbatim args to oflo-mcp train and validates subcommands", () => {
+  const help = runCli(["--help"]);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /offload train <up\|join\|status\|stop\|doctor\|export>/);
+
+  const trainHelp = runCli(["train", "--help"]);
+  assert.equal(trainHelp.status, 0, trainHelp.stderr);
+  assert.match(trainHelp.stdout, /offload train up/);
+  assert.match(trainHelp.stdout, /offload train doctor/);
+
+  const badSub = runCli(["train", "bogus-subcmd"]);
+  assert.equal(badSub.status, 2);
+  assert.match(badSub.stderr, /Unknown train subcommand "bogus-subcmd"/);
+  assert.match(badSub.stderr, /up, join, status, stop, doctor, export/);
+
+  withTempDir((tmp) => {
+    const stateDir = join(tmp, "state");
+    // Missing binary fails loudly with exit 1
+    const missingBin = runCli(["train", "doctor", "--json"], {
+      LOCAL_AIDE_STATE_DIR: stateDir,
+      OFLO_MCP_EXE: join(tmp, "missing-oflo-mcp.exe"),
+    });
+    assert.equal(missingBin.status, 1);
+    assert.match(missingBin.stderr, /oflo-mcp\.exe not found/);
+
+    // Mock oflo-mcp script to verify verbatim arg forwarding with zero shell injection
+    const mockExe = join(tmp, "mock-oflo-mcp.mjs");
+    writeFileSync(
+      mockExe,
+      'process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stateDir: process.env.LOCAL_AIDE_STATE_DIR || "" }));\n',
+      "utf8"
+    );
+
+    const cases = [
+      ["up", "--model", "Qwen/Qwen2.5-7B", "--workload", "grpo", "--trainer-backend", "trl", "--parallelism", "pipeline_1f1b", "--dry-run"],
+      ["join", "--coordinator", "192.168.137.1:29500", "--native"],
+      ["status", "--json"],
+      ["stop", "--host", "127.0.0.1"],
+      ["doctor", "--json"],
+      ["export", "--format", "gguf", "--ollama-tag", "oflo-custom:latest"],
+    ];
+    for (const subArgs of cases) {
+      const res = runCli(["train", ...subArgs], {
+        LOCAL_AIDE_STATE_DIR: stateDir,
+        OFLO_MCP_EXE: mockExe,
+      });
+      assert.equal(res.status, 0, `offload train ${subArgs[0]} failed: ${res.stderr}`);
+      const captured = JSON.parse(res.stdout);
+      assert.deepEqual(captured.argv, ["train", ...subArgs]);
+      assert.equal(captured.stateDir, stateDir);
+    }
+  });
+});
+
+test("build-oflo.ps1 and build-oflo-node.ps1 pass PowerShell 5.1 AST parse and stage training-cluster/", () => {
+  const buildOflo = readFileSync(join(REPO_ROOT, "scripts", "build-oflo.ps1"), "utf8");
+  const buildNode = readFileSync(join(REPO_ROOT, "scripts", "build-oflo-node.ps1"), "utf8");
+  for (const [name, txt] of [["build-oflo.ps1", buildOflo], ["build-oflo-node.ps1", buildNode]]) {
+    assert.match(txt, /Copy-CleanTrainingClusterBundle/, `${name} must define Copy-CleanTrainingClusterBundle`);
+    assert.match(txt, /training-cluster/, `${name} must stage training-cluster/`);
+    assert.doesNotMatch(txt, /&&|\|\|/, `${name} must remain strict PowerShell 5.1 (no && or ||)`);
+  }
+
+  const psAst = spawnSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-Command",
+      "$errs = @(); foreach ($f in @('scripts\\build-oflo.ps1','scripts\\build-oflo-node.ps1')) { $tokens=$null; $parseErr=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:REPO_ROOT $f), [ref]$tokens, [ref]$parseErr); if ($parseErr -and $parseErr.Count -gt 0) { $errs += \"$f : $($parseErr[0].Message)\" } }; if ($errs.Count -gt 0) { Write-Error ($errs -join '; '); exit 1 }",
+    ],
+    { encoding: "utf8", env: { ...process.env, REPO_ROOT } }
+  );
+  assert.equal(psAst.status, 0, `PS 5.1 AST check failed: ${psAst.stderr || psAst.stdout}`);
+});

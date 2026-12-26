@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
@@ -17,7 +18,8 @@ namespace LocalAideMonitor.Views.Settings;
 public partial class EngineSettingsPanel : UserControl
 {
     private static readonly Regex PullPercentRx = new(@"(\d{1,3})\s*%", RegexOptions.Compiled);
-    private static readonly string[] KvOptions = { "q8_0", "q4_0", "f16" };
+    private static readonly string[] KvOptions = { "auto", "q8_0", "q4_0", "f16" };
+    private static readonly int?[] ContextOptions = { null, 8192, 16384, 32768, 65536, 131072 };
 
     private sealed class ModelChoiceItem
     {
@@ -28,8 +30,7 @@ public partial class EngineSettingsPanel : UserControl
         {
             Descriptor = descriptor;
             double gb = descriptor.SizeBytes / (1024.0 * 1024.0 * 1024.0);
-            string fitTag = FormatFitBadge(descriptor.AutoSlotPreview.FitStatus);
-            DisplayLabel = $"{descriptor.Tag}  |  {descriptor.Family} · {descriptor.ParamSize} · {descriptor.Quant} · {gb:0.0} GB  |  [{fitTag}]";
+            DisplayLabel = $"{descriptor.Tag}   ·   {gb:0.0} GB";
         }
 
         public override string ToString() => DisplayLabel;
@@ -51,7 +52,9 @@ public partial class EngineSettingsPanel : UserControl
     private long _gpuTotalVramMb;
     private SlotAllocationMode _selectedMode = SlotAllocationMode.Auto;
     private int _selectedManualSlots = 4;
-    private string _selectedKvType = "q8_0";
+    private string _selectedKvType = "auto";
+    private ContextWindowMode _selectedContextMode = ContextWindowMode.Auto;
+    private int? _selectedManualContextTokens;
     private string _selectedRoutingMode = "medium";
     private bool _suppressUiEvents;
     private int _loadModelsGeneration;
@@ -63,9 +66,26 @@ public partial class EngineSettingsPanel : UserControl
     public EngineSettingsPanel()
     {
         InitializeComponent();
-        SlotModeSegmented.SetItems("AUTO", "MANUAL");
+        ContextWindowSegmented.SetItems("Auto", "8K", "16K", "32K", "64K", "128K");
+        SlotModeSegmented.SetItems("Auto", "Manual");
         ManualSlotsSegmented.SetItems("1", "2", "3", "4", "5", "6", "7", "8");
-        KvTypeSegmented.SetItems("q8_0", "q4_0", "f16");
+        KvTypeSegmented.SetItems("Auto", "Q8_0", "Q4_0", "F16");
+
+        ContextWindowSegmented.SelectionChanged += idx =>
+        {
+            if (_suppressUiEvents) return;
+            if (idx <= 0 || idx >= ContextOptions.Length)
+            {
+                _selectedContextMode = ContextWindowMode.Auto;
+                _selectedManualContextTokens = null;
+            }
+            else
+            {
+                _selectedContextMode = ContextWindowMode.Manual;
+                _selectedManualContextTokens = ContextOptions[idx];
+            }
+            RecalculateVramPreview();
+        };
 
         SlotModeSegmented.SelectionChanged += idx =>
         {
@@ -93,7 +113,7 @@ public partial class EngineSettingsPanel : UserControl
         KvTypeSegmented.SelectionChanged += idx =>
         {
             if (_suppressUiEvents) return;
-            _selectedKvType = (idx >= 0 && idx < KvOptions.Length) ? KvOptions[idx] : "q8_0";
+            _selectedKvType = (idx >= 0 && idx < KvOptions.Length) ? KvOptions[idx] : "auto";
             RecalculateVramPreview();
         };
 
@@ -168,6 +188,28 @@ public partial class EngineSettingsPanel : UserControl
         {
             if (!IsInitialized) return;
             ApplyRoutingPolicyToUi(cfg.Routing);
+            if (!_suppressUiEvents && cfg.Slots != null)
+            {
+                _suppressUiEvents = true;
+                try
+                {
+                    _selectedMode = cfg.Slots.Mode;
+                    _selectedManualSlots = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
+                    _selectedKvType = VramSlotCalculator.NormalizeKvCacheMode(cfg.Slots.KvCacheType);
+                    _selectedContextMode = cfg.Slots.ContextMode;
+                    _selectedManualContextTokens = cfg.Slots.ContextMode == ContextWindowMode.Manual
+                        ? (cfg.Slots.ManualContextTokens ?? cfg.Slots.KvPerSlotTokens)
+                        : null;
+                    ContextWindowSegmented.SelectIndex(ResolveContextSegmentIndex(_selectedContextMode, _selectedManualContextTokens), raiseEvent: false);
+                    SlotModeSegmented.SelectIndex(_selectedMode == SlotAllocationMode.Manual ? 1 : 0, raiseEvent: false);
+                    ManualSlotsSegmented.SelectIndex(_selectedManualSlots - 1, raiseEvent: false);
+                    int kvIdx = Array.FindIndex(KvOptions, k => k.Equals(_selectedKvType, StringComparison.OrdinalIgnoreCase));
+                    KvTypeSegmented.SelectIndex(kvIdx >= 0 ? kvIdx : 0, raiseEvent: false);
+                }
+                finally { _suppressUiEvents = false; }
+                UpdateManualRowState();
+                RecalculateVramPreview();
+            }
         }));
     }
 
@@ -191,14 +233,18 @@ public partial class EngineSettingsPanel : UserControl
 
         (string label, string fgKey, string bgKey) = mode switch
         {
-            "low" => ("LOW · CLOUD-FIRST", "SignalCloud", "TintBlueBg"),
-            "aggressive" => ("AGGRESSIVE · MAX OFFLOAD", "SignalWarning", "TintWarningBg"),
-            _ => ("MEDIUM · RECOMMENDED", "SignalLocal", "TintLocalBg")
+            "low" => ("Low · Cloud-First", "SignalCloud", "TintBlueBg"),
+            "aggressive" => ("Aggressive · Max Offload", "SignalWarning", "TintWarningBg"),
+            _ => ("Medium · Recommended", "SignalLocal", "TintLocalBg")
         };
         RoutingModeStatusBadgeText.Text = label;
-        RoutingModeStatusBadge.SetResourceReference(Border.BackgroundProperty, bgKey);
-        RoutingModeStatusBadge.SetResourceReference(Border.BorderBrushProperty, fgKey);
-        RoutingModeStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
+        RoutingModeStatusBadge.Background = System.Windows.Media.Brushes.Transparent;
+        RoutingModeStatusBadge.BorderThickness = new Thickness(0);
+        RoutingModeStatusBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+
+        var parsedRoute = RoutingPolicyConfig.ParseEnum(mode);
+        RoutingTradeoffBanner.Content = OptionTradeoffCatalog.ForRoutingMode(parsedRoute);
+        AutoEscalateTradeoffBanner.Content = OptionTradeoffCatalog.ForAutoEscalate(effective.AutoEscalateOnFailure);
     }
 
     private static void ApplyRouteCardVisual(
@@ -210,24 +256,24 @@ public partial class EngineSettingsPanel : UserControl
         string activeBrushKey,
         string activeTintKey)
     {
+        _ = activeBrushKey;
+        _ = activeTintKey;
         if (isActive)
         {
-            cardBtn.SetResourceReference(Button.BackgroundProperty, activeTintKey);
-            cardBtn.SetResourceReference(Button.BorderBrushProperty, activeBrushKey);
-            badge.SetResourceReference(Border.BackgroundProperty, activeTintKey);
-            badge.SetResourceReference(Border.BorderBrushProperty, activeBrushKey);
-            badgeText.Text = "[ ACTIVE ]";
-            badgeText.SetResourceReference(TextBlock.ForegroundProperty, activeBrushKey);
-            tagline.SetResourceReference(TextBlock.ForegroundProperty, activeBrushKey);
+            cardBtn.SetResourceReference(Button.BackgroundProperty, "SurfaceGlassThumb");
+            cardBtn.SetResourceReference(Button.BorderBrushProperty, "GlassSpecularBorder");
+            cardBtn.BorderThickness = new Thickness(1);
+            badge.Visibility = Visibility.Collapsed;
+            badgeText.Text = "Active";
+            tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
         else
         {
-            cardBtn.SetResourceReference(Button.BackgroundProperty, "SurfaceWindow");
-            cardBtn.SetResourceReference(Button.BorderBrushProperty, "BorderHairline");
-            badge.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
-            badge.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
-            badgeText.Text = "[ SELECT ]";
-            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
+            cardBtn.SetResourceReference(Button.BackgroundProperty, "SurfaceControl");
+            cardBtn.BorderBrush = System.Windows.Media.Brushes.Transparent;
+            cardBtn.BorderThickness = new Thickness(1);
+            badge.Visibility = Visibility.Collapsed;
+            badgeText.Text = "Select";
             tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
         }
     }
@@ -343,13 +389,13 @@ public partial class EngineSettingsPanel : UserControl
 
             bool isClusterHost = OfloConfigStore.IsClusterConsumerHost(cfg);
             if (UnpairedGateBadgeText != null)
-                UnpairedGateBadgeText.Text = isClusterHost ? "[ CLUSTER HOST · NOT PAIRED ]" : "[ CLIENT PC · NOT PAIRED ]";
+                UnpairedGateBadgeText.Text = isClusterHost ? "Cluster Host · Not Paired" : "Client PC · Not Paired";
             if (UnpairedGateTitleText != null)
-                UnpairedGateTitleText.Text = isClusterHost ? "PAIR WITH YOUR MAIN SERVER PC" : "NOT PAIRED TO GPU SERVER";
+                UnpairedGateTitleText.Text = isClusterHost ? "Pair With Your Main Server" : "Not Paired to Main Server";
             if (UnpairedGateBodyText != null)
                 UnpairedGateBodyText.Text = isClusterHost
-                    ? "Pair with your Main Server PC on CONNECT to browse and download models. Models and slots run strictly on your Main Server PC so zero duplicate models are downloaded locally."
-                    : "Local PC Ollama models and GPU slots are hidden while this PC is configured as a CLIENT PC so you never accidentally edit the wrong computer. Pair your GPU Server over private LAN to browse, pull, and configure its models & slots.";
+                    ? "Pair with your Main Server in Network & Cluster to browse and download models. Models and slots run on your Main Server so duplicate files are never downloaded locally."
+                    : "Local Ollama models and GPU slots are hidden while this PC runs in Client mode so you never edit the wrong computer. Pair your Main Server over private LAN to manage models, context window, and slots.";
 
             if (cfg.LastKnownLanHost != null && !string.IsNullOrWhiteSpace(cfg.LastKnownLanHost.Ip))
             {
@@ -372,8 +418,13 @@ public partial class EngineSettingsPanel : UserControl
         _suppressUiEvents = true;
         _selectedMode = cfg.Slots.Mode;
         _selectedManualSlots = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
-        _selectedKvType = string.IsNullOrWhiteSpace(cfg.Slots.KvCacheType) ? "q8_0" : cfg.Slots.KvCacheType.Trim().ToLowerInvariant();
+        _selectedKvType = VramSlotCalculator.NormalizeKvCacheMode(cfg.Slots.KvCacheType);
+        _selectedContextMode = cfg.Slots.ContextMode;
+        _selectedManualContextTokens = cfg.Slots.ContextMode == ContextWindowMode.Manual
+            ? (cfg.Slots.ManualContextTokens ?? cfg.Slots.KvPerSlotTokens)
+            : null;
 
+        ContextWindowSegmented.SelectIndex(ResolveContextSegmentIndex(_selectedContextMode, _selectedManualContextTokens), raiseEvent: false);
         SlotModeSegmented.SelectIndex(_selectedMode == SlotAllocationMode.Manual ? 1 : 0, raiseEvent: false);
         ManualSlotsSegmented.SelectIndex(_selectedManualSlots - 1, raiseEvent: false);
         int kvIdx = Array.FindIndex(KvOptions, k => k.Equals(_selectedKvType, StringComparison.OrdinalIgnoreCase));
@@ -427,37 +478,35 @@ public partial class EngineSettingsPanel : UserControl
 
     private void UpdateTargetBadge(OfloConfig cfg, EngineTargetMode targetMode)
     {
+        EngineTargetBadge.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
+        EngineTargetBadge.BorderBrush = Brushes.Transparent;
+        EngineTargetBadge.BorderThickness = new Thickness(0);
         if (targetMode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
         {
             if (OfloConfigStore.IsClusterConsumerHost(cfg))
             {
-                EngineTargetBadgeText.Text = $"UNIFIED SERVER PC MODELS ({cfg.LanHost.Ip})";
-                EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+                EngineTargetBadgeText.Text = $"Server PC · {cfg.LanHost.Ip}";
                 EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
             }
             else
             {
-                EngineTargetBadgeText.Text = $"PAIRED GPU SERVER ({cfg.LanHost.Ip})";
-                EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "SignalCloud");
+                EngineTargetBadgeText.Text = $"Paired Server · {cfg.LanHost.Ip}";
                 EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalCloud");
             }
         }
         else if (OfloConfigStore.IsClusterServer(cfg))
         {
-            EngineTargetBadgeText.Text = "CLUSTER MAIN SERVER (LOCAL)";
-            EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+            EngineTargetBadgeText.Text = "Cluster Server";
             EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
         }
         else if (cfg.Role == OfloRole.Host)
         {
-            EngineTargetBadgeText.Text = "GPU SERVER (LOCAL)";
-            EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+            EngineTargetBadgeText.Text = "GPU Server";
             EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
         }
         else
         {
-            EngineTargetBadgeText.Text = "THIS PC ONLY";
-            EngineTargetBadge.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            EngineTargetBadgeText.Text = "This PC";
             EngineTargetBadgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
     }
@@ -540,20 +589,17 @@ public partial class EngineSettingsPanel : UserControl
             }
             _suppressUiEvents = false;
 
-            string vramLabel = _gpuTotalVramMb > 0 ? $"{_gpuTotalVramMb / 1024.0:0.0} GB GPU VRAM" : "GPU VRAM probe unavailable";
+            string vramLabel = _gpuTotalVramMb > 0 ? $"{_gpuTotalVramMb / 1024.0:0.0} GB VRAM" : "VRAM probe unavailable";
             string hostName = !string.IsNullOrWhiteSpace(cfg.LanHost?.HostName) ? cfg.LanHost!.HostName : (cfg.LanHost?.Ip ?? "ServerPC");
             if (OfloConfigStore.IsClusterConsumerHost(cfg))
             {
-                string poolNote = (cfg.Cluster?.ContributeHostHardware == true)
-                    ? "pooled Server + Host + Nodes"
-                    : "Server + cluster-only Nodes";
-                GpuVramHeaderText.Text = $"{models.Count} unified model{(models.Count == 1 ? "" : "s")} on Main Server {hostName} · {vramLabel} ({poolNote})";
+                GpuVramHeaderText.Text = $"{models.Count} unified model{(models.Count == 1 ? "" : "s")} · {vramLabel}";
             }
             else
             {
                 GpuVramHeaderText.Text = targetMode == EngineTargetMode.ClientPaired
                     ? $"{models.Count} model{(models.Count == 1 ? "" : "s")} on {hostName} · {vramLabel}"
-                    : $"{models.Count} model{(models.Count == 1 ? "" : "s")} installed locally · {vramLabel}";
+                    : $"{models.Count} local model{(models.Count == 1 ? "" : "s")} · {vramLabel}";
             }
 
             RecalculateVramPreview();
@@ -582,14 +628,26 @@ public partial class EngineSettingsPanel : UserControl
         var selected = GetSelectedModel();
 
         int manualClamped = Math.Clamp(_selectedManualSlots, 1, 8);
-        string cleanKv = string.IsNullOrWhiteSpace(_selectedKvType) ? "q8_0" : _selectedKvType;
-        var nextSlots = (current.Slots ?? SlotConfig.DefaultAuto) with
-        {
-            Mode = _selectedMode,
-            ManualCount = manualClamped,
-            ResolvedCount = _selectedMode == SlotAllocationMode.Manual ? manualClamped : (current.Slots?.ResolvedCount ?? 1),
-            KvCacheType = cleanKv
-        };
+        string cleanKv = VramSlotCalculator.NormalizeKvCacheMode(_selectedKvType);
+        var nextSlots = selected != null && _gpuTotalVramMb > 0
+            ? VramSlotCalculator.Calculate(
+                selected.SizeBytes,
+                selected.Gguf,
+                _gpuTotalVramMb,
+                mode: _selectedMode,
+                manualCount: manualClamped,
+                kvCacheType: cleanKv,
+                contextMode: _selectedContextMode,
+                manualContextTokens: _selectedManualContextTokens)
+            : (current.Slots ?? SlotConfig.DefaultAuto) with
+            {
+                Mode = _selectedMode,
+                ManualCount = manualClamped,
+                ResolvedCount = _selectedMode == SlotAllocationMode.Manual ? manualClamped : (current.Slots?.ResolvedCount ?? 1),
+                KvCacheType = cleanKv,
+                ContextMode = _selectedContextMode,
+                ManualContextTokens = _selectedContextMode == ContextWindowMode.Manual ? _selectedManualContextTokens : null
+            };
 
         if (isRemote)
         {
@@ -600,6 +658,8 @@ public partial class EngineSettingsPanel : UserControl
                 if (changed) ConfigUpdated?.Invoke(saved);
                 string? modelTag = selected?.Tag;
                 var capturedMode = _selectedMode;
+                var capturedCtxMode = _selectedContextMode;
+                var capturedManualCtx = _selectedManualContextTokens;
                 _ = Task.Run(async () =>
                 {
                     try
@@ -607,7 +667,7 @@ public partial class EngineSettingsPanel : UserControl
                         if (_remoteApplyEngineAsync != null)
                             await _remoteApplyEngineAsync(modelTag, capturedMode, manualClamped, cleanKv, CancellationToken.None).ConfigureAwait(false);
                         else
-                            await DefaultRemoteApplyEngineAsync(saved, modelTag, capturedMode, manualClamped, cleanKv, CancellationToken.None).ConfigureAwait(false);
+                            await DefaultRemoteApplyEngineAsync(saved, modelTag, capturedMode, manualClamped, cleanKv, capturedCtxMode, capturedManualCtx, CancellationToken.None).ConfigureAwait(false);
                     }
                     catch { }
                 });
@@ -677,68 +737,101 @@ public partial class EngineSettingsPanel : UserControl
         }
     }
 
+    private static int ResolveContextSegmentIndex(ContextWindowMode mode, int? manualTokens)
+    {
+        if (mode != ContextWindowMode.Manual || !manualTokens.HasValue) return 0;
+        int bestIdx = 1;
+        int bestDiff = int.MaxValue;
+        for (int i = 1; i < ContextOptions.Length; i++)
+        {
+            int diff = Math.Abs((ContextOptions[i] ?? 0) - manualTokens.Value);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
     private void RecalculateVramPreview()
     {
         var selected = GetSelectedModel();
         if (selected == null)
         {
             SelectedModelTitle.Text = "No installed Ollama models detected";
-            SelectedModelMeta.Text = "Pull a model below (e.g. qwen2.5-coder:14b) or verify Ollama Models Dir in GENERAL.";
+            SelectedModelArchText.Text = "None";
+            SelectedModelQuantText.Text = "—";
+            SelectedModelContextText.Text = "—";
+            SelectedModelMeta.Text = "Pull a model below (e.g. qwen2.5-coder:14b) or verify Ollama Models Dir in General (Advanced).";
             ApplyFitBadgeStyle(SelectedModelFitBadge, SelectedModelFitText, VramFitStatus.UnknownHardware);
-            VramSummaryHeaderText.Text = $"{_selectedManualSlots} SLOTS · PENDING MODEL · {_selectedKvType}";
-            VramSummaryFitText.Text = "[ NO MODEL ]";
+            ContextNativeLimitText.Text = "Auto · up to model max";
+            VramSummaryHeaderText.Text = $"{_selectedManualSlots} slots · Pending model · {_selectedKvType.ToUpperInvariant()}";
+            VramSummaryFitText.Text = "No Model";
             VramSummaryFitText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
             VramEquationText.Text = "Install or select an Ollama model to compute exact GQA / hybrid-layer KV cache math.";
+            ContextTradeoffBanner.Content = OptionTradeoffCatalog.ForContextWindow(_selectedContextMode, _selectedManualContextTokens, 131072);
+            KvTradeoffBanner.Content = OptionTradeoffCatalog.ForKvCacheType(_selectedKvType, "q8_0");
+            SlotsTradeoffBanner.Content = OptionTradeoffCatalog.ForSlotAllocation(_selectedMode, _selectedManualSlots);
             return;
         }
 
         double gb = selected.SizeBytes / (1024.0 * 1024.0 * 1024.0);
+        int nativeMax = Math.Max(4096, selected.NativeContextLength > 0 ? selected.NativeContextLength : (selected.Gguf?.ContextLength ?? 32768));
         var capTags = new List<string>
         {
             selected.Capabilities.CanStageForLlamaServer ? "llama-server" : "ollama fallback"
         };
-        if (selected.Capabilities.SupportsDraftMtp) capTags.Add("draft-mtp (MTP)");
-        else if (selected.Capabilities.CanStageForLlamaServer) capTags.Add("ngram-simple (MTP)");
+        if (selected.Capabilities.SupportsDraftMtp) capTags.Add("draft-mtp");
+        else if (selected.Capabilities.CanStageForLlamaServer) capTags.Add("ngram-simple");
         if (selected.Capabilities.IsMoe) capTags.Add("MoE");
         if (selected.Gguf != null && selected.Gguf.KvLayerCount > 0 && selected.Gguf.KvLayerCount < selected.Gguf.BlockCount)
             capTags.Add($"hybrid {selected.Gguf.KvLayerCount}/{selected.Gguf.BlockCount} KV layers");
 
-        SelectedModelTitle.Text = $"{selected.Tag}  ({gb:0.00} GB)";
-        SelectedModelMeta.Text = $"{selected.Family} · {selected.ParamSize} · {selected.Quant} · Native ctx {selected.NativeContextLength / 1024}k · {string.Join(" · ", capTags)}";
+        SelectedModelTitle.Text = selected.Tag;
+        SelectedModelArchText.Text = string.IsNullOrWhiteSpace(selected.ParamSize)
+            ? selected.Family
+            : $"{selected.Family} · {selected.ParamSize}";
+        SelectedModelQuantText.Text = $"{selected.Quant} · {gb:0.0} GB";
+        SelectedModelContextText.Text = selected.Capabilities.IsMoe
+            ? $"{nativeMax / 1024}K · MoE"
+            : $"{nativeMax / 1024}K";
+        SelectedModelMeta.Text = string.Join(" · ", capTags);
 
-        SlotConfig computed;
-        if (_gpuTotalVramMb > 0)
-        {
-            computed = VramSlotCalculator.Calculate(
-                selected.SizeBytes,
-                selected.Gguf,
-                _gpuTotalVramMb,
-                mode: _selectedMode,
-                manualCount: _selectedManualSlots,
-                kvCacheType: _selectedKvType);
-        }
-        else if (_selectedMode == SlotAllocationMode.Auto && _selectedKvType == "q8_0")
-        {
-            computed = selected.AutoSlotPreview;
-        }
-        else
-        {
-            computed = VramSlotCalculator.Calculate(
-                selected.SizeBytes,
-                selected.Gguf,
-                _gpuTotalVramMb,
-                mode: _selectedMode,
-                manualCount: _selectedManualSlots,
-                kvCacheType: _selectedKvType);
-        }
+        var computed = VramSlotCalculator.Calculate(
+            selected.SizeBytes,
+            selected.Gguf,
+            _gpuTotalVramMb,
+            mode: _selectedMode,
+            manualCount: _selectedManualSlots,
+            kvCacheType: _selectedKvType,
+            contextMode: _selectedContextMode,
+            manualContextTokens: _selectedManualContextTokens);
 
         ApplyFitBadgeStyle(SelectedModelFitBadge, SelectedModelFitText, computed.FitStatus);
 
-        string modeTag = computed.Mode == SlotAllocationMode.Auto ? "AUTO" : "MANUAL";
-        VramSummaryHeaderText.Text = $"{modeTag} {computed.ResolvedCount} SLOTS · {computed.KvPerSlotTokens / 1024}k CTX/SLOT · {computed.CtxTotalTokens / 1024}k TOTAL · {computed.KvCacheType}";
-        VramSummaryFitText.Text = $"[ {FormatFitBadge(computed.FitStatus)} ]";
+        string modeTag = computed.Mode == SlotAllocationMode.Auto ? "Auto" : "Manual";
+        string kvDisplay = computed.KvCacheType.Equals("auto", StringComparison.OrdinalIgnoreCase)
+            ? $"Auto ({computed.EffectiveKvCacheType.ToUpperInvariant()})"
+            : computed.EffectiveKvCacheType.ToUpperInvariant();
+        ContextNativeLimitText.Text = _selectedContextMode == ContextWindowMode.Manual && _selectedManualContextTokens.HasValue
+            ? $"Clamped to {computed.KvPerSlotTokens / 1024}K (model max {nativeMax / 1024}K)"
+            : $"Auto ({computed.KvPerSlotTokens / 1024}K · model max {nativeMax / 1024}K)";
+        KvResolvedHintText.Text = computed.KvCacheType.Equals("auto", StringComparison.OrdinalIgnoreCase)
+            ? $"Auto resolved to {computed.EffectiveKvCacheType.ToUpperInvariant()} for current VRAM headroom."
+            : $"Manual override locked to {computed.EffectiveKvCacheType.ToUpperInvariant()}.";
+
+        VramSummaryHeaderText.Text = $"{modeTag} · {computed.ResolvedCount} slots · {computed.KvPerSlotTokens / 1024}K ctx/slot · {kvDisplay}";
+        VramSummaryFitText.Text = FormatFitBadge(computed.FitStatus);
         VramSummaryFitText.SetResourceReference(TextBlock.ForegroundProperty, FitForegroundKey(computed.FitStatus));
         VramEquationText.Text = computed.Rationale;
+
+        ContextTradeoffBanner.Content = OptionTradeoffCatalog.ForContextWindow(
+            _selectedContextMode, _selectedManualContextTokens, nativeMax, computed.FitStatus);
+        KvTradeoffBanner.Content = OptionTradeoffCatalog.ForKvCacheType(
+            _selectedKvType, computed.EffectiveKvCacheType, computed.FitStatus);
+        SlotsTradeoffBanner.Content = OptionTradeoffCatalog.ForSlotAllocation(
+            _selectedMode, _selectedManualSlots, computed.FitStatus);
     }
 
     private void RefreshModels_Click(object sender, RoutedEventArgs e)
@@ -950,7 +1043,7 @@ public partial class EngineSettingsPanel : UserControl
             {
                 result = _remoteApplyEngineAsync != null
                     ? await _remoteApplyEngineAsync(modelTag, _selectedMode, _selectedManualSlots, _selectedKvType, CancellationToken.None)
-                    : await DefaultRemoteApplyEngineAsync(cfg, modelTag, _selectedMode, _selectedManualSlots, _selectedKvType, CancellationToken.None);
+                    : await DefaultRemoteApplyEngineAsync(cfg, modelTag, _selectedMode, _selectedManualSlots, _selectedKvType, _selectedContextMode, _selectedManualContextTokens, CancellationToken.None);
             }
             else
             {
@@ -961,7 +1054,9 @@ public partial class EngineSettingsPanel : UserControl
                     kvCacheType: _selectedKvType,
                     allowOllamaFallback: true,
                     restartEngine: true,
-                    ct: CancellationToken.None);
+                    ct: CancellationToken.None,
+                    contextMode: _selectedContextMode,
+                    manualContextTokens: _selectedManualContextTokens);
             }
 
             if (result.Ok)
@@ -1119,6 +1214,8 @@ public partial class EngineSettingsPanel : UserControl
         SlotAllocationMode mode,
         int manualSlots,
         string kvType,
+        ContextWindowMode contextMode,
+        int? manualContextTokens,
         CancellationToken ct)
     {
         if (_configStore == null)
@@ -1138,7 +1235,9 @@ public partial class EngineSettingsPanel : UserControl
                     kvCacheType: kvType,
                     allowOllamaFallback: true,
                     restartEngine: true,
-                    ct: ct);
+                    ct: ct,
+                    contextMode: contextMode,
+                    manualContextTokens: manualContextTokens);
             }
             else
             {
@@ -1147,7 +1246,9 @@ public partial class EngineSettingsPanel : UserControl
                     manualCount: manualSlots,
                     kvCacheType: kvType,
                     restartEngine: true,
-                    ct: ct);
+                    ct: ct,
+                    contextMode: contextMode,
+                    manualContextTokens: manualContextTokens);
             }
 
             if (res.Ok && res.Data != null)
@@ -1184,10 +1285,10 @@ public partial class EngineSettingsPanel : UserControl
 
     private static string FormatFitBadge(VramFitStatus status) => status switch
     {
-        VramFitStatus.FitsVram => "FITS VRAM",
-        VramFitStatus.TightReducedCtx => "TIGHT · REDUCED CTX",
-        VramFitStatus.CpuOffloadRisk => "CPU OFFLOAD RISK",
-        _ => "GPU UNKNOWN"
+        VramFitStatus.FitsVram => "Fits VRAM",
+        VramFitStatus.TightReducedCtx => "Tight · Reduced Ctx",
+        VramFitStatus.CpuOffloadRisk => "CPU Offload Risk",
+        _ => "GPU Unknown"
     };
 
     private static string FitForegroundKey(VramFitStatus status) => status switch
@@ -1201,26 +1302,21 @@ public partial class EngineSettingsPanel : UserControl
     private static void ApplyFitBadgeStyle(Border badge, TextBlock text, VramFitStatus status)
     {
         text.Text = FormatFitBadge(status);
+        badge.Background = System.Windows.Media.Brushes.Transparent;
+        badge.BorderThickness = new Thickness(0);
+        badge.Padding = new Thickness(0);
         switch (status)
         {
             case VramFitStatus.FitsVram:
-                badge.SetResourceReference(Border.BackgroundProperty, "TintLocalBg");
-                badge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
                 text.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
                 break;
             case VramFitStatus.TightReducedCtx:
-                badge.SetResourceReference(Border.BackgroundProperty, "TintWarningBg");
-                badge.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
                 text.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
                 break;
             case VramFitStatus.CpuOffloadRisk:
-                badge.SetResourceReference(Border.BackgroundProperty, "TintDangerBg");
-                badge.SetResourceReference(Border.BorderBrushProperty, "SignalDanger");
                 text.SetResourceReference(TextBlock.ForegroundProperty, "SignalDanger");
                 break;
             default:
-                badge.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
-                badge.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
                 text.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
                 break;
         }

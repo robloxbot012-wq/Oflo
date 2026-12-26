@@ -33,6 +33,7 @@ const RELEASE_ASSET_NAME = "offload-win-x64.zip";
 const NODE_RELEASE_ASSET_NAME = "oflo-node-win-x64.zip";
 
 const VALID_ROUTE_MODES = Object.freeze(["low", "medium", "aggressive"]);
+const VALID_TRAIN_SUBCOMMANDS = Object.freeze(["up", "join", "status", "stop", "doctor", "export"]);
 const ROLE_MAP = Object.freeze({
   standalone: "Standalone",
   server: "Host",
@@ -2251,15 +2252,47 @@ function delegateToMcp(subcommand, args) {
     );
     return 1;
   }
-  const res = spawnSync(mcpExe, [subcommand, ...args], {
+  const isNodeScript = /\.(mjs|cjs|js)$/i.test(mcpExe);
+  const cmd = isNodeScript ? process.execPath : mcpExe;
+  const cmdArgs = isNodeScript ? [mcpExe, subcommand, ...args] : [subcommand, ...args];
+  const res = spawnSync(cmd, cmdArgs, {
     stdio: "inherit",
     env: {
       ...process.env,
       LOCAL_AIDE_STATE_DIR: getStateDir(),
+      OFLO_REPO_ROOT: process.env.OFLO_REPO_ROOT?.trim() || PACKAGE_ROOT,
     },
     windowsHide: true,
   });
   return res.status ?? 1;
+}
+
+function printTrainHelp() {
+  console.log(`offload train — Containerized multi-PC distributed training cluster
+
+Usage:
+  offload train up [options]       Start coordinator training run (Solo / 1F1B / Weighted DiLoCo)
+  offload train join [options]     Join a running training cluster as a worker node
+  offload train status [options]   Inspect live cluster training status and per-device telemetry
+  offload train stop [options]     Stop active training cleanly and restore inference
+  offload train doctor [options]   Verify hardware backend (CUDA/ROCm/XPU/MPS/CPU), NICs, Docker & firewall
+  offload train export [options]   Export canonical PEFT adapter / merged BF16 / GGUF / Ollama model
+
+All arguments are forwarded verbatim to "oflo-mcp train <subcommand> ...".`);
+}
+
+function cmdTrain(args) {
+  if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
+    printTrainHelp();
+    return 0;
+  }
+  const sub = String(args[0] || "").trim().toLowerCase();
+  if (!VALID_TRAIN_SUBCOMMANDS.includes(sub)) {
+    throw new CliUsageError(
+      `Unknown train subcommand "${args[0]}". Expected one of: ${VALID_TRAIN_SUBCOMMANDS.join(", ")}.`
+    );
+  }
+  return delegateToMcp("train", [sub, ...args.slice(1)]);
 }
 
 async function cmdStatus(args) {
@@ -2425,6 +2458,8 @@ Usage:
   offload [install] [options]           Install Offload (default command)
   offload update [options]              Update binaries from latest Release or source
   offload route [low|medium|aggressive] View or switch 3-mode local routing policy
+  offload train <up|join|status|stop|doctor|export> [args]
+                                        Manage containerized multi-PC training cluster via oflo-mcp
   offload connect <harness|all>         Connect AI harness(es) via oflo-mcp.exe
   offload disconnect <harness|all>      Disconnect AI harness(es) via oflo-mcp.exe
   offload status [--json]               Inspect Oflo config, LAN routes & live ports
@@ -2477,6 +2512,9 @@ async function main(argv) {
   }
   if (first === "route") {
     return cmdRoute(argv.slice(1));
+  }
+  if (first === "train") {
+    return cmdTrain(argv.slice(1));
   }
   if (first === "connect") {
     if (argv.slice(1).includes("--help") || argv.slice(1).includes("-h")) {
@@ -2531,6 +2569,7 @@ export {
   NODE_APP_USER_MODEL_ID,
   NODE_FIREWALL_PORTS,
   RUST_BIN_NAMES,
+  VALID_TRAIN_SUBCOMMANDS,
   buildInstallPlan,
   buildNodeInstallPlan,
   buildNodeWindowsRegistrationSpec,

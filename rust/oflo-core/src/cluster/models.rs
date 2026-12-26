@@ -274,6 +274,26 @@ fn default_train_method() -> String {
     "sft".to_string()
 }
 
+fn default_trainer_backend() -> String {
+    "native".to_string()
+}
+
+fn default_container_parallelism() -> String {
+    "auto".to_string()
+}
+
+fn default_control_port() -> u16 {
+    crate::cluster::container_train::DEFAULT_CONTROL_PORT
+}
+
+fn default_tensor_port() -> u16 {
+    crate::cluster::container_train::DEFAULT_TENSOR_PORT
+}
+
+fn default_telemetry_port() -> u16 {
+    crate::cluster::container_train::DEFAULT_TELEMETRY_PORT
+}
+
 /// Multi-GPU / Multi-PC cluster training configuration mirrored 1-to-1 in C# and Python.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -282,6 +302,18 @@ pub struct ClusterTrainingConfig {
     pub enabled: bool,
     #[serde(default)]
     pub sync_strategy: ClusterTrainSyncStrategy,
+    #[serde(default)]
+    pub parallelism_mode: ParallelismMode,
+    #[serde(default)]
+    pub require_cluster: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_degraded_solo: Option<bool>,
+    #[serde(default)]
+    pub fresh_session: bool,
+    #[serde(default = "default_true")]
+    pub container_engine: bool,
+    #[serde(default = "default_trainer_backend")]
+    pub trainer_backend: String,
     #[serde(default = "default_sync_every_steps")]
     pub sync_every_steps: u32,
     #[serde(default = "default_outer_lr")]
@@ -297,6 +329,12 @@ impl Default for ClusterTrainingConfig {
         Self {
             enabled: false,
             sync_strategy: ClusterTrainSyncStrategy::DiLoCo,
+            parallelism_mode: ParallelismMode::Auto,
+            require_cluster: false,
+            allow_degraded_solo: None,
+            fresh_session: false,
+            container_engine: true,
+            trainer_backend: default_trainer_backend(),
             sync_every_steps: default_sync_every_steps(),
             outer_lr: default_outer_lr(),
             outer_momentum: default_outer_momentum(),
@@ -342,6 +380,30 @@ pub struct ClusterTrainParticipant {
     pub last_completed_round: u32,
     #[serde(default)]
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_link_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goodput_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_total_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_index: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "crate::cluster::container_train::de_flexible_layer_range",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub layer_range: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,6 +435,42 @@ pub struct ClusterTrainingStatusSnapshot {
     pub updated_utc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallelism_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub container_engine: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trainer_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_link_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goodput_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_solo_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<crate::cluster::container_train::ContainerNodeTelemetryDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub async_accepted_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,6 +511,24 @@ impl Default for ClusterTrainingStatusSnapshot {
             last_error: None,
             updated_utc: None,
             parallelism_mode: None,
+            run_id: None,
+            state: None,
+            container_engine: false,
+            trainer_backend: None,
+            hardware_backend: None,
+            runtime_mode: None,
+            active_link_class: None,
+            rtt_ms: None,
+            goodput_mbps: None,
+            telemetry_url: None,
+            cluster_error: None,
+            degraded_solo_reason: None,
+            step: None,
+            total_steps: None,
+            loss: None,
+            eval_loss: None,
+            tokens_per_sec: None,
+            devices: Vec::new(),
             async_accepted_count: None,
             async_rejected_stale_count: None,
             async_rejected_cosine_count: None,
@@ -438,16 +554,34 @@ pub struct ClusterTrainingPlanRequest {
     #[serde(default)]
     pub sync_strategy: Option<ClusterTrainSyncStrategy>,
     #[serde(default)]
+    pub parallelism_mode: Option<String>,
+    #[serde(default)]
+    pub container_engine: Option<bool>,
+    #[serde(default)]
+    pub trainer_backend: Option<String>,
+    #[serde(default)]
+    pub require_cluster: Option<bool>,
+    #[serde(default)]
+    pub fresh_session: Option<bool>,
+    #[serde(default)]
+    pub allow_degraded: Option<bool>,
+    #[serde(default)]
     pub sync_every_steps: Option<u32>,
     #[serde(default)]
     pub total_rounds: Option<u32>,
     #[serde(default)]
     pub include_contributing_host: Option<bool>,
     #[serde(default)]
+    pub dataset_path: Option<String>,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub reward_plugin: Option<String>,
+    #[serde(default)]
     pub nodes: Option<Vec<NodeHardwareProfile>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterTrainingPlan {
     #[serde(default)]
@@ -478,6 +612,57 @@ pub struct ClusterTrainingPlan {
     pub excluded_nodes: Vec<ClusterTrainParticipant>,
     #[serde(default)]
     pub advisories: Vec<String>,
+    #[serde(default = "default_true")]
+    pub container_engine: bool,
+    #[serde(default = "default_trainer_backend")]
+    pub trainer_backend: String,
+    #[serde(default = "default_container_parallelism")]
+    pub parallelism_mode: String,
+    #[serde(default)]
+    pub hardware_backend: String,
+    #[serde(default)]
+    pub runtime_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_link_class: Option<String>,
+    #[serde(default)]
+    pub require_cluster: bool,
+    #[serde(default = "default_control_port")]
+    pub control_port: u16,
+    #[serde(default = "default_tensor_port")]
+    pub tensor_port: u16,
+    #[serde(default = "default_telemetry_port")]
+    pub telemetry_port: u16,
+}
+
+impl Default for ClusterTrainingPlan {
+    fn default() -> Self {
+        Self {
+            plan_id: String::new(),
+            base_model: String::new(),
+            method: String::new(),
+            sync_strategy: ClusterTrainSyncStrategy::DiLoCo,
+            sync_every_steps: default_sync_every_steps(),
+            total_rounds: 0,
+            outer_lr: default_outer_lr(),
+            outer_momentum: default_outer_momentum(),
+            network_link_mode: ClusterNetworkLinkMode::Lan,
+            active_gpu_count: 0,
+            combined_vram_mb: 0,
+            participants: Vec::new(),
+            excluded_nodes: Vec::new(),
+            advisories: Vec::new(),
+            container_engine: true,
+            trainer_backend: default_trainer_backend(),
+            parallelism_mode: default_container_parallelism(),
+            hardware_backend: "cpu".to_string(),
+            runtime_mode: "native".to_string(),
+            active_link_class: None,
+            require_cluster: false,
+            control_port: default_control_port(),
+            tensor_port: default_tensor_port(),
+            telemetry_port: default_telemetry_port(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1785,12 +1970,18 @@ mod tests {
             ctx_size: 32768,
             gpu_layers: 99,
             coordinator_ip: "192.168.137.1".into(),
+            kv_cache_type: "q8_0".into(),
         };
         let slot_json = serde_json::to_string(&slot).unwrap();
         assert!(slot_json.contains("\"kind\":\"slotWorker\""));
         assert!(slot_json.contains("\"slotGuardPort\":11442"));
         assert!(slot_json.contains("\"coordinatorIp\":\"192.168.137.1\""));
         assert_eq!(serde_json::from_str::<WorkUnitSpec>(&slot_json).unwrap(), slot);
+
+        // Legacy SlotWorker JSON missing kvCacheType deserializes cleanly to "q8_0".
+        let legacy_slot_json = r#"{"kind":"slotWorker","modelTag":"qwen4","modelDigest":"abc","slotGuardPort":11442,"localLlamaPort":11436,"parallelSlots":2,"ctxSize":16384,"gpuLayers":99,"coordinatorIp":"192.168.137.1"}"#;
+        let legacy_parsed: WorkUnitSpec = serde_json::from_str(legacy_slot_json).unwrap();
+        assert!(matches!(legacy_parsed, WorkUnitSpec::SlotWorker { ref kv_cache_type, .. } if kv_cache_type == "q8_0"));
 
         let shard = WorkUnitSpec::TrainShard {
             session_id: "sess-1".into(),
@@ -2098,9 +2289,17 @@ impl TrainMethod {
 #[serde(rename_all = "snake_case")]
 pub enum ParallelismMode {
     #[default]
-    #[serde(alias = "Auto", alias = "AUTO")]
+    #[serde(alias = "Auto", alias = "AUTO", alias = "solo", alias = "Solo")]
     Auto,
-    #[serde(alias = "DataParallel", alias = "dataParallel", alias = "dp", alias = "DP", alias = "diloco")]
+    #[serde(
+        alias = "DataParallel",
+        alias = "dataParallel",
+        alias = "dp",
+        alias = "DP",
+        alias = "diloco",
+        alias = "weighted_diloco",
+        alias = "weightedDiloco"
+    )]
     DataParallel,
     #[serde(
         alias = "PipelineModelParallel",
@@ -2108,7 +2307,9 @@ pub enum ParallelismMode {
         alias = "pipeline",
         alias = "model_parallel",
         alias = "pp",
-        alias = "PP"
+        alias = "PP",
+        alias = "pipeline_1f1b",
+        alias = "pipeline1f1b"
     )]
     PipelineModelParallel,
     #[serde(alias = "Hybrid", alias = "HYBRID")]
@@ -2127,10 +2328,16 @@ impl ParallelismMode {
 
     pub fn parse_loose(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-            "data_parallel" | "dataparallel" | "dp" | "diloco" => ParallelismMode::DataParallel,
-            "pipeline_model_parallel" | "pipelinemodelparallel" | "pipeline" | "model_parallel" | "pp" => {
-                ParallelismMode::PipelineModelParallel
+            "data_parallel" | "dataparallel" | "dp" | "diloco" | "weighted_diloco" | "weighteddiloco" => {
+                ParallelismMode::DataParallel
             }
+            "pipeline_model_parallel"
+            | "pipelinemodelparallel"
+            | "pipeline"
+            | "model_parallel"
+            | "pp"
+            | "pipeline_1f1b"
+            | "pipeline1f1b" => ParallelismMode::PipelineModelParallel,
             "hybrid" => ParallelismMode::Hybrid,
             _ => ParallelismMode::Auto,
         }
@@ -2204,6 +2411,10 @@ fn default_pipeline_transport() -> String {
     "gloo".to_string()
 }
 
+fn default_work_unit_kv_cache_type() -> String {
+    "q8_0".to_string()
+}
+
 /// Single-tenant tagged GPU workload assignment.
 /// Dual-workload VRAM collisions are unrepresentable in the type system.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -2226,6 +2437,8 @@ pub enum WorkUnitSpec {
         ctx_size: u32,
         gpu_layers: i32,
         coordinator_ip: String,
+        #[serde(default = "default_work_unit_kv_cache_type")]
+        kv_cache_type: String,
     },
     DraftHelper {
         target_model_digest: String,
@@ -2234,6 +2447,10 @@ pub enum WorkUnitSpec {
         draft_port: u16,
         verifyd_port: u16,
         coordinator_ip: String,
+        #[serde(default = "default_work_unit_kv_cache_type")]
+        kv_cache_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ctx_size: Option<u32>,
     },
     TrainShard {
         session_id: String,
@@ -2317,6 +2534,34 @@ pub enum WorkUnitSpec {
         gpu_device_index: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         coordinator_base_url: Option<String>,
+    },
+    /// Containerized (or native MPS/fallback) distributed training worker launched by `oflo-node`
+    /// or `oflo-mcp worker` after draining all local inference processes (`ollama`/`llama-server`/`rpc-server`).
+    ContainerTrainWorker {
+        run_id: String,
+        coordinator_host: String,
+        #[serde(default = "default_control_port")]
+        control_port: u16,
+        #[serde(default = "default_tensor_port")]
+        tensor_port: u16,
+        #[serde(default)]
+        expected_nodes: u32,
+        #[serde(default = "default_train_method")]
+        workload: String,
+        #[serde(default = "default_trainer_backend")]
+        trainer_backend: String,
+        #[serde(default = "default_container_parallelism")]
+        parallelism_mode: String,
+        #[serde(default)]
+        cluster_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        advertise_ip: Option<String>,
+        #[serde(default = "default_true")]
+        drain_inference_before_launch: bool,
     },
 }
 
@@ -2644,6 +2889,16 @@ pub struct ClusterConfigPatchRequest {
     pub draft_model_tag: Option<String>,
     #[serde(default)]
     pub draft_model_path: Option<String>,
+    #[serde(default)]
+    pub container_engine: Option<bool>,
+    #[serde(default)]
+    pub trainer_backend: Option<String>,
+    #[serde(default)]
+    pub require_cluster: Option<bool>,
+    #[serde(default)]
+    pub allow_degraded_solo: Option<bool>,
+    #[serde(default)]
+    pub parallelism_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

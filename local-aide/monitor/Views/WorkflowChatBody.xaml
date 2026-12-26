@@ -4,57 +4,100 @@
              xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
              SnapsToDevicePixels="True"
              UseLayoutRounding="True">
-    <Grid>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="0.21*" MinHeight="104" MaxHeight="240"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+    <ScrollViewer x:Name="WorkflowScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid MinHeight="{Binding ViewportHeight, ElementName=WorkflowScroll}" Margin="0,0,2,2">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto" MinHeight="144" MaxHeight="178"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
         <!-- Engine Unavailable Honest Banner -->
         <Border x:Name="EngineWarningBanner" Grid.Row="0" Visibility="Collapsed"
                 Background="{DynamicResource TintDangerBg}" BorderBrush="{DynamicResource SignalDanger}" BorderThickness="1"
-                Padding="10,5" Margin="0,0,0,6">
+                CornerRadius="{StaticResource RadiusControl}"
+                Padding="12,7" Margin="0,0,0,8">
             <TextBlock x:Name="EngineWarningText" Text="" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalDanger}"/>
         </Border>
 
-        <!-- Legend Header Strip -->
-        <Border Grid.Row="1" Background="{DynamicResource SurfaceSidebar}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" Padding="10,4" Margin="0,0,0,6">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock Text="OFLO FLOW" Style="{DynamicResource TypeHeadline}" Margin="0,0,14,0"/>
-                <Rectangle Width="7" Height="7" Fill="{DynamicResource SignalCloud}" Margin="0,0,4,0" VerticalAlignment="Center"/>
-                <TextBlock Text="cloud lead" Style="{DynamicResource TypeCaption}" Margin="0,0,12,0" VerticalAlignment="Center"/>
-                <Rectangle Width="7" Height="7" Fill="{DynamicResource SignalLocal}" Margin="0,0,4,0" VerticalAlignment="Center"/>
-                <TextBlock Text="local-aide" Style="{DynamicResource TypeCaption}" Margin="0,0,12,0" VerticalAlignment="Center"/>
-                <Rectangle Width="7" Height="7" Fill="{DynamicResource TextSecondary}" Margin="0,0,4,0" VerticalAlignment="Center"/>
-                <TextBlock Text="0-llm tools" Style="{DynamicResource TypeCaption}" Margin="0,0,12,0" VerticalAlignment="Center"/>
-                <Rectangle Width="7" Height="7" Fill="{DynamicResource SignalGitHub}" Margin="0,0,4,0" VerticalAlignment="Center"/>
-                <TextBlock Text="supervisor" Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
-            </StackPanel>
-        </Border>
+        <!-- Legend Header collapsed (every tier carries its own icon and label directly) -->
+        <StackPanel Grid.Row="1" Visibility="Collapsed"/>
 
-        <!-- Main Workflow Content Area: Left Supervisor Rail + Center Adaptive 4-Tier Tree -->
-        <Grid x:Name="WorkflowPane" Grid.Row="2" Margin="0,0,0,6">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="SupervisorRailCol" Width="0.21*" MinWidth="206" MaxWidth="310"/>
-                <ColumnDefinition Width="8"/>
-                <ColumnDefinition Width="0.79*"/>
-            </Grid.ColumnDefinitions>
-            <controls:SupervisorRailControl x:Name="SupervisorRail" Grid.Column="0"/>
-            <controls:WorkflowTreeControl x:Name="WorkflowTree" Grid.Column="2"/>
+        <!-- Top Horizontal Bento Supervisor Summary Bar -->
+        <controls:SupervisorRailControl x:Name="SupervisorRail" Grid.Row="2" Margin="0,0,0,7"/>
+
+        <!-- Full-Width Adaptive 4-Tier Live Offloading Flow -->
+        <Grid x:Name="WorkflowPane" Grid.Row="3" Margin="0,0,0,7">
+            <controls:WorkflowTreeControl x:Name="WorkflowTree"/>
         </Grid>
 
-        <!-- Live Session Log Stream -->
-        <controls:TerminalLogStreamControl x:Name="LogStream" Grid.Row="3" Margin="0,0,0,6"/>
+        <!-- Bottom 2-Column Band: Refined Activity Timeline + Live Throughput Sparkline -->
+        <Grid Grid.Row="4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.45*"/>
+                <ColumnDefinition Width="10"/>
+                <ColumnDefinition Width="1.0*"/>
+            </Grid.ColumnDefinitions>
 
-        <!-- 2-Line Terminal Prompt Status Bar -->
-        <Border Grid.Row="4" Background="{DynamicResource SurfaceSidebar}" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1" Padding="10,6">
+            <controls:TerminalLogStreamControl x:Name="LogStream" Grid.Column="0"/>
+
+            <Border Grid.Column="2" Style="{DynamicResource AppleCardStyle}" Padding="16,13">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                        <TextBlock x:Name="ThroughputReadoutText"
+                                   DockPanel.Dock="Right"
+                                   Text="0.0 tok/s"
+                                   Style="{DynamicResource TypeTitle2}"
+                                   Foreground="{DynamicResource TextPrimary}"
+                                   VerticalAlignment="Center"/>
+                        <TextBlock Text="Live Throughput"
+                                   Style="{DynamicResource TypeHeadline}"
+                                   VerticalAlignment="Center"/>
+                    </DockPanel>
+
+                    <Canvas x:Name="ThroughputSparkCanvas"
+                            Grid.Row="1"
+                            ClipToBounds="True"
+                            SizeChanged="ThroughputSparkCanvas_SizeChanged"/>
+
+                    <DockPanel Grid.Row="2" Margin="0,6,0,0">
+                        <TextBlock DockPanel.Dock="Right"
+                                   Text="2m Live"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextTertiary}"
+                                   VerticalAlignment="Center"/>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border Width="11" Height="2.5" CornerRadius="1.25" Background="{DynamicResource SignalLocal}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="ThroughputPeakText"
+                                       Text="Peak 0.0 tok/s"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Foreground="{DynamicResource TextSecondary}"
+                                       VerticalAlignment="Center"/>
+                            <TextBlock x:Name="ThroughputGpuSubText"
+                                       Text=""
+                                       Visibility="Collapsed"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Legacy CLI Status Footer (Collapsed for clean minimalist layout; controls retained for bindings) -->
+        <Border Grid.Row="5" Visibility="Collapsed">
             <StackPanel>
-                <TextBlock x:Name="PromptCmdText" Text="oflo --fleet" Style="{DynamicResource TypeBody}" Foreground="{DynamicResource TextPrimary}"/>
-                <TextBlock x:Name="PromptStatusText" Text="local-aide [0/4 active]   0-llm [0]   gpu [n/a]" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" Margin="0,2,0,0"/>
+                <TextBlock x:Name="PromptCmdText" Text="oflo --fleet"/>
+                <TextBlock x:Name="PromptStatusText" Text=""/>
             </StackPanel>
         </Border>
-    </Grid>
+        </Grid>
+    </ScrollViewer>
 </UserControl>

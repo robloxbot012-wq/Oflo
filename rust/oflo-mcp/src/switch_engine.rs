@@ -3,7 +3,8 @@ use oflo_core::engine::{
     switch_engine_atomic_with_starter, EnginePlanOptions, EngineRuntimePlan,
 };
 use oflo_core::{
-    ActiveModelSelection, OfloConfigStore, OllamaCatalogService, SlotAllocationMode,
+    ActiveModelSelection, ContextWindowMode, OfloConfigStore, OllamaCatalogService,
+    SlotAllocationMode,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -17,6 +18,8 @@ pub struct SwitchEngineOptions {
     pub slot_mode: Option<SlotAllocationMode>,
     pub manual_slots: Option<i32>,
     pub kv_cache_type: Option<String>,
+    pub context_mode: Option<ContextWindowMode>,
+    pub manual_context_tokens: Option<i32>,
     pub dry_run: bool,
     pub engine_dir_override: Option<PathBuf>,
     pub models_dir_override: Option<PathBuf>,
@@ -32,6 +35,8 @@ pub fn parse_engine_args(
     let mut slot_mode: Option<SlotAllocationMode> = None;
     let mut manual_slots: Option<i32> = None;
     let mut kv_cache_type: Option<String> = None;
+    let mut context_mode: Option<ContextWindowMode> = None;
+    let mut manual_context_tokens: Option<i32> = None;
     let mut dry_run = false;
     let mut engine_dir_override = None;
     let mut models_dir_override = None;
@@ -61,6 +66,13 @@ pub fn parse_engine_args(
                     if !v.is_empty() {
                         kv_cache_type = Some(v);
                     }
+                }
+            }
+            "--ctx" => {
+                i += 1;
+                if i < args.len() {
+                    let raw = args[i].trim().to_ascii_lowercase();
+                    parse_ctx_value(&raw, &mut context_mode, &mut manual_context_tokens)?;
                 }
             }
             "--dry-run" => {
@@ -97,6 +109,10 @@ pub fn parse_engine_args(
                     kv_cache_type = Some(v);
                 }
             }
+            other if other.starts_with("--ctx=") => {
+                let raw = other["--ctx=".len()..].trim().to_ascii_lowercase();
+                parse_ctx_value(&raw, &mut context_mode, &mut manual_context_tokens)?;
+            }
             other if other.starts_with("--engine-dir=") => {
                 let v = other["--engine-dir=".len()..].trim();
                 if !v.is_empty() {
@@ -129,11 +145,40 @@ pub fn parse_engine_args(
         slot_mode,
         manual_slots,
         kv_cache_type,
+        context_mode,
+        manual_context_tokens,
         dry_run,
         engine_dir_override,
         models_dir_override,
         vram_mb_override,
     })
+}
+
+fn parse_ctx_value(
+    raw: &str,
+    context_mode: &mut Option<ContextWindowMode>,
+    manual_context_tokens: &mut Option<i32>,
+) -> Result<(), String> {
+    if raw == "auto" {
+        *context_mode = Some(ContextWindowMode::Auto);
+        *manual_context_tokens = None;
+        return Ok(());
+    }
+    let parsed = if let Some(k_str) = raw.strip_suffix('k') {
+        k_str.parse::<i32>().ok().map(|k| k.saturating_mul(1024))
+    } else {
+        raw.parse::<i32>().ok()
+    };
+    if let Some(tokens) = parsed {
+        if (4096..=131072).contains(&tokens) {
+            *context_mode = Some(ContextWindowMode::Manual);
+            *manual_context_tokens = Some(tokens);
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "--ctx must be 'auto' or 4096..131072 (or 8k..128k), got '{raw}'"
+    ))
 }
 
 fn parse_slots_value(
@@ -172,6 +217,8 @@ fn to_engine_plan_options(store: &OfloConfigStore, opts: &SwitchEngineOptions) -
         repo_root_override: Some(store.resolve_repo_root()),
         vram_mb_override: opts.vram_mb_override,
         kv_cache_type_override: opts.kv_cache_type.clone(),
+        context_mode_override: opts.context_mode,
+        manual_context_tokens_override: opts.manual_context_tokens,
         dry_run: opts.dry_run,
     }
 }
@@ -277,7 +324,9 @@ pub async fn run_cli(args: &[String]) -> i32 {
     let catalog = OllamaCatalogService::new(Arc::clone(&store));
     let has_extended_overrides = opts.models_dir_override.is_some()
         || opts.vram_mb_override.is_some()
-        || opts.kv_cache_type.is_some();
+        || opts.kv_cache_type.is_some()
+        || opts.context_mode.is_some()
+        || opts.manual_context_tokens.is_some();
 
     let outcome_res = if !has_extended_overrides {
         switch_engine_atomic(

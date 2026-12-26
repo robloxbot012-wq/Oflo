@@ -2,89 +2,44 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
-             SnapsToDevicePixels="True">
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition x:Name="ChartsRow" Height="0.44*" MinHeight="170"/>
-            <RowDefinition Height="0.22*" MinHeight="108" MaxHeight="180"/>
-            <RowDefinition Height="0.34*" MinHeight="150"/>
+            <RowDefinition x:Name="ChartsRow" Height="Auto" MinHeight="310"/>
+            <RowDefinition Height="*" MinHeight="155"/>
         </Grid.RowDefinitions>
-
-        <!-- 4 KPI Hero Cards -->
-        <UniformGrid Grid.Row="0" Columns="4" Margin="0,0,0,12">
-            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,6,0">
-                <StackPanel>
-                    <TextBlock Text="LIVE SPEED" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" Margin="0,6,0,2">
-                        <TextBox x:Name="KpiTps" Style="{DynamicResource SelectableReadOnlyText}" Text="0.0" FontFamily="{StaticResource DisplayFontFamily}" FontSize="28" FontWeight="SemiBold" Foreground="{DynamicResource SignalLocal}"/>
-                        <TextBlock Text=" tok/s" Style="{DynamicResource TypeCallout}" VerticalAlignment="Bottom" Margin="2,0,0,5"/>
-                    </StackPanel>
-                    <TextBox x:Name="KpiTpsSub" Style="{DynamicResource SelectableReadOnlyText}" Text="Last 0.0 • Avg 0.0 • Peak 0.0" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
-                </StackPanel>
-            </Border>
-
-            <Border Style="{DynamicResource AppleCardStyle}" Margin="6,0,6,0">
-                <StackPanel>
-                    <TextBlock Text="ACTIVE SLOTS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" Margin="0,6,0,2">
-                        <TextBox x:Name="KpiSlots" Style="{DynamicResource SelectableReadOnlyText}" Text="0 / 5" FontFamily="{StaticResource DisplayFontFamily}" FontSize="28" FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimary}"/>
-                    </StackPanel>
-                    <TextBox x:Name="KpiModelSub" Style="{DynamicResource SelectableReadOnlyText}" Text="no model active" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
-                </StackPanel>
-            </Border>
-
-            <Border Style="{DynamicResource AppleCardStyle}" Margin="6,0,6,0">
-                <StackPanel>
-                    <TextBlock Text="CLOUD TOKENS SAVED" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
-                    <TextBox x:Name="KpiSaved" Style="{DynamicResource SelectableReadOnlyText}" Text="0" FontFamily="{StaticResource DisplayFontFamily}" FontSize="28" FontWeight="SemiBold" Foreground="{DynamicResource SignalGitHub}" Margin="0,6,0,2"/>
-                    <TextBox x:Name="KpiSavedSub" Style="{DynamicResource SelectableReadOnlyText}" Text="Today: 0 • 0 calls" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
-                </StackPanel>
-            </Border>
-
-            <Border Style="{DynamicResource AppleCardStyle}" Margin="6,0,0,0">
-                <StackPanel>
-                    <TextBlock x:Name="KpiGpuTitle" Text="HOST GPU" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" Margin="0,6,0,2">
-                        <TextBox x:Name="KpiGpu" Style="{DynamicResource SelectableReadOnlyText}" Text="0%" FontFamily="{StaticResource DisplayFontFamily}" FontSize="28" FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimary}"/>
-                        <TextBox x:Name="KpiTemp" Style="{DynamicResource SelectableReadOnlyText}" Text="" FontSize="12.5" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Bottom" Margin="6,0,0,5"/>
-                    </StackPanel>
-                    <TextBox x:Name="KpiGpuSub" Style="{DynamicResource SelectableReadOnlyText}" Text="Cache: 0.0%" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
-                </StackPanel>
-            </Border>
-        </UniformGrid>
 
         <!-- Live Cluster Mesh Telemetry Strip (visible only when LAN Cluster is active) -->
         <Border x:Name="ClusterTelemetryStrip"
-                Grid.Row="1"
+                Grid.Row="0"
                 Style="{DynamicResource AppleCardStyle}"
                 BorderBrush="{DynamicResource SignalLocal}"
-                Padding="12,7"
-                Margin="0,0,0,12"
+                Padding="14,10"
+                Margin="0,0,0,14"
                 Visibility="Collapsed">
             <DockPanel>
                 <Border x:Name="ClusterVerifyBadge"
                         DockPanel.Dock="Right"
                         Background="{DynamicResource SurfaceControl}"
-                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderBrush="{DynamicResource BorderHairline}"
                         BorderThickness="1"
-                        CornerRadius="0"
-                        Padding="7,2"
+                        CornerRadius="{StaticResource RadiusCapsule}"
+                        Padding="8,2"
                         VerticalAlignment="Center"
                         Margin="10,0,0,0">
                     <TextBlock x:Name="ClusterVerifyBadgeText"
                                Text="oflo-verifyd"
                                Style="{DynamicResource TypeCaption}"
-                               FontSize="10"
+                               FontWeight="SemiBold"
                                Foreground="{DynamicResource SignalLocal}"/>
                 </Border>
                 <StackPanel VerticalAlignment="Center">
                     <DockPanel>
                         <TextBlock x:Name="ClusterMeshHeadlineText"
-                                   Text="[ LAN CLUSTER MESH · ACTIVE ]"
-                                   Style="{DynamicResource TypeCaption}"
-                                   FontWeight="Bold"
+                                   Text="LAN Cluster Mesh · Active"
+                                   Style="{DynamicResource TypeHeadline}"
                                    Foreground="{DynamicResource SignalLocal}"/>
                         <TextBlock x:Name="ClusterMeshDegradedText"
                                    Text=""
@@ -96,8 +51,7 @@
                     <TextBox x:Name="ClusterMeshMetricsText"
                              Style="{DynamicResource SelectableReadOnlyText}"
                              Text="Live 0.0 / Pred 0.0 tok/s • α 0% • Saguaro 0% • k*=0 • 0 rollbacks • 0 Backbone / 0 Helpers"
-                             FontFamily="{StaticResource MonoFontFamily}"
-                             FontSize="11"
+                             FontSize="11.5"
                              Foreground="{DynamicResource TextPrimary}"
                              Margin="0,2,0,0"/>
                     <WrapPanel x:Name="ClusterInferenceWorkerCards"
@@ -108,14 +62,13 @@
                             Background="{DynamicResource SurfaceControl}"
                             BorderBrush="{DynamicResource SignalDanger}"
                             BorderThickness="1"
-                            CornerRadius="0"
-                            Padding="7,3"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="9,5"
                             Margin="0,4,0,0"
                             Visibility="Collapsed">
                         <TextBox x:Name="ClusterInferenceErrorText"
                                  Style="{DynamicResource SelectableReadOnlyText}"
-                                 FontFamily="{StaticResource MonoFontFamily}"
-                                 FontSize="10.5"
+                                 FontSize="11"
                                  Foreground="{DynamicResource SignalDanger}"
                                  TextWrapping="Wrap"/>
                     </Border>
@@ -123,97 +76,149 @@
             </DockPanel>
         </Border>
 
-        <!-- Real-Time High-Fidelity Charts Row (Tok/s + Per-PC GPU/VRAM) -->
-        <Grid Grid.Row="2" Margin="0,0,0,12">
+        <!-- Primary Rebuilt Local Telemetry Stage: Live Throughput Hero Card | Host GPU & Offload Capacity Card -->
+        <Grid Grid.Row="1" Margin="0,0,0,14">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="TpsChartCol" Width="*"/>
-                <ColumnDefinition Width="12"/>
-                <ColumnDefinition x:Name="GpuChartCol" Width="*"/>
+                <ColumnDefinition x:Name="TpsChartCol" Width="1.45*"/>
+                <ColumnDefinition Width="14"/>
+                <ColumnDefinition x:Name="GpuChartCol" Width="1.0*"/>
             </Grid.ColumnDefinitions>
 
-            <Border Grid.Column="0" Style="{DynamicResource AppleCardStyle}">
+            <!-- Left Focal Stage: Live Speed Headline + Wide Smooth Monotone Bezier Throughput Curve -->
+            <Border Grid.Column="0" Style="{DynamicResource AppleCardStyle}" Padding="22,18">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="*" MinHeight="220"/>
                     </Grid.RowDefinitions>
-                    <Grid Grid.Row="0" Margin="0,0,0,8">
-                        <TextBlock Text="TOKENS / SEC (REAL-TIME • 2M)" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
-                        <TextBlock x:Name="TpsChartLabel" Text="0.0 tok/s" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalLocal}" HorizontalAlignment="Right"/>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Live Throughput" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" Margin="0,4,0,2">
+                                <TextBox x:Name="KpiTps" Style="{DynamicResource SelectableReadOnlyText}" Text="0.0" FontFamily="{StaticResource DisplayFontFamily}" FontSize="34" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}"/>
+                                <TextBlock Text=" tok/s" Style="{DynamicResource TypeBody}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Bottom" Margin="4,0,0,6"/>
+                            </StackPanel>
+                            <TextBox x:Name="KpiTpsSub" Style="{DynamicResource SelectableReadOnlyText}" Text="Last 0.0 · Avg 0.0 · Peak 0.0" FontSize="12" Foreground="{DynamicResource TextSecondary}"/>
+                        </StackPanel>
+                        <TextBlock x:Name="TpsChartLabel"
+                                   Grid.Column="1"
+                                   Text="0.0 tok/s"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextSecondary}"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Top"
+                                   Margin="10,2,0,0"/>
                     </Grid>
+
                     <Canvas x:Name="TpsCanvas" Grid.Row="1" ClipToBounds="True" SizeChanged="Charts_SizeChanged"/>
                 </Grid>
             </Border>
 
-            <Border Grid.Column="2" Style="{DynamicResource AppleCardStyle}">
-                <controls:ClusterGpuChartsControl x:Name="ClusterGpuCharts"/>
-            </Border>
-        </Grid>
+            <!-- Right Inspector Card: Host GPU + Live GPU/VRAM Curve + Active Slots & Cloud Saved Footer -->
+            <Border Grid.Column="2" Style="{DynamicResource AppleCardStyle}" Padding="20,18">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*" MinHeight="145"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
 
-        <!-- Current Tasks -->
-        <Border Grid.Row="3" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*"/>
-                </Grid.RowDefinitions>
-                <Grid Grid.Row="0" Margin="0,0,0,6">
-                    <TextBlock Text="CURRENT TASKS (HOST)" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                        <Button x:Name="StopAllTasksBtn"
-                                Content="[ ■ STOP ALL ]"
-                                Visibility="Collapsed"
-                                Style="{DynamicResource AppleSecondaryButton}"
-                                BorderBrush="{DynamicResource SignalDanger}"
-                                Foreground="{DynamicResource SignalDanger}"
-                                Padding="6,1"
-                                MinHeight="20"
-                                FontSize="10"
-                                Margin="0,0,8,0"
-                                ToolTip="Stop all running local agents and inference jobs"
-                                Click="StopAllTasks_Click"/>
-                        <TextBlock x:Name="CurrentTasksBadge" Text="Idle" Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
+                    <StackPanel Grid.Row="0" Margin="0,0,0,10">
+                        <DockPanel>
+                            <TextBox x:Name="KpiTemp"
+                                     DockPanel.Dock="Right"
+                                     Style="{DynamicResource SelectableReadOnlyText}"
+                                     Text=""
+                                     FontSize="12.5"
+                                     FontWeight="Medium"
+                                     Foreground="{DynamicResource TextSecondary}"
+                                     VerticalAlignment="Center"/>
+                            <TextBlock x:Name="KpiGpuTitle" Text="Host GPU" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <TextBox x:Name="KpiGpu" Style="{DynamicResource SelectableReadOnlyText}" Text="0%" FontFamily="{StaticResource DisplayFontFamily}" FontSize="30" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,3,0,2"/>
+                        <TextBox x:Name="KpiGpuSub" Style="{DynamicResource SelectableReadOnlyText}" Text="VRAM 0.0/0.0 GB" FontSize="11.5" Foreground="{DynamicResource TextSecondary}"/>
+                    </StackPanel>
+
+                    <controls:ClusterGpuChartsControl x:Name="ClusterGpuCharts" Grid.Row="1"/>
+
+                    <StackPanel Grid.Row="2" Margin="0,12,0,0">
+                        <Border Height="1" Background="{DynamicResource BorderHairline}" Margin="0,0,0,12"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="1"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                <TextBlock Text="Active Slots" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                                <TextBox x:Name="KpiSlots" Style="{DynamicResource SelectableReadOnlyText}" Text="0 / 5" FontFamily="{StaticResource DisplayFontFamily}" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,3,0,1"/>
+                                <TextBox x:Name="KpiModelSub" Style="{DynamicResource SelectableReadOnlyText}" Text="No model active" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
+                            </StackPanel>
+
+                            <Border Grid.Column="1" Background="{DynamicResource BorderHairline}" Margin="0,2"/>
+
+                            <StackPanel Grid.Column="2" Margin="12,0,0,0">
+                                <TextBlock Text="Cloud Saved" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold"/>
+                                <TextBox x:Name="KpiSaved" Style="{DynamicResource SelectableReadOnlyText}" Text="0" FontFamily="{StaticResource DisplayFontFamily}" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,3,0,1"/>
+                                <TextBox x:Name="KpiSavedSub" Style="{DynamicResource SelectableReadOnlyText}" Text="Today: 0 · 0 calls" FontSize="11" Foreground="{DynamicResource TextSecondary}"/>
+                            </StackPanel>
+                        </Grid>
                     </StackPanel>
                 </Grid>
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                    <StackPanel x:Name="ActiveTasksPanel"/>
-                </ScrollViewer>
-            </Grid>
-        </Border>
-
-        <!-- Bottom Row: Tool Breakdown + Recent Completed Tasks -->
-        <Grid Grid.Row="4">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="0.72*"/>
-                <ColumnDefinition Width="12"/>
-                <ColumnDefinition Width="1.58*"/>
-            </Grid.ColumnDefinitions>
-
-            <Border Grid.Column="0" Style="{DynamicResource AppleCardStyle}">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0" Text="TOOL BREAKDOWN" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" Margin="0,0,0,10"/>
-                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                        <StackPanel x:Name="ModeBreakdownPanel"/>
-                    </ScrollViewer>
-                </Grid>
-            </Border>
-
-            <Border Grid.Column="2" Style="{DynamicResource AppleCardStyle}">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0" Text="RECENT COMPLETED TASKS" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" Margin="0,0,0,8"/>
-                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                        <StackPanel x:Name="RecentJobsPanel"/>
-                    </ScrollViewer>
-                </Grid>
             </Border>
         </Grid>
+
+        <!-- Bottom Activity Bento (Current Tasks | Tool Breakdown | Recent Jobs — Zero Nested Scrollbars) -->
+        <Border Grid.Row="2" Style="{DynamicResource AppleCardStyle}" Padding="20,16" MinHeight="145">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="1.15*"/>
+                    <ColumnDefinition Width="1"/>
+                    <ColumnDefinition Width="0.80*"/>
+                    <ColumnDefinition Width="1"/>
+                    <ColumnDefinition Width="1.25*"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Margin="0,0,18,0">
+                    <Grid Margin="0,0,0,10">
+                        <TextBlock Text="Current Tasks" Style="{DynamicResource TypeHeadline}" VerticalAlignment="Center"/>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button x:Name="StopAllTasksBtn"
+                                    Content="Stop All"
+                                    Visibility="Collapsed"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    Padding="8,2"
+                                    MinHeight="22"
+                                    FontSize="10.5"
+                                    Margin="0,0,8,0"
+                                    ToolTip="Stop all running local agents and inference jobs"
+                                    Click="StopAllTasks_Click"/>
+                            <TextBlock x:Name="CurrentTasksBadge" Text="Idle" Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Grid>
+                    <StackPanel x:Name="ActiveTasksPanel"/>
+                </StackPanel>
+
+                <Border Grid.Column="1" Background="{DynamicResource BorderHairline}" Margin="0,2"/>
+
+                <StackPanel Grid.Column="2" Margin="18,0">
+                    <TextBlock Text="Tool Breakdown" Style="{DynamicResource TypeHeadline}" Margin="0,0,0,10"/>
+                    <StackPanel x:Name="ModeBreakdownPanel"/>
+                </StackPanel>
+
+                <Border Grid.Column="3" Background="{DynamicResource BorderHairline}" Margin="0,2"/>
+
+                <StackPanel Grid.Column="4" Margin="18,0,0,0">
+                    <TextBlock Text="Recent Jobs" Style="{DynamicResource TypeHeadline}" Margin="0,0,0,10"/>
+                    <StackPanel x:Name="RecentJobsPanel"/>
+                </StackPanel>
+            </Grid>
+        </Border>
     </Grid>
 </UserControl>

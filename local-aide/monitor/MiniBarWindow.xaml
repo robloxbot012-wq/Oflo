@@ -3,18 +3,22 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
         Title="Oflo Mini"
-        Width="390" Height="46"
+        Width="424" Height="64"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
         SnapsToDevicePixels="True" UseLayoutRounding="True"
-        TextOptions.TextFormattingMode="Display"
+        TextOptions.TextFormattingMode="Ideal"
         MouseDoubleClick="Window_MouseDoubleClick">
     <Border x:Name="PillBorder"
+            Margin="8"
             Background="{DynamicResource MiniBarBackground}"
-            BorderBrush="{DynamicResource BorderStrong}"
-            BorderThickness="2"
-            CornerRadius="0"
-            Padding="12,7,12,6">
+            BorderBrush="{DynamicResource GlassSpecularBorder}"
+            BorderThickness="1"
+            CornerRadius="20"
+            Padding="14,9,12,8">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="10" ShadowDepth="2" Direction="270" Color="#000000" Opacity="{DynamicResource GlassShadowOpacity}"/>
+        </Border.Effect>
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -34,11 +38,11 @@
                         motion:FluidBehaviors.PressScaleEnabled="True"
                         Click="ExpandButton_Click"/>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Rectangle x:Name="MiniDot" Width="8" Height="8" Fill="{DynamicResource SignalLocal}" Margin="0,0,8,0"/>
+                    <Ellipse x:Name="MiniDot" Width="8" Height="8" Fill="{DynamicResource SignalLocal}" Margin="0,0,8,0"/>
                     <TextBlock x:Name="MiniText"
                                Text="0/4 · 0.0 t/s  |  Today: 0 Loc / 0 Cld"
-                               FontFamily="{StaticResource UiFontFamily}"
-                               FontSize="12"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11.5"
                                FontWeight="SemiBold"
                                Typography.NumeralAlignment="Tabular"
                                Foreground="{DynamicResource TextPrimary}"
@@ -50,27 +54,27 @@
             <!-- 3px Energy Balance Micro-Bar -->
             <Border x:Name="MicroTrack"
                     Grid.Row="1"
-                    Height="3"
-                    CornerRadius="0"
+                    Height="4"
+                    CornerRadius="2"
                     Background="{DynamicResource SurfaceControl}"
-                    Margin="0,6,0,0"
+                    Margin="0,7,0,0"
                     ClipToBounds="True"
                     SizeChanged="MicroTrack_SizeChanged">
                 <Grid>
-                    <Border x:Name="MicroLocalBar" HorizontalAlignment="Left" Width="0" Background="{DynamicResource SignalLocal}"/>
-                    <Border x:Name="MicroCloudBar" HorizontalAlignment="Right" Width="0" Background="{DynamicResource SignalCloud}"/>
+                    <Border x:Name="MicroLocalBar" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="{DynamicResource SignalLocal}"/>
+                    <Border x:Name="MicroCloudBar" HorizontalAlignment="Right" Width="0" CornerRadius="2" Background="{DynamicResource SignalCloud}"/>
                 </Grid>
             </Border>
 
             <!-- Expandable Details Drawer -->
             <StackPanel x:Name="DetailsDrawer" Grid.Row="2" Visibility="Collapsed" Margin="0,8,0,2">
                 <TextBlock x:Name="DrawerGpuText" Text="GPU 0% · VRAM 0.0/0.0 GB · Today Cost $0.00"
-                           Style="{DynamicResource TypeCaption}" Margin="0,0,0,4"/>
+                           Style="{DynamicResource TypeMonoCaption}" Margin="0,0,0,6"/>
                 <DockPanel>
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <Button Content="Open" Style="{DynamicResource AppleSecondaryButton}" MinHeight="22" Height="22" Padding="8,0" FontSize="11"
-                                motion:FluidBehaviors.PressScaleEnabled="True" Click="OpenDashboard_Click" Margin="0,0,4,0"/>
-                        <Button Content="Hide" Style="{DynamicResource AppleSecondaryButton}" MinHeight="22" Height="22" Padding="8,0" FontSize="11"
+                        <Button Content="Open" Style="{DynamicResource AppleSecondaryButton}" MinHeight="24" Height="24" Padding="10,0" FontSize="11"
+                                motion:FluidBehaviors.PressScaleEnabled="True" Click="OpenDashboard_Click" Margin="0,0,6,0"/>
+                        <Button Content="Hide" Style="{DynamicResource AppleSecondaryButton}" MinHeight="24" Height="24" Padding="10,0" FontSize="11"
                                 motion:FluidBehaviors.PressScaleEnabled="True" Click="HideMiniBar_Click"/>
                     </StackPanel>
                     <TextBlock x:Name="DrawerJobText" Text="All slots idle" Style="{DynamicResource TypeCaption}"

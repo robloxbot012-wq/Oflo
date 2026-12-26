@@ -2753,6 +2753,8 @@ pub struct InferencePoolOptions {
     /// True when the active model is a Mixture-of-Experts architecture (detected from GGUF
     /// `expert_count > 1` or tag heuristics), enabling MoE-aware partial expert offload on SlotWorkers.
     pub is_moe: bool,
+    /// Concrete KV cache type (`"f16"`, `"q8_0"`, or `"q4_0"`) propagated to cluster workers and topology hash.
+    pub kv_cache_type: Option<String>,
 }
 
 /// Result of `plan_inference_pool` driving `WorkUnitSpec` dispatch, `llama-server` RPC flags,
@@ -2906,6 +2908,7 @@ fn compute_topology_fingerprint(
     pool_mode: InferencePoolMode,
     model_digest: &str,
     ctx_size: u32,
+    kv_cache_type: &str,
     device_order: &[String],
     rpc_endpoints: &[String],
     tensor_split: &[f64],
@@ -2913,7 +2916,7 @@ fn compute_topology_fingerprint(
     router_workers: &[RouterBackendEntry],
 ) -> String {
     let mut h = Sha256::new();
-    h.update(format!("{pool_mode:?}|{model_digest}|{ctx_size}|"));
+    h.update(format!("{pool_mode:?}|{model_digest}|{ctx_size}|{kv_cache_type}|"));
     h.update(device_order.join(","));
     h.update("|");
     h.update(rpc_endpoints.join(","));
@@ -2997,6 +3000,8 @@ pub fn plan_inference_pool_with_options(
     let needed_mb = needed_mb_u64 as f64;
     let fits_primary_solo = primary_usable >= needed_mb;
     let total_layers = opts.model_layers.unwrap_or(48).max(1);
+    let effective_kv =
+        crate::slots::resolve_concrete_kv_fallback(opts.kv_cache_type.as_deref(), None);
 
     let eligible_workers: Vec<&ClusterNodeCapability> = remote_workers
         .iter()
@@ -3077,6 +3082,7 @@ pub fn plan_inference_pool_with_options(
             InferencePoolMode::Solo,
             model_digest,
             ctx_size,
+            effective_kv,
             &[],
             &[],
             &[],
@@ -3204,6 +3210,8 @@ pub fn plan_inference_pool_with_options(
                         draft_port,
                         verifyd_port: DEFAULT_VERIFYD_PORT,
                         coordinator_ip: coordinator_ip.to_string(),
+                        kv_cache_type: effective_kv.to_string(),
+                        ctx_size: Some(ctx_size),
                     },
                 });
                 let alloc = draft.size_mb.max(1024).min(w.vram_total_mb);
@@ -3271,6 +3279,7 @@ pub fn plan_inference_pool_with_options(
                         ctx_size,
                         gpu_layers,
                         coordinator_ip: coordinator_ip.to_string(),
+                        kv_cache_type: effective_kv.to_string(),
                     },
                 });
                 let alloc = needed_mb_u64.min(w.vram_total_mb);
@@ -3370,6 +3379,8 @@ pub fn plan_inference_pool_with_options(
                         draft_port,
                         verifyd_port: DEFAULT_VERIFYD_PORT,
                         coordinator_ip: coordinator_ip.to_string(),
+                        kv_cache_type: effective_kv.to_string(),
+                        ctx_size: Some(ctx_size),
                     },
                 });
                 let alloc = draft.size_mb.max(1024).min(w.vram_total_mb);
@@ -3446,6 +3457,7 @@ pub fn plan_inference_pool_with_options(
                         ctx_size,
                         gpu_layers,
                         coordinator_ip: coordinator_ip.to_string(),
+                        kv_cache_type: effective_kv.to_string(),
                     },
                 });
                 let alloc = if can_full_gpu {
@@ -3786,6 +3798,7 @@ pub fn plan_inference_pool_with_options(
         pool_mode,
         model_digest,
         ctx_size,
+        effective_kv,
         &device_order,
         &rpc_endpoints,
         &tensor_split,

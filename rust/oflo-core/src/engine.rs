@@ -32,6 +32,8 @@ pub struct EnginePlanOptions {
     pub repo_root_override: Option<PathBuf>,
     pub vram_mb_override: Option<i64>,
     pub kv_cache_type_override: Option<String>,
+    pub context_mode_override: Option<crate::models::ContextWindowMode>,
+    pub manual_context_tokens_override: Option<i32>,
     pub dry_run: bool,
 }
 
@@ -273,9 +275,20 @@ pub fn build_engine_plan_with_options(
             let c = config.slots.kv_cache_type.trim();
             (!c.is_empty()).then_some(c)
         })
-        .unwrap_or("q8_0");
+        .unwrap_or("auto");
 
-    let slot_plan = slots::calculate_slots(
+    let context_mode = opts
+        .context_mode_override
+        .unwrap_or(config.slots.context_mode);
+    let manual_context_tokens = if context_mode == crate::models::ContextWindowMode::Manual {
+        opts.manual_context_tokens_override
+            .or(config.slots.manual_context_tokens)
+            .or(Some(config.slots.kv_per_slot_tokens))
+    } else {
+        None
+    };
+
+    let slot_plan = slots::calculate_slots_with_context(
         size_bytes,
         gguf_header.as_ref(),
         gpu_vram_mb,
@@ -284,6 +297,8 @@ pub fn build_engine_plan_with_options(
         slot_mode,
         manual_count,
         kv_type,
+        context_mode,
+        manual_context_tokens,
     );
     let native_context_length = gguf_header
         .as_ref()
@@ -367,7 +382,7 @@ pub fn build_engine_plan_with_options(
         "kvUnifiedPerSlot".into(),
         json!(slot_plan.kv_per_slot_tokens),
     );
-    eng_obj.insert("kvType".into(), json!(slot_plan.kv_cache_type));
+    eng_obj.insert("kvType".into(), json!(slot_plan.effective_kv_cache_type()));
     eng_obj.insert(
         "flashAttn".into(),
         json!(capabilities.supports_flash_attn),
@@ -507,7 +522,8 @@ pub fn build_llama_server_args(
         .get("flashAttn")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let kv_type = cfg.get("kvType").and_then(Value::as_str).unwrap_or("q8_0");
+    let raw_kv_type = cfg.get("kvType").and_then(Value::as_str).unwrap_or("q8_0");
+    let kv_type = slots::resolve_concrete_kv_fallback(Some(raw_kv_type), None);
     let slot_sim = cfg
         .get("slotPromptSimilarity")
         .and_then(Value::as_f64)
@@ -1748,21 +1764,41 @@ fn resolve_reconfigure_engine_config_path(state_dir: &Path, engine_dir: &Path) -
 }
 
 fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<String, String> {
-    // 1. Prefer staged active-shards.manifest.json first (critical for multi-shard Ollama models).
+    let desired_digest = cfg_val
+        .get("modelDigest")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("sha256:")
+        .to_ascii_lowercase();
+
+    // 1. Prefer staged active-shards.manifest.json ONLY when its digest matches modelDigest
+    // (or when modelDigest is empty), so switching models never reloads stale prior-model shards.
     let manifest_path = engine_dir.join("active-shards.manifest.json");
     if let Ok(raw) = fs::read_to_string(&manifest_path) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(p) = v
-                .get("modelPath")
+            let manifest_digest = v
+                .get("digest")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && Path::new(s).is_file())
-            {
-                return Ok(p.to_string());
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches("sha256:")
+                .to_ascii_lowercase();
+            let digest_ok = desired_digest.is_empty()
+                || (!manifest_digest.is_empty() && manifest_digest == desired_digest);
+            if digest_ok {
+                if let Some(p) = v
+                    .get("modelPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && Path::new(s).is_file())
+                {
+                    return Ok(p.to_string());
+                }
             }
         }
     }
-    // 2. If modelShardPaths has 2+ shards, prefer (or stage) engine_dir/active-shards/model-00001-of-NNNNN.gguf.
+    // 2. Stage/resolve cfg_val.modelShardPaths cleanly (handles both single-shard and multi-shard switches).
     if let Some(arr) = cfg_val.get("modelShardPaths").and_then(Value::as_array) {
         let shards: Vec<String> = arr
             .iter()
@@ -1774,24 +1810,43 @@ fn resolve_reconfigure_model_path(engine_dir: &Path, cfg_val: &Value) -> Result<
         if shards.len() >= 2 {
             let total_count = shards.len();
             let cur_dir = engine_dir.join("active-shards");
-            let first_shard = cur_dir.join(format!("model-00001-of-{total_count:05}.gguf"));
-            if !first_shard.is_file() {
-                let _ = fs::create_dir_all(&cur_dir);
-                for (idx, src) in shards.iter().enumerate() {
-                    let dst = cur_dir.join(format!(
-                        "model-{:05}-of-{:05}.gguf",
-                        idx + 1,
-                        total_count
-                    ));
-                    if !dst.is_file() && fs::hard_link(src, &dst).is_err() {
-                        let _ = fs::copy(src, &dst);
-                    }
+            let _ = fs::remove_dir_all(&cur_dir);
+            let _ = fs::create_dir_all(&cur_dir);
+            let mut total_bytes: u64 = 0;
+            for (idx, src) in shards.iter().enumerate() {
+                total_bytes = total_bytes.saturating_add(fs::metadata(src).map(|m| m.len()).unwrap_or(0));
+                let dst = cur_dir.join(format!("model-{:05}-of-{:05}.gguf", idx + 1, total_count));
+                if fs::hard_link(src, &dst).is_err() {
+                    let _ = fs::copy(src, &dst);
                 }
             }
+            let first_shard = cur_dir.join(format!("model-00001-of-{total_count:05}.gguf"));
             if first_shard.is_file() {
+                if !desired_digest.is_empty() {
+                    let manifest = json!({
+                        "digest": desired_digest,
+                        "modelPath": first_shard.to_string_lossy(),
+                        "totalBytes": total_bytes,
+                        "shardCount": total_count,
+                        "version": cfg_val.get("modelTag").and_then(Value::as_str).unwrap_or("active"),
+                    });
+                    let _ = fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_default());
+                }
                 return Ok(first_shard.to_string_lossy().into_owned());
             }
         } else if let Some(first) = shards.first() {
+            // Update active-shards.manifest.json so jstack-router immediately serves the switched model's digest/size.
+            if !desired_digest.is_empty() {
+                let total_bytes = fs::metadata(first).map(|m| m.len()).unwrap_or(0);
+                let manifest = json!({
+                    "digest": desired_digest,
+                    "modelPath": first,
+                    "totalBytes": total_bytes,
+                    "shardCount": 1,
+                    "version": cfg_val.get("modelTag").and_then(Value::as_str).unwrap_or("active"),
+                });
+                let _ = fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_default());
+            }
             return Ok(first.clone());
         }
     }

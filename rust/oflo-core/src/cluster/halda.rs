@@ -768,6 +768,9 @@ pub fn plan_cluster_training_shards(
             })
             .sum();
 
+        let device_backend = crate::cluster::container_train::classify_gpu_vendor_name(&gpu_name)
+            .as_str()
+            .to_string();
         let make_participant = |included: bool, reason: Option<String>, status: &str| {
             ClusterTrainParticipant {
                 node_id: node.node_id.clone(),
@@ -787,6 +790,8 @@ pub fn plan_cluster_training_shards(
                 excluded_reason: reason,
                 last_completed_round: 0,
                 status: status.to_string(),
+                device_backend: Some(device_backend.clone()),
+                ..ClusterTrainParticipant::default()
             }
         };
 
@@ -894,6 +899,10 @@ pub fn plan_cluster_training_shards(
     let active_gpu_count: u32 = participants.iter().map(|p| p.gpu_count).sum();
     let combined_vram_mb: u64 = participants.iter().map(|p| p.vram_total_mb).sum();
 
+    let primary_hw_backend = participants
+        .first()
+        .and_then(|p| p.device_backend.clone())
+        .unwrap_or_else(|| "cpu".to_string());
     ClusterTrainingPlan {
         plan_id: Uuid::new_v4().to_string(),
         base_model: base_model.trim().to_string(),
@@ -909,6 +918,17 @@ pub fn plan_cluster_training_shards(
         participants,
         excluded_nodes,
         advisories,
+        container_engine: config.training.container_engine,
+        trainer_backend: crate::cluster::container_train::normalize_trainer_backend(
+            &config.training.trainer_backend,
+        ),
+        parallelism_mode: crate::cluster::container_train::parallelism_mode_to_container_arg(
+            config.training.parallelism_mode,
+        )
+        .to_string(),
+        hardware_backend: primary_hw_backend,
+        require_cluster: config.training.require_cluster,
+        ..ClusterTrainingPlan::default()
     }
 }
 

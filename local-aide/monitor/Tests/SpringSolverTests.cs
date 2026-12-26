@@ -102,4 +102,47 @@ public sealed class SpringSolverTests
         Assert.True(rbLarge < 400.0);
         Assert.True(rbLarge > rbSmall);
     }
+
+    [Fact]
+    public void LiquidGlassSpring_GlidesFluidsQuicklyAndSettlesCleanly()
+    {
+        double pos = 0.0;
+        double vel = 0.0;
+        double target = 160.0;
+        double maxPos = pos;
+        bool settled = false;
+        double dt = 1.0 / 120.0;
+        int stepsTo90Pct = -1;
+
+        for (int i = 0; i < 400; i++)
+        {
+            var next = SpringSolver.Step(pos, vel, target, dt, SpringSpec.LiquidGlass);
+            pos = next.Position;
+            vel = next.Velocity;
+            if (pos > maxPos) maxPos = pos;
+            if (stepsTo90Pct < 0 && pos >= target * 0.90) stepsTo90Pct = i + 1;
+            if (next.IsSettled) { settled = true; break; }
+        }
+
+        Assert.True(settled);
+        Assert.True(stepsTo90Pct > 0 && stepsTo90Pct <= 24, $"Expected Liquid Glass to cross 90% within 200ms, took {stepsTo90Pct * dt * 1000:0.0}ms");
+        Assert.InRange(maxPos, target, target * 1.05);
+        Assert.Equal(target, pos, 4);
+    }
+
+    [Fact]
+    public void HydrodynamicDeformation_ConservesVolumeAndCapsCleanly()
+    {
+        var rest = SpringSolver.ComputeHydrodynamicDeformation(0.0);
+        Assert.Equal(1.0, rest.MajorScale, 5);
+        Assert.Equal(1.0, rest.MinorScale, 5);
+
+        var mid = SpringSolver.ComputeHydrodynamicDeformation(1200.0);
+        Assert.True(mid.MajorScale > 1.02 && mid.MajorScale < 1.085);
+        Assert.True(mid.MinorScale < 1.0 && mid.MinorScale > 0.94);
+
+        var extreme = SpringSolver.ComputeHydrodynamicDeformation(50000.0);
+        Assert.InRange(extreme.MajorScale, 1.08, 1.086);
+        Assert.True(extreme.MinorScale < 1.0);
+    }
 }

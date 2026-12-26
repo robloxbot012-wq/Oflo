@@ -48,7 +48,10 @@ public partial class LocalTrainingView : UserControl
     private string _autoPackRationale = "";
     private TrainingAdvisorRecommendation? _lastRecommendation;
     private ClusterParallelismMode _selectedParallelismMode = ClusterParallelismMode.Auto;
+    private bool _containerEngine = true;
+    private string _selectedTrainerBackend = "native";
     private bool _requireCluster;
+    private bool? _allowDegradedSolo;
     private bool _freshSession;
     private bool _suppressSelectionEvents;
     private bool _saveInFlight;
@@ -200,8 +203,12 @@ public partial class LocalTrainingView : UserControl
             UpdateActiveTrainingModelBadge(modelTag);
 
             var ct = cfg.Cluster?.Training ?? ClusterTrainingConfigDto.Default;
+            bool hasPairedPeers = HasPairedClusterPeers(cfg, _lastSnap);
             _selectedParallelismMode = ct.ParallelismMode;
-            _requireCluster = ct.RequireCluster;
+            _containerEngine = ct.ContainerEngine;
+            _selectedTrainerBackend = ClusterTrainerBackendCatalog.Normalize(ct.TrainerBackend);
+            _allowDegradedSolo = ct.AllowDegradedSolo;
+            _requireCluster = ct.EffectiveRequireCluster(hasPairedPeers);
             _freshSession = ct.FreshSession;
             SyncClusterTrainingControlVisuals();
         }
@@ -217,8 +224,47 @@ public partial class LocalTrainingView : UserControl
         RefreshAdvisorBanner();
     }
 
+    public static bool HasPairedClusterPeers(OfloConfig? cfg, StatsSnapshot? snap = null)
+    {
+        if (cfg != null)
+        {
+            if (cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip))
+                return true;
+            if (cfg.Cluster?.ManualPeerIps is { Count: > 0 })
+                return true;
+            if (cfg.Cluster?.PeerOverrides is { Count: > 0 })
+                return true;
+        }
+        if (snap?.ContributingNodes != null && snap.ContributingNodes.Count >= 2)
+            return true;
+        if (snap?.ConfiguredPendingNodes != null && snap.ConfiguredPendingNodes.Count > 0)
+            return true;
+        var liveCluster = App.Instance?.StatsPoller?.LatestClusterStatus;
+        if (liveCluster != null && ((liveCluster.Peers?.Count ?? 0) >= 2 || (liveCluster.Leases?.Count ?? 0) >= 2))
+            return true;
+        return false;
+    }
+
     private void SyncClusterTrainingControlVisuals()
     {
+        if (ContainerEngineToggle != null)
+        {
+            ContainerEngineToggle.IsChecked = _containerEngine;
+            ContainerEngineToggle.Content = _containerEngine ? "CONTAINER: ON" : "CONTAINER: OFF";
+        }
+        if (TrainerBackendCombo != null)
+        {
+            string wantBackend = ClusterTrainerBackendCatalog.Normalize(_selectedTrainerBackend);
+            for (int i = 0; i < TrainerBackendCombo.Items.Count; i++)
+            {
+                if (TrainerBackendCombo.Items[i] is ComboBoxItem cbi
+                    && string.Equals(cbi.Tag as string, wantBackend, StringComparison.OrdinalIgnoreCase))
+                {
+                    TrainerBackendCombo.SelectedIndex = i;
+                    break;
+                }
+            }
+        }
         if (ParallelismModeCombo != null)
         {
             string wantTag = _selectedParallelismMode.ToCliArg();
@@ -239,6 +285,7 @@ public partial class LocalTrainingView : UserControl
         }
         if (RunOriginNewChip != null) RunOriginNewChip.IsChecked = _freshSession;
         if (RunOriginResumeChip != null) RunOriginResumeChip.IsChecked = !_freshSession;
+        UpdateCompactSummaryStrip();
     }
 
     private void PersistClusterTrainingControls()
@@ -253,7 +300,10 @@ public partial class LocalTrainingView : UserControl
             var nextTrain = curTrain with
             {
                 ParallelismMode = _selectedParallelismMode,
+                ContainerEngine = _containerEngine,
+                TrainerBackend = ClusterTrainerBackendCatalog.Normalize(_selectedTrainerBackend),
                 RequireCluster = _requireCluster,
+                AllowDegradedSolo = _allowDegradedSolo,
                 FreshSession = _freshSession
             };
             var (saved, changed) = cfgStore.SaveConfig(cur with { Cluster = curCluster with { Training = nextTrain } }, projectCompatFiles: true);
@@ -261,9 +311,25 @@ public partial class LocalTrainingView : UserControl
             {
                 TrainingConfigSaved?.Invoke(saved);
                 UpdateClusterTrainingPoolPill(saved, _lastSnap.TrainingStatus);
+                UpdateCompactSummaryStrip();
             }
         }
         catch { }
+    }
+
+    private void ContainerEngineToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSelectionEvents || ContainerEngineToggle == null) return;
+        _containerEngine = ContainerEngineToggle.IsChecked == true;
+        ContainerEngineToggle.Content = _containerEngine ? "CONTAINER: ON" : "CONTAINER: OFF";
+        PersistClusterTrainingControls();
+    }
+
+    private void TrainerBackendCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSelectionEvents || TrainerBackendCombo?.SelectedItem is not ComboBoxItem cbi) return;
+        _selectedTrainerBackend = ClusterTrainerBackendCatalog.Normalize(cbi.Tag as string);
+        PersistClusterTrainingControls();
     }
 
     private void ParallelismModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -277,6 +343,7 @@ public partial class LocalTrainingView : UserControl
     {
         if (_suppressSelectionEvents || StrictClusterToggle == null) return;
         _requireCluster = StrictClusterToggle.IsChecked == true;
+        _allowDegradedSolo = _requireCluster ? false : true;
         StrictClusterToggle.Content = _requireCluster ? "STRICT CLUSTER: ON" : "STRICT CLUSTER: OFF";
         PersistClusterTrainingControls();
     }
@@ -301,17 +368,84 @@ public partial class LocalTrainingView : UserControl
         PersistClusterTrainingControls();
     }
 
-    public static string BuildClusterFaultAlertText(TrainingStatus? ts)
+    public static string BuildClusterFaultAlertText(
+        TrainingStatus? ts,
+        ClusterStatusSnapshot? clusterStatus = null,
+        string? daemonError = null)
     {
-        if (ts == null) return "";
-        string err = (ts.ClusterError ?? "").Trim();
-        string solo = (ts.DegradedSoloReason ?? "").Trim();
+        var errParts = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddErr(string? raw)
+        {
+            string s = (raw ?? "").Trim();
+            if (!string.IsNullOrEmpty(s) && seen.Add(s))
+                errParts.Add(s);
+        }
+
+        AddErr(ts?.ClusterError);
+        if (ts?.Devices is { Count: > 0 })
+        {
+            foreach (var d in ts.Devices)
+            {
+                if (d == null) continue;
+                if (!string.IsNullOrWhiteSpace(d.Error) || !d.Healthy)
+                {
+                    string host = !string.IsNullOrWhiteSpace(d.Hostname) ? d.Hostname.Trim() : d.NodeId.Trim();
+                    string reason = !string.IsNullOrWhiteSpace(d.Error) ? d.Error!.Trim() : "device unhealthy";
+                    AddErr($"{host}: {reason}");
+                }
+            }
+        }
+        AddErr(clusterStatus?.ClusterError);
+        AddErr(clusterStatus?.Training?.ClusterError);
+        AddErr(clusterStatus?.Training?.LastError);
+        if (clusterStatus?.ClusterErrors is { Count: > 0 })
+        {
+            foreach (var ce in clusterStatus.ClusterErrors) AddErr(ce);
+        }
+        AddErr(daemonError);
+
+        string err = string.Join("  |  ", errParts);
+        string solo = !string.IsNullOrWhiteSpace(ts?.DegradedSoloReason)
+            ? ts!.DegradedSoloReason.Trim()
+            : (!string.IsNullOrWhiteSpace(clusterStatus?.Training?.DegradedSoloReason)
+                ? clusterStatus!.Training!.DegradedSoloReason!.Trim()
+                : (clusterStatus?.DegradedSoloReason ?? "").Trim());
+
         if (string.IsNullOrEmpty(err) && string.IsNullOrEmpty(solo)) return "";
         if (!string.IsNullOrEmpty(err) && !string.IsNullOrEmpty(solo))
             return $"CLUSTER FAULT: {err}  |  DEGRADED SOLO: {solo}";
         if (!string.IsNullOrEmpty(err))
             return $"CLUSTER FAULT: {err}";
         return $"DEGRADED SOLO MODE: {solo}";
+    }
+
+    public static string FormatHardwareAndLinkBadge(TrainingStatus? ts, GpuInfo? fallbackGpu = null)
+    {
+        var parts = new List<string>(4);
+        string hw = HardwareBackendFormatter.FormatBadge(ts?.HardwareBackend ?? fallbackGpu?.Backend, null, fallbackGpu?.Name);
+        if (string.IsNullOrEmpty(hw) && ts?.Devices is { Count: > 0 })
+        {
+            var backends = ts.Devices
+                .Select(d => HardwareBackendFormatter.FormatBadge(d?.DeviceBackend, null, d?.DeviceName))
+                .Where(b => !string.IsNullOrEmpty(b))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (backends.Count > 0)
+                hw = string.Join("+", backends);
+        }
+        if (!string.IsNullOrEmpty(hw))
+            parts.Add(hw);
+
+        string link = ClusterTelemetryFormatter.FormatLinkClassBadge(ts?.ActiveLinkClass);
+        if (!string.IsNullOrEmpty(link))
+            parts.Add(link);
+        if (ts?.RttMs is double rtt && double.IsFinite(rtt) && rtt >= 0)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{rtt:0.#}ms"));
+        if (ts?.GoodputMbps is double gp && double.IsFinite(gp) && gp > 0.05)
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{gp:0.#} Mbps"));
+
+        return string.Join(" · ", parts);
     }
 
     public static string FormatClusterTrainingPoolSummary(
@@ -429,6 +563,8 @@ public partial class LocalTrainingView : UserControl
             return $"{node.MachineName}{slotSuffix} [{badge}]{pendVram}";
         }
         string phaseTag = ClusterTelemetryFormatter.FormatWorkerPhase(node.WorkerPhase);
+        string hwTag = HardwareBackendFormatter.FormatBadge(node.DeviceBackend, null, node.GpuName);
+        string hwPart = string.IsNullOrEmpty(hwTag) ? "" : $" · {hwTag}";
         string linkTag = ClusterTelemetryFormatter.FormatLinkClassBadge(node.LinkClass, node.EstimatedBandwidthMbps);
         string linkPart = string.IsNullOrEmpty(linkTag) ? "" : $" · {linkTag}";
         string rttPart = node.LastRttMs is double rtt && double.IsFinite(rtt) && rtt >= 0
@@ -460,7 +596,7 @@ public partial class LocalTrainingView : UserControl
         string reroutePart = !string.IsNullOrWhiteSpace(node.AutoReroutedReason)
             ? $" · rerouted: {node.AutoReroutedReason.Trim()}"
             : "";
-        return $"{node.MachineName}{slotSuffix} [{badge}] · {phaseTag}{linkPart}{rttPart}{goodputPart}{couplingPart}{ttlPart}{zstdPart} · GPU {node.UtilPct}% · VRAM {vram}{speed}{speedupPart}{reroutePart}";
+        return $"{node.MachineName}{slotSuffix} [{badge}]{hwPart} · {phaseTag}{linkPart}{rttPart}{goodputPart}{couplingPart}{ttlPart}{zstdPart} · GPU {node.UtilPct}% · VRAM {vram}{speed}{speedupPart}{reroutePart}";
     }
 
     private void RenderClusterTrainingWorkerCards(
@@ -474,7 +610,10 @@ public partial class LocalTrainingView : UserControl
 
         if (ClusterFaultAlertBanner != null && ClusterFaultAlertText != null)
         {
-            string faultMsg = BuildClusterFaultAlertText(ts);
+            string faultMsg = BuildClusterFaultAlertText(
+                ts,
+                App.Instance?.StatsPoller?.LatestClusterStatus,
+                App.Instance?.ClusterDaemonService?.LastError);
             if (!string.IsNullOrEmpty(faultMsg))
             {
                 ClusterFaultAlertText.Text = faultMsg;
@@ -509,9 +648,9 @@ public partial class LocalTrainingView : UserControl
                     var card = new Border
                     {
                         BorderThickness = new Thickness(1),
-                        CornerRadius = new CornerRadius(0),
-                        Padding = new Thickness(7, 3, 7, 3),
-                        Margin = new Thickness(0, 0, 6, 3),
+                        CornerRadius = new CornerRadius(10),
+                        Padding = new Thickness(9, 5, 9, 5),
+                        Margin = new Thickness(0, 0, 6, 4),
                         ToolTip = isErr
                             ? $"{n.MachineName} · {n.GpuName}\nERROR: {conciseErr}"
                             : (isPending
@@ -708,7 +847,7 @@ public partial class LocalTrainingView : UserControl
     {
         if (TrainingConfigDrawer == null || TrainingConfigToggleButton == null) return;
         TrainingConfigDrawer.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
-        TrainingConfigToggleButton.Content = expanded ? "[ HIDE CONFIG ▴ ]" : "[ CONFIGURE ▾ ]";
+        TrainingConfigToggleButton.Content = expanded ? "Hide Config ▴" : "Configure ▾";
     }
 
     private void QuickApplyAdvisorButton_Click(object sender, RoutedEventArgs e) => ApplyRecommendedButton_Click(sender, e);
@@ -1071,7 +1210,7 @@ public partial class LocalTrainingView : UserControl
         else
         {
             string m = TrainingMethodAdvisor.ToMethodKey(_selectedMethod).ToUpperInvariant();
-            ShowSaveStatus($"APPLIED {m} — click [ SAVE TRAINING CONFIG ] once connected.", isError: false);
+            ShowSaveStatus($"Applied {m} — click Save Training Config once connected.", isError: false);
         }
     }
 
@@ -1404,6 +1543,34 @@ public partial class LocalTrainingView : UserControl
             };
         }
 
+        if (SummaryBackendText != null)
+        {
+            var ts = _lastSnap.TrainingStatus;
+            bool isCont = ts?.ContainerEngine == true || _containerEngine;
+            string backendRaw = !string.IsNullOrWhiteSpace(ts?.TrainerBackend)
+                ? ts!.TrainerBackend
+                : _selectedTrainerBackend;
+            string backendLabel = ClusterTrainerBackendCatalog.ToDisplayLabel(backendRaw);
+            string rtLabel = HardwareBackendFormatter.FormatRuntimeMode(ts?.RuntimeMode, isCont);
+            if (string.IsNullOrEmpty(rtLabel)) rtLabel = isCont ? "Container" : "Native";
+            SummaryBackendText.Text = $"{rtLabel} · {backendLabel}";
+        }
+
+        if (SummaryHardwareLinkBadge != null && SummaryHardwareLinkText != null)
+        {
+            string hwLink = FormatHardwareAndLinkBadge(_lastSnap.TrainingStatus, _lastSnap.Gpu);
+            if (!string.IsNullOrEmpty(hwLink))
+            {
+                SummaryHardwareLinkText.Text = hwLink;
+                SummaryHardwareLinkBadge.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                SummaryHardwareLinkText.Text = "";
+                SummaryHardwareLinkBadge.Visibility = Visibility.Collapsed;
+            }
+        }
+
         if (SummaryPacksText != null && PackMixSummaryText != null)
         {
             string prefix = _autoDatasetPacks ? "AUTO · " : "";
@@ -1424,7 +1591,7 @@ public partial class LocalTrainingView : UserControl
             if (_lastRecommendation != null && _selectedMethod != _lastRecommendation.RecommendedMethod)
             {
                 string recKey = TrainingMethodAdvisor.ToMethodKey(_lastRecommendation.RecommendedMethod).ToUpperInvariant();
-                QuickApplyAdvisorButton.Content = $"[ APPLY {recKey} ]";
+                QuickApplyAdvisorButton.Content = $"Apply {recKey}";
                 QuickApplyAdvisorButton.Visibility = Visibility.Visible;
             }
             else
@@ -1532,8 +1699,8 @@ public partial class LocalTrainingView : UserControl
 
         bool alreadyMatched = _selectedMethod == rec.RecommendedMethod;
         ApplyRecommendedButton.Content = alreadyMatched
-            ? $"[ APPLY {recKey} ]"
-            : $"[ APPLY RECOMMENDED ({recKey}) ]";
+            ? $"Apply {recKey}"
+            : $"Apply Recommended ({recKey})";
         UpdateCompactSummaryStrip();
     }
 
@@ -2176,22 +2343,22 @@ public partial class LocalTrainingView : UserControl
         switch (mode)
         {
             case ClusterGpuLayoutMode.ExpandedSideScroll:
-                TrainLossCol.Width = new GridLength(0.36, GridUnitType.Star);
-                TrainGpuCol.Width = new GridLength(0.64, GridUnitType.Star);
-                TrainChartsRow.Height = new GridLength(0.64, GridUnitType.Star);
+                TrainLossCol.Width = new GridLength(0.40, GridUnitType.Star);
+                TrainGpuCol.Width = new GridLength(0.60, GridUnitType.Star);
+                TrainChartsRow.Height = new GridLength(260);
                 TrainChartsRow.MinHeight = 250;
                 break;
             case ClusterGpuLayoutMode.Grid2To4:
-                TrainLossCol.Width = new GridLength(0.44, GridUnitType.Star);
-                TrainGpuCol.Width = new GridLength(0.56, GridUnitType.Star);
-                TrainChartsRow.Height = new GridLength(0.52, GridUnitType.Star);
-                TrainChartsRow.MinHeight = 185;
+                TrainLossCol.Width = new GridLength(0.45, GridUnitType.Star);
+                TrainGpuCol.Width = new GridLength(0.55, GridUnitType.Star);
+                TrainChartsRow.Height = new GridLength(240);
+                TrainChartsRow.MinHeight = 220;
                 break;
             default:
                 TrainLossCol.Width = new GridLength(1, GridUnitType.Star);
                 TrainGpuCol.Width = new GridLength(1, GridUnitType.Star);
-                TrainChartsRow.Height = new GridLength(0.48, GridUnitType.Star);
-                TrainChartsRow.MinHeight = 150;
+                TrainChartsRow.Height = new GridLength(178);
+                TrainChartsRow.MinHeight = 165;
                 break;
         }
     }
@@ -2292,12 +2459,12 @@ public partial class LocalTrainingView : UserControl
         var fit = ts.Fit;
         if (fit == null)
         {
-            var warmBrush = (Brush)FindResource("FitWarming");
-            FitVerdictBadge.Background = (Brush)FindResource("TintPurpleBg");
-            FitVerdictBadge.BorderBrush = warmBrush;
+            var warmBrush = (Brush)FindResource("TextTertiary");
+            FitVerdictBadge.Background = Brushes.Transparent;
+            FitVerdictBadge.BorderBrush = Brushes.Transparent;
             FitVerdictDot.Fill = warmBrush;
-            FitVerdictText.Foreground = warmBrush;
-            FitVerdictText.Text = "WAITING FOR FIT DATA";
+            FitVerdictText.Foreground = (Brush)FindResource("TextPrimary");
+            FitVerdictText.Text = "Waiting for fit data";
             FitConfidenceText.Text = "—";
             FitSignalsText.Text = "Gap Δ — • Test Slope — • Train Slope — • Gen Ratio —";
             FitExplanationText.Text = "Run continuous training to collect authoritative host fit verdicts.";
@@ -2323,10 +2490,10 @@ public partial class LocalTrainingView : UserControl
                     _ => ("FitWarming", "TintPurpleBg")
                 });
         var fg = (Brush)FindResource(fgKey);
-        FitVerdictBadge.Background = (Brush)FindResource(bgKey);
-        FitVerdictBadge.BorderBrush = fg;
+        FitVerdictBadge.Background = Brushes.Transparent;
+        FitVerdictBadge.BorderBrush = Brushes.Transparent;
         FitVerdictDot.Fill = fg;
-        FitVerdictText.Foreground = fg;
+        FitVerdictText.Foreground = (Brush)FindResource("TextPrimary");
         string lbl = pausedRej
             ? $"PAUSED • REJECTIONS ({ts.ConsecutiveRejections}/{Math.Max(1, ts.MaxConsecutiveRejections)})"
             : LossHistoryStore.FormatFitLabel(fit.State, fit.Subtype).ToUpperInvariant();
@@ -2471,7 +2638,16 @@ public partial class LocalTrainingView : UserControl
                 _lastSnap.Gpu?.Available == true ? _lastSnap.Gpu.VramTotalMb : 0)
             : "";
 
-        string fp = $"{tState}|{methodDisplay}|{datasetsDisplay}|{schedSummary}|{clusterPoolRow}|{grpoDetail}|{dpoDetail}|{baseModel}|{loraCfg}|{datasetStr}|{batchesDetail}|{candidateVer}|{syncDetail}|{contModeStr}|{testLossDetail}|{storageDetail}|{baseScoreStr}|{lastScoreStr}|{baseIntelVal}|{curIntelVal}|{intelPillars}|{fitSummary}|{ctrlSummary}|{lastResult}|{ts.ConsecutiveRejections}|{ts.LoopHealth}";
+        string runtimeDisplay = HardwareBackendFormatter.FormatRuntimeMode(
+            ts.RuntimeMode,
+            ts.ContainerEngine || _containerEngine);
+        if (string.IsNullOrEmpty(runtimeDisplay))
+            runtimeDisplay = _containerEngine ? "Container" : "Legacy Native";
+        string trainerBackendDisplay = ClusterTrainerBackendCatalog.ToDisplayLabel(
+            !string.IsNullOrWhiteSpace(ts.TrainerBackend) ? ts.TrainerBackend : _selectedTrainerBackend);
+        string hwLinkDisplay = FormatHardwareAndLinkBadge(ts, _lastSnap.Gpu);
+
+        string fp = $"{tState}|{methodDisplay}|{runtimeDisplay}|{trainerBackendDisplay}|{hwLinkDisplay}|{datasetsDisplay}|{schedSummary}|{clusterPoolRow}|{grpoDetail}|{dpoDetail}|{baseModel}|{loraCfg}|{datasetStr}|{batchesDetail}|{candidateVer}|{syncDetail}|{contModeStr}|{testLossDetail}|{storageDetail}|{baseScoreStr}|{lastScoreStr}|{baseIntelVal}|{curIntelVal}|{intelPillars}|{fitSummary}|{ctrlSummary}|{lastResult}|{ts.ConsecutiveRejections}|{ts.LoopHealth}";
         if (fp == _lastRunDetailsFingerprint && RunDetailsPanel.Children.Count > 0) return;
         _lastRunDetailsFingerprint = fp;
 
@@ -2565,6 +2741,9 @@ public partial class LocalTrainingView : UserControl
         };
 
         AddDetailRow("Training Method", methodDisplay, methodBrush, true);
+        AddDetailRow("Trainer Engine", $"{runtimeDisplay} · {trainerBackendDisplay}", ts.ContainerEngine || _containerEngine ? accentGreen : textPrimary, true);
+        if (!string.IsNullOrEmpty(hwLinkDisplay))
+            AddDetailRow("Hardware & Link", hwLinkDisplay, accentCyan, true);
         AddDetailRow("Dataset Packs", datasetsDisplay, datasetsDisplay == "—" ? textSecondary : textPrimary, true);
         if (!string.IsNullOrEmpty(clusterPoolRow))
             AddDetailRow("Cluster Train Pool", clusterPoolRow, accentGreen, true);
@@ -2617,7 +2796,7 @@ public partial class LocalTrainingView : UserControl
         var keyTb = LocalChartRenderer.CreateSelectableBox(this, label, (Brush)FindResource("TextSecondary"), 11.5, margin: new Thickness(0, 0, 10, 0));
         Grid.SetColumn(keyTb, 0);
 
-        var valTb = LocalChartRenderer.CreateSelectableBox(this, value, valueBrush, 11.5, fontFamily: new FontFamily("Cascadia Mono, Consolas"), hAlign: HorizontalAlignment.Right, tooltip: value);
+        var valTb = LocalChartRenderer.CreateSelectableBox(this, value, valueBrush, 11.5, fontFamily: (FontFamily)FindResource("UiFontFamily"), hAlign: HorizontalAlignment.Right, tooltip: value);
         Grid.SetColumn(valTb, 1);
 
         rowGrid.Children.Add(keyTb);
@@ -2746,8 +2925,16 @@ public partial class LocalTrainingView : UserControl
     {
         if (!IsInitialized || string.IsNullOrWhiteSpace(message)) return;
         TrainStageDetailText.Text = message;
-        if (TryFindResource("SignalError") is Brush errBrush)
+        if (TryFindResource("SignalDanger") is Brush dangerBrush)
+            TrainStageDetailText.Foreground = dangerBrush;
+        else if (TryFindResource("SignalError") is Brush errBrush)
             TrainStageDetailText.Foreground = errBrush;
+
+        if (ClusterFaultAlertBanner != null && ClusterFaultAlertText != null)
+        {
+            ClusterFaultAlertText.Text = $"CLUSTER FAULT: {message.Trim()}";
+            ClusterFaultAlertBanner.Visibility = Visibility.Visible;
+        }
     }
 
     private static string FormatLearningRate(double? lr)

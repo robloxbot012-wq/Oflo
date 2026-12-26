@@ -32,7 +32,19 @@ public partial class EnergyBalanceBar : UserControl
 
         _localFracSpring = new SpringChannel(0.0, _ => ApplySegmentWidths(), SpringSpec.UiDefault, 0.0005, 0.005);
         _gemFracSpring = new SpringChannel(0.0, _ => ApplySegmentWidths(), SpringSpec.UiDefault, 0.0005, 0.005);
-        HighlightLensButtons();
+
+        LensSegmented.SetItems("All", "Output", "Uncached");
+        LensSegmented.SelectIndex(0, raiseEvent: false);
+        LensSegmented.SelectionChanged += idx =>
+        {
+            _lens = idx switch
+            {
+                1 => ShareLens.Output,
+                2 => ShareLens.Uncached,
+                _ => ShareLens.All
+            };
+            RenderLens();
+        };
     }
 
     public void Update(WindowAggregate agg, string windowLabel)
@@ -50,9 +62,9 @@ public partial class EnergyBalanceBar : UserControl
 
         TitleLabel.Text = _lens switch
         {
-            ShareLens.All => $"LOCAL VS. CLOUD ALL PROCESSED TOKENS ({win})",
-            ShareLens.Output => $"LOCAL VS. CLOUD GENERATED OUTPUT TOKENS ({win})",
-            _ => $"LOCAL VS. CLOUD UNCACHED MAIN TOKENS ({win})"
+            ShareLens.All => $"Local vs. Cloud Tokens ({win})",
+            ShareLens.Output => $"Local vs. Cloud Output ({win})",
+            _ => $"Local vs. Cloud Uncached ({win})"
         };
         _badge.SetProvenance(agg.OverallCloudProvenance);
 
@@ -99,9 +111,9 @@ public partial class EnergyBalanceBar : UserControl
         LegendGemini.Text = $"Antigravity / Gemini {Formatters.FormatCount(geminiTotal)} ({cloudCostStr} API eq)";
         LensNoteText.Text = _lens switch
         {
-            ShareLens.All => "Includes prompt cache reads on both sides (apples-to-apples)",
-            ShareLens.Output => "Pure newly generated output tokens only (apples-to-apples)",
-            _ => "Excludes cloud cache reads; local multi-step agents include KV prompt replay"
+            ShareLens.All => "Includes prompt cache reads",
+            ShareLens.Output => "Newly generated output only",
+            _ => "Excludes cloud cache reads"
         };
 
         if (grand <= 0)
@@ -127,31 +139,6 @@ public partial class EnergyBalanceBar : UserControl
             _localFracSpring.SetTarget(_targetLocal);
             _gemFracSpring.SetTarget(_targetGem);
         }
-    }
-
-    private void LensBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button b && b.Tag is string tag && Enum.TryParse<ShareLens>(tag, out var next))
-        {
-            _lens = next;
-            HighlightLensButtons();
-            RenderLens();
-        }
-    }
-
-    private void HighlightLensButtons()
-    {
-        SetBtnActive(LensAllBtn, _lens == ShareLens.All);
-        SetBtnActive(LensOutputBtn, _lens == ShareLens.Output);
-        SetBtnActive(LensUncachedBtn, _lens == ShareLens.Uncached);
-    }
-
-    private static void SetBtnActive(Button? btn, bool active)
-    {
-        if (btn == null) return;
-        btn.SetResourceReference(Button.BackgroundProperty, active ? "TerminalInvertBg" : "SurfaceControl");
-        btn.SetResourceReference(Button.ForegroundProperty, active ? "TerminalInvertFg" : "TextPrimary");
-        btn.SetResourceReference(Button.BorderBrushProperty, active ? "BorderActive" : "BorderHairline");
     }
 
     private void BarHostGrid_SizeChanged(object sender, SizeChangedEventArgs e)

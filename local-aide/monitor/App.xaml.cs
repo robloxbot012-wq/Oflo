@@ -71,6 +71,7 @@ public partial class App : System.Windows.Application
     public EnvironmentDiscoveryService? EnvironmentDiscovery => _envDiscovery;
     public GitHubAuthService? GitHubAuth => _githubAuth;
     public TrainingOrchestratorService? TrainingOrchestrator => _trainingOrchestrator;
+    public EngineOrchestratorService? EngineOrchestrator => _engineOrchestrator;
     public ClusterDaemonService? ClusterDaemonService => _clusterDaemonService;
     public AutoUpdateService? AutoUpdateService => _autoUpdateService;
     public OfloConfigStore? OfloConfigStore => _ofloStore;
@@ -135,7 +136,7 @@ public partial class App : System.Windows.Application
         }
 
         var bootSettings = new SettingsStore(bootStateDir).LoadSettings();
-        ThemeManager.Instance.Initialize(this, bootSettings.ThemePreference);
+        ThemeManager.Instance.Initialize(this, bootSettings.ThemePreference, bootSettings.ReduceTransparency);
 
         bool startMinimized = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
 
@@ -705,14 +706,14 @@ public partial class App : System.Windows.Application
                 mw.NavigateTo(NavSection.GitHub);
                 mw.NavigateTo(NavSection.Workflow);
                 mw.OpenSettings();
-                mw.OpenSettings("connect");
-                mw.SelectSettingsTab("harnesses");
+                mw.OpenSettings("network");
                 mw.SelectSettingsTab("models");
-                mw.SelectSettingsTab("training");
-                mw.SelectSettingsTab("server");
-                mw.SelectSettingsTab("cluster");
-                mw.SelectSettingsTab("test");
+                mw.SelectSettingsTab("harnesses");
+                mw.SelectSettingsTab("training-server");
                 mw.SelectSettingsTab("general");
+                mw.SettingsModal.SetAdvancedMode(true, persist: false);
+                mw.SelectSettingsTab("network");
+                mw.SettingsModal.SetAdvancedMode(false, persist: false);
                 mw.DismissSettings();
 
                 var mb = new MiniBarWindow(poller, () => { }, cloudCoord);
@@ -898,17 +899,13 @@ public partial class App : System.Windows.Application
                 ofloStore, lanDisc, pairingMgr, controlClient, harnessReg, ollamaCatalog, engineOrch, trainOrch,
                 () => vramMb, envDiscovery, pricingService, pricingCatalog, ServerModeController, ghAuth);
             mw.SettingsModal.SetCaptureDiscoveryOverride(_ => BuildCaptureDiscoveryReport());
-            mw.SettingsModal.ConnectPanel.Configure(
+            mw.SettingsModal.NetworkClusterPanel.Configure(
                 configStore: ofloStore,
+                controlClient: controlClient,
+                daemonService: null,
                 discoveryService: lanDisc,
                 pairingManager: pairingMgr,
-                controlClient: controlClient,
-                getPairedClients: () => new[]
-                {
-                    new Views.Settings.PairedClientSummary("WORKSTATION-01", "192.168.10.42", DateTimeOffset.UtcNow.AddMinutes(-12))
-                },
-                localLanIpsOverride: () => new[] { "192.168.10.20" },
-                serverModeController: ServerModeController);
+                engineOrchestrator: engineOrch);
             mw.SettingsModal.ServerPanel.Configure(
                 configStore: ofloStore,
                 controlClient: controlClient,
@@ -935,88 +932,202 @@ public partial class App : System.Windows.Application
             mw.Top = -20000;
             mw.ShowInTaskbar = false;
             mw.ShowActivated = false;
+            ThemeManager.Instance.SetHeadlessCaptureMode(true);
             mw.Show();
 
-            // 1. Workflow View — New Custom Pixel-Art Logo & "Offload" Branding (Dark)
+            // 1. Workflow View — Floating Liquid Glass Sidebar & Vector Icons (Dark Glass)
+            ThemeManager.Instance.ApplyReduceTransparencyOverrideForTest(false);
             ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Dark);
             mw.NavigateTo(NavSection.Workflow);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "01-workflow-new-logo-dark.png"));
+            await Task.Delay(180);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "01-workflow-dark-glass.png"));
 
-            // 2. Local Inference View — Clean Header (no Server Mode toggle/card, no hardcoded qwen4) (Dark)
+            // 2. Overview View (Dark Glass)
+            mw.NavigateTo(NavSection.Overview);
+            await Task.Delay(180);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "02-overview-dark-glass.png"));
+
+            // 3. Local Inference View (Dark Glass)
             mw.NavigateTo(NavSection.Local);
             mw.SetLocalSubView(LocalSubView.Inference);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "02-local-clean-header-dark.png"));
+            await Task.Delay(180);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "03-local-inference-dark-glass.png"));
 
-            // 3. Local Training View — Real Base Model Picker ComboBox (Dark)
+            // 4. Local Training View (Dark Glass)
             mw.SetLocalSubView(LocalSubView.Training);
             await Task.Delay(250);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "03-training-model-picker-dark.png"));
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "04-local-training-dark-glass.png"));
 
-            // 4. Settings -> MODELS & SLOTS (Paired Client PC ServerPC — zero header overlap + 25 models count) (Dark)
-            var pairedHost = new LanHostBinding("192.168.10.20", "ServerPC", 11434, 11435, DateTimeOffset.UtcNow.AddMinutes(-30));
+            // 5. Cloud Usage View (Dark Glass)
+            mw.NavigateTo(NavSection.Cloud);
+            await Task.Delay(180);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "05-cloud-dark-glass.png"));
+
+            // 6. GitHub View (Dark Glass)
+            mw.NavigateTo(NavSection.GitHub);
+            await Task.Delay(180);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "06-github-dark-glass.png"));
+
+            // 7. Workflow View (Light Glass)
+            mw.NavigateTo(NavSection.Workflow);
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);
+            await Task.Delay(180);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "07-workflow-light-glass.png"));
+
+            // 8. Workflow View (Dark Reduce Transparency)
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Dark);
+            ThemeManager.Instance.ApplyReduceTransparencyOverrideForTest(true);
+            await Task.Delay(150);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "08-workflow-dark-reduced-transparency.png"));
+
+            // 9. Workflow View (Light Reduce Transparency)
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);
+            await Task.Delay(150);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "09-workflow-light-reduced-transparency.png"));
+
+            // 10. Workflow View — Collapsed Floating Sidebar (Dark Glass)
+            ThemeManager.Instance.ApplyReduceTransparencyOverrideForTest(false);
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Dark);
+            mw.SetSidebarCollapsedForCapture(true);
+            await Task.Delay(150);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "10-workflow-collapsed-sidebar-dark.png"));
+            mw.SetSidebarCollapsedForCapture(false);
+
+            // 11. Settings -> General (Basic, Dark Glass)
+            mw.OpenSettings("general");
+            mw.SettingsModal.SetAdvancedMode(false, persist: false);
+            mw.SnapSettingsAnimationsImmediate();
+            await Task.Delay(200);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "11-settings-general-basic-dark.png"));
+
+            // 12. Settings -> General (Advanced, Dark Glass)
+            mw.SettingsModal.SetAdvancedMode(true, persist: false);
+            mw.SnapSettingsAnimationsImmediate();
+            await Task.Delay(200);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "12-settings-general-advanced-dark.png"));
+
+            // 13. Settings -> Models (Basic: Routing + Context Window with non-recommended tradeoff callout, Dark Glass)
+            var captureRemoteModels = BuildCaptureRemoteModels(vramMb);
             ofloStore.Save(initialCfg with
             {
-                Role = OfloRole.Client,
-                LanHost = pairedHost,
-                LastKnownLanHost = pairedHost,
+                Role = OfloRole.Host,
+                Routing = new RoutingPolicyConfig { Mode = "aggressive", AutoEscalateOnFailure = true },
+                Slots = SlotConfig.DefaultAuto with { ContextMode = ContextWindowMode.Manual, ManualContextTokens = 65536, KvCacheType = "auto", ResolvedKvCacheType = "q8_0" },
                 OllamaModelsDir = ollamaDir,
                 TrainingDir = trainDir
             }, projectCompatFiles: false);
-            var captureRemoteModels = BuildCaptureRemoteModels(vramMb);
-            mw.SettingsModal.EnginePanel.Configure(
-                configStore: ofloStore,
-                catalog: ollamaCatalog,
-                orchestrator: engineOrch,
-                controlClient: controlClient,
-                gpuVramMbProvider: () => vramMb,
-                remoteFetchModelsAsync: _ => Task.FromResult<IReadOnlyList<OllamaModelDescriptor>>(captureRemoteModels));
-            mw.OpenSettings("models");
-            mw.SnapSettingsAnimationsImmediate();
-            await Task.Delay(300);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "04-settings-models-paired-dark.png"));
-
-            // Restore GPU Server role with local seeded disk models for remaining shots
-            ofloStore.Save(initialCfg with { OllamaModelsDir = ollamaDir, TrainingDir = trainDir }, projectCompatFiles: false);
             mw.SettingsModal.EnginePanel.Configure(
                 configStore: ofloStore,
                 catalog: ollamaCatalog,
                 orchestrator: engineOrch,
                 controlClient: controlClient,
                 gpuVramMbProvider: () => vramMb);
-
-            // 5. Settings -> TRAINING (Base Model Picker ComboBox synced) (Dark)
-            mw.SelectSettingsTab("training");
-            await Task.Delay(250);
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "05-settings-training-model-dark.png"));
-
-            // 6. Settings -> SERVER Tab (Scrollable Tab Strip + 3 Levels + Reboot-Safe + GPU/RAM Metrics) (Dark)
-            mw.SelectSettingsTab("server");
-            mw.SettingsModal.ServerPanel.ApplyCaptureSnapshot(captureServerMode, "NVIDIA GeForce RTX 4090 (24 GB)", pairedClients: 1);
-            await Task.Delay(250);
+            mw.SettingsModal.SetAdvancedMode(false, persist: false);
+            mw.SelectSettingsTab("models");
             mw.SnapSettingsAnimationsImmediate();
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "06-settings-server-tab-dark.png"));
+            await Task.Delay(300);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "13-settings-models-basic-dark.png"));
 
-            // 7. Settings -> HARNESSES (Claude Code OPTED OUT + [ RE-ENABLE ] + [ OPT OUT ] buttons) (Dark)
+            // 14. Settings -> Models (Advanced: Auto/Manual KV Cache + Slot Allocation + Tradeoffs, Dark Glass)
+            ofloStore.Save(ofloStore.Load() with
+            {
+                Slots = SlotConfig.DefaultAuto with { Mode = SlotAllocationMode.Manual, ManualCount = 6, KvCacheType = "f16", ResolvedKvCacheType = "f16", ContextMode = ContextWindowMode.Manual, ManualContextTokens = 65536 }
+            }, projectCompatFiles: false);
+            mw.SettingsModal.SetAdvancedMode(true, persist: false);
+            mw.SettingsModal.EnginePanel.RefreshView();
+            mw.SnapSettingsAnimationsImmediate();
+            await Task.Delay(300);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "14-settings-models-advanced-dark.png"));
+
+            // 15. Settings -> Network & Cluster (Basic Main Server + Multi-Node Pool + Wi-Fi Tradeoff Callout, Dark Glass)
+            ofloStore.Save(initialCfg with
+            {
+                Role = OfloRole.Cluster,
+                NetworkLinkMode = ClusterNetworkLinkMode.Wifi,
+                Cluster = ClusterConfigDto.Default with
+                {
+                    Enabled = true,
+                    NodeMode = ClusterMachineRole.Server,
+                    IsCoordinator = true,
+                    NetworkLinkMode = ClusterNetworkLinkMode.Wifi,
+                    TransportMode = ClusterTransportMode.WifiLan
+                },
+                OllamaModelsDir = ollamaDir,
+                TrainingDir = trainDir
+            }, projectCompatFiles: false);
+            mw.SettingsModal.SetAdvancedMode(false, persist: false);
+            mw.SelectSettingsTab("network");
+            mw.SnapSettingsAnimationsImmediate();
+            await Task.Delay(250);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "15-settings-network-basic-dark.png"));
+
+            // 16. Settings -> Network & Cluster (Advanced: Transport Policy, Storage, Auto-Engine flags, Roofline, Dark Glass)
+            mw.SettingsModal.SetAdvancedMode(true, persist: false);
+            mw.SnapSettingsAnimationsImmediate();
+            await Task.Delay(250);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "16-settings-network-advanced-dark.png"));
+
+            // 17. Settings -> Harnesses (Basic, Dark Glass)
             ofloStore.Save(ofloStore.Load() with
             {
                 ConnectedHarnesses = new List<string> { "antigravity", "codex", "cursor", "vscode" },
                 OptedOutHarnesses = new List<string> { "claude" }
             }, projectCompatFiles: false);
+            mw.SettingsModal.SetAdvancedMode(false, persist: false);
             mw.SelectSettingsTab("harnesses");
+            mw.SnapSettingsAnimationsImmediate();
             await Task.Delay(200);
-            mw.SnapSettingsAnimationsImmediate();
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "07-settings-harnesses-optout-dark.png"));
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "17-settings-harnesses-dark.png"));
 
-            // 8. Settings -> SERVER Tab (Light Paper Theme)
-            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);
-            mw.SelectSettingsTab("server");
+            // 18. Settings -> Training & Server (Basic, Dark Glass)
+            mw.SelectSettingsTab("training-server");
             mw.SettingsModal.ServerPanel.ApplyCaptureSnapshot(captureServerMode, "NVIDIA GeForce RTX 4090 (24 GB)", pairedClients: 1);
-            await Task.Delay(250);
             mw.SnapSettingsAnimationsImmediate();
-            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "08-settings-server-tab-light.png"));
+            await Task.Delay(250);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "18-settings-training-server-dark.png"));
 
+            // 19. Settings -> Network & Cluster (Light Glass)
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Light);
+            mw.SelectSettingsTab("network");
+            mw.SnapSettingsAnimationsImmediate();
+            await Task.Delay(200);
+            await CaptureWindowPngAsync(mw, Path.Combine(outputDir, "19-settings-network-light-glass.png"));
+
+            // 20. MiniBarWindow floating glass capsule (Dark Glass)
             mw.DismissSettings();
+            ThemeManager.Instance.ApplyThemeOverrideForTest(AppAppearance.Dark);
+            var mb = new MiniBarWindow(poller, () => { }, cloudCoord)
+            {
+                Left = -20000,
+                Top = -20000,
+                ShowActivated = false
+            };
+            mb.Show();
+            await Task.Delay(150);
+            await CaptureWindowPngAsync(mb, Path.Combine(outputDir, "20-minibar-dark-glass.png"));
+            mb.Close();
+
+            // 21. LossHistoryWindow (Dark Glass)
+            var lhw = new LossHistoryWindow(poller)
+            {
+                WindowStyle = WindowStyle.None,
+                ResizeMode = ResizeMode.NoResize,
+                Width = 1080,
+                Height = 680,
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                Left = -20000,
+                Top = -20000,
+                ShowInTaskbar = false,
+                ShowActivated = false
+            };
+            lhw.Show();
+            await Task.Delay(200);
+            await CaptureWindowPngAsync(lhw, Path.Combine(outputDir, "21-losshistory-dark-glass.png"));
+            lhw.Close();
+
+            ThemeManager.Instance.ApplyReduceTransparencyOverrideForTest(null);
             ThemeManager.Instance.ApplyThemeOverrideForTest(null);
+            ThemeManager.Instance.SetHeadlessCaptureMode(false);
             mw.Close();
             mw = null;
             Environment.Exit(0);
@@ -1268,6 +1379,9 @@ public partial class App : System.Windows.Application
             CurrentTps = 52.4,
             AvgTps = 48.1,
             PeakTps = 58.6,
+            TpsHistory = Enumerable.Range(0, 48).Select(i => Math.Round(42.0 + 11.0 * Math.Sin(i * 0.22) + 4.5 * Math.Cos(i * 0.47) + (i / 48.0) * 6.0, 1)).ToList(),
+            GpuHistory = Enumerable.Range(0, 48).Select(i => Math.Round(38.0 + 16.0 * Math.Sin(i * 0.18 + 0.5) + 6.0 * Math.Cos(i * 0.41), 1)).ToList(),
+            VramHistory = Enumerable.Range(0, 48).Select(i => Math.Round(45.5 + 1.2 * Math.Sin(i * 0.12), 1)).ToList(),
             TotalCalls = 142,
             TotalTokensSaved = 1_640_000,
             TodayTokensSaved = 318_000,
@@ -1711,28 +1825,32 @@ public partial class App : System.Windows.Application
             TotalYearContributions: calendar.Sum(d => d.Count));
     }
 
-    private static async Task CaptureWindowPngAsync(MainWindow mw, string pngPath)
+    private static async Task CaptureWindowPngAsync(Window mw, string pngPath)
     {
-        await Task.Delay(320);
+        int capW = (int)Math.Max(1, Math.Round(!double.IsNaN(mw.Width) && mw.Width > 0 ? mw.Width : 1280));
+        int capH = (int)Math.Max(1, Math.Round(!double.IsNaN(mw.Height) && mw.Height > 0 ? mw.Height : 800));
+        await Task.Delay(240);
         await mw.Dispatcher.InvokeAsync(() =>
         {
-            mw.Measure(new System.Windows.Size(1280, 800));
-            mw.Arrange(new Rect(0, 0, 1280, 800));
+            mw.Measure(new System.Windows.Size(capW, capH));
+            mw.Arrange(new Rect(0, 0, capW, capH));
             mw.UpdateLayout();
         }, DispatcherPriority.Render);
-        await Task.Delay(120);
+        await Task.Delay(100);
 
         await mw.Dispatcher.InvokeAsync(() =>
         {
-            var rtb = new RenderTargetBitmap(1280, 800, 96, 96, PixelFormats.Pbgra32);
+            var rtb = new RenderTargetBitmap(capW, capH, 96, 96, PixelFormats.Pbgra32);
             if (mw.Content is Visual contentVisual)
             {
                 var dv = new DrawingVisual();
                 using (var dc = dv.RenderOpen())
                 {
-                    var bg = mw.Background ?? System.Windows.Media.Brushes.Black;
-                    dc.DrawRectangle(bg, null, new Rect(0, 0, 1280, 800));
-                    dc.DrawRectangle(new VisualBrush(contentVisual) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null, new Rect(0, 0, 1280, 800));
+                    var bg = mw.AllowsTransparency
+                        ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(18, 18, 22))
+                        : (mw.Background ?? System.Windows.Media.Brushes.Black);
+                    dc.DrawRectangle(bg, null, new Rect(0, 0, capW, capH));
+                    dc.DrawRectangle(new VisualBrush(contentVisual) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null, new Rect(0, 0, capW, capH));
                 }
                 rtb.Render(dv);
             }

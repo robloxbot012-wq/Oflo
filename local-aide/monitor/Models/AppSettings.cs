@@ -11,6 +11,8 @@ public sealed record AppSettings
     public string ServerModeToolkitPath { get; init; } = "";
 
     public string ThemePreference { get; init; } = "dark";
+    public bool ReduceTransparency { get; init; }
+    public bool SettingsAdvancedMode { get; init; }
     public bool ExpandIdleSlots { get; init; }
     public bool AutoUpdateEnabled { get; init; } = true;
     public string GraphifyPythonPath { get; init; } = "";

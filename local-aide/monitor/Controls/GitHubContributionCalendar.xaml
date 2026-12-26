@@ -25,11 +25,11 @@
 
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,6,0,0">
             <TextBlock Text="Less" Style="{DynamicResource TypeCaption}" Margin="0,0,6,0" VerticalAlignment="Center"/>
-            <Border x:Name="Legend0" Width="11" Height="11" CornerRadius="0" Margin="0,0,3,0"/>
-            <Border x:Name="Legend1" Width="11" Height="11" CornerRadius="0" Margin="0,0,3,0"/>
-            <Border x:Name="Legend2" Width="11" Height="11" CornerRadius="0" Margin="0,0,3,0"/>
-            <Border x:Name="Legend3" Width="11" Height="11" CornerRadius="0" Margin="0,0,3,0"/>
-            <Border x:Name="Legend4" Width="11" Height="11" CornerRadius="0" Margin="0,0,6,0"/>
+            <Border x:Name="Legend0" Width="11" Height="11" CornerRadius="3" Margin="0,0,3,0"/>
+            <Border x:Name="Legend1" Width="11" Height="11" CornerRadius="3" Margin="0,0,3,0"/>
+            <Border x:Name="Legend2" Width="11" Height="11" CornerRadius="3" Margin="0,0,3,0"/>
+            <Border x:Name="Legend3" Width="11" Height="11" CornerRadius="3" Margin="0,0,3,0"/>
+            <Border x:Name="Legend4" Width="11" Height="11" CornerRadius="3" Margin="0,0,6,0"/>
             <TextBlock Text="More" Style="{DynamicResource TypeCaption}" VerticalAlignment="Center"/>
         </StackPanel>
     </Grid>

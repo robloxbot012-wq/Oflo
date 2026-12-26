@@ -220,38 +220,38 @@ public partial class LocalView : UserControl
 
         if (isActive || s.ActiveLocked)
         {
-            StatusPill.Background = (Brush)FindResource("TintBlueBg");
-            StatusDot.Fill = (Brush)FindResource("AccentPrimary");
-            StatusLabel.Foreground = (Brush)FindResource("AccentPrimary");
-            StatusLabel.Text = "Host Training";
+            StatusPill.Background = Brushes.Transparent;
+            StatusDot.Fill = (Brush)FindResource("SignalCloud");
+            StatusLabel.Foreground = (Brush)FindResource("TextPrimary");
+            StatusLabel.Text = "Training";
         }
         else if (s.PausedForQuery && s.ServerOnline)
         {
-            StatusPill.Background = (Brush)FindResource("TintWarningBg");
+            StatusPill.Background = Brushes.Transparent;
             StatusDot.Fill = (Brush)FindResource("SignalWarning");
-            StatusLabel.Foreground = (Brush)FindResource("SignalWarning");
-            StatusLabel.Text = "Training Paused (Query)";
+            StatusLabel.Foreground = (Brush)FindResource("TextPrimary");
+            StatusLabel.Text = "Paused";
         }
         else if (s.ServerOnline)
         {
-            StatusPill.Background = (Brush)FindResource("TintLocalBg");
+            StatusPill.Background = Brushes.Transparent;
             StatusDot.Fill = (Brush)FindResource("SignalLocal");
-            StatusLabel.Foreground = (Brush)FindResource("SignalLocal");
-            StatusLabel.Text = "Host Online";
+            StatusLabel.Foreground = (Brush)FindResource("TextPrimary");
+            StatusLabel.Text = "Online";
         }
         else if (hostReachable)
         {
-            StatusPill.Background = (Brush)FindResource("TintWarningBg");
+            StatusPill.Background = Brushes.Transparent;
             StatusDot.Fill = (Brush)FindResource("SignalWarning");
-            StatusLabel.Foreground = (Brush)FindResource("SignalWarning");
+            StatusLabel.Foreground = (Brush)FindResource("TextPrimary");
             StatusLabel.Text = "Engine Paused";
         }
         else
         {
-            StatusPill.Background = (Brush)FindResource("TintDangerBg");
+            StatusPill.Background = Brushes.Transparent;
             StatusDot.Fill = (Brush)FindResource("SignalDanger");
-            StatusLabel.Foreground = (Brush)FindResource("SignalDanger");
-            StatusLabel.Text = "Host Offline";
+            StatusLabel.Foreground = (Brush)FindResource("TextSecondary");
+            StatusLabel.Text = "Offline";
         }
 
         string contribText = LocalInferenceView.FormatContributingNodesSummary(s.ContributingNodes, s.Gpu);
@@ -262,7 +262,7 @@ public partial class LocalView : UserControl
             ? string.Join(", ", s.LoadedModels.Select(m => $"{m.Name} ({m.SizeVramMb / 1024.0:0.0}GB)"))
             : "Idle in VRAM";
         string sourceLabel = FormatSourceLabel(s.Source);
-        SubtitleText.Text = $"{sourceLabel}  •  {gpuName}  •  {loadedStr}";
+        SubtitleText.Text = $"·  {sourceLabel} · {gpuName} · {loadedStr}";
 
         RenderTrainingControls(ts);
         RenderSchedulePill();
@@ -294,9 +294,9 @@ public partial class LocalView : UserControl
 
         if (sched.Enabled)
         {
-            SchedulePillLabel.Text = $"[ SCHEDULE: {start}–{end} ]";
-            SchedulePillBtn.Background = (Brush)FindResource("TintLocalBg");
-            SchedulePillBtn.BorderBrush = (Brush)FindResource("SignalLocal");
+            SchedulePillLabel.Text = $"Schedule · {start}–{end}";
+            SchedulePillBtn.Background = Brushes.Transparent;
+            SchedulePillBtn.BorderBrush = Brushes.Transparent;
             SchedulePillDot.Fill = (Brush)FindResource("SignalLocal");
             SchedulePillLabel.Foreground = (Brush)FindResource("SignalLocal");
 
@@ -304,21 +304,21 @@ public partial class LocalView : UserControl
             {
                 int remH = status.RemainingSeconds / 3600;
                 int remM = (status.RemainingSeconds % 3600) / 60;
-                SchedulePillBtn.ToolTip = $"Dedicated training window ACTIVE NOW ({remH:00}h {remM:00}m remaining · {start}–{end}).\nClick to adjust schedule in Settings -> TRAINING.";
+                SchedulePillBtn.ToolTip = $"Dedicated training window active now ({remH:00}h {remM:00}m remaining · {start}–{end}).\nClick to adjust schedule in Settings -> Training & Server.";
             }
             else
             {
-                SchedulePillBtn.ToolTip = $"Dedicated training schedule ON ({start}–{end}) · {status.NextStartLabel}.\nClick to adjust schedule in Settings -> TRAINING.";
+                SchedulePillBtn.ToolTip = $"Dedicated training schedule on ({start}–{end}) · {status.NextStartLabel}.\nClick to adjust schedule in Settings -> Training & Server.";
             }
         }
         else
         {
-            SchedulePillLabel.Text = "[ SET TRAIN WINDOW ]";
-            SchedulePillBtn.Background = (Brush)FindResource("SurfaceControl");
-            SchedulePillBtn.BorderBrush = (Brush)FindResource("BorderStrong");
+            SchedulePillLabel.Text = "Train Window";
+            SchedulePillBtn.Background = Brushes.Transparent;
+            SchedulePillBtn.BorderBrush = Brushes.Transparent;
             SchedulePillDot.Fill = (Brush)FindResource("TextTertiary");
             SchedulePillLabel.Foreground = (Brush)FindResource("TextSecondary");
-            SchedulePillBtn.ToolTip = "Dedicated training schedule is OFF.\nClick to configure your daily training time frame in Settings -> TRAINING.";
+            SchedulePillBtn.ToolTip = "Dedicated training schedule is off.\nClick to configure your daily training time frame in Settings -> Training & Server.";
         }
     }
 
@@ -546,23 +546,13 @@ public partial class LocalView : UserControl
 
         if (isFinalizing)
         {
-            StyleTrainBtn("Finalizing... (Force Stop)", "TintWarningBg", "SignalWarning");
-            TrainingStagePill.Visibility = Visibility.Visible;
-            TrainingStagePill.Background = (Brush)FindResource("TintWarningBg");
-            TrainingStageDot.Fill = (Brush)FindResource("SignalWarning");
-            TrainingStageLabel.Foreground = (Brush)FindResource("SignalWarning");
-            TrainingStageLabel.Text = "Finalizing & Promoting...";
+            StyleTrainBtn("Finalizing...", "TintWarningBg", "SignalWarning");
+            TrainingStagePill.Visibility = Visibility.Collapsed;
         }
         else if (continuousArmed || isRunning)
         {
             StyleTrainBtn("Stop Training", "TintDangerBg", "SignalDanger");
-            TrainingStagePill.Visibility = Visibility.Visible;
-            TrainingStageLabel.Text = isRunning ? LocalTrainingView.FormatTrainingStage(stage, state) : "Continuous Armed (Resuming...)";
-            string bgKey = state == "evaluating" ? "TintPurpleBg" : "TintBlueBg";
-            string fgKey = state == "evaluating" ? "SignalGitHub" : "AccentPrimary";
-            TrainingStagePill.Background = (Brush)FindResource(bgKey);
-            TrainingStageDot.Fill = (Brush)FindResource(fgKey);
-            TrainingStageLabel.Foreground = (Brush)FindResource(fgKey);
+            TrainingStagePill.Visibility = Visibility.Collapsed;
         }
         else if (state == "promoted")
         {
@@ -571,11 +561,8 @@ public partial class LocalView : UserControl
         }
         else if (state == "failed")
         {
-            StyleTrainBtn("Failed - Retry", "TintWarningBg", "SignalWarning");
-            TrainingStagePill.Visibility = Visibility.Visible;
-            TrainingStagePill.Background = (Brush)FindResource("TintWarningBg");
-            TrainingStageDot.Fill = (Brush)FindResource("SignalWarning");
-            TrainingStageLabel.Foreground = (Brush)FindResource("SignalWarning");
+            StyleTrainBtn("Retry Training", "TintWarningBg", "SignalWarning");
+            TrainingStagePill.Visibility = Visibility.Collapsed;
             var errShort = string.IsNullOrWhiteSpace(lastResult) ? "Training failed" : lastResult.Replace("\r", " ").Replace("\n", " ");
             if (errShort.Length > 44) errShort = errShort[..41] + "...";
             TrainingStageLabel.Text = errShort;
@@ -595,7 +582,7 @@ public partial class LocalView : UserControl
     {
         TrainNowButton.Content = text;
         TrainNowButton.Background = (Brush)FindResource(bgKey);
-        TrainNowButton.BorderBrush = (Brush)FindResource(fgKey);
+        TrainNowButton.BorderBrush = (Brush)FindResource("ButtonBevelBorder");
         TrainNowButton.Foreground = (Brush)FindResource(fgKey);
     }
 }

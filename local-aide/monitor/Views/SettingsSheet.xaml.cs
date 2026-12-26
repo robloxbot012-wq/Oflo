@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Motion;
@@ -19,19 +20,23 @@ namespace LocalAideMonitor.Views;
 
 public partial class SettingsSheet : UserControl
 {
-    private sealed record TabSpec(string Key, string Label);
+    private sealed record SectionSpec(string Key, string Label, int Index);
+
+    private static readonly SectionSpec[] Sections =
+    {
+        new("general", "General", 0),
+        new("models", "Models", 1),
+        new("network", "Network & Cluster", 2),
+        new("harnesses", "Harnesses", 3),
+        new("training", "Training", 4),
+        new("server", "Server", 5)
+    };
+
+    private const double SidebarRowPitch = 40.0; // 36px button height + 4px margin
 
     private readonly SpringChannel _slideY;
-    private readonly List<TabSpec> _tabs = new();
-    private readonly Dictionary<string, Button> _tabButtons = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly SpringSpec TabScrollSpring = new(DampingRatio: 1.0, ResponseSeconds: 0.12);
-    private double _tabScrollPos;
-    private double _tabScrollVel;
-    private double _tabScrollTarget;
-    private bool _tabScrollAnimating;
-    private double _lastLeftFade = -1.0;
-    private double _lastRightFade = -1.0;
-    private long _lastRenderTicks;
+    private readonly FluidGlassLensController _sectionLens;
+    private readonly Dictionary<string, Button> _sectionButtons = new(StringComparer.OrdinalIgnoreCase);
 
     private SettingsStore? _settingsStore;
     private CloudTelemetryCoordinator? _cloudCoord;
@@ -51,40 +56,50 @@ public partial class SettingsSheet : UserControl
     private Func<long>? _gpuVramMbProvider;
     private Func<AppSettings?, EnvironmentDiscoveryReport>? _discoveryOverride;
     private bool _ofloPanelsWired;
+    private bool _suppressUiEvents;
 
     private AppSettings _working = AppSettings.Default;
     private string _selectedThemePref = "dark";
     private string _originalThemePref = "dark";
-    private string _activeTabKey = "connect";
-    private bool _serverTabVisible;
-    private bool _clusterTabVisible;
+    private bool _originalReduceTransparency;
+    private bool _isAdvancedMode;
+    private string _activeTabKey = "general";
 
     public event Action? Closed;
     public event Action<AppSettings>? SettingsSaved;
     public event Action<OfloConfig>? OfloConfigChanged;
     public event Action? OpenTrainingDashboardRequested;
 
-    public ConnectSettingsPanel ConnectPanel => ConnectTabPanel;
+    public NetworkClusterSettingsPanel NetworkClusterPanel => NetworkClusterTabPanel;
     public HarnessesSettingsPanel HarnessesPanel => HarnessesTabPanel;
     public EngineSettingsPanel EnginePanel => EngineTabPanel;
     public TrainingSettingsPanel TrainingPanel => TrainingTabPanel;
     public ServerSettingsPanel ServerPanel => ServerTabPanel;
-    public ClusterSettingsPanel ClusterPanel => ClusterTabPanel;
-    public LocalAiTestSettingsPanel TestPanel => TestTabPanel;
 
-    public string ActiveTabName => _tabs.FirstOrDefault(t => string.Equals(t.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase))?.Label ?? "CONNECT";
+    public bool IsAdvancedMode => _isAdvancedMode;
+    public IReadOnlyList<string> SectionKeys => Sections.Select(s => s.Key).ToArray();
+    public string ActiveTabKey => _activeTabKey;
+    public string ActiveTabName => Sections.FirstOrDefault(t => string.Equals(t.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase))?.Label ?? "General";
 
     public SettingsSheet()
     {
         InitializeComponent();
         _slideY = new SpringChannel(20.0, y => SheetTranslate.Y = y, SpringSpec.UiDefault, 0.05, 0.05);
+        _sectionLens = new FluidGlassLensController(ActiveSectionPill, FluidLensAxis.Vertical, animateWidth: false, glareElement: ActiveSectionPillGlare);
 
-        RebuildTabStrip(OfloConfig.Default, force: true);
-        ApplyTabKey("connect");
+        _sectionButtons["general"] = NavGeneralBtn;
+        _sectionButtons["models"] = NavModelsBtn;
+        _sectionButtons["network"] = NavNetworkBtn;
+        _sectionButtons["harnesses"] = NavHarnessesBtn;
+        _sectionButtons["training"] = NavTrainingBtn;
+        _sectionButtons["server"] = NavServerBtn;
 
-        ThemeSegmented.SetItems("DARK", "PAPER", "SYS");
+        ApplyTabKey("general", immediate: true);
+
+        ThemeSegmented.SetItems("Dark", "Light", "System");
         ThemeSegmented.SelectionChanged += idx =>
         {
+            if (_suppressUiEvents) return;
             _selectedThemePref = idx switch
             {
                 1 => "light",
@@ -99,20 +114,6 @@ public partial class SettingsSheet : UserControl
                 SettingsSaved?.Invoke(_working);
             }
         };
-
-        ConnectTabPanel.ConfigUpdated += cfg =>
-        {
-            RebuildTabStrip(cfg, force: false);
-            HarnessesTabPanel.RefreshView();
-            EngineTabPanel.RefreshView();
-            TrainingTabPanel.RefreshFromConfig();
-            ServerTabPanel.RefreshView();
-            ClusterTabPanel.RefreshView();
-            TriggerImmediatePollerRefresh(cfg);
-            OfloConfigChanged?.Invoke(cfg);
-        };
-
-        ConnectTabPanel.GoToServerTabRequested += () => SelectTab("server");
 
         HarnessesTabPanel.HarnessesChanged += () =>
         {
@@ -129,32 +130,30 @@ public partial class SettingsSheet : UserControl
         {
             HarnessesTabPanel.RefreshView();
             TrainingTabPanel.RefreshFromConfig();
+            NetworkClusterTabPanel.RefreshView();
             OfloConfigChanged?.Invoke(cfg);
         };
 
         TrainingTabPanel.ConfigUpdated += cfg =>
         {
-            ClusterTabPanel.RefreshView();
+            NetworkClusterTabPanel.RefreshView();
             OfloConfigChanged?.Invoke(cfg);
         };
 
         ServerTabPanel.ConfigUpdated += cfg =>
         {
-            RebuildTabStrip(cfg, force: false);
-            ConnectTabPanel.RefreshFromConfig();
-            ClusterTabPanel.RefreshView();
+            NetworkClusterTabPanel.RefreshView();
             TrainingTabPanel.RefreshFromConfig();
             OfloConfigChanged?.Invoke(cfg);
         };
 
-        ClusterTabPanel.ConfigUpdated += cfg =>
+        NetworkClusterTabPanel.ConfigUpdated += cfg =>
         {
-            RebuildTabStrip(cfg, force: false);
-            ConnectTabPanel.RefreshFromConfig();
+            HarnessesTabPanel.RefreshView();
             EngineTabPanel.RefreshView();
             TrainingTabPanel.RefreshFromConfig();
             ServerTabPanel.RefreshView();
-            ClusterTabPanel.RefreshView();
+            RefreshAutoUpdateStatus();
             TriggerImmediatePollerRefresh(cfg);
             OfloConfigChanged?.Invoke(cfg);
         };
@@ -166,58 +165,14 @@ public partial class SettingsSheet : UserControl
             OpenTrainingDashboardRequested?.Invoke();
         };
 
-        EngineTabPanel.GoToConnectRequested += () => SelectTab("connect");
+        EngineTabPanel.GoToConnectRequested += () => SelectTab("network");
         EngineTabPanel.ReconnectLastHostRequested += _ =>
         {
-            if (_ofloConfigStore != null && _ofloConfigStore.Load().Role == OfloRole.Cluster)
-            {
-                SelectTab("cluster");
-                ClusterTabPanel.TriggerReconnectLastHost();
-            }
-            else
-            {
-                SelectTab("connect");
-                ConnectTabPanel.TriggerReconnectLastHost();
-            }
+            SelectTab("network");
+            NetworkClusterTabPanel.TriggerReconnectLastHost();
         };
 
-        Loaded += (_, _) =>
-        {
-            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
-            ThemeManager.Instance.ThemeChanged += OnThemeChanged;
-            RefreshTabFadeBrushes();
-            UpdateTabOverflowIndicators();
-        };
-        Unloaded += (_, _) =>
-        {
-            ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
-            StopTabScrollAnimation();
-        };
         Visibility = Visibility.Collapsed;
-    }
-
-    private void OnThemeChanged(AppAppearance _) => RefreshTabFadeBrushes();
-
-    private void RefreshTabFadeBrushes()
-    {
-        var baseColor = Colors.Black;
-        if (TryFindResource("SurfaceWindow") is SolidColorBrush sb)
-            baseColor = sb.Color;
-        var solid = Color.FromArgb(242, baseColor.R, baseColor.G, baseColor.B);
-        var clear = Color.FromArgb(0, baseColor.R, baseColor.G, baseColor.B);
-
-        if (TabOverflowLeftFadeEdge != null)
-        {
-            var leftBrush = new LinearGradientBrush(solid, clear, new Point(0, 0), new Point(1, 0));
-            leftBrush.Freeze();
-            TabOverflowLeftFadeEdge.Background = leftBrush;
-        }
-        if (TabOverflowRightFadeEdge != null)
-        {
-            var rightBrush = new LinearGradientBrush(clear, solid, new Point(0, 0), new Point(1, 0));
-            rightBrush.Freeze();
-            TabOverflowRightFadeEdge.Background = rightBrush;
-        }
     }
 
     public static bool ShouldShowServerTab(OfloConfig cfg)
@@ -253,289 +208,64 @@ public partial class SettingsSheet : UserControl
         });
     }
 
-    private void RebuildTabStrip(OfloConfig cfg, bool force)
+    public void SetAdvancedMode(bool isAdvanced, bool persist = false)
     {
-        bool showServer = ShouldShowServerTab(cfg);
-        bool showCluster = ShouldShowClusterTab(cfg);
-        if (!force && showServer == _serverTabVisible && showCluster == _clusterTabVisible && _tabs.Count > 0)
-            return;
-
-        _serverTabVisible = showServer;
-        _clusterTabVisible = showCluster;
-        _tabs.Clear();
-        _tabs.Add(new TabSpec("connect", "CONNECT"));
-        _tabs.Add(new TabSpec("harnesses", "HARNESSES"));
-        _tabs.Add(new TabSpec("models", "MODELS & SLOTS"));
-        _tabs.Add(new TabSpec("training", "TRAINING"));
-        if (showServer)
-            _tabs.Add(new TabSpec("server", "SERVER"));
-        if (showCluster)
-            _tabs.Add(new TabSpec("cluster", "CLUSTER"));
-        _tabs.Add(new TabSpec("test", "TEST"));
-        _tabs.Add(new TabSpec("general", "GENERAL"));
-
-        _tabButtons.Clear();
-        SettingsTabsStack.Children.Clear();
-
-        var monoFont = TryFindResource("MonoFontFamily") as FontFamily ?? new FontFamily("Cascadia Mono, Consolas");
-        for (int i = 0; i < _tabs.Count; i++)
-        {
-            var spec = _tabs[i];
-            string capturedKey = spec.Key;
-            var btn = new Button
-            {
-                Content = spec.Label,
-                FontFamily = monoFont,
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                Padding = new Thickness(16, 6, 16, 6),
-                MinWidth = showServer ? 116 : 110,
-                MinHeight = 30,
-                Margin = new Thickness(0, 0, i == _tabs.Count - 1 ? 0 : 2, 0),
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand,
-                SnapsToDevicePixels = true,
-                Tag = spec.Key
-            };
-            btn.SetResourceReference(Control.FocusVisualStyleProperty, "AppleFocusVisual");
-
-            var tpl = new ControlTemplate(typeof(Button));
-            var bd = new FrameworkElementFactory(typeof(Border));
-            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
-            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
-            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
-            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(0));
-            bd.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
-            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-            cp.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
-            cp.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
-            bd.AppendChild(cp);
-            tpl.VisualTree = bd;
-            btn.Template = tpl;
-
-            btn.Click += (_, _) => ApplyTabKey(capturedKey);
-            _tabButtons[spec.Key] = btn;
-            SettingsTabsStack.Children.Add(btn);
-        }
-
-        if (!_tabs.Any(t => string.Equals(t.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase)))
-        {
-            _activeTabKey = "connect";
-            if (ConnectTabPanel != null && ClusterTabPanel != null)
-            {
-                ConnectTabPanel.Visibility = Visibility.Visible;
-                HarnessesTabPanel.Visibility = Visibility.Collapsed;
-                EngineTabPanel.Visibility = Visibility.Collapsed;
-                TrainingTabPanel.Visibility = Visibility.Collapsed;
-                ServerTabPanel.Visibility = Visibility.Collapsed;
-                ClusterTabPanel.Visibility = Visibility.Collapsed;
-                TestTabPanel.Visibility = Visibility.Collapsed;
-                GeneralTabPanel.Visibility = Visibility.Collapsed;
-            }
-        }
-
-        UpdateTabButtonStyles();
-        Dispatcher.BeginInvoke(new Action(UpdateTabOverflowIndicators), System.Windows.Threading.DispatcherPriority.Loaded);
-    }
-
-    private void UpdateTabButtonStyles()
-    {
-        foreach (var spec in _tabs)
-        {
-            if (!_tabButtons.TryGetValue(spec.Key, out var btn)) continue;
-            bool active = string.Equals(spec.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase);
-            btn.SetResourceReference(Control.BackgroundProperty, active ? "TerminalInvertBg" : "SurfaceWindow");
-            btn.SetResourceReference(Control.BorderBrushProperty, active ? "BorderActive" : "BorderHairline");
-            btn.SetResourceReference(Control.ForegroundProperty, active ? "TerminalInvertFg" : "TextSecondary");
-            btn.FontWeight = active ? FontWeights.Bold : FontWeights.SemiBold;
-        }
-    }
-
-    private void SettingsTabsScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
-    {
-        if (SettingsTabsScroller == null) return;
-        e.Handled = true;
-        double max = SettingsTabsScroller.ScrollableWidth;
-        if (max <= 0.5) return;
-
-        // Immediate low-latency response on wheel input with snappy glide tail
-        double current = _tabScrollAnimating ? _tabScrollPos : SettingsTabsScroller.HorizontalOffset;
-        double step = -e.Delta * 0.85;
-        _tabScrollTarget = Math.Clamp((_tabScrollAnimating ? _tabScrollTarget : current) + step, 0.0, max);
-        _tabScrollPos = Math.Clamp(current + step * 0.45, 0.0, max);
-        SettingsTabsScroller.ScrollToHorizontalOffset(_tabScrollPos);
-        UpdateTabOverflowIndicators(_tabScrollPos);
-        StartTabScrollAnimation();
-    }
-
-    private void TabOverflowLeft_Click(object sender, RoutedEventArgs e)
-    {
-        if (SettingsTabsScroller == null) return;
-        double max = SettingsTabsScroller.ScrollableWidth;
-        if (!_tabScrollAnimating) _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
-        _tabScrollTarget = Math.Clamp(_tabScrollTarget - Math.Max(160.0, SettingsTabsScroller.ViewportWidth * 0.55), 0.0, max);
-        StartTabScrollAnimation();
-    }
-
-    private void TabOverflowRight_Click(object sender, RoutedEventArgs e)
-    {
-        if (SettingsTabsScroller == null) return;
-        double max = SettingsTabsScroller.ScrollableWidth;
-        if (!_tabScrollAnimating) _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
-        _tabScrollTarget = Math.Clamp(_tabScrollTarget + Math.Max(160.0, SettingsTabsScroller.ViewportWidth * 0.55), 0.0, max);
-        StartTabScrollAnimation();
-    }
-
-    private void SettingsTabsScroller_ScrollChanged(object sender, ScrollChangedEventArgs e)
-    {
-        if (_tabScrollAnimating)
-            return;
-
-        _tabScrollPos = SettingsTabsScroller.HorizontalOffset;
-        _tabScrollTarget = _tabScrollPos;
-        UpdateTabOverflowIndicators(_tabScrollPos);
-    }
-
-    private void SettingsTabsScroller_SizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        _lastLeftFade = -1.0;
-        _lastRightFade = -1.0;
-        UpdateTabOverflowIndicators();
-    }
-
-    internal static double ComputeTabOverflowFade(double remainingPx, double fadeRangePx = 48.0)
-    {
-        if (remainingPx <= 0.5 || fadeRangePx <= 0.0) return 0.0;
-        double t = Math.Clamp(remainingPx / fadeRangePx, 0.0, 1.0);
-        return t * t * (3.0 - 2.0 * t); // smoothstep cubic fade
-    }
-
-    private void UpdateTabOverflowIndicators() => UpdateTabOverflowIndicators(null);
-
-    private void UpdateTabOverflowIndicators(double? explicitOffset)
-    {
-        if (SettingsTabsScroller == null || TabOverflowLeftOverlay == null || TabOverflowRightOverlay == null)
-            return;
-
-        double scrollable = SettingsTabsScroller.ScrollableWidth;
-        double offset = Math.Clamp(explicitOffset ?? SettingsTabsScroller.HorizontalOffset, 0.0, Math.Max(0.0, scrollable));
-
-        double leftFade = scrollable > 1.0 ? ComputeTabOverflowFade(offset) : 0.0;
-        double rightFade = scrollable > 1.0 ? ComputeTabOverflowFade(scrollable - offset) : 0.0;
-
-        if (Math.Abs(leftFade - _lastLeftFade) >= 0.004)
-        {
-            _lastLeftFade = leftFade;
-            TabOverflowLeftOverlay.Visibility = leftFade > 0.005 ? Visibility.Visible : Visibility.Collapsed;
-            TabOverflowLeftOverlay.Opacity = leftFade;
-            TabOverflowLeftOverlay.IsHitTestVisible = leftFade > 0.12;
-            if (TabOverflowLeftSlide != null)
-                TabOverflowLeftSlide.X = (1.0 - leftFade) * -4.0;
-        }
-
-        if (Math.Abs(rightFade - _lastRightFade) >= 0.004)
-        {
-            _lastRightFade = rightFade;
-            TabOverflowRightOverlay.Visibility = rightFade > 0.005 ? Visibility.Visible : Visibility.Collapsed;
-            TabOverflowRightOverlay.Opacity = rightFade;
-            TabOverflowRightOverlay.IsHitTestVisible = rightFade > 0.12;
-            if (TabOverflowRightSlide != null)
-                TabOverflowRightSlide.X = (1.0 - rightFade) * 4.0;
-        }
-    }
-
-    private void StartTabScrollAnimation()
-    {
-        if (_tabScrollAnimating) return;
-        _tabScrollAnimating = true;
-        _lastRenderTicks = DateTime.UtcNow.Ticks;
-        CompositionTarget.Rendering += OnTabScrollRendering;
-    }
-
-    private void StopTabScrollAnimation()
-    {
-        if (!_tabScrollAnimating) return;
-        _tabScrollAnimating = false;
-        CompositionTarget.Rendering -= OnTabScrollRendering;
-    }
-
-    private void OnTabScrollRendering(object? sender, EventArgs e)
-    {
-        if (SettingsTabsScroller == null)
-        {
-            StopTabScrollAnimation();
-            return;
-        }
-
-        long now = DateTime.UtcNow.Ticks;
-        double dt = Math.Clamp((now - _lastRenderTicks) / (double)TimeSpan.TicksPerSecond, 1.0 / 240.0, 1.0 / 20.0);
-        _lastRenderTicks = now;
-
-        double max = SettingsTabsScroller.ScrollableWidth;
-        _tabScrollTarget = Math.Clamp(_tabScrollTarget, 0.0, max);
-
-        var st = SpringSolver.Step(_tabScrollPos, _tabScrollVel, _tabScrollTarget, dt, TabScrollSpring, 0.4, 0.6);
-        _tabScrollPos = Math.Clamp(st.Position, 0.0, max);
-        _tabScrollVel = st.Velocity;
-        SettingsTabsScroller.ScrollToHorizontalOffset(_tabScrollPos);
-
-        if (st.IsSettled || Math.Abs(_tabScrollTarget - _tabScrollPos) < 0.5)
-        {
-            _tabScrollPos = _tabScrollTarget;
-            _tabScrollVel = 0.0;
-            SettingsTabsScroller.ScrollToHorizontalOffset(_tabScrollTarget);
-            StopTabScrollAnimation();
-        }
-        UpdateTabOverflowIndicators(_tabScrollPos);
-    }
-
-    private void EnsureActiveTabVisible(bool immediate = false)
-    {
-        if (SettingsTabsScroller == null || !_tabButtons.TryGetValue(_activeTabKey, out var btn))
-            return;
-
-        SettingsTabsScroller.UpdateLayout();
-        if (SettingsTabsScroller.ScrollableWidth <= 0.5)
-        {
-            UpdateTabOverflowIndicators();
-            return;
-        }
-
+        _isAdvancedMode = isAdvanced;
+        _suppressUiEvents = true;
         try
         {
-            var pt = btn.TransformToAncestor(SettingsTabsStack).Transform(new Point(0, 0));
-            double btnLeft = pt.X;
-            double btnRight = btnLeft + btn.ActualWidth;
-            double viewLeft = SettingsTabsScroller.HorizontalOffset;
-            double viewRight = viewLeft + SettingsTabsScroller.ViewportWidth;
-            double target = viewLeft;
-
-            if (btnLeft < viewLeft)
-                target = Math.Max(0, btnLeft - 8);
-            else if (btnRight > viewRight)
-                target = Math.Min(SettingsTabsScroller.ScrollableWidth, btnRight - SettingsTabsScroller.ViewportWidth + 8);
-
-            if (Math.Abs(target - viewLeft) > 0.5)
-            {
-                if (immediate)
-                {
-                    StopTabScrollAnimation();
-                    _tabScrollPos = target;
-                    _tabScrollTarget = target;
-                    _tabScrollVel = 0;
-                    SettingsTabsScroller.ScrollToHorizontalOffset(target);
-                    UpdateTabOverflowIndicators();
-                }
-                else
-                {
-                    _tabScrollPos = viewLeft;
-                    _tabScrollTarget = target;
-                    StartTabScrollAnimation();
-                }
-            }
+            if (AdvancedModeToggle != null)
+                AdvancedModeToggle.IsChecked = isAdvanced;
         }
-        catch { }
+        finally { _suppressUiEvents = false; }
+
+        if (SheetContentHost != null)
+            SettingsDisclosure.SetShowAdvanced(SheetContentHost, isAdvanced);
+        NetworkClusterTabPanel.SetAdvancedMode(isAdvanced);
+        RefreshAutoUpdateStatus();
+
+        if (persist && _settingsStore != null)
+        {
+            _working = _working with { SettingsAdvancedMode = isAdvanced };
+            _settingsStore.SaveSettings(_working);
+            SettingsSaved?.Invoke(_working);
+        }
+    }
+
+    private void AdvancedModeToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || AdvancedModeToggle == null) return;
+        SetAdvancedMode(AdvancedModeToggle.IsChecked == true, persist: true);
+    }
+
+    private void ReduceTransparencyBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || ReduceTransparencyBox == null) return;
+        bool reduced = ReduceTransparencyBox.IsChecked == true;
+        ThemeManager.Instance.SetReduceTransparency(reduced);
+        if (_settingsStore != null)
+        {
+            _working = _working with { ReduceTransparency = reduced };
+            _settingsStore.SaveSettings(_working);
+            SettingsSaved?.Invoke(_working);
+        }
+    }
+
+    private void SectionNavBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.Tag is string key)
+            ApplyTabKey(key, immediate: false);
+    }
+
+    private void UpdateSectionButtonStyles()
+    {
+        foreach (var spec in Sections)
+        {
+            if (!_sectionButtons.TryGetValue(spec.Key, out var btn)) continue;
+            bool active = string.Equals(spec.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase);
+            btn.SetResourceReference(Control.ForegroundProperty, active ? "TextPrimary" : "TextSecondary");
+            btn.FontWeight = active ? FontWeights.Bold : FontWeights.Medium;
+        }
     }
 
     public void ConfigureOflo(
@@ -569,12 +299,6 @@ public partial class SettingsSheet : UserControl
         _serverModeController = serverModeController ?? App.Instance?.ServerModeController ?? new ServerModeController();
         _clusterDaemonService = clusterDaemonService ?? App.Instance?.ClusterDaemonService;
 
-        ConnectTabPanel.Configure(
-            configStore: _ofloConfigStore,
-            discoveryService: _discoveryService,
-            pairingManager: _pairingManager,
-            controlClient: _controlClient,
-            serverModeController: _serverModeController);
         HarnessesTabPanel.Configure(_ofloConfigStore, _harnessRegistry);
         EngineTabPanel.Configure(
             configStore: _ofloConfigStore,
@@ -590,17 +314,14 @@ public partial class SettingsSheet : UserControl
             configStore: _ofloConfigStore,
             controlClient: _controlClient,
             serverModeController: _serverModeController);
-        ClusterTabPanel.Configure(
+        NetworkClusterTabPanel.Configure(
             configStore: _ofloConfigStore,
             controlClient: _controlClient,
             daemonService: _clusterDaemonService,
             discoveryService: _discoveryService,
-            pairingManager: _pairingManager);
-        TestTabPanel.Configure(
-            configStore: _ofloConfigStore,
-            controlClient: _controlClient,
-            clusterDaemonService: _clusterDaemonService);
-        RebuildTabStrip(_ofloConfigStore.Load(), force: true);
+            pairingManager: _pairingManager,
+            engineOrchestrator: _engineOrchestrator);
+        NetworkClusterTabPanel.SetAdvancedMode(_isAdvancedMode);
         _ofloPanelsWired = true;
     }
 
@@ -610,28 +331,23 @@ public partial class SettingsSheet : UserControl
     }
 
     /// <summary>
-    /// Selects one of the settings tabs ("connect", "harnesses", "models", "training", "server", or "general").
-    /// Used by interactive navigation and --capture-ui screenshot verification.
+    /// Selects one of the 5 fixed settings sections ("general", "models", "network", "harnesses", "training-server"),
+    /// mapping legacy keys ("connect", "cluster", "training", "server", "engine") transparently.
     /// </summary>
     public void SelectTab(string tabName)
     {
-        if (_ofloConfigStore != null)
-            RebuildTabStrip(_ofloConfigStore.Load(), force: false);
-
         string key = (tabName ?? "").Trim().ToLowerInvariant();
         string resolved = key switch
         {
-            "connect" or "lan" or "pairing" or "0" => "connect",
-            "harnesses" or "harness" or "mcp" or "1" => "harnesses",
+            "general" or "preferences" => "general",
             "models & slots" or "models" or "slots" or "engine" or "models-slots" or "models_slots" or "2" => "models",
-            "training" or "schedule" or "train" or "window" or "3" => "training",
-            "server" or "server-mode" or "server_mode" or "server mode" => _serverTabVisible ? "server" : "connect",
-            "cluster" or "lan-cluster" or "lan_cluster" or "mesh" => _clusterTabVisible ? "cluster" : "connect",
-            "test" or "prompt" or "prompt-test" or "ai-test" or "playground" => "test",
-            "general" or "preferences" or "4" or "5" or "6" => "general",
-            _ => "connect"
+            "network" or "network & cluster" or "connect" or "lan" or "pairing" or "cluster" or "lan-cluster" or "lan_cluster" or "mesh" or "0" => "network",
+            "harnesses" or "harness" or "mcp" or "1" => "harnesses",
+            "training-server" or "training & server" or "training" or "schedule" or "train" or "window" or "3" => "training",
+            "server" or "server-mode" or "server_mode" or "server mode" or "4" => "server",
+            _ => "general"
         };
-        ApplyTabKey(resolved);
+        ApplyTabKey(resolved, immediate: false);
     }
 
     public void Open(SettingsStore store, CloudTelemetryCoordinator cloudCoord)
@@ -647,16 +363,26 @@ public partial class SettingsSheet : UserControl
 
         _originalThemePref = string.IsNullOrWhiteSpace(_working.ThemePreference) ? "dark" : _working.ThemePreference;
         _selectedThemePref = _originalThemePref;
-        int themeIdx = _selectedThemePref.ToLowerInvariant() switch
+        _originalReduceTransparency = _working.ReduceTransparency;
+
+        _suppressUiEvents = true;
+        try
         {
-            "light" or "paper" => 1,
-            "system" or "auto" => 2,
-            _ => 0
-        };
-        ThemeSegmented.SelectIndex(themeIdx, raiseEvent: false);
-        ExpandIdleSlotsBox.IsChecked = _working.ExpandIdleSlots;
-        AutoUpdateEnabledBox.IsChecked = _working.AutoUpdateEnabled;
-        GraphifyAutoIndexBox.IsChecked = _working.GraphifyAutoIndexByDefault;
+            int themeIdx = _selectedThemePref.ToLowerInvariant() switch
+            {
+                "light" or "paper" => 1,
+                "system" or "auto" => 2,
+                _ => 0
+            };
+            ThemeSegmented.SelectIndex(themeIdx, raiseEvent: false);
+            ReduceTransparencyBox.IsChecked = _working.ReduceTransparency;
+            ExpandIdleSlotsBox.IsChecked = _working.ExpandIdleSlots;
+            AutoUpdateEnabledBox.IsChecked = _working.AutoUpdateEnabled;
+            GraphifyAutoIndexBox.IsChecked = _working.GraphifyAutoIndexByDefault;
+        }
+        finally { _suppressUiEvents = false; }
+
+        SetAdvancedMode(_working.SettingsAdvancedMode, persist: false);
         RefreshAutoUpdateStatus();
         GraphifyPythonBox.Text = _working.GraphifyPythonPath ?? "";
         AntigravityBrainPathBox.Text = _working.AntigravityBrainPath ?? "";
@@ -665,13 +391,10 @@ public partial class SettingsSheet : UserControl
         if (_ofloConfigStore != null)
         {
             var ofloCfg = _ofloConfigStore.Load();
-            RebuildTabStrip(ofloCfg, force: false);
             OllamaModelsDirBox.Text = ofloCfg.OllamaModelsDir ?? "";
             TrainingDirBox.Text = ofloCfg.TrainingDir ?? "";
         }
 
-        ClearAllApiKeyInputs();
-        RefreshProviderKeyPreviews();
         RefreshEnvironmentDiscovery();
         RefreshPricingCatalogStatus();
 
@@ -679,31 +402,23 @@ public partial class SettingsSheet : UserControl
         GhIntervalBox.Text = _working.GitHubRefreshIntervalSeconds.ToString(CultureInfo.InvariantCulture);
         FeedbackText.Text = "";
 
-        ConnectTabPanel.RefreshFromConfig();
         HarnessesTabPanel.RefreshView();
         EngineTabPanel.RefreshView();
         TrainingTabPanel.RefreshFromConfig();
         ServerTabPanel.RefreshView();
-        ClusterTabPanel.RefreshView();
+        NetworkClusterTabPanel.RefreshView();
 
         Visibility = Visibility.Visible;
         SheetScrollViewer.ScrollToHome();
         _slideY.SetImmediate(24.0);
         _slideY.SetTarget(0.0, SpringSpec.UiDefault);
-        Dispatcher.BeginInvoke(new Action(() =>
-        {
-            UpdateTabOverflowIndicators();
-            EnsureActiveTabVisible(immediate: true);
-        }), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     public void Dismiss()
     {
-        StopTabScrollAnimation();
-        ConnectTabPanel.StopTimers();
         EngineTabPanel.StopTimers();
         TrainingTabPanel.StopTimers();
-        ClusterTabPanel.StopTimers();
+        NetworkClusterTabPanel.StopTimers();
         Visibility = Visibility.Collapsed;
         Closed?.Invoke();
     }
@@ -711,68 +426,115 @@ public partial class SettingsSheet : UserControl
     public void SnapAnimationsImmediate()
     {
         _slideY.SetImmediate(0.0);
-        UpdateTabOverflowIndicators();
-        EnsureActiveTabVisible(immediate: true);
+        var spec = Sections.FirstOrDefault(s => string.Equals(s.Key, _activeTabKey, StringComparison.OrdinalIgnoreCase)) ?? Sections[0];
+        AnimateSectionPill(spec.Index * SidebarRowPitch, immediate: true);
     }
 
-    private void ApplyTabKey(string key)
+    private void AnimateSectionPill(double targetY, bool immediate)
     {
-        if (!_tabs.Any(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase)))
-            key = _tabs.Count > 0 ? _tabs[0].Key : "connect";
+        if (immediate)
+            _sectionLens.SnapImmediate(targetY);
+        else
+            _sectionLens.GlideTo(targetY);
+    }
 
-        _activeTabKey = key;
-        ConnectTabPanel.Visibility = string.Equals(key, "connect", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
-        HarnessesTabPanel.Visibility = string.Equals(key, "harnesses", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
-        EngineTabPanel.Visibility = string.Equals(key, "models", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
-        TrainingTabPanel.Visibility = string.Equals(key, "training", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
-        ServerTabPanel.Visibility = string.Equals(key, "server", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
-        ClusterTabPanel.Visibility = string.Equals(key, "cluster", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
-        TestTabPanel.Visibility = string.Equals(key, "test", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
-        GeneralTabPanel.Visibility = string.Equals(key, "general", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+    private void ApplyTabKey(string key, bool immediate = false)
+    {
+        var spec = Sections.FirstOrDefault(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase)) ?? Sections[0];
+        _activeTabKey = spec.Key;
 
-        UpdateTabButtonStyles();
+        // Fire pill motion FIRST before toggling heavy tab trees so transitions feel immediate and connected
+        double targetY = spec.Index * SidebarRowPitch;
+        AnimateSectionPill(targetY, immediate);
+        UpdateSectionButtonStyles();
+
+        GeneralTabPanel.Visibility = _activeTabKey == "general" ? Visibility.Visible : Visibility.Collapsed;
+        EngineTabPanel.Visibility = _activeTabKey == "models" ? Visibility.Visible : Visibility.Collapsed;
+        NetworkClusterTabPanel.Visibility = _activeTabKey == "network" ? Visibility.Visible : Visibility.Collapsed;
+        HarnessesTabPanel.Visibility = _activeTabKey == "harnesses" ? Visibility.Visible : Visibility.Collapsed;
+        TrainingTabPanel.Visibility = _activeTabKey == "training" ? Visibility.Visible : Visibility.Collapsed;
+        ServerTabPanel.Visibility = _activeTabKey == "server" ? Visibility.Visible : Visibility.Collapsed;
+
         SheetScrollViewer?.ScrollToHome();
-        EnsureActiveTabVisible(immediate: false);
 
         if (_ofloPanelsWired)
         {
-            if (string.Equals(key, "connect", StringComparison.OrdinalIgnoreCase)) ConnectTabPanel.RefreshFromConfig();
-            else if (string.Equals(key, "harnesses", StringComparison.OrdinalIgnoreCase)) HarnessesTabPanel.RefreshView();
-            else if (string.Equals(key, "models", StringComparison.OrdinalIgnoreCase)) EngineTabPanel.RefreshView();
-            else if (string.Equals(key, "training", StringComparison.OrdinalIgnoreCase)) TrainingTabPanel.RefreshFromConfig();
-            else if (string.Equals(key, "server", StringComparison.OrdinalIgnoreCase)) ServerTabPanel.RefreshView();
-            else if (string.Equals(key, "cluster", StringComparison.OrdinalIgnoreCase)) ClusterTabPanel.RefreshView();
-            else if (string.Equals(key, "test", StringComparison.OrdinalIgnoreCase)) TestTabPanel.RefreshStatus();
-            else if (string.Equals(key, "general", StringComparison.OrdinalIgnoreCase))
+            string tabToRefresh = _activeTabKey;
+            void RunTabRefresh()
             {
-                RefreshEnvironmentDiscovery();
-                RefreshProviderKeyPreviews();
-                RefreshPricingCatalogStatus();
+                if (!string.Equals(_activeTabKey, tabToRefresh, StringComparison.OrdinalIgnoreCase)) return;
+                if (tabToRefresh == "general")
+                {
+                    RefreshEnvironmentDiscovery();
+                    RefreshPricingCatalogStatus();
+                    RefreshAutoUpdateStatus();
+                }
+                else if (tabToRefresh == "models")
+                {
+                    EngineTabPanel.RefreshView();
+                }
+                else if (tabToRefresh == "network")
+                {
+                    NetworkClusterTabPanel.RefreshView();
+                }
+                else if (tabToRefresh == "harnesses")
+                {
+                    HarnessesTabPanel.RefreshView();
+                }
+                else if (tabToRefresh == "training")
+                {
+                    TrainingTabPanel.RefreshFromConfig();
+                }
+                else if (tabToRefresh == "server")
+                {
+                    ServerTabPanel.RefreshView();
+                }
             }
+
+            if (immediate)
+                RunTabRefresh();
+            else
+                Dispatcher.BeginInvoke(new Action(RunTabRefresh), System.Windows.Threading.DispatcherPriority.Background);
         }
     }
 
-    // ── Environment Auto-Discovery (6 runtime paths) ─────────────────────────
+    // ── Environment Auto-Discovery (6 runtime paths — offloaded off UI thread) ───
+
+    private int _envDiscoverySeq;
 
     private void RefreshEnvironmentDiscovery()
     {
         var effectiveSettings = BuildDraftSettingsFromInputs();
-        EnvironmentDiscoveryReport? report = null;
-        try
+        if (_discoveryOverride != null)
         {
-            if (_discoveryOverride != null)
-            {
-                report = _discoveryOverride(effectiveSettings);
-            }
-            else
-            {
-                var svc = _envDiscovery ?? App.Instance?.EnvironmentDiscovery;
-                if (svc != null)
-                    report = svc.Discover(effectiveSettings);
-            }
+            EnvironmentDiscoveryReport? syncReport = null;
+            try { syncReport = _discoveryOverride(effectiveSettings); } catch { }
+            RenderEnvironmentDiscoveryReport(syncReport);
+            return;
         }
-        catch { }
 
+        var svc = _envDiscovery ?? App.Instance?.EnvironmentDiscovery;
+        if (svc == null)
+        {
+            RenderEnvironmentDiscoveryReport(null);
+            return;
+        }
+
+        int seq = Interlocked.Increment(ref _envDiscoverySeq);
+        _ = Task.Run(() =>
+        {
+            EnvironmentDiscoveryReport? report = null;
+            try { report = svc.Discover(effectiveSettings); } catch { }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (seq != _envDiscoverySeq) return;
+                RenderEnvironmentDiscoveryReport(report);
+            }));
+        });
+    }
+
+    private void RenderEnvironmentDiscoveryReport(EnvironmentDiscoveryReport? report)
+    {
         EnvDiscoveryPanel.Children.Clear();
         if (report == null)
         {
@@ -790,58 +552,63 @@ public partial class SettingsSheet : UserControl
         for (int i = 0; i < report.Items.Count; i++)
         {
             var item = report.Items[i];
-            var row = new DockPanel
+            var rowHost = new Border
             {
-                Margin = new Thickness(0, i == 0 ? 0 : 4, 0, 0)
+                Padding = new Thickness(14, 10, 14, 10),
+                BorderThickness = new Thickness(0, i == 0 ? 0 : 1, 0, 0)
+            };
+            rowHost.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+
+            var row = new DockPanel();
+
+            (string badgeText, string fgKey) = item.Status switch
+            {
+                DiscoveryStatus.Verified => ("Verified", "SignalLocal"),
+                DiscoveryStatus.AutoDetected => ("Auto-Detected", "SignalCloud"),
+                _ => ("Not Found", "TextTertiary")
             };
 
-            (string badgeText, string bgKey, string borderKey, string fgKey) = item.Status switch
+            var badgeTb = new TextBlock
             {
-                DiscoveryStatus.Verified => ("[ VERIFIED ]", "TintLocalBg", "SignalLocal", "SignalLocal"),
-                DiscoveryStatus.AutoDetected => ("[ AUTO-DETECTED ]", "TintBlueBg", "SignalCloud", "SignalCloud"),
-                _ => ("[ NOT FOUND ]", "SurfaceCard", "BorderHairline", "TextTertiary")
-            };
-
-            var badge = new Border
-            {
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(6, 1, 6, 1),
+                Text = badgeText,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(8, 0, 0, 0)
+                Margin = new Thickness(12, 0, 0, 0)
             };
-            badge.SetResourceReference(Border.BackgroundProperty, bgKey);
-            badge.SetResourceReference(Border.BorderBrushProperty, borderKey);
-            var badgeTb = new TextBlock { Text = badgeText, FontSize = 9.5 };
             badgeTb.SetResourceReference(StyleProperty, "TypeCaption");
             badgeTb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
-            badge.Child = badgeTb;
-            DockPanel.SetDock(badge, Dock.Right);
-            row.Children.Add(badge);
+            DockPanel.SetDock(badgeTb, Dock.Right);
+            row.Children.Add(badgeTb);
 
             var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             var lbl = new TextBlock
             {
                 Text = item.Label,
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold
+                FontSize = 12.5,
+                FontWeight = FontWeights.Medium
             };
             lbl.SetResourceReference(StyleProperty, "TypeBody");
             left.Children.Add(lbl);
 
+            // Verbose file paths & diagnostic details belong strictly in Advanced mode
             string sub = string.IsNullOrWhiteSpace(item.Path) ? item.Detail : $"{item.Path}  ·  {item.Detail}";
             var pathTb = new TextBlock
             {
                 Text = sub,
                 ToolTip = string.IsNullOrWhiteSpace(item.Path) ? item.Detail : $"{item.Path}\n{item.Detail}",
-                FontSize = 10,
-                TextTrimming = TextTrimming.CharacterEllipsis
+                FontSize = 11,
+                Margin = new Thickness(0, 2, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Visibility = _isAdvancedMode ? Visibility.Visible : Visibility.Collapsed
             };
             pathTb.SetResourceReference(StyleProperty, "TypeCaption");
+            SettingsDisclosure.SetIsAdvanced(pathTb, true);
             left.Children.Add(pathTb);
 
             row.Children.Add(left);
-            EnvDiscoveryPanel.Children.Add(row);
+            rowHost.Child = row;
+            EnvDiscoveryPanel.Children.Add(rowHost);
         }
     }
 
@@ -856,86 +623,7 @@ public partial class SettingsSheet : UserControl
 
         RefreshEnvironmentDiscovery();
         FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-        FeedbackText.Text = "Auto-detected all 6 runtime paths (click [ DONE ] to persist cleared overrides).";
-    }
-
-    // ── 6-Provider DPAPI API Keys ────────────────────────────────────────────
-
-    private (PasswordBox Box, TextBlock MaskLabel, string DisplayName) ResolveProviderControls(CloudApiKeyProvider provider) => provider switch
-    {
-        CloudApiKeyProvider.Anthropic => (AnthropicKeyBox, AnthropicKeyMaskText, "Anthropic"),
-        CloudApiKeyProvider.OpenAi => (OpenAiKeyBox, OpenAiKeyMaskText, "OpenAI"),
-        CloudApiKeyProvider.Gemini => (GeminiKeyBox, GeminiKeyMaskText, "Gemini"),
-        CloudApiKeyProvider.Xai => (XaiKeyBox, XaiKeyMaskText, "xAI"),
-        CloudApiKeyProvider.OpenRouter => (OpenRouterKeyBox, OpenRouterKeyMaskText, "OpenRouter"),
-        CloudApiKeyProvider.DeepSeek => (DeepSeekKeyBox, DeepSeekKeyMaskText, "DeepSeek"),
-        _ => (AnthropicKeyBox, AnthropicKeyMaskText, provider.ToString())
-    };
-
-    private void ClearAllApiKeyInputs()
-    {
-        AnthropicKeyBox.Password = "";
-        OpenAiKeyBox.Password = "";
-        GeminiKeyBox.Password = "";
-        XaiKeyBox.Password = "";
-        OpenRouterKeyBox.Password = "";
-        DeepSeekKeyBox.Password = "";
-    }
-
-    private void RefreshProviderKeyPreviews()
-    {
-        var store = _settingsStore ?? App.Instance?.SettingsStore;
-        foreach (CloudApiKeyProvider provider in Enum.GetValues(typeof(CloudApiKeyProvider)))
-        {
-            var (_, maskLabel, _) = ResolveProviderControls(provider);
-            string masked = store?.GetMaskedProviderKey(provider) ?? "";
-            if (!string.IsNullOrWhiteSpace(masked))
-            {
-                maskLabel.Text = $"[ SAVED: {masked} ]";
-                maskLabel.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-            }
-            else
-            {
-                maskLabel.Text = "[ NOT SET ]";
-                maskLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
-            }
-        }
-    }
-
-    private void SaveProviderKey_Click(object sender, RoutedEventArgs e)
-    {
-        var store = _settingsStore ?? App.Instance?.SettingsStore;
-        if (store == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
-        if (!Enum.TryParse<CloudApiKeyProvider>(tag, ignoreCase: true, out var provider)) return;
-
-        var (box, _, displayName) = ResolveProviderControls(provider);
-        string raw = (box.Password ?? "").Trim();
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
-            FeedbackText.Text = $"Enter a {displayName} API key first, or click [ CLEAR ] to remove an existing key.";
-            return;
-        }
-
-        store.SetProviderApiKey(provider, raw);
-        box.Password = "";
-        RefreshProviderKeyPreviews();
-        FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-        FeedbackText.Text = $"Saved {displayName} API key (Windows DPAPI encrypted).";
-    }
-
-    private void ClearProviderKey_Click(object sender, RoutedEventArgs e)
-    {
-        var store = _settingsStore ?? App.Instance?.SettingsStore;
-        if (store == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
-        if (!Enum.TryParse<CloudApiKeyProvider>(tag, ignoreCase: true, out var provider)) return;
-
-        var (box, _, displayName) = ResolveProviderControls(provider);
-        store.ClearProviderApiKey(provider);
-        box.Password = "";
-        RefreshProviderKeyPreviews();
-        FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
-        FeedbackText.Text = $"Cleared {displayName} API key from DPAPI store.";
+        FeedbackText.Text = "Auto-detected all 6 runtime paths (click Done to save cleared overrides).";
     }
 
     // ── LiteLLM 24h Pricing Catalog ──────────────────────────────────────────
@@ -1018,7 +706,7 @@ public partial class SettingsSheet : UserControl
             && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
 
         if (SyncServerUpdateBtn != null)
-            SyncServerUpdateBtn.Visibility = hasPairedServer ? Visibility.Visible : Visibility.Collapsed;
+            SyncServerUpdateBtn.Visibility = (hasPairedServer && _isAdvancedMode) ? Visibility.Visible : Visibility.Collapsed;
 
         if (ServerUpdateSyncStatusText != null)
         {
@@ -1029,8 +717,8 @@ public partial class SettingsSheet : UserControl
                     : $"{cfg.LanHost.HostName} ({cfg.LanHost.Ip})";
                 string peerMsg = !string.IsNullOrWhiteSpace(updater?.PeerSyncStatusMessage)
                     ? updater!.PeerSyncStatusMessage
-                    : $"Paired Server PC: {serverLabel} — automatically synced over LAN/Ethernet whenever Host PC updates.";
-                ServerUpdateSyncStatusText.Text = $"[SERVER PC] {peerMsg}";
+                    : $"Paired Server PC: {serverLabel} · automatically synced over LAN/Ethernet whenever this PC updates.";
+                ServerUpdateSyncStatusText.Text = $"Server PC: {peerMsg}";
                 ServerUpdateSyncStatusText.Visibility = Visibility.Visible;
             }
             else
@@ -1101,7 +789,7 @@ public partial class SettingsSheet : UserControl
         CheckUpdateNowBtn.IsEnabled = false;
         if (ServerUpdateSyncStatusText != null)
         {
-            ServerUpdateSyncStatusText.Text = $"[SERVER PC] Packaging and pushing Oflo v{updater.CurrentVersion} over LAN/Ethernet...";
+            ServerUpdateSyncStatusText.Text = $"Server PC: Packaging and pushing Oflo v{updater.CurrentVersion} over LAN/Ethernet...";
             ServerUpdateSyncStatusText.Visibility = Visibility.Visible;
         }
         FeedbackText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
@@ -1141,6 +829,8 @@ public partial class SettingsSheet : UserControl
         return _working with
         {
             ThemePreference = _selectedThemePref,
+            ReduceTransparency = ReduceTransparencyBox.IsChecked == true,
+            SettingsAdvancedMode = _isAdvancedMode,
             ExpandIdleSlots = ExpandIdleSlotsBox.IsChecked == true,
             AutoUpdateEnabled = AutoUpdateEnabledBox.IsChecked != false,
             GraphifyAutoIndexByDefault = GraphifyAutoIndexBox.IsChecked == true,
@@ -1157,24 +847,12 @@ public partial class SettingsSheet : UserControl
         TrainingTabPanel.TryCommitPendingLocalChanges();
         EngineTabPanel.TryCommitPendingLocalChanges();
         ServerTabPanel.TryCommitPendingLocalChanges();
-        ClusterTabPanel.TryCommitPendingLocalChanges();
+        NetworkClusterTabPanel.TryCommitPendingLocalChanges();
 
         if (_settingsStore != null)
         {
             _working = BuildDraftSettingsFromInputs();
             _settingsStore.SaveSettings(_working);
-
-            // Persist any newly typed provider API keys before dismissing
-            foreach (CloudApiKeyProvider provider in Enum.GetValues(typeof(CloudApiKeyProvider)))
-            {
-                var (box, _, _) = ResolveProviderControls(provider);
-                string typed = (box.Password ?? "").Trim();
-                if (!string.IsNullOrWhiteSpace(typed))
-                {
-                    _settingsStore.SetProviderApiKey(provider, typed);
-                    box.Password = "";
-                }
-            }
 
             if (_ofloConfigStore != null)
             {
@@ -1194,6 +872,7 @@ public partial class SettingsSheet : UserControl
             }
 
             ThemeManager.Instance.SetUserPreference(_working.ThemePreference);
+            ThemeManager.Instance.SetReduceTransparency(_working.ReduceTransparency);
             SettingsSaved?.Invoke(_working);
             if (_cloudCoord != null) _ = _cloudCoord.RefreshAsync();
         }
@@ -1203,9 +882,16 @@ public partial class SettingsSheet : UserControl
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
         ThemeManager.Instance.SetUserPreference(_originalThemePref);
-        if (_settingsStore != null && !string.Equals(_working.ThemePreference, _originalThemePref, StringComparison.OrdinalIgnoreCase))
+        ThemeManager.Instance.SetReduceTransparency(_originalReduceTransparency);
+        if (_settingsStore != null
+            && (!string.Equals(_working.ThemePreference, _originalThemePref, StringComparison.OrdinalIgnoreCase)
+                || _working.ReduceTransparency != _originalReduceTransparency))
         {
-            _working = _working with { ThemePreference = _originalThemePref };
+            _working = _working with
+            {
+                ThemePreference = _originalThemePref,
+                ReduceTransparency = _originalReduceTransparency
+            };
             _settingsStore.SaveSettings(_working);
         }
         Dismiss();

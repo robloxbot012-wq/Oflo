@@ -300,12 +300,18 @@ impl LanServerState {
             }
         }
 
-        let pid_alive = live_pid > 0;
+        let container_active = self.cluster_supervisor.is_container_training_active();
+        if live_pid == 0 && container_active {
+            live_pid = std::process::id();
+        }
+        let pid_alive = live_pid > 0 || container_active;
         let paused_for_query = !pid_alive
             && (pause_exists || status.state.eq_ignore_ascii_case("paused_for_query"));
         let reason = if pid_alive {
             if pause_exists {
                 "pausing_for_query"
+            } else if container_active {
+                "container_training_active"
             } else {
                 "training_pid_alive"
             }
@@ -996,7 +1002,15 @@ async fn handle_oflo_apply_model(
         .kv_cache_type
         .as_deref()
         .unwrap_or(&prev.slots.kv_cache_type);
-    let computed_slots = slots::calculate_slots(
+    let context_mode = req.context_mode.unwrap_or(prev.slots.context_mode);
+    let manual_ctx = if context_mode == crate::models::ContextWindowMode::Manual {
+        req.manual_context_tokens
+            .or(prev.slots.manual_context_tokens)
+            .or(Some(prev.slots.kv_per_slot_tokens))
+    } else {
+        None
+    };
+    let computed_slots = slots::calculate_slots_with_context(
         found.size_bytes,
         found.gguf.as_ref(),
         vram_mb,
@@ -1005,6 +1019,8 @@ async fn handle_oflo_apply_model(
         mode,
         manual,
         kv,
+        context_mode,
+        manual_ctx,
     );
     let mut next = prev;
     next.active_model.tag = found.tag.clone();
@@ -1064,7 +1080,15 @@ async fn handle_oflo_apply_slots(
         .kv_cache_type
         .as_deref()
         .unwrap_or(&prev.slots.kv_cache_type);
-    let computed = slots::calculate_slots(
+    let context_mode = req.context_mode.unwrap_or(prev.slots.context_mode);
+    let manual_ctx = if context_mode == crate::models::ContextWindowMode::Manual {
+        req.manual_context_tokens
+            .or(prev.slots.manual_context_tokens)
+            .or(Some(prev.slots.kv_per_slot_tokens))
+    } else {
+        None
+    };
+    let computed = slots::calculate_slots_with_context(
         prev.active_model.size_bytes,
         prev.active_model.gguf.as_ref(),
         vram_mb,
@@ -1073,6 +1097,8 @@ async fn handle_oflo_apply_slots(
         req.mode,
         manual,
         kv,
+        context_mode,
+        manual_ctx,
     );
     let mut next = prev;
     next.slots = computed;
@@ -1271,10 +1297,20 @@ struct StopQuery {
     force: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct TrainStartQuery {
+    #[serde(default)]
+    fresh: Option<String>,
+    #[serde(default)]
+    container: Option<String>,
+}
+
 async fn handle_train_start(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    Query(q): Query<TrainStartQuery>,
     State(st): State<Arc<LanServerState>>,
+    body: String,
 ) -> Response {
     let ip = remote_ip_from_conn(ConnectInfo(addr));
     let expected = st.pairing.get_expected_host_token();
@@ -1289,7 +1325,63 @@ async fn handle_train_start(
         )
             .into_response();
     }
+
     let cfg = st.config_store.load();
+    let mut plan_req = serde_json::from_str::<crate::cluster::models::ClusterTrainingPlanRequest>(
+        body.trim_start_matches('\u{feff}'),
+    )
+    .unwrap_or_default();
+    let fresh_flag = q
+        .fresh
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if fresh_flag {
+        plan_req.fresh_session = Some(true);
+    }
+    let query_container = q
+        .container
+        .as_deref()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let use_container = query_container
+        .or(plan_req.container_engine)
+        .unwrap_or(cfg.cluster.training.container_engine);
+
+    let state_dir = st.effective_training_state_dir();
+    let _ = fs::remove_file(state_dir.join("stop-requested.flag"));
+    let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
+
+    if use_container {
+        plan_req.container_engine = Some(true);
+        return match st.cluster_supervisor.start_container_training(&plan_req).await {
+            Ok(action) => {
+                let host_pid = std::process::id();
+                *st.launched_train_pid.lock().unwrap_or_else(|e| e.into_inner()) = host_pid;
+                Json(json!({
+                    "ok": true,
+                    "pid": host_pid,
+                    "state": "running",
+                    "containerEngine": true,
+                    "message": action.message,
+                    "status": action.status,
+                    "plan": action.plan,
+                }))
+                .into_response()
+            }
+            Err((code, action)) => (
+                code,
+                Json(json!({
+                    "ok": false,
+                    "error": action.message,
+                    "clusterError": action.message,
+                    "containerEngine": true,
+                    "status": action.status,
+                    "plan": action.plan,
+                })),
+            )
+                .into_response(),
+        };
+    }
+
     let train_dir = st.config_store.resolve_training_dir(Some(&cfg));
     let script = train_dir.join("run-training.ps1");
     if !script.is_file() {
@@ -1299,9 +1391,6 @@ async fn handle_train_start(
         )
             .into_response();
     }
-    let state_dir = st.effective_training_state_dir();
-    let _ = fs::remove_file(state_dir.join("stop-requested.flag"));
-    let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
 
     let train_dir_str = train_dir.to_string_lossy().to_string();
     let mut cmd = std::process::Command::new("powershell.exe");
@@ -1353,7 +1442,7 @@ async fn handle_train_start(
         Ok(child) => {
             let pid = child.id();
             *st.launched_train_pid.lock().unwrap_or_else(|e| e.into_inner()) = pid;
-            Json(json!({ "ok": true, "pid": pid, "state": "running" })).into_response()
+            Json(json!({ "ok": true, "pid": pid, "state": "running", "containerEngine": false })).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1382,10 +1471,22 @@ async fn handle_train_stop(
         .force
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let mut stopped_container = false;
+    if st.cluster_supervisor.is_cluster_training_active() {
+        let (was_active, _snap) = st
+            .cluster_supervisor
+            .stop_container_training(if force { "lan_train_stop_force" } else { "lan_train_stop" }, None)
+            .await;
+        stopped_container = was_active;
+        *st.launched_train_pid.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    }
+
     let lock = st.evaluate_training_lock_state();
     Json(json!({
         "ok": true,
         "graceful": !force,
+        "containerStopped": stopped_container,
         "state": if lock.pid_alive { "stopping" } else { "stopped" },
         "pid": lock.live_pid
     }))
@@ -1482,7 +1583,14 @@ async fn handle_train_resume(
     let state_dir = st.effective_training_state_dir();
     let _ = fs::remove_file(state_dir.join("pause-for-query.json"));
     let _ = fs::remove_file(state_dir.join("stop-requested.flag"));
-    handle_train_start(ConnectInfo(addr), headers, State(st)).await
+    handle_train_start(
+        ConnectInfo(addr),
+        headers,
+        Query(TrainStartQuery::default()),
+        State(st),
+        String::new(),
+    )
+    .await
 }
 
 async fn handle_ingest_start(
@@ -1603,4 +1711,112 @@ pub fn is_process_alive(pid: u32) -> bool {
 #[cfg(not(windows))]
 pub fn is_process_alive(pid: u32) -> bool {
     pid > 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(test)]
+mod container_route_tests {
+    use super::*;
+    use crate::cluster::container_train::{
+        ContainerLaunchSpec, ContainerProcessLauncher, NoopInferenceDrainHooks,
+    };
+    use crate::cluster::models::GpuDeviceSpec;
+    use crate::cluster::supervisor::ZeroZombieChildGuard;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    struct NoopLauncher;
+    impl ContainerProcessLauncher for NoopLauncher {
+        fn launch(
+            &self,
+            _spec: &ContainerLaunchSpec,
+            _log_file: &Path,
+        ) -> Result<Option<ZeroZombieChildGuard>, String> {
+            Ok(None)
+        }
+        fn cleanup_container(&self, _name: &str) {}
+    }
+
+    #[tokio::test]
+    async fn lan_server_train_start_and_stop_route_cleanly_to_container_orchestrator() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let cfg_store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let mut cfg = cfg_store.load();
+        cfg.training_dir = tmp.path().join("training").to_string_lossy().into_owned();
+        cfg.cluster.training.container_engine = true;
+        cfg.cluster.training.trainer_backend = "unsloth".to_string();
+        cfg_store.save(cfg, false).unwrap();
+
+        let tel_store = Arc::new(TelemetryStore::new(&state_dir, None));
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&cfg_store)));
+        let catalog = Arc::new(OllamaCatalogService::new(Arc::clone(&cfg_store)));
+        let sm = Arc::new(ServerModeController::new(None, Some(state_dir)));
+        let lan_state = Arc::new(LanServerState::new(
+            tel_store,
+            cfg_store,
+            pairing,
+            catalog,
+            sm,
+        ));
+        {
+            let mut local = lan_state.cluster_supervisor.local_profile.lock().unwrap();
+            local.gpus = vec![GpuDeviceSpec {
+                index: 0,
+                name: "RTX 5080".into(),
+                vram_total_mb: 16_384,
+                vram_free_mb: 15_000,
+                mem_bw_gbps: 960.0,
+                compute_tflops_fp16: 120.0,
+                pcie_gen: 5,
+                pcie_lanes: 16,
+                bw_provenance: "measured".into(),
+            }];
+        }
+        lan_state
+            .cluster_supervisor
+            .container_orchestrator
+            .set_drain_hooks(Arc::new(NoopInferenceDrainHooks));
+        lan_state
+            .cluster_supervisor
+            .container_orchestrator
+            .set_launcher(Arc::new(NoopLauncher));
+
+        let (addr, tx, handle) = start_lan_server(Arc::clone(&lan_state), 0).await.unwrap();
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let start_val: Value = client
+            .post(format!("{base}/train/start?fresh=1"))
+            .json(&json!({
+                "baseModel": "Qwen/Qwen2.5-7B-Instruct",
+                "method": "sft",
+                "trainerBackend": "unsloth"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(start_val["ok"], true, "start failed: {start_val}");
+        assert_eq!(start_val["containerEngine"], true);
+        assert!(lan_state.cluster_supervisor.is_container_training_active());
+        assert!(lan_state.evaluate_training_lock_state().active_locked);
+
+        let stop_val: Value = client
+            .post(format!("{base}/train/stop"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stop_val["ok"], true);
+        assert_eq!(stop_val["containerStopped"], true);
+        assert!(!lan_state.cluster_supervisor.is_container_training_active());
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
 }

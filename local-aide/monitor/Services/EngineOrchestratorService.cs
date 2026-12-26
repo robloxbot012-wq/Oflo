@@ -173,7 +173,18 @@ public sealed class EngineOrchestratorService
         if (!string.IsNullOrWhiteSpace(slots.KvCacheType))
         {
             args.Add("--kv");
-            args.Add(slots.KvCacheType.Trim().ToLowerInvariant());
+            args.Add(VramSlotCalculator.NormalizeKvCacheMode(slots.KvCacheType));
+        }
+
+        if (slots.ContextMode == ContextWindowMode.Manual && slots.ManualContextTokens is > 0)
+        {
+            args.Add("--ctx");
+            args.Add(slots.ManualContextTokens.Value.ToString(CultureInfo.InvariantCulture));
+        }
+        else
+        {
+            args.Add("--ctx");
+            args.Add("auto");
         }
 
         if (!string.IsNullOrWhiteSpace(engineDir) && Directory.Exists(engineDir))
@@ -198,7 +209,9 @@ public sealed class EngineOrchestratorService
         string? kvCacheType = null,
         bool allowOllamaFallback = true,
         bool restartEngine = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ContextWindowMode? contextMode = null,
+        int? manualContextTokens = null)
     {
         await _applyGate.WaitAsync(ct);
         try
@@ -208,7 +221,7 @@ public sealed class EngineOrchestratorService
             {
                 return new EngineApplyResult(
                     Ok: false,
-                    Message: "Client PC is not paired with a GPU Server host. Pair a host in Settings → Connect before changing models or slots.",
+                    Message: "Client PC is not paired with a Main Server host. Pair a host in Settings → Network & Cluster before changing models or slots.",
                     Config: prevConfig,
                     RolledBack: false,
                     ErrorDetail: "client_unpaired");
@@ -253,6 +266,10 @@ public sealed class EngineOrchestratorService
             var targetMode = slotMode ?? prevConfig.Slots.Mode;
             int targetManual = Math.Clamp(manualSlots ?? prevConfig.Slots.ManualCount, 1, 8);
             string targetKv = string.IsNullOrWhiteSpace(kvCacheType) ? prevConfig.Slots.KvCacheType : kvCacheType!;
+            var targetCtxMode = contextMode ?? prevConfig.Slots.ContextMode;
+            int? targetManualCtx = targetCtxMode == ContextWindowMode.Manual
+                ? (manualContextTokens ?? prevConfig.Slots.ManualContextTokens ?? prevConfig.Slots.KvPerSlotTokens)
+                : null;
 
             var computedSlots = VramSlotCalculator.Calculate(
                 targetModel.SizeBytes,
@@ -262,7 +279,9 @@ public sealed class EngineOrchestratorService
                 freeSystemRamMb: freeRamMb,
                 mode: targetMode,
                 manualCount: targetManual,
-                kvCacheType: targetKv);
+                kvCacheType: targetKv,
+                contextMode: targetCtxMode,
+                manualContextTokens: targetManualCtx);
 
             var nextConfig = prevConfig with
             {
@@ -295,6 +314,29 @@ public sealed class EngineOrchestratorService
                 ? "ollama"
                 : "llama-server";
 
+            // In Cluster Server mode, when a model exceeds ServerPC's solo GPU VRAM (>85% of solo VRAM),
+            // let the local cluster orchestrator (:11438) launch llama-server in cross-PC PipelineSplit
+            // (--rpc --split-mode layer --tensor-split ...) instead of failing a solo switch-engine load.
+            bool isClusterServer = saved.Role == OfloRole.Cluster && OfloConfigStore.IsClusterServer(saved);
+            long localSoloVramMb = OllamaCatalogService.ProbeLocalGpuTotalVramMb();
+            bool needsClusterPipeline = isClusterServer
+                && engineTarget == "llama-server"
+                && localSoloVramMb > 0
+                && saved.ActiveModel.SizeBytes > (long)(localSoloVramMb * 0.85 * 1024.0 * 1024.0);
+
+            if (needsClusterPipeline)
+            {
+                bool pipelineOk = await TryApplyViaClusterPipelineAsync(saved, ct);
+                if (pipelineOk)
+                {
+                    try { if (File.Exists(engBakPath)) File.Delete(engBakPath); } catch { }
+                    return new EngineApplyResult(
+                        true,
+                        $"Engine ready (PipelineSplit): {saved.ActiveModel.Tag} across cluster GPUs ({saved.Slots.ResolvedCount} slots).",
+                        saved);
+                }
+            }
+
             var (exitCode, stderr) = await RunSwitchEngineAsync(
                 engineDir,
                 new[] { "--engine", engineTarget },
@@ -305,6 +347,8 @@ public sealed class EngineOrchestratorService
 
             if (healthy)
             {
+                if (isClusterServer)
+                    _ = TriggerClusterRebalanceFireAndForgetAsync();
                 try { if (File.Exists(engBakPath)) File.Delete(engBakPath); } catch { }
                 return new EngineApplyResult(
                     true,
@@ -472,5 +516,101 @@ public sealed class EngineOrchestratorService
             await Task.Delay(500, ct);
         }
         return false;
+    }
+
+    private async Task<bool> TryApplyViaClusterPipelineAsync(OfloConfig targetConfig, CancellationToken ct)
+    {
+        if (SwitchRunnerOverride != null) return false;
+        try
+        {
+            string token = (_configStore.LoadSecrets().HostAuthToken ?? "").Trim();
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+
+            // Confirm cluster daemon :11438 has at least one online contributing RPC-ready remote worker
+            using (var stReq = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:11438/oflo/cluster/status"))
+            {
+                if (!string.IsNullOrEmpty(token))
+                    stReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+                using var stResp = await http.SendAsync(stReq, ct);
+                if (!stResp.IsSuccessStatusCode) return false;
+                using var doc = System.Text.Json.JsonDocument.Parse(await stResp.Content.ReadAsStringAsync(ct));
+                bool hasRpcWorker = false;
+                if (doc.RootElement.TryGetProperty("leases", out var leases) && leases.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    foreach (var l in leases.EnumerateArray())
+                    {
+                        if (l.TryGetProperty("capability", out var cap)
+                            && cap.TryGetProperty("online", out var on) && on.ValueKind == System.Text.Json.JsonValueKind.True
+                            && cap.TryGetProperty("contributeHardware", out var ch) && ch.ValueKind == System.Text.Json.JsonValueKind.True
+                            && cap.TryGetProperty("rpcServerReady", out var rr) && rr.ValueKind == System.Text.Json.JsonValueKind.True)
+                        {
+                            hasRpcWorker = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasRpcWorker) return false;
+            }
+
+            // Trigger immediate ModelChanged reconcile -> PipelineSplit (--rpc --split-mode layer --tensor-split ...)
+            using (var rbReq = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:11438/oflo/cluster/rebalance"))
+            {
+                if (!string.IsNullOrEmpty(token))
+                    rbReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+                rbReq.Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
+                using var rbResp = await http.SendAsync(rbReq, ct);
+                if (!rbResp.IsSuccessStatusCode) return false;
+            }
+
+            // Wait up to 90s for PipelineSplit llama-server + jstack-router to become healthy with the new model
+            string wantTag = (targetConfig.ActiveModel.Tag ?? "").Trim();
+            for (int i = 0; i < 90; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.Delay(1000, ct);
+                try
+                {
+                    using var cReq = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:11438/oflo/cluster/status");
+                    if (!string.IsNullOrEmpty(token))
+                        cReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+                    using var cResp = await http.SendAsync(cReq, ct);
+                    if (!cResp.IsSuccessStatusCode) continue;
+                    using var cDoc = System.Text.Json.JsonDocument.Parse(await cResp.Content.ReadAsStringAsync(ct));
+                    string poolMode = cDoc.RootElement.TryGetProperty("inferencePoolMode", out var pm) ? (pm.GetString() ?? "") : "";
+                    bool isPipelineMode = poolMode.Equals("pipeline_split", StringComparison.OrdinalIgnoreCase)
+                        || poolMode.Equals("wired_rpc", StringComparison.OrdinalIgnoreCase)
+                        || poolMode.Equals("wifi_rpc", StringComparison.OrdinalIgnoreCase);
+                    if (!isPipelineMode) continue;
+
+                    using var rResp = await http.GetAsync("http://127.0.0.1:11434/router/status", ct);
+                    if (!rResp.IsSuccessStatusCode) continue;
+                    using var rDoc = System.Text.Json.JsonDocument.Parse(await rResp.Content.ReadAsStringAsync(ct));
+                    string liveModel = rDoc.RootElement.TryGetProperty("model", out var lm) ? (lm.GetString() ?? "") : "";
+                    if (string.IsNullOrEmpty(wantTag) || liveModel.Equals(wantTag, StringComparison.OrdinalIgnoreCase))
+                    {
+                        using var hResp = await http.GetAsync("http://127.0.0.1:11436/health", ct);
+                        if (hResp.IsSuccessStatusCode) return true;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private async Task TriggerClusterRebalanceFireAndForgetAsync()
+    {
+        try
+        {
+            string token = (_configStore.LoadSecrets().HostAuthToken ?? "").Trim();
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            using var req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:11438/oflo/cluster/rebalance");
+            if (!string.IsNullOrEmpty(token))
+                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            req.Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
+            using var _ = await http.SendAsync(req);
+        }
+        catch { }
     }
 }

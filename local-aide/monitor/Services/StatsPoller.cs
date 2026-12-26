@@ -273,8 +273,33 @@ public sealed class StatsPoller : IDisposable
             : _hostServer.HandleTrainStop(forceStop);
         if (status.StartsWith("200", StringComparison.Ordinal) || status.StartsWith("409", StringComparison.Ordinal))
             return true;
-        error = $"{status}: {body}";
+        error = ExtractActionErrorDetail(status, body);
         return false;
+    }
+
+    internal static string ExtractActionErrorDetail(string status, string body)
+    {
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var key in new[] { "clusterError", "cluster_error", "error", "message" })
+                    {
+                        if (doc.RootElement.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.String)
+                        {
+                            string s = (el.GetString() ?? "").Trim();
+                            if (!string.IsNullOrEmpty(s))
+                                return s;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+        return $"{status}: {body}";
     }
 
     public ClusterDaemonService? ClusterDaemon { get; set; }
@@ -321,13 +346,25 @@ public sealed class StatsPoller : IDisposable
 
         var effectiveLocalStatus = localStatus ?? status;
         bool hasLeases = status?.Leases is { Count: > 0 };
+        bool hasTrainingDevices = status?.Training?.Devices is { Count: > 0 };
         bool hasLocalWorkerFields = effectiveLocalStatus != null
             && (!string.IsNullOrWhiteSpace(effectiveLocalStatus.LocalWorkerPhase)
                 || !string.IsNullOrWhiteSpace(effectiveLocalStatus.LocalWorkerError)
                 || effectiveLocalStatus.LocalWorkerThroughput.HasValue);
         bool hasLiveLocalGpu = liveLocalGpu is { Available: true, VramTotalMb: > 0 };
 
-        if (!hasLeases && !hasLocalWorkerFields && !hasLiveLocalGpu)
+        // Always bridge container training metadata & loud errors from Rust :11438 status into TrainingStatus
+        if (snap.TrainingStatus != null && status != null)
+        {
+            LanStatsServer.OverlayLiveClusterTrainingIntoStatus(snap.TrainingStatus, status);
+            if (!string.IsNullOrWhiteSpace(localStatus?.LocalWorkerError)
+                && string.IsNullOrWhiteSpace(snap.TrainingStatus.ClusterError))
+            {
+                snap.TrainingStatus.ClusterError = localStatus!.LocalWorkerError!.Trim();
+            }
+        }
+
+        if (!hasLeases && !hasTrainingDevices && !hasLocalWorkerFields && !hasLiveLocalGpu)
         {
             if (snap.ContributingNodes is { Count: > 1 })
                 snap.ContributingNodes = ClusterTelemetryFormatter.DeduplicateContributingNodes(snap.ContributingNodes);
@@ -452,7 +489,8 @@ public sealed class StatsPoller : IDisposable
                     CurrentStackSps = projected.CurrentStackSps ?? node.CurrentStackSps,
                     MonotonicSpeedupPct = projected.MonotonicSpeedupPct ?? node.MonotonicSpeedupPct,
                     AutoReroutedReason = !string.IsNullOrWhiteSpace(projected.AutoReroutedReason) ? projected.AutoReroutedReason : node.AutoReroutedReason,
-                    BoundCoordinatorEndpoints = (projected.BoundCoordinatorEndpoints is { Count: > 0 }) ? projected.BoundCoordinatorEndpoints : node.BoundCoordinatorEndpoints
+                    BoundCoordinatorEndpoints = (projected.BoundCoordinatorEndpoints is { Count: > 0 }) ? projected.BoundCoordinatorEndpoints : node.BoundCoordinatorEndpoints,
+                    DeviceBackend = !string.IsNullOrWhiteSpace(projected.DeviceBackend) ? projected.DeviceBackend : node.DeviceBackend
                 });
             }
             else
@@ -465,6 +503,12 @@ public sealed class StatsPoller : IDisposable
         {
             if (matchedLeaseIndices.Contains(i)) continue;
             result.Add(projectedLeases[i]);
+        }
+
+        // Overlay live container training per-device telemetry (real CUDA/ROCm/XPU/MPS/CPU util, VRAM, link RTT/Mbps & errors)
+        if (hasTrainingDevices)
+        {
+            result = LanStatsServer.MergeContainerDeviceTelemetryIntoNodes(result, status!.Training!.Devices, localMachine);
         }
 
         // Deduplicate merged remote /stats + :11438 leases before overlaying live local GPU metrics
@@ -685,6 +729,12 @@ public sealed class StatsPoller : IDisposable
                         _clusterStatusMissStreak = 0;
                         LatestClusterStatus = res.Data;
                         var errs = new List<string>();
+                        if (!string.IsNullOrWhiteSpace(res.Data.ClusterError))
+                            errs.Add(res.Data.ClusterError!.Trim());
+                        if (!string.IsNullOrWhiteSpace(res.Data.Training?.ClusterError))
+                            errs.Add(res.Data.Training!.ClusterError!.Trim());
+                        else if (!string.IsNullOrWhiteSpace(res.Data.Training?.LastError))
+                            errs.Add(res.Data.Training!.LastError!.Trim());
                         if (res.Data.ClusterErrors is { Count: > 0 })
                             errs.AddRange(res.Data.ClusterErrors);
                         if (!string.IsNullOrWhiteSpace(LatestLocalClusterStatus?.LocalWorkerError))

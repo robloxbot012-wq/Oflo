@@ -853,6 +853,7 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
                     total_rounds: rounds,
                     include_contributing_host: None,
                     nodes: None,
+                    ..ClusterTrainingPlanRequest::default()
                 };
                 let res = client
                     .post_cluster_train_plan(&req, &host, Some(port), None, allow_ll)
@@ -879,6 +880,7 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
                     total_rounds: rounds,
                     include_contributing_host: None,
                     nodes: None,
+                    ..ClusterTrainingPlanRequest::default()
                 };
                 let res = client
                     .post_cluster_train_plan(&req, &host, Some(port), None, allow_ll)
@@ -941,6 +943,7 @@ async fn run_cluster_train_cli(args: &[String]) -> i32 {
                 total_rounds: flag_value(rest, "--rounds").and_then(|s| s.parse::<u32>().ok()),
                 include_contributing_host: None,
                 nodes: None,
+                ..ClusterTrainingPlanRequest::default()
             };
             let res = client
                 .post_cluster_train_start(&req, &host, Some(port), None, allow_ll)
@@ -1041,6 +1044,7 @@ pub async fn run_cluster_daemon_cli(args: &[String], is_worker: bool) -> i32 {
     let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
     let sm = Arc::new(ServerModeController::new(None, None).with_repo_root(store.resolve_repo_root()));
     let sup = Arc::new(ClusterSupervisorState::new(Arc::clone(&store), Arc::clone(&pairing), sm));
+    sup.enable_live_container_training(true);
 
     // Register training-staging bundle and active base model on coordinator when available
     let bundle_dir = flag_value(args, "--bundle-source")

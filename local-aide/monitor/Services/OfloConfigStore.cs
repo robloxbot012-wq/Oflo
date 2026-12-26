@@ -957,12 +957,13 @@ public sealed class OfloConfigStore
                             var arr = new JsonArray();
                             foreach (var p in cfg.ActiveModel.GgufPaths) arr.Add(p);
                             obj["modelShardPaths"] = arr;
+                            obj["modelPath"] = cfg.ActiveModel.GgufPaths[0];
                         }
                     }
                     obj["nParallel"] = cfg.Slots.ResolvedCount;
                     obj["ctxTotal"] = cfg.Slots.CtxTotalTokens;
                     obj["kvUnifiedPerSlot"] = cfg.Slots.KvPerSlotTokens;
-                    obj["kvType"] = string.IsNullOrWhiteSpace(cfg.Slots.KvCacheType) ? "q8_0" : cfg.Slots.KvCacheType;
+                    obj["kvType"] = cfg.Slots.EffectiveKvCacheType;
                     obj["ollamaModelsDir"] = ResolveDefaultOllamaModelsDir(cfg);
                     obj["ollamaBlobsDir"] = Path.Combine(ResolveDefaultOllamaModelsDir(cfg), "blobs");
                     WriteJsonAtomic(engPath, obj);

@@ -34,6 +34,8 @@
     <EmbeddedResource Remove="Tests\**;rust-engine\**" />
   </ItemGroup>
   <ItemGroup>
+    <Resource Include="Shaders\LiquidGlassLens.ps" />
+    <Resource Include="Assets\Fonts\*.otf" />
     <EmbeddedResource Include="..\..\harnesses.json" Link="Assets\harnesses.json" />
     <EmbeddedResource Include="..\..\rust\oflo-core\assets\pricing-baseline.json" Link="Assets\pricing-baseline.json" />
   </ItemGroup>

@@ -27,8 +27,8 @@
                         Background="{DynamicResource TintLocalBg}"
                         BorderBrush="{DynamicResource SignalLocal}"
                         BorderThickness="1"
-                        CornerRadius="0"
-                        Padding="5,0"
+                        CornerRadius="{StaticResource RadiusCapsule}"
+                        Padding="7,1"
                         Margin="8,0,0,0"
                         VerticalAlignment="Center">
                     <TextBlock x:Name="NodeCountBadgeText"

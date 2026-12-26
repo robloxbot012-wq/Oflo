@@ -15,6 +15,15 @@ public readonly record struct SpringSpec(double DampingRatio, double ResponseSec
 
     /// <summary>Under-damped momentum spring: ONLY for flick/drag release (MiniBar snap).</summary>
     public static readonly SpringSpec MomentumSnap = new(0.80, 0.36);
+
+    /// <summary>Apple Liquid Glass droplet glide: crisp, tightly connected, zero sluggishness.</summary>
+    public static readonly SpringSpec LiquidGlass = new(0.92, 0.15);
+
+    /// <summary>Viscous optical light refraction spring for cursor-tracked specular caustics and Fresnel rims.</summary>
+    public static readonly SpringSpec LiquidLight = new(1.0, 0.22);
+
+    /// <summary>Tactile glass gel lift / press compression spring.</summary>
+    public static readonly SpringSpec LiquidLift = new(0.86, 0.16);
 }
 
 public readonly record struct SpringState(double Position, double Velocity, bool IsSettled);
@@ -93,4 +102,24 @@ public static class SpringSolver
     /// <summary>Apple progressive boundary rubber-banding.</summary>
     public static double RubberBand(double overshoot, double dimension, double constant = 0.55)
         => (overshoot * dimension * constant) / (dimension + constant * Math.Abs(overshoot));
+
+    /// <summary>
+    /// Volume-conserving hydrodynamic squash &amp; stretch for a moving Liquid Glass droplet.
+    /// Returns (majorScale, minorScale) where majorScale expands along velocity and minorScale subtly compresses.
+    /// </summary>
+    public static (double MajorScale, double MinorScale) ComputeHydrodynamicDeformation(
+        double velocityPxPerSec,
+        double maxStretch = 0.085,
+        double velocityScale = 2400.0)
+    {
+        double speed = Math.Abs(velocityPxPerSec);
+        if (speed < 12.0 || maxStretch <= 0.0 || velocityScale <= 0.0)
+            return (1.0, 1.0);
+
+        // Smooth hyperbolic saturation (tanh) so gentle slides flex softly and fast flicks cap cleanly
+        double stretch = maxStretch * Math.Tanh(speed / velocityScale);
+        double major = 1.0 + stretch;
+        double minor = 1.0 / (1.0 + stretch * 0.58);
+        return (major, minor);
+    }
 }

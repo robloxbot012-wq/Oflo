@@ -685,6 +685,19 @@ async fn run_daemon(cli: NodeDaemonConfig) -> i32 {
     );
     sup_inner.training_capable = true;
     let sup = Arc::new(sup_inner);
+    sup.enable_live_container_training(true);
+    let hw_probe = oflo_core::cluster::container_train::detect_local_hardware();
+    let docker_probe = oflo_core::cluster::container_train::probe_docker_runtime(
+        hw_probe.primary_backend,
+        true,
+        false,
+    );
+    eprintln!(
+        "[oflo-node] Container training ready (hardware={}, runtime={}, image={})",
+        hw_probe.primary_backend.as_str(),
+        docker_probe.recommended_mode.as_str(),
+        docker_probe.image_tag
+    );
 
     // Advertise dedicated cluster node over multi-NIC UDP :11437 (wired/direct-Ethernet + RFC1918)
     let discovery = LanDiscoveryService::new(DISCOVERY_PORT);
@@ -1210,5 +1223,184 @@ mod tests {
         assert_eq!(store.load_secrets().paired_host_token, "a".repeat(64));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn node_appliance_executes_container_train_worker_and_handles_drain_restore_rpcs() {
+        use oflo_core::cluster::container_train::{
+            BoxFuture, ContainerLaunchSpec, ContainerProcessLauncher, InferenceDrainHooks,
+            InferenceDrainResult, WorkerDrainTarget,
+        };
+        use oflo_core::cluster::models::{
+            HeartbeatDirective, InferenceRole, LeaseState, TrainingTier, WorkUnitSpec,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountedDrain {
+            drain_calls: Arc<AtomicUsize>,
+        }
+        impl InferenceDrainHooks for CountedDrain {
+            fn drain_local(&self) -> BoxFuture<'_, InferenceDrainResult> {
+                let c = Arc::clone(&self.drain_calls);
+                Box::pin(async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    InferenceDrainResult {
+                        node_id: "node-appliance".into(),
+                        target_ip: Some("127.0.0.1".into()),
+                        ok: true,
+                        stopped_processes: vec!["rpc-server.exe".into()],
+                        vram_free_mb_after: Some(11_800),
+                        error: None,
+                    }
+                })
+            }
+            fn drain_remote_worker(&self, t: WorkerDrainTarget) -> BoxFuture<'_, InferenceDrainResult> {
+                Box::pin(async move {
+                    InferenceDrainResult {
+                        node_id: t.node_id,
+                        target_ip: Some(t.peer_ip),
+                        ok: true,
+                        stopped_processes: Vec::new(),
+                        vram_free_mb_after: None,
+                        error: None,
+                    }
+                })
+            }
+            fn restore_local(&self) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn restore_remote_worker(&self, _: WorkerDrainTarget) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct NoopWorkerLaunch {
+            launches: Arc<AtomicUsize>,
+        }
+        impl ContainerProcessLauncher for NoopWorkerLaunch {
+            fn launch(
+                &self,
+                _spec: &ContainerLaunchSpec,
+                _log_file: &Path,
+            ) -> Result<Option<oflo_core::cluster::supervisor::ZeroZombieChildGuard>, String> {
+                self.launches.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            fn cleanup_container(&self, _name: &str) {}
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = Arc::new(OfloConfigStore::new(&state_dir, None));
+        let _ = store.ensure_host_auth_token();
+        let pairing = Arc::new(LanPairingManager::new(Arc::clone(&store)));
+        let sm = Arc::new(ServerModeController::new(None, Some(state_dir.clone())));
+        let sup = Arc::new(ClusterSupervisorState::new(store, pairing, sm));
+
+        let drain_calls = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let wcfg = WorkerAgentConfig::default_for_node(
+            "http://127.0.0.1:11438".into(),
+            "0123456789abcdef0123456789abcdef".into(),
+            sup.node_id.clone(),
+            "APPLIANCE-NODE".into(),
+            "node".into(),
+            state_dir,
+            tmp.path().join("engine"),
+        );
+        let agent = Arc::new(oflo_core::cluster::worker_agent::WorkerAgent::new_with_workspace(
+            wcfg,
+            tmp.path().join("workspace"),
+            100_000_000_000,
+            Arc::clone(&sup.worker_wake_notify),
+        ));
+        agent.set_container_hooks(
+            Arc::new(NoopWorkerLaunch {
+                launches: Arc::clone(&launches),
+            }),
+            Arc::new(CountedDrain {
+                drain_calls: Arc::clone(&drain_calls),
+            }),
+        );
+        sup.attach_worker_control(agent.control_handle());
+
+        let (addr, tx, handle) = start_cluster_daemon(
+            Arc::clone(&sup),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .await
+        .unwrap();
+
+        // 1. Coordinator pre-flight drain RPC drains local inference on the appliance
+        let client = reqwest::Client::new();
+        let drain_resp: serde_json::Value = client
+            .post(format!("http://{addr}/oflo/cluster/worker/drain-inference"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(drain_resp["ok"], true);
+        assert_eq!(drain_resp["drained"], true);
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Appliance WorkerAgent executes WorkUnitSpec::ContainerTrainWorker directive
+        let dir = HeartbeatDirective {
+            ok: true,
+            cluster_epoch: 2,
+            lease_state: LeaseState::Active,
+            lease_ttl_sec: 12,
+            expires_utc: Utc::now() + chrono::Duration::seconds(12),
+            next_heartbeat_sec: 3,
+            assigned_training_tier: TrainingTier::FullGpu,
+            assigned_inference_role: InferenceRole::Offline,
+            work_unit_id: Some("node-ct-1".into()),
+            work_unit: WorkUnitSpec::ContainerTrainWorker {
+                run_id: "node-ct-1".into(),
+                coordinator_host: "169.254.42.10".into(),
+                control_port: 29500,
+                tensor_port: 29510,
+                expected_nodes: 2,
+                workload: "grpo".into(),
+                trainer_backend: "native".into(),
+                parallelism_mode: "weighted_diloco".into(),
+                cluster_token: "abcdef0123456789abcdef0123456789".into(),
+                image_tag: None,
+                runtime_mode: Some("docker_nat".into()),
+                advertise_ip: Some("169.254.42.11".into()),
+                drain_inference_before_launch: true,
+            },
+            training_bundle_version: None,
+            engine_bundle_version: None,
+            desired_model_digest: None,
+            desired_model_tag: None,
+            coordinator_base_url: None,
+            effective_link_class: Some(WireLinkClass::EthernetDirect),
+            preferred_delta_format: None,
+            message: "launch container train".into(),
+        };
+        agent.apply_directive(&dir).await;
+        assert_eq!(agent.snapshot().phase, WorkerPhase::Training);
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // 3. Coordinator post-training restore RPC stops training container & readies appliance
+        let restore_resp: serde_json::Value = client
+            .post(format!("http://{addr}/oflo/cluster/worker/restore-inference"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restore_resp["ok"], true);
+        assert_eq!(restore_resp["restored"], true);
+        assert_eq!(agent.snapshot().phase, WorkerPhase::Ready);
+
+        let _ = tx.send(());
+        let _ = handle.await;
     }
 }

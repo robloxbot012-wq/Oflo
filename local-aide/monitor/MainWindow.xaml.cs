@@ -4,6 +4,8 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
@@ -30,8 +32,8 @@ public partial class MainWindow : Window
     private readonly JStackWorkflowCoordinator? _workflowCoord;
     private OfloConfigStore? _ofloConfigStore;
 
-    private readonly SpringChannel _navPillY;
     private readonly SpringChannel _sidebarWidthSpring;
+    private readonly FluidGlassLensController _navLens;
 
     private NavSection _activeSection = NavSection.Workflow;
     private TimeWindow _activeWindow = TimeWindow.Days7;
@@ -56,13 +58,19 @@ public partial class MainWindow : Window
         _githubCollector = githubCollector;
         _workflowCoord = workflowCoord;
 
-        ThemeManager.Instance.RegisterWindow(this, BackdropKind.None);
+        ThemeManager.Instance.RegisterWindow(this, BackdropKind.Tabbed);
         ThemeManager.Instance.ThemeChanged += _ => Dispatcher.BeginInvoke(new Action(UpdateThemeToggleLabel));
         UpdateThemeToggleLabel();
         BrandVersionText.Text = FormatBrandVersionLabel(AutoUpdateService.ResolveCurrentAssemblyVersion());
 
-        _navPillY = new SpringChannel(0.0, y => ActiveNavPillTransform.Y = y, SpringSpec.Indicator, 0.05, 0.05);
-        _sidebarWidthSpring = new SpringChannel(206.0, w => SidebarColumn.Width = new GridLength(Math.Max(58.0, w)), SpringSpec.UiDefault, 0.2, 0.5);
+        _navLens = new FluidGlassLensController(ActiveNavPill, FluidLensAxis.Vertical, animateWidth: false, glareElement: ActiveNavPillGlare);
+        _sidebarWidthSpring = new SpringChannel(232.0, w => SidebarColumn.Width = new GridLength(Math.Max(74.0, w)), SpringSpec.UiDefault, 0.2, 0.5);
+        AddHandler(UIElement.PreviewMouseWheelEvent, new MouseWheelEventHandler(OnGlobalPreviewMouseWheel), handledEventsToo: false);
+        SettingsOverlay.IsVisibleChanged += (_, _) =>
+        {
+            if (SettingsOverlay.Visibility != Visibility.Visible)
+                MoveNavPillToButton(GetActiveSectionButton(), animate: true);
+        };
 
         LocalPanel.AttachPoller(_poller);
         LocalPanel.OpenTrainingScheduleSettingsRequested += () => OpenSettings("training");
@@ -259,6 +267,7 @@ public partial class MainWindow : Window
     {
         if (_settingsStore != null && _cloudCoord != null)
         {
+            MoveNavPillToButton(SettingsBtn, animate: true);
             SettingsOverlay.Open(_settingsStore, _cloudCoord);
             if (!string.IsNullOrWhiteSpace(initialTab))
                 SettingsOverlay.SelectTab(initialTab);
@@ -306,7 +315,7 @@ public partial class MainWindow : Window
     private void NavCloud_Click(object sender, RoutedEventArgs e) => NavigateTo(NavSection.Cloud);
     private void NavGitHub_Click(object sender, RoutedEventArgs e) => NavigateTo(NavSection.GitHub);
     private void SettingsButton_Click(object sender, RoutedEventArgs e) => OpenSettings();
-    private void SidebarRoleButton_Click(object sender, RoutedEventArgs e) => OpenSettings("connect");
+    private void SidebarRoleButton_Click(object sender, RoutedEventArgs e) => OpenSettings("network");
     private void MiniBarButton_Click(object sender, RoutedEventArgs e) => (System.Windows.Application.Current as App)?.ToggleMiniBar();
 
     private void OnOfloStoreConfigChanged(OfloConfig cfg)
@@ -316,55 +325,47 @@ public partial class MainWindow : Window
 
     private void UpdateSidebarRoleBadge(OfloConfig cfg)
     {
+        SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, "BorderHairline");
         if (cfg.Role == OfloRole.Cluster)
         {
             bool isServer = OfloConfigStore.IsClusterServer(cfg);
             if (isServer)
             {
-                SidebarRoleText.Text = "ROLE: CLUSTER SERVER";
-                SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, "SignalLocal");
+                SidebarRoleText.Text = "Cluster Server";
                 SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, "SignalLocal");
-                SidebarRoleBtn.ToolTip = "This PC is the Main Server PC for LAN Cluster (:11438). Dictates unified models & coordinates the cluster pool.";
+                SidebarRoleBtn.ToolTip = "Main Server for Multi-Node GPU Pool (:11438).";
             }
             else
             {
                 bool paired = OfloConfigStore.ResolveEngineTargetMode(cfg) == EngineTargetMode.ClientPaired;
                 bool contrib = cfg.Cluster?.ContributeHostHardware == true;
-                SidebarRoleText.Text = contrib ? "ROLE: CLUSTER HOST (POOL)" : "ROLE: CLUSTER HOST";
-                SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, paired ? "SignalLocal" : "SignalWarning");
+                SidebarRoleText.Text = contrib ? "Cluster Host (Pool)" : "Cluster Host";
                 SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, paired ? "SignalLocal" : "SignalWarning");
-                string serverNote = paired && cfg.LanHost != null
-                    ? $"Connected to Main Server PC {cfg.LanHost.Ip}"
-                    : "Not paired to Main Server PC yet";
-                string contribNote = contrib
-                    ? "Contributing local GPU & RAM to cluster pool."
-                    : "Consume-only (showing Server PC + cluster-only GPUs only).";
-                SidebarRoleBtn.ToolTip = $"Cluster Workstation Host — {serverNote}. {contribNote}";
+                SidebarRoleBtn.ToolTip = paired && cfg.LanHost != null
+                    ? $"Connected to Main Server {cfg.LanHost.Ip}"
+                    : "Not paired to Main Server";
             }
         }
         else if (cfg.Role == OfloRole.Host)
         {
-            SidebarRoleText.Text = "ROLE: GPU SERVER";
-            SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, "SignalLocal");
+            SidebarRoleText.Text = "Main Server";
             SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, "SignalLocal");
-            SidebarRoleBtn.ToolTip = "This PC is GPU SERVER (:11435). Click to open Connect settings & pairing PIN.";
+            SidebarRoleBtn.ToolTip = "Main Server (:11435). Click to manage network & pairing.";
         }
         else if (cfg.Role == OfloRole.Client)
         {
             bool paired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
-            SidebarRoleText.Text = "ROLE: CLIENT PC";
-            SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, paired ? "SignalLocal" : "SignalWarning");
+            SidebarRoleText.Text = "Client PC";
             SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, paired ? "SignalLocal" : "SignalWarning");
             SidebarRoleBtn.ToolTip = paired
-                ? $"This PC is CLIENT PC connected to GPU Server {cfg.LanHost!.Ip}. Click to manage connection."
-                : "This PC is CLIENT PC (unpaired). Click to scan LAN & connect to your GPU Server.";
+                ? $"Client PC connected to {cfg.LanHost!.Ip}"
+                : "Client PC (unpaired)";
         }
         else
         {
-            SidebarRoleText.Text = "ROLE: THIS PC ONLY";
-            SidebarRoleBtn.SetResourceReference(Control.BorderBrushProperty, "BorderStrong");
-            SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, "TextPrimary");
-            SidebarRoleBtn.ToolTip = "This PC is THIS PC ONLY on 127.0.0.1. Click to switch to GPU SERVER or CLIENT PC.";
+            SidebarRoleText.Text = "Standalone";
+            SidebarRoleBtn.SetResourceReference(Control.ForegroundProperty, "TextSecondary");
+            SidebarRoleBtn.ToolTip = "Standalone on 127.0.0.1. Click to configure network mode.";
         }
     }
 
@@ -382,7 +383,11 @@ public partial class MainWindow : Window
 
     private void UpdateThemeToggleLabel()
     {
-        ThemeQuickToggleBtn.Content = ThemeManager.Instance.IsDark ? "[DARK]" : "[PAPER]";
+        bool isDark = ThemeManager.Instance.IsDark;
+        if (ThemeToggleLabel != null)
+            ThemeToggleLabel.Text = isDark ? "Dark" : "Light";
+        if (ThemeToggleIcon != null && TryFindResource(isDark ? "IconThemeDark" : "IconThemeLight") is System.Windows.Media.Geometry geo)
+            ThemeToggleIcon.Data = geo;
     }
 
     public static string FormatBrandVersionLabel(string? rawVersion)
@@ -390,7 +395,7 @@ public partial class MainWindow : Window
         string normalized = AutoUpdateService.NormalizeSemVer(rawVersion);
         if (normalized == "0.0.0")
             normalized = AutoUpdateService.ResolveCurrentAssemblyVersion();
-        return $"[v{normalized}]";
+        return $"v{normalized}";
     }
 
     private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await RefreshAllAsync();
@@ -419,10 +424,12 @@ public partial class MainWindow : Window
             SetSidebarCollapsed(shouldCollapse, animate: true);
     }
 
+    public void SetSidebarCollapsedForCapture(bool collapsed) => SetSidebarCollapsed(collapsed, animate: false);
+
     private void SetSidebarCollapsed(bool collapsed, bool animate)
     {
         _sidebarCollapsed = collapsed;
-        double targetW = collapsed ? 62.0 : 206.0;
+        double targetW = collapsed ? 76.0 : 232.0;
         if (animate) _sidebarWidthSpring.SetTarget(targetW, SpringSpec.UiDefault);
         else _sidebarWidthSpring.SetImmediate(targetW);
 
@@ -433,11 +440,27 @@ public partial class MainWindow : Window
         NavLocalLabel.Visibility = vis;
         NavCloudLabel.Visibility = vis;
         NavGitHubLabel.Visibility = vis;
+        NavSettingsLabel.Visibility = vis;
+        SidebarUtilityPanel.Visibility = vis;
         SidebarStatusCard.Visibility = vis;
     }
 
     private void ApplySection(bool animate)
     {
+        var buttons = new[] { NavWorkflowButton, NavOverviewButton, NavLocalButton, NavCloudButton, NavGitHubButton };
+        int idx = (int)_activeSection;
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            bool active = i == idx;
+            buttons[i].FontWeight = active ? FontWeights.Bold : FontWeights.Medium;
+            buttons[i].SetResourceReference(Control.ForegroundProperty, active ? "TextPrimary" : "TextSecondary");
+        }
+        SettingsBtn.FontWeight = FontWeights.Medium;
+        SettingsBtn.SetResourceReference(Control.ForegroundProperty, "TextSecondary");
+
+        // Launch GPU slide BEFORE toggling heavy page subtrees for zero perceived input latency
+        MoveNavPillToButton(buttons[idx], animate);
+
         WorkflowPanel.Visibility = _activeSection == NavSection.Workflow ? Visibility.Visible : Visibility.Collapsed;
         OverviewPanel.Visibility = _activeSection == NavSection.Overview ? Visibility.Visible : Visibility.Collapsed;
         LocalPanel.Visibility = _activeSection == NavSection.Local ? Visibility.Visible : Visibility.Collapsed;
@@ -449,33 +472,170 @@ public partial class MainWindow : Window
             ? Visibility.Collapsed
             : Visibility.Visible;
 
-        (PageTitleText.Text, PageSubtitleText.Text) = _activeSection switch
+        PageTitleText.Text = _activeSection switch
         {
-            NavSection.Workflow => ("OFLO WORKFLOW", "Live cloud lead, dynamic local-aide slots, 0-LLM tools & per-chat Graphify"),
-            NavSection.Local => ("LOCAL LLMS & TRAINING", "Local GPU inference slots, scheduled multi-method training (SFT / GRPO / DPO) & saved loss history"),
-            NavSection.Cloud => ("CLOUD AI USAGE", "Connected AI harnesses — per-harness token breakdown & real API value"),
-            NavSection.GitHub => ("GITHUB ACTIVITY", "Pushes, commits & pull requests across repositories"),
-            _ => ("OVERVIEW", "Unified Local vs. Cloud token share, streaks & GitHub pulse")
+            NavSection.Workflow => "Workflow",
+            NavSection.Local => "Local",
+            NavSection.Cloud => "Cloud",
+            NavSection.GitHub => "GitHub",
+            _ => "Overview"
         };
+        PageSubtitleText.Text = "";
+        PageSubtitleText.Visibility = Visibility.Collapsed;
+    }
 
-        var buttons = new[] { NavWorkflowButton, NavOverviewButton, NavLocalButton, NavCloudButton, NavGitHubButton };
-        int idx = (int)_activeSection;
-        for (int i = 0; i < buttons.Length; i++)
+    private Button GetActiveSectionButton() => _activeSection switch
+    {
+        NavSection.Workflow => NavWorkflowButton,
+        NavSection.Local => NavLocalButton,
+        NavSection.Cloud => NavCloudButton,
+        NavSection.GitHub => NavGitHubButton,
+        _ => NavOverviewButton
+    };
+
+    private void MoveNavPillToButton(Button targetBtn, bool animate)
+    {
+        double pillTargetY = ResolveNavButtonOffsetY(targetBtn);
+        bool isSettings = ReferenceEquals(targetBtn, SettingsBtn);
+        SettingsBtn.FontWeight = isSettings ? FontWeights.Bold : FontWeights.Medium;
+        SettingsBtn.SetResourceReference(Control.ForegroundProperty, isSettings ? "TextPrimary" : "TextSecondary");
+
+        if (animate)
+            _navLens.GlideTo(pillTargetY);
+        else
+            _navLens.SnapImmediate(pillTargetY);
+    }
+
+    private void OnGlobalPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Handled || e.Delta == 0) return;
+
+        // Normalize ContentElement (e.g., Run/Span inside TextBlock) up to its hosting Visual so tree walks never break
+        DependencyObject? src = e.OriginalSource as DependencyObject;
+        while (src != null && src is not Visual && src is not System.Windows.Media.Media3D.Visual3D)
+            src = LogicalTreeHelper.GetParent(src);
+
+        // If a ComboBox dropdown popup is open, let WPF scroll the dropdown natively
+        if (Mouse.Captured is ComboBox || (src != null && FindAncestor<ComboBoxItem>(src) != null))
+            return;
+
+        // Only allow a dedicated inner scrollable control (ListBox / RichTextBox, e.g. Activity feed or Training log)
+        // to consume wheel when it actually has vertical overflow AND can still scroll in this direction.
+        var listOrLog = src != null
+            ? (DependencyObject?)FindAncestor<ListBox>(src) ?? FindAncestor<RichTextBox>(src)
+            : null;
+        if (listOrLog != null)
         {
-            bool active = i == idx;
-            buttons[i].FontWeight = active ? FontWeights.Bold : FontWeights.SemiBold;
-            buttons[i].SetResourceReference(Control.ForegroundProperty, active ? "TextPrimary" : "TextSecondary");
+            var innerSv = FindFirstScrollableDescendant(listOrLog, e.Delta);
+            if (innerSv != null)
+            {
+                double innerNext = Math.Clamp(innerSv.VerticalOffset - e.Delta * 0.55, 0.0, innerSv.ScrollableHeight);
+                innerSv.ScrollToVerticalOffset(innerNext);
+                e.Handled = true;
+                return;
+            }
         }
 
-        double pillTargetY = idx * 40.0;
-        if (animate) _navPillY.SetTarget(pillTargetY, SpringSpec.Indicator);
-        else _navPillY.SetImmediate(pillTargetY);
+        // Otherwise, unconditionally drive the active page's primary ScrollViewer from ANYWHERE in the window
+        // (left rail, top header, charts, cards, horizontal pills, read-only text boxes, or empty gutters).
+        DependencyObject activeRoot = SettingsOverlay.Visibility == Visibility.Visible
+            ? SettingsOverlay
+            : _activeSection switch
+            {
+                NavSection.Workflow => WorkflowPanel,
+                NavSection.Local => LocalPanel,
+                NavSection.Cloud => CloudPanel,
+                NavSection.GitHub => GitHubPanel,
+                _ => OverviewPanel
+            };
+
+        var primarySv = FindPrimaryScrollViewer(activeRoot);
+        if (primarySv != null && primarySv.ScrollableHeight > 0.5)
+        {
+            double next = Math.Clamp(primarySv.VerticalOffset - e.Delta * 0.72, 0.0, primarySv.ScrollableHeight);
+            primarySv.ScrollToVerticalOffset(next);
+            e.Handled = true;
+        }
+    }
+
+    private static bool CanScrollVertically(ScrollViewer sv, int delta)
+    {
+        if (sv.Visibility != Visibility.Visible || !sv.IsVisible)
+            return false;
+        if (sv.VerticalScrollBarVisibility == ScrollBarVisibility.Disabled || sv.ScrollableHeight <= 0.5)
+            return false;
+        return delta > 0
+            ? sv.VerticalOffset > 0.5
+            : sv.VerticalOffset < sv.ScrollableHeight - 0.5;
+    }
+
+    private static ScrollViewer? FindPrimaryScrollViewer(DependencyObject? root)
+    {
+        if (root == null) return null;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is UIElement ue && !ue.IsVisible) continue;
+            if (child is ScrollViewer sv && sv.VerticalScrollBarVisibility != ScrollBarVisibility.Disabled && sv.ScrollableHeight > 0.5)
+                return sv;
+            var found = FindPrimaryScrollViewer(child);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static T? FindAncestor<T>(DependencyObject? current) where T : DependencyObject
+    {
+        while (current != null)
+        {
+            if (current is T match) return match;
+            current = current is Visual || current is System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
+        }
+        return null;
+    }
+
+    private static ScrollViewer? FindFirstScrollableDescendant(DependencyObject? root, int delta)
+    {
+        if (root == null) return null;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is UIElement ue && !ue.IsVisible) continue;
+            if (child is ScrollViewer sv && CanScrollVertically(sv, delta))
+                return sv;
+            var found = FindFirstScrollableDescendant(child, delta);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private double ResolveNavButtonOffsetY(Button btn)
+    {
+        if (NavStack.IsLoaded && btn.ActualHeight > 0)
+        {
+            try
+            {
+                return btn.TranslatePoint(new Point(0, 0), NavStack).Y;
+            }
+            catch { }
+        }
+        if (ReferenceEquals(btn, NavWorkflowButton)) return 0.0;
+        if (ReferenceEquals(btn, NavOverviewButton)) return 40.0;
+        if (ReferenceEquals(btn, NavLocalButton)) return 80.0;
+        if (ReferenceEquals(btn, NavCloudButton)) return 120.0;
+        if (ReferenceEquals(btn, NavGitHubButton)) return 160.0;
+        return 213.0; // Settings below 1px hairline + 16px divider margins
     }
 
     private void OnLocalSnapshot(StatsSnapshot s)
     {
         LocalPanel.RenderSnapshot(s);
         OverviewPanel.UpdateLocalSnapshot(s);
+        WorkflowPanel.UpdateLiveStats(s);
         WorkflowPanel.UpdateClusterStatus(
             _poller.LatestClusterStatus ?? _poller.LatestLocalClusterStatus,
             s.Gpu,

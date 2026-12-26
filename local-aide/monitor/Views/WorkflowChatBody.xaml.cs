@@ -1,15 +1,21 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Shapes;
 using LocalAideMonitor.Models;
 using LocalAideMonitor.Services;
+using LocalAideMonitor.Theming;
 
 namespace LocalAideMonitor.Views;
 
 public partial class WorkflowChatBody : UserControl
 {
     private JStackWorkflowCoordinator? _coordinator;
+    private StatsSnapshot? _lastStats;
 
     public event Action? OpenTrainingScheduleRequested;
 
@@ -27,7 +33,15 @@ public partial class WorkflowChatBody : UserControl
             if (_coordinator != null)
                 _ = _coordinator.StopAllLocalAgentsAsync();
         };
+        Loaded += (_, _) =>
+        {
+            ThemeManager.Instance.ThemeChanged += OnThemeChanged;
+            RedrawThroughputSparkline();
+        };
+        Unloaded += (_, _) => ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
     }
+
+    private void OnThemeChanged(AppAppearance _) => RedrawThroughputSparkline();
 
     public void AttachCoordinator(JStackWorkflowCoordinator coordinator)
     {
@@ -41,12 +55,25 @@ public partial class WorkflowChatBody : UserControl
         string? modeBadge = null,
         string? summaryText = null) => WorkflowTree.UpdateClusterGpus(nodes, modeBadge, summaryText);
 
+    public void UpdateLiveStats(StatsSnapshot snap)
+    {
+        _lastStats = snap;
+        double curTps = snap.CurrentTps;
+        double peakTps = Math.Max(snap.PeakTps, snap.TpsHistory.Count > 0 ? snap.TpsHistory.Max() : 0.0);
+
+        ThroughputReadoutText.Text = string.Create(CultureInfo.InvariantCulture, $"{curTps:0.0} tok/s");
+        ThroughputPeakText.Text = string.Create(CultureInfo.InvariantCulture, $"Peak {peakTps:0.0} tok/s");
+        ThroughputGpuSubText.Text = "";
+
+        RedrawThroughputSparkline();
+    }
+
     public void Render(WorkflowChatSnapshot snap, bool engineAvailable, string engineError)
     {
         if (!engineAvailable && !string.IsNullOrWhiteSpace(engineError))
         {
             EngineWarningBanner.Visibility = Visibility.Visible;
-            EngineWarningText.Text = $"[RUST ENGINE UNAVAILABLE] {engineError} — Host PC stats remain live.";
+            EngineWarningText.Text = $"Rust engine unavailable ({engineError}) · Host PC stats remain live.";
         }
         else
         {
@@ -58,5 +85,119 @@ public partial class WorkflowChatBody : UserControl
         LogStream.Render(snap.SessionLogs);
         PromptCmdText.Text = snap.PromptBarCommand;
         PromptStatusText.Text = snap.PromptBarStatus ?? "";
+    }
+
+    private void ThroughputSparkCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
+        => RedrawThroughputSparkline();
+
+    private void RedrawThroughputSparkline()
+    {
+        if (ThroughputSparkCanvas == null) return;
+        ThroughputSparkCanvas.Children.Clear();
+        RenderOptions.SetEdgeMode(ThroughputSparkCanvas, EdgeMode.Unspecified);
+
+        double w = ThroughputSparkCanvas.ActualWidth;
+        double h = ThroughputSparkCanvas.ActualHeight;
+        if (w < 60 || h < 28) return;
+
+        const double padL = 2, padR = 8, padT = 6, padB = 4;
+        double plotW = w - padL - padR;
+        double plotH = h - padT - padB;
+        if (plotW < 20 || plotH < 16) return;
+
+        var gridBrush = TryFindResource("ChartGridStroke") as Brush
+            ?? new SolidColorBrush(Color.FromArgb(32, 245, 245, 247));
+        var labelBrush = TryFindResource("TextTertiary") as Brush
+            ?? new SolidColorBrush(Color.FromRgb(169, 169, 180));
+
+        foreach (double f in new[] { 0.0, 0.5 })
+        {
+            double y = padT + plotH * (1.0 - f);
+            ThroughputSparkCanvas.Children.Add(new Line
+            {
+                X1 = padL,
+                X2 = padL + plotW,
+                Y1 = y,
+                Y2 = y,
+                Stroke = gridBrush,
+                StrokeThickness = 1,
+                Opacity = f == 0.0 ? 0.55 : 0.25
+            });
+        }
+
+        var tps = _lastStats?.TpsHistory;
+        if (tps == null || tps.Count < 2)
+        {
+            var waitLbl = new TextBlock
+            {
+                Text = "Waiting for live throughput samples...",
+                FontSize = 11,
+                Foreground = labelBrush
+            };
+            Canvas.SetLeft(waitLbl, padL + 2);
+            Canvas.SetTop(waitLbl, padT + plotH / 2.0 - 8);
+            ThroughputSparkCanvas.Children.Add(waitLbl);
+            return;
+        }
+
+        var localColor = LocalChartRenderer.GetBrushColor(this, "SignalLocal", Color.FromRgb(110, 196, 136));
+
+        {
+            double yMax = Math.Max(20.0, Math.Ceiling((tps.Max() * 1.18) / 10.0) * 10.0);
+            var tPts = MapSparkPoints(tps, padL, padT, plotW, plotH, yMax);
+
+            var areaGeo = LocalChartRenderer.BuildMonotoneBezierPath(tPts, true, padT + plotH);
+            var grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            grad.GradientStops.Add(new GradientStop(Color.FromArgb(72, localColor.R, localColor.G, localColor.B), 0.0));
+            grad.GradientStops.Add(new GradientStop(Color.FromArgb(18, localColor.R, localColor.G, localColor.B), 0.72));
+            grad.GradientStops.Add(new GradientStop(Color.FromArgb(0, localColor.R, localColor.G, localColor.B), 1.0));
+            ThroughputSparkCanvas.Children.Add(new Path { Data = areaGeo, Fill = grad });
+
+            var lineGeo = LocalChartRenderer.BuildMonotoneBezierPath(tPts, false, 0);
+            ThroughputSparkCanvas.Children.Add(new Path
+            {
+                Data = lineGeo,
+                Stroke = new SolidColorBrush(localColor),
+                StrokeThickness = 2.1,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
+            });
+
+            var lastPt = tPts[^1];
+            var halo = new Ellipse
+            {
+                Width = 11,
+                Height = 11,
+                Fill = new SolidColorBrush(Color.FromArgb(62, localColor.R, localColor.G, localColor.B))
+            };
+            Canvas.SetLeft(halo, lastPt.X - 5.5);
+            Canvas.SetTop(halo, lastPt.Y - 5.5);
+            ThroughputSparkCanvas.Children.Add(halo);
+
+            var dot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = new SolidColorBrush(localColor)
+            };
+            Canvas.SetLeft(dot, lastPt.X - 3);
+            Canvas.SetTop(dot, lastPt.Y - 3);
+            ThroughputSparkCanvas.Children.Add(dot);
+        }
+    }
+
+    private static List<Point> MapSparkPoints(List<double> values, double padL, double padT, double plotW, double plotH, double yMax)
+    {
+        var pts = new List<Point>(values.Count);
+        double denom = Math.Max(1, values.Count - 1);
+        for (int i = 0; i < values.Count; i++)
+        {
+            double x = padL + i * (plotW / denom);
+            double clamped = Math.Clamp(values[i], 0.0, yMax);
+            double y = padT + plotH - (clamped / yMax) * plotH;
+            pts.Add(new Point(x, y));
+        }
+        return pts;
     }
 }

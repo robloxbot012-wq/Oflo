@@ -222,4 +222,98 @@ public class VramSlotCalculatorAndGgufTests
         Assert.Equal(1, low.ResolvedCount);
         Assert.Equal(8, high.ResolvedCount);
     }
+
+    [Fact]
+    public void AutoKvCache_SelectsF16OnAbundantVram_Q8OnBalanced_AndQ4WhenTight_AndNeverEmitsAuto()
+    {
+        // Dense 7B Q4_K_M (~4.5 GB) with plenty of VRAM (24 GB) resolves to f16 in Auto mode
+        var ggufSmall = new GgufHeaderInfo(3, "qwen2", "Q4_K_M", 28, 28, 28, 4, 128, 128, 131072, 0, 0, false, true, 7.0);
+        var abundant = VramSlotCalculator.Calculate(
+            modelSizeBytes: 4_500_000_000L,
+            gguf: ggufSmall,
+            gpuTotalVramMb: 24576,
+            logicalCores: 16,
+            freeSystemRamMb: 32768,
+            mode: SlotAllocationMode.Auto,
+            kvCacheType: "auto",
+            contextMode: ContextWindowMode.Manual,
+            manualContextTokens: 16384);
+        Assert.Equal("auto", abundant.KvCacheType);
+        Assert.Equal("f16", abundant.ResolvedKvCacheType);
+        Assert.Equal("f16", abundant.EffectiveKvCacheType);
+        Assert.NotEqual("auto", abundant.EffectiveKvCacheType);
+
+        // Tight VRAM with large manual context (64K on 12 GB GPU with ~9 GB weights) steps down to q4_0
+        var ggufTight = new GgufHeaderInfo(3, "llama", "Q4_K_M", 32, 32, 32, 8, 128, 128, 131072, 0, 0, false, true, 14.0);
+        var tight = VramSlotCalculator.Calculate(
+            modelSizeBytes: 9_200_000_000L,
+            gguf: ggufTight,
+            gpuTotalVramMb: 12288,
+            logicalCores: 16,
+            freeSystemRamMb: 32768,
+            mode: SlotAllocationMode.Manual,
+            manualCount: 2,
+            kvCacheType: "auto",
+            contextMode: ContextWindowMode.Manual,
+            manualContextTokens: 65536);
+        Assert.Equal("q4_0", tight.ResolvedKvCacheType);
+        Assert.Equal("q4_0", tight.EffectiveKvCacheType);
+        Assert.NotEqual("auto", tight.EffectiveKvCacheType);
+    }
+
+    [Fact]
+    public void ManualContextWindow_ClampsToRangeAndNativeMax_AndSwitchEngineArgsIncludeCtxAndKv()
+    {
+        var gguf = new GgufHeaderInfo(3, "qwen2", "Q4_K_M", 28, 28, 28, 4, 128, 128, 32768, 0, 0, false, true, 7.0);
+        var clampedHigh = VramSlotCalculator.Calculate(
+            modelSizeBytes: 4_500_000_000L,
+            gguf: gguf,
+            gpuTotalVramMb: 24576,
+            logicalCores: 16,
+            freeSystemRamMb: 32768,
+            mode: SlotAllocationMode.Auto,
+            kvCacheType: "auto",
+            contextMode: ContextWindowMode.Manual,
+            manualContextTokens: 131072);
+        Assert.Equal(ContextWindowMode.Manual, clampedHigh.ContextMode);
+        Assert.Equal(32768, clampedHigh.KvPerSlotTokens);
+        Assert.Equal(32768, clampedHigh.ManualContextTokens);
+
+        var clampedLow = VramSlotCalculator.Calculate(
+            modelSizeBytes: 4_500_000_000L,
+            gguf: gguf,
+            gpuTotalVramMb: 24576,
+            logicalCores: 16,
+            freeSystemRamMb: 32768,
+            mode: SlotAllocationMode.Auto,
+            kvCacheType: "q8_0",
+            contextMode: ContextWindowMode.Manual,
+            manualContextTokens: 512);
+        Assert.Equal(4096, clampedLow.KvPerSlotTokens);
+        Assert.Equal("q8_0", clampedLow.EffectiveKvCacheType);
+
+        var argsAuto = LocalAideMonitor.Services.EngineOrchestratorService.BuildRustSwitchEngineArgs(
+            "qwen4-35b:iq4xs",
+            SlotConfig.DefaultAuto with { KvCacheType = "auto", ContextMode = ContextWindowMode.Auto, ManualContextTokens = null });
+        Assert.Equal("switch-engine", argsAuto[0]);
+        Assert.Contains("--kv", argsAuto);
+        Assert.Contains("auto", argsAuto);
+        Assert.Contains("--ctx", argsAuto);
+
+        var argsManual = LocalAideMonitor.Services.EngineOrchestratorService.BuildRustSwitchEngineArgs(
+            "qwen4-35b:iq4xs",
+            SlotConfig.DefaultAuto with
+            {
+                Mode = SlotAllocationMode.Manual,
+                ManualCount = 3,
+                ResolvedCount = 3,
+                KvCacheType = "q4_0",
+                ContextMode = ContextWindowMode.Manual,
+                ManualContextTokens = 65536
+            });
+        int ctxIdx = Array.IndexOf(argsManual, "--ctx");
+        Assert.True(ctxIdx >= 0 && argsManual[ctxIdx + 1] == "65536");
+        int kvIdx = Array.IndexOf(argsManual, "--kv");
+        Assert.True(kvIdx >= 0 && argsManual[kvIdx + 1] == "q4_0");
+    }
 }

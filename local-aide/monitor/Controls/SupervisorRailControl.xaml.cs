@@ -15,6 +15,8 @@ namespace LocalAideMonitor.Controls;
 
 public partial class SupervisorRailControl : UserControl
 {
+    private static readonly string[] RouteModes = { "low", "medium", "aggressive" };
+
     private OfloConfigStore? _subscribedStore;
     private SupervisorRailState? _lastRenderedState;
     public event Action? OpenTrainingScheduleRequested;
@@ -22,6 +24,8 @@ public partial class SupervisorRailControl : UserControl
     public SupervisorRailControl()
     {
         InitializeComponent();
+        RouteModeSegmented.SetItems("Low", "Med", "Agg");
+        RouteModeSegmented.SelectionChanged += OnRouteModeSegmentChanged;
         Loaded += (_, _) =>
         {
             EnsureConfigStoreSubscription();
@@ -96,34 +100,19 @@ public partial class SupervisorRailControl : UserControl
     {
         if (!IsInitialized) return;
         string mode = RoutingPolicyConfig.NormalizeMode(rawMode);
-        ApplyPillVisual(RouteLowBtn, isActive: mode == "low", activeBrushKey: "SignalCloud", activeTintKey: "TintBlueBg");
-        ApplyPillVisual(RouteMedBtn, isActive: mode == "medium", activeBrushKey: "SignalLocal", activeTintKey: "TintLocalBg");
-        ApplyPillVisual(RouteAggBtn, isActive: mode == "aggressive", activeBrushKey: "SignalWarning", activeTintKey: "TintWarningBg");
+        int idx = mode switch
+        {
+            "low" => 0,
+            "aggressive" => 2,
+            _ => 1
+        };
+        RouteModeSegmented.SelectIndex(idx, raiseEvent: false);
     }
 
-    private static void ApplyPillVisual(Button btn, bool isActive, string activeBrushKey, string activeTintKey)
+    private void OnRouteModeSegmentChanged(int idx)
     {
-        if (isActive)
-        {
-            btn.SetResourceReference(Button.BackgroundProperty, activeTintKey);
-            btn.SetResourceReference(Button.BorderBrushProperty, activeBrushKey);
-            btn.SetResourceReference(Button.ForegroundProperty, activeBrushKey);
-            btn.FontWeight = FontWeights.Bold;
-        }
-        else
-        {
-            btn.SetResourceReference(Button.BackgroundProperty, "SurfaceControl");
-            btn.SetResourceReference(Button.BorderBrushProperty, "BorderHairline");
-            btn.SetResourceReference(Button.ForegroundProperty, "TextSecondary");
-            btn.FontWeight = FontWeights.SemiBold;
-        }
-    }
-
-    private void RouteModePill_Click(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || sender is not FrameworkElement fe || fe.Tag is not string rawTag) return;
-        string mode = RoutingPolicyConfig.NormalizeMode(rawTag);
-        ApplyRoutingModeVisuals(mode);
+        if (!IsInitialized || idx < 0 || idx >= RouteModes.Length) return;
+        string mode = RoutingPolicyConfig.NormalizeMode(RouteModes[idx]);
 
         var store = App.Instance?.OfloConfigStore;
         if (store == null) return;
@@ -206,9 +195,9 @@ public partial class SupervisorRailControl : UserControl
         _lastRenderedState = state;
         UpdateRoutingModePills();
 
-        // Section 1 — OFFLOAD GUARD
+        // Section 1 — Offload Guard
         int calls = Math.Max(0, state.OffloadedCallsToday);
-        OffloadedCallsText.Text = calls == 1 ? "1 call" : $"{calls.ToString("N0", CultureInfo.InvariantCulture)} calls";
+        OffloadedCallsText.Text = calls == 1 ? "1 Call" : $"{calls.ToString("N0", CultureInfo.InvariantCulture)} Calls";
         OffloadedCallsText.SetResourceReference(TextBlock.ForegroundProperty, calls > 0 ? "TextPrimary" : "TextSecondary");
 
         decimal avoidedUsd = Math.Max(0m, state.AvoidedCloudUsdToday);
@@ -217,14 +206,17 @@ public partial class SupervisorRailControl : UserControl
             ? $"~${avoidedUsd.ToString("F2", CultureInfo.InvariantCulture)}"
             : "$0.00";
         AvoidedUsdRun.SetResourceReference(TextElement.ForegroundProperty, avoidedUsd > 0m ? "SignalLocal" : "TextSecondary");
-        SavedTokensRun.Text = $" · {FormatCompactTokens(savedTok)} tok";
+        SavedTokensRun.Text = $" · {FormatCompactTokens(savedTok)} Tok";
         SavedTokensRun.SetResourceReference(TextElement.ForegroundProperty, "TextSecondary");
         AvoidedSummaryText.ToolTip = $"Today: {AvoidedUsdRun.Text} equivalent cloud API value avoided · {savedTok:N0} tokens offloaded locally";
 
         string rawHarnesses = string.IsNullOrWhiteSpace(state.ConnectedHarnessesSummary)
-            ? "0 connected · 0 active"
+            ? "0 Connected · 0 Active"
             : state.ConnectedHarnessesSummary.Trim();
-        string compactHarnesses = rawHarnesses.Replace(" connected", " conn", StringComparison.OrdinalIgnoreCase);
+        string compactHarnesses = rawHarnesses
+            .Replace(" connected", " Conn", StringComparison.OrdinalIgnoreCase)
+            .Replace(" conn", " Conn", StringComparison.OrdinalIgnoreCase)
+            .Replace(" active", " Active", StringComparison.OrdinalIgnoreCase);
         HarnessesText.Text = compactHarnesses;
         HarnessesText.ToolTip = rawHarnesses;
         HarnessesText.SetResourceReference(TextBlock.ForegroundProperty,
@@ -234,7 +226,7 @@ public partial class SupervisorRailControl : UserControl
         {
             HookGuardsText.Text = state.LastHookAgeSec >= 0
                 ? $"{state.TotalHookBlocks.ToString("N0", CultureInfo.InvariantCulture)} · {FormatAge(state.LastHookAgeSec)}"
-                : $"{state.TotalHookBlocks.ToString("N0", CultureInfo.InvariantCulture)} blocks";
+                : $"{state.TotalHookBlocks.ToString("N0", CultureInfo.InvariantCulture)} Blocks";
             HookGuardsText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
 
             var tipParts = new List<string>();
@@ -264,12 +256,12 @@ public partial class SupervisorRailControl : UserControl
             HookGuardsText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
 
-        // Section 2 — ENGINE & ROUTER
+        // Section 2 — Engine & Router
         string routerLabel = string.IsNullOrWhiteSpace(state.RouterStatusLabel)
-            ? (state.ServerOnline ? "ONLINE" : "OFFLINE")
-            : state.RouterStatusLabel.Trim().ToUpperInvariant();
+            ? (state.ServerOnline ? "Online" : "Offline")
+            : FormatTitleToken(state.RouterStatusLabel);
         RouterLabelRun.Text = routerLabel;
-        RouterLabelRun.SetResourceReference(TextElement.ForegroundProperty, routerLabel switch
+        RouterLabelRun.SetResourceReference(TextElement.ForegroundProperty, routerLabel.ToUpperInvariant() switch
         {
             "ONLINE" => "SignalLocal",
             "UNPAIRED" => "SignalWarning",
@@ -277,14 +269,14 @@ public partial class SupervisorRailControl : UserControl
         });
         ApplyCircuitSuffix(CircuitStateRun, state.LocalAideCircuit);
         string hostNote = string.IsNullOrWhiteSpace(state.ServerHost) ? "" : $"Host: {state.ServerHost} · ";
-        RouterStatusText.ToolTip = $"{hostNote}Router: {routerLabel} · Circuit: {(state.LocalAideCircuit?.State ?? "unknown").ToUpperInvariant()} · Queue: {state.RouterQueueDepth}";
+        RouterStatusText.ToolTip = $"{hostNote}Router: {routerLabel} · Circuit: {FormatTitleToken(state.LocalAideCircuit?.State ?? "Unknown")} · Queue: {state.RouterQueueDepth}";
 
         string modelDisplay = string.IsNullOrWhiteSpace(state.ActiveModelDisplay)
-            ? "none"
+            ? "None"
             : state.ActiveModelDisplay.Trim();
         string mtpBadge = string.IsNullOrWhiteSpace(state.MtpSummary) ? "" : $" · {state.MtpSummary.Trim()}";
         ActiveModelText.Text = string.Equals(modelDisplay, "none", StringComparison.OrdinalIgnoreCase)
-            ? modelDisplay
+            ? "None"
             : $"{modelDisplay}{mtpBadge}";
         ActiveModelText.ToolTip = string.IsNullOrWhiteSpace(mtpBadge)
             ? modelDisplay
@@ -293,8 +285,10 @@ public partial class SupervisorRailControl : UserControl
             string.Equals(modelDisplay, "none", StringComparison.OrdinalIgnoreCase) ? "TextSecondary" : "TextPrimary");
 
         string slotsSummary = string.IsNullOrWhiteSpace(state.ActiveSlotsSummary)
-            ? "0/0 idle"
-            : state.ActiveSlotsSummary.Trim();
+            ? "0/0 Idle"
+            : state.ActiveSlotsSummary.Trim()
+                .Replace(" busy", " Busy", StringComparison.OrdinalIgnoreCase)
+                .Replace(" idle", " Idle", StringComparison.OrdinalIgnoreCase);
         ActiveSlotsText.Text = slotsSummary;
         ActiveSlotsText.ToolTip = $"Slots: {slotsSummary} · Router queue: {state.RouterQueueDepth}";
         ActiveSlotsText.SetResourceReference(TextBlock.ForegroundProperty,
@@ -303,16 +297,16 @@ public partial class SupervisorRailControl : UserControl
                 ? "SignalWarning"
                 : "TextSecondary"));
 
-        GpuPulseText.Text = string.IsNullOrWhiteSpace(state.GpuSummary) ? "GPU unavailable" : state.GpuSummary.Trim();
+        GpuPulseText.Text = string.IsNullOrWhiteSpace(state.GpuSummary) ? "GPU Unavailable" : state.GpuSummary.Trim();
         GpuPulseText.ToolTip = GpuPulseText.Text;
 
-        // Section 3 — GRAPHIFY (DEFAULT)
-        GraphifySectionHeader.Text = state.GraphifyAutoEnabled ? "GRAPHIFY (DEFAULT)" : "GRAPHIFY (MANUAL)";
+        // Section 3 — Graphify
+        GraphifySectionHeader.Text = state.GraphifyAutoEnabled ? "Graphify (Default)" : "Graphify (Manual)";
         string gfStatus = string.IsNullOrWhiteSpace(state.GraphifyStatusLabel)
-            ? "STANDBY"
-            : state.GraphifyStatusLabel.Trim().ToUpperInvariant();
+            ? "Standby"
+            : FormatTitleToken(state.GraphifyStatusLabel);
         GraphifyStatusText.Text = gfStatus;
-        GraphifyStatusText.SetResourceReference(TextBlock.ForegroundProperty, gfStatus switch
+        GraphifyStatusText.SetResourceReference(TextBlock.ForegroundProperty, gfStatus.ToUpperInvariant() switch
         {
             "INDEXED" => "SignalLocal",
             "BUILDING" => "SignalCloud",
@@ -321,20 +315,22 @@ public partial class SupervisorRailControl : UserControl
         });
 
         string gfSummary = string.IsNullOrWhiteSpace(state.GraphifySummary)
-            ? "auto-index ready"
-            : state.GraphifySummary.Trim();
+            ? "Auto-Index Ready"
+            : state.GraphifySummary.Trim()
+                .Replace(" nodes", " Nodes", StringComparison.OrdinalIgnoreCase)
+                .Replace(" edges", " Edges", StringComparison.OrdinalIgnoreCase);
         GraphifySummaryText.Text = gfSummary;
         GraphifySummaryText.ToolTip = $"Graphify AST ({gfStatus}): {gfSummary}";
         GraphifySummaryText.SetResourceReference(TextBlock.ForegroundProperty,
-            gfStatus is "INDEXED" or "BUILDING" ? "TextPrimary" : "TextSecondary");
+            gfStatus.ToUpperInvariant() is "INDEXED" or "BUILDING" ? "TextPrimary" : "TextSecondary");
 
-        // Section 4 — TRAINING SCHEDULE
+        // Section 4 — Training Schedule
         UpdateTrainWindowStatus();
 
         string trainStateRaw = string.IsNullOrWhiteSpace(state.TrainingState) ? "idle" : state.TrainingState.Trim().ToLowerInvariant();
-        string trainStateUpper = trainStateRaw.ToUpperInvariant();
-        string adapter = string.IsNullOrWhiteSpace(state.ActiveLoraVersion) ? "base" : state.ActiveLoraVersion.Trim();
-        TrainStateRun.Text = trainStateUpper;
+        string trainStateDisplay = FormatTitleToken(trainStateRaw);
+        string adapter = string.IsNullOrWhiteSpace(state.ActiveLoraVersion) ? "Base" : state.ActiveLoraVersion.Trim();
+        TrainStateRun.Text = trainStateDisplay;
         TrainStateRun.SetResourceReference(TextElement.ForegroundProperty, trainStateRaw switch
         {
             "running" or "evaluating" => "SignalCloud",
@@ -344,7 +340,7 @@ public partial class SupervisorRailControl : UserControl
         TrainAdapterRun.Text = $" · {adapter}";
         TrainAdapterRun.SetResourceReference(TextElement.ForegroundProperty,
             string.Equals(adapter, "base", StringComparison.OrdinalIgnoreCase) ? "TextSecondary" : "TextPrimary");
-        TrainStateText.ToolTip = $"Training: {trainStateUpper} · Active adapter: {adapter} · Rejects: {state.RejectionStreak}";
+        TrainStateText.ToolTip = $"Training: {trainStateDisplay} · Active adapter: {adapter} · Rejects: {state.RejectionStreak}";
 
         // Alert Banner
         var effectiveAlert = state.ActiveAlert;
@@ -382,12 +378,10 @@ public partial class SupervisorRailControl : UserControl
         }
         else
         {
-            AlertTitleText.Text = "◇ nominal — offloading active";
+            AlertBanner.Visibility = Visibility.Collapsed;
+            AlertTitleText.Text = "";
             AlertDetailText.Text = "";
             AlertDetailText.Visibility = Visibility.Collapsed;
-            AlertBanner.SetResourceReference(Border.BackgroundProperty, "SurfaceControl");
-            AlertBanner.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
-            AlertTitleText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
     }
 
@@ -415,7 +409,7 @@ public partial class SupervisorRailControl : UserControl
         else
         {
             TrainWindowText.Text = "OFF";
-            TrainWindowText.ToolTip = "Scheduled training window disabled — click [ SET ] to configure";
+            TrainWindowText.ToolTip = "Scheduled training window disabled · click Set to configure";
             TrainWindowText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
     }
@@ -430,14 +424,22 @@ public partial class SupervisorRailControl : UserControl
         }
 
         run.Text = st == "open" && cb!.RemainingSec > 0
-            ? $" · OPEN ({cb.RemainingSec}s)"
-            : (st == "half_open" ? " · HALF" : $" · {st.ToUpperInvariant()}");
+            ? $" · Open ({cb.RemainingSec}s)"
+            : (st == "half_open" ? " · Half-Open" : $" · {FormatTitleToken(st)}");
         run.SetResourceReference(TextElement.ForegroundProperty, st switch
         {
             "open" => "SignalDanger",
             "half_open" => "SignalWarning",
             _ => "TextSecondary"
         });
+    }
+
+    private static string FormatTitleToken(string? raw)
+    {
+        string s = (raw ?? "").Trim().Replace('_', ' ');
+        if (string.IsNullOrEmpty(s)) return "";
+        return string.Join(" ", s.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(w => w.Length == 1 ? w.ToUpperInvariant() : char.ToUpperInvariant(w[0]) + w[1..].ToLowerInvariant()));
     }
 
     private static string FormatCompactTokens(long tokens)

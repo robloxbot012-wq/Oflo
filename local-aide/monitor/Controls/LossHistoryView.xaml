@@ -8,9 +8,9 @@
     <UserControl.Resources>
         <Style x:Key="CardStyle" TargetType="Border">
             <Setter Property="Background" Value="{DynamicResource SurfaceCard}"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource GlassCardBorder}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="0"/>
+            <Setter Property="CornerRadius" Value="{StaticResource RadiusCard}"/>
             <Setter Property="Padding" Value="14"/>
         </Style>
         <Style x:Key="ViewButtonStyle" TargetType="Button">
@@ -29,7 +29,7 @@
                                 Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="0"
+                                CornerRadius="8"
                                 Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
@@ -68,7 +68,7 @@
         <!-- Row 0: Controls Bar -->
         <DockPanel Grid.Row="0" Margin="0,0,0,10" LastChildFill="True">
             <WrapPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
-                <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1" CornerRadius="0" Padding="2" Margin="0,0,6,0">
+                <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" Padding="2" Margin="0,0,6,0">
                     <StackPanel Orientation="Horizontal">
                         <Button x:Name="AllRunsButton" Content="All Runs" Style="{StaticResource ViewButtonStyle}"
                                 BorderThickness="0" Padding="7,3" Click="AllRunsButton_Click"/>
@@ -121,7 +121,7 @@
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
-                <Border x:Name="DiagnosisBadge" Grid.Column="0" CornerRadius="0" Padding="10,4" Margin="0,0,12,0"
+                <Border x:Name="DiagnosisBadge" Grid.Column="0" CornerRadius="{StaticResource RadiusCapsule}" Padding="10,4" Margin="0,0,12,0"
                         VerticalAlignment="Center" Background="{DynamicResource AccentButtonBg}">
                     <TextBlock x:Name="DiagnosisBadgeText" Text="LOADING" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource OnAccentText}"/>
                 </Border>

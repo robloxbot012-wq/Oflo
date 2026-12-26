@@ -948,7 +948,8 @@ impl InferenceOrchestratorActor {
             previous.draft_assignment.is_some() && plan.draft_assignment.is_none();
         let need_restart = requires_llama_server_restart(&previous, &plan)
             || stale_disk_rpc
-            || (!engine_healthy && plan.draft_assignment.is_none());
+            || (!engine_healthy && plan.draft_assignment.is_none())
+            || (reason == TransitionReason::ModelChanged && !plan.rpc_endpoints.is_empty());
 
         // Fast path for Solo <-> ParallelSlots <-> SpeculativeDraft transitions.
         if !need_restart {

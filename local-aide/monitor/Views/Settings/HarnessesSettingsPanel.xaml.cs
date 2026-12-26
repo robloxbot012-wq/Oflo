@@ -17,6 +17,7 @@ public partial class HarnessesSettingsPanel : UserControl
     private HarnessRegistryService? _registry;
     private bool _busy;
     private int _lastTotalCount = 14;
+    private readonly Dictionary<string, bool> _verifiedStatus = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action? HarnessesChanged;
 
@@ -46,22 +47,52 @@ public partial class HarnessesSettingsPanel : UserControl
 
         var (mcpCmd, _) = _registry.ResolveMcpCommandAndArgs(doc);
         bool isNativeRustMcp = Path.GetFileName(mcpCmd).Equals("oflo-mcp.exe", StringComparison.OrdinalIgnoreCase);
-        McpTransportBadgeText.Text = isNativeRustMcp ? "NATIVE: oflo-mcp.exe" : "FALLBACK: node MCP";
-        McpTransportBadge.SetResourceReference(Border.BackgroundProperty, isNativeRustMcp ? "TintLocalBg" : "SurfaceControl");
-        McpTransportBadge.SetResourceReference(Border.BorderBrushProperty, isNativeRustMcp ? "SignalLocal" : "BorderHairline");
+        McpTransportBadgeText.Text = isNativeRustMcp ? "oflo-mcp.exe" : "node MCP";
         McpTransportBadgeText.SetResourceReference(TextBlock.ForegroundProperty, isNativeRustMcp ? "SignalLocal" : "TextSecondary");
         McpTransportBadge.ToolTip = mcpCmd;
 
         var statuses = _registry.ScanHarnesses();
         _lastTotalCount = statuses.Count > 0 ? statuses.Count : 14;
-        HarnessHeaderTitleText.Text = $"[ AI HARNESS AUTO-CONNECT — {_lastTotalCount} SUPPORTED TOOLS ]";
+        HarnessHeaderTitleText.Text = "AI Harnesses";
         RenderHarnessCards(statuses);
 
         int installed = statuses.Count(s => s.Installed);
         int connected = statuses.Count(s => s.Connected && !s.IsOptedOut);
-        int optedOut = statuses.Count(s => s.IsOptedOut);
-        string optedPart = optedOut > 0 ? $" · {optedOut} opted out" : "";
-        HarnessSummaryText.Text = $"{installed} / {statuses.Count} detected · {connected} connected{optedPart} · Target {snippet.OllamaBaseUrl}";
+        HarnessSummaryText.Text = $"{connected} connected · {installed} detected · auto-verified";
+        _ = AutoVerifyConnectedHarnessesAsync(statuses);
+    }
+
+    private async Task AutoVerifyConnectedHarnessesAsync(IReadOnlyList<HarnessStatus> statuses)
+    {
+        var reg = _registry;
+        if (reg == null) return;
+        var targets = statuses.Where(s => s.Connected && !s.IsOptedOut).Select(s => s.Id).ToList();
+        if (targets.Count == 0) return;
+
+        bool changed = false;
+        foreach (string id in targets)
+        {
+            try
+            {
+                var res = await Task.Run(() => reg.VerifyHarnessAsync(id, CancellationToken.None)).ConfigureAwait(false);
+                bool prev = _verifiedStatus.TryGetValue(id, out bool ok) && ok;
+                if (prev != res.Ok || !_verifiedStatus.ContainsKey(id))
+                {
+                    _verifiedStatus[id] = res.Ok;
+                    changed = true;
+                }
+            }
+            catch { }
+        }
+
+        if (changed)
+        {
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (_registry != null)
+                    RenderHarnessCards(_registry.ScanHarnesses());
+            });
+        }
     }
 
     private void RenderHarnessCards(IReadOnlyList<HarnessStatus> statuses)
@@ -70,175 +101,72 @@ public partial class HarnessesSettingsPanel : UserControl
         for (int i = 0; i < statuses.Count; i++)
         {
             var h = statuses[i];
-            bool leftCol = (i % 2) == 0;
-            var card = new Border
+            bool isOn = h.Connected && !h.IsOptedOut;
+            bool isVerified = isOn && _verifiedStatus.TryGetValue(h.Id, out bool vOk) && vOk;
+
+            var row = new Border
             {
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(10, 7, 10, 7),
-                Margin = leftCol ? new Thickness(0, 0, 4, 6) : new Thickness(4, 0, 0, 6),
-                SnapsToDevicePixels = true
+                BorderThickness = new Thickness(0, i > 0 ? 1 : 0, 0, 0),
+                Padding = new Thickness(16, 11, 16, 11),
+                Background = System.Windows.Media.Brushes.Transparent,
+                SnapsToDevicePixels = true,
+                ToolTip = string.IsNullOrWhiteSpace(h.ResolvedConfigPath)
+                    ? h.StatusNote
+                    : $"{h.DisplayName}\n{h.ResolvedConfigPath}"
             };
-            card.SetResourceReference(Border.BackgroundProperty, h.IsOptedOut ? "SurfaceWindow" : "SurfaceCard");
-            card.SetResourceReference(Border.BorderBrushProperty, h.IsOptedOut ? "BorderHairline" : (h.Connected ? "SignalLocal" : "BorderHairline"));
-            card.Opacity = h.IsOptedOut ? 0.78 : 1.0;
+            row.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            row.Opacity = (!h.Installed && !isOn) ? 0.62 : 1.0;
 
-            var body = new StackPanel();
-
-            // Row 1: Display Name + primary action buttons
-            var topDock = new DockPanel();
             string harnessId = h.Id;
+            var dock = new DockPanel();
 
-            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-
-            if (h.IsOptedOut)
+            // Right: Single clean green iOS toggle switch (On = Connected, Off = Disconnected)
+            var toggle = new CheckBox
             {
-                var reenableBtn = new Button
-                {
-                    Content = "[ RE-ENABLE ]",
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Padding = new Thickness(7, 2, 7, 2),
-                    MinHeight = 22,
-                    MinWidth = 86,
-                    FontSize = 9.5,
-                    IsEnabled = !_busy,
-                    ToolTip = $"Re-enable {h.DisplayName} and clear permanent opt-out"
-                };
-                reenableBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
-                reenableBtn.Click += async (_, _) => await RunSingleActionAsync(harnessId, disconnect: false);
-                btnRow.Children.Add(reenableBtn);
-            }
-            else
+                IsChecked = isOn,
+                IsEnabled = !_busy,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(14, 0, 0, 0),
+                ToolTip = isOn ? $"Disconnect {h.DisplayName}" : $"Connect {h.DisplayName}"
+            };
+            toggle.SetResourceReference(StyleProperty, "AppleToggleSwitchStyle");
+            toggle.Click += async (_, _) =>
             {
-                var verifyBtn = new Button
-                {
-                    Content = "[ VERIFY ]",
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Padding = new Thickness(6, 2, 6, 2),
-                    MinHeight = 22,
-                    FontSize = 9.5,
-                    Margin = new Thickness(0, 0, 4, 0),
-                    IsEnabled = !_busy
-                };
-                verifyBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
-                verifyBtn.Click += async (_, _) => await RunVerifyActionAsync(harnessId);
-                btnRow.Children.Add(verifyBtn);
+                bool wantConnect = toggle.IsChecked == true;
+                await RunSingleActionAsync(harnessId, disconnect: !wantConnect);
+            };
+            DockPanel.SetDock(toggle, Dock.Right);
+            dock.Children.Add(toggle);
 
-                var actionBtn = new Button
-                {
-                    Content = h.Connected ? "[ DISCONNECT ]" : "[ CONNECT ]",
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Padding = new Thickness(7, 2, 7, 2),
-                    MinHeight = 22,
-                    MinWidth = 84,
-                    FontSize = 9.5,
-                    IsEnabled = !_busy
-                };
-                actionBtn.SetResourceReference(StyleProperty, (!h.Connected && h.Installed) ? "ApplePrimaryButton" : "AppleSecondaryButton");
-                bool shouldDisconnect = h.Connected;
-                actionBtn.Click += async (_, _) => await RunSingleActionAsync(harnessId, disconnect: shouldDisconnect);
-                btnRow.Children.Add(actionBtn);
-            }
+            // Right-aligned quiet status caption (no dots or word-pill boxes)
+            string statusLabel = isOn
+                ? (isVerified ? "Connected · Verified" : "Connected")
+                : (h.Installed ? "Installed" : "Not Found");
+            var statusTb = new TextBlock
+            {
+                Text = statusLabel,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 4, 0)
+            };
+            statusTb.SetResourceReference(StyleProperty, "TypeCaption");
+            statusTb.SetResourceReference(TextBlock.ForegroundProperty, isOn ? "SignalLocal" : "TextTertiary");
+            DockPanel.SetDock(statusTb, Dock.Right);
+            dock.Children.Add(statusTb);
 
-            DockPanel.SetDock(btnRow, Dock.Right);
-            topDock.Children.Add(btnRow);
-
+            // Left: Harness name
             var nameText = new TextBlock
             {
                 Text = h.DisplayName,
                 VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 0, 6, 0)
+                TextTrimming = TextTrimming.CharacterEllipsis
             };
-            nameText.SetResourceReference(StyleProperty, "TypeHeadline");
-            if (h.IsOptedOut)
-                nameText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
-            topDock.Children.Add(nameText);
-            body.Children.Add(topDock);
+            nameText.SetResourceReference(StyleProperty, "TypeBody");
+            nameText.FontWeight = FontWeights.Medium;
+            dock.Children.Add(nameText);
 
-            // Row 2: Badges on left + 1-click [ OPT OUT ] on right for detected/connected harnesses
-            var row2Dock = new DockPanel { Margin = new Thickness(0, 4, 0, 3) };
-            if (!h.IsOptedOut && (h.Installed || h.Connected))
-            {
-                var optOutBtn = new Button
-                {
-                    Content = "[ OPT OUT ]",
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Padding = new Thickness(6, 1, 6, 1),
-                    MinHeight = 19,
-                    FontSize = 8.5,
-                    IsEnabled = !_busy,
-                    ToolTip = $"Permanently opt out of {h.DisplayName} (disconnects and hides from Cloud & Overview until re-enabled)"
-                };
-                optOutBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
-                optOutBtn.Click += async (_, _) => await RunOptOutActionAsync(harnessId);
-                DockPanel.SetDock(optOutBtn, Dock.Right);
-                row2Dock.Children.Add(optOutBtn);
-            }
-
-            var badgeRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            string modeLabel = (h.ConnectMode ?? "").Trim().ToLowerInvariant() switch
-            {
-                "jstack-full" => "J-STACK",
-                "openai-env" => "MCP+API",
-                "yaml-config" => "YAML",
-                _ => "MCP"
-            };
-            badgeRow.Children.Add(CreateBadge(modeLabel, "SurfaceControl", "BorderHairline", "TextSecondary"));
-            if (h.IsOptedOut)
-            {
-                badgeRow.Children.Add(CreateBadge("OPTED OUT", "SurfaceControl", "BorderStrong", "TextTertiary"));
-            }
-            else
-            {
-                badgeRow.Children.Add(CreateBadge(
-                    h.Installed ? "INSTALLED" : "NOT FOUND",
-                    h.Installed ? "TintBlueBg" : "SurfaceWindow",
-                    h.Installed ? "SignalCloud" : "BorderHairline",
-                    h.Installed ? "SignalCloud" : "TextTertiary"));
-                badgeRow.Children.Add(CreateBadge(
-                    h.Connected ? "CONNECTED" : "OFF",
-                    h.Connected ? "TintLocalBg" : "SurfaceWindow",
-                    h.Connected ? "SignalLocal" : "BorderHairline",
-                    h.Connected ? "SignalLocal" : "TextTertiary"));
-            }
-            row2Dock.Children.Add(badgeRow);
-            body.Children.Add(row2Dock);
-
-            // Row 3: Real expanded OS config path (single-line truncated with full tooltip)
-            var pathText = new TextBlock
-            {
-                Text = string.IsNullOrWhiteSpace(h.ResolvedConfigPath) ? h.StatusNote : h.ResolvedConfigPath,
-                ToolTip = string.IsNullOrWhiteSpace(h.ResolvedConfigPath) ? h.StatusNote : $"{h.StatusNote}\n{h.ResolvedConfigPath}",
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                FontSize = 10
-            };
-            pathText.SetResourceReference(StyleProperty, "TypeCaption");
-            body.Children.Add(pathText);
-
-            card.Child = body;
-            HarnessesListPanel.Children.Add(card);
+            row.Child = dock;
+            HarnessesListPanel.Children.Add(row);
         }
-    }
-
-    private static Border CreateBadge(string text, string bgKey, string borderKey, string fgKey)
-    {
-        var border = new Border
-        {
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(0),
-            Padding = new Thickness(5, 1, 5, 1),
-            Margin = new Thickness(0, 0, 5, 0),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        border.SetResourceReference(Border.BackgroundProperty, bgKey);
-        border.SetResourceReference(Border.BorderBrushProperty, borderKey);
-
-        var tb = new TextBlock { Text = text, FontSize = 9.5 };
-        tb.SetResourceReference(StyleProperty, "TypeCaption");
-        tb.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
-        border.Child = tb;
-        return border;
     }
 
     private async Task RunSingleActionAsync(string harnessId, bool disconnect)
@@ -253,7 +181,17 @@ public partial class HarnessesSettingsPanel : UserControl
                 : await Task.Run(() => _registry.ConnectHarnessAsync(harnessId, CancellationToken.None));
 
             await Task.Run(() => _registry.SyncConnectedHarnessesFromDisk());
-            SetStatus(result.Message, isError: !result.Ok);
+            if (!disconnect && result.Ok)
+            {
+                var verify = await Task.Run(() => _registry.VerifyHarnessAsync(harnessId, CancellationToken.None));
+                _verifiedStatus[harnessId] = verify.Ok;
+                SetStatus(verify.Ok ? $"{harnessId} connected and verified." : verify.Message, isError: !verify.Ok);
+            }
+            else
+            {
+                _verifiedStatus.Remove(harnessId);
+                SetStatus(result.Message, isError: !result.Ok);
+            }
 
             if (result.Ok)
             {
@@ -263,51 +201,6 @@ public partial class HarnessesSettingsPanel : UserControl
         catch (Exception ex)
         {
             SetStatus($"Action failed for {harnessId}: {ex.Message}", isError: true);
-        }
-        finally
-        {
-            SetBusy(false);
-            RefreshView();
-        }
-    }
-
-    private async Task RunOptOutActionAsync(string harnessId)
-    {
-        if (_registry == null || _busy) return;
-        SetBusy(true);
-        SetStatus($"Opting out {harnessId}...", isError: false);
-        try
-        {
-            var result = await Task.Run(() => _registry.OptOutHarnessAsync(harnessId, CancellationToken.None));
-            await Task.Run(() => _registry.SyncConnectedHarnessesFromDisk());
-            SetStatus(result.Message, isError: !result.Ok);
-            if (result.Ok)
-                NotifyHarnessesChanged();
-        }
-        catch (Exception ex)
-        {
-            SetStatus($"Opt-out failed for {harnessId}: {ex.Message}", isError: true);
-        }
-        finally
-        {
-            SetBusy(false);
-            RefreshView();
-        }
-    }
-
-    private async Task RunVerifyActionAsync(string harnessId)
-    {
-        if (_registry == null || _busy) return;
-        SetBusy(true);
-        SetStatus($"Verifying {harnessId}...", isError: false);
-        try
-        {
-            var result = await Task.Run(() => _registry.VerifyHarnessAsync(harnessId, CancellationToken.None));
-            SetStatus(result.Message, isError: !result.Ok);
-        }
-        catch (Exception ex)
-        {
-            SetStatus($"Verify failed for {harnessId}: {ex.Message}", isError: true);
         }
         finally
         {

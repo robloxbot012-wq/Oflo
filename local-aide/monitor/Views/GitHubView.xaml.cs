@@ -436,7 +436,7 @@ public partial class GitHubView : UserControl
                     DeviceFlowBanner.Visibility = Visibility.Collapsed;
                     _authActionBusy = false;
                     SetSignInButtonsEnabled(true);
-                    ShowSignInStatus("GitHub device code expired. Click [ SIGN IN VIA DEVICE FLOW ] to retry.", isError: true);
+                    ShowSignInStatus("GitHub device code expired. Click Sign In via Device Flow to retry.", isError: true);
                 });
             }
         }
@@ -574,33 +574,32 @@ public partial class GitHubView : UserControl
                 string tagText = aiMain > 0
                     ? (hasCursor ? $"Cursor+AI {Formatters.FormatCount(aiMain)}" : $"AI {Formatters.FormatCount(aiMain)}")
                     : $"Cursor {aiReqs:N0} ops";
-                leftSp.Children.Add(new Border
+                leftSp.Children.Add(new TextBlock
                 {
-                    CornerRadius = new CornerRadius(0),
-                    Padding = new Thickness(6, 1, 6, 1),
-                    Margin = new Thickness(8, 0, 0, 0),
-                    Background = (Brush)FindResource("TintBlueBg"),
-                    Child = new TextBlock
-                    {
-                        Text = tagText,
-                        Style = (Style)FindResource("TypeCaption"),
-                        Foreground = (Brush)FindResource("AccentPrimary"),
-                        FontWeight = FontWeights.SemiBold
-                    }
+                    Text = $"· {tagText}",
+                    Style = (Style)FindResource("TypeCaption"),
+                    Foreground = (Brush)FindResource("TextTertiary"),
+                    Margin = new Thickness(7, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center
                 });
             }
             dp.Children.Add(leftSp);
             sp.Children.Add(dp);
 
-            var track = new Border { Height = 5, CornerRadius = new CornerRadius(0), Background = (Brush)FindResource("SurfaceControl"), Margin = new Thickness(0, 4, 0, 0) };
-            track.Child = new Border
+            var track = new Border { Height = 7, CornerRadius = new CornerRadius(3.5), Background = (Brush)FindResource("SurfaceControl"), Margin = new Thickness(0, 5, 0, 0), ClipToBounds = true };
+            double repoRatio = maxCommits > 0 ? Math.Clamp((double)(repo.Commits + repo.PrsOpened + repo.Pushes) / maxCommits, 0.04, 1.0) : 0.04;
+            var repoGrid = new Grid();
+            repoGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(repoRatio, GridUnitType.Star) });
+            repoGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0001, 1.0 - repoRatio), GridUnitType.Star) });
+            var repoFill = new Border
             {
-                Height = 5,
-                CornerRadius = new CornerRadius(0),
-                HorizontalAlignment = HorizontalAlignment.Left,
-                Background = (Brush)FindResource("SignalGitHub"),
-                Width = Math.Max(8, 220.0 * (repo.Commits + repo.PrsOpened + repo.Pushes) / maxCommits)
+                Height = 7,
+                CornerRadius = new CornerRadius(3.5),
+                Background = (Brush)FindResource("SignalGitHub")
             };
+            Grid.SetColumn(repoFill, 0);
+            repoGrid.Children.Add(repoFill);
+            track.Child = repoGrid;
             sp.Children.Add(track);
             ReposPanel.Children.Add(sp);
         }
@@ -629,28 +628,40 @@ public partial class GitHubView : UserControl
 
     private void AddFeedRow(string badgeText, string bgKey, string fgKey, string title, string sub)
     {
+        _ = bgKey;
         var row = new Grid { Margin = new Thickness(0, 0, 0, 8) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var badge = new Border
+        var statusRow = new StackPanel
         {
-            Background = (Brush)FindResource(bgKey),
-            CornerRadius = new CornerRadius(0),
-            Padding = new Thickness(6, 2, 6, 2),
-            HorizontalAlignment = HorizontalAlignment.Left,
+            Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 2, 8, 0)
+            Margin = new Thickness(0, 4, 8, 0)
         };
-        badge.Child = new TextBlock { Text = badgeText, Style = (Style)FindResource("TypeCaption"), Foreground = (Brush)FindResource(fgKey), FontWeight = FontWeights.SemiBold };
-        Grid.SetColumn(badge, 0);
+        statusRow.Children.Add(new System.Windows.Shapes.Ellipse
+        {
+            Width = 5.5,
+            Height = 5.5,
+            Fill = (Brush)FindResource(fgKey),
+            Margin = new Thickness(0, 0, 5, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        statusRow.Children.Add(new TextBlock
+        {
+            Text = badgeText.Length > 1 ? char.ToUpper(badgeText[0]) + badgeText[1..].ToLowerInvariant() : badgeText,
+            Style = (Style)FindResource("TypeCaption"),
+            Foreground = (Brush)FindResource("TextSecondary"),
+            FontWeight = FontWeights.Medium
+        });
+        Grid.SetColumn(statusRow, 0);
 
         var sp = new StackPanel();
         sp.Children.Add(new TextBlock { Text = title, Style = (Style)FindResource("TypeBody"), TextTrimming = TextTrimming.CharacterEllipsis });
         sp.Children.Add(new TextBlock { Text = sub, Style = (Style)FindResource("TypeCaption"), TextTrimming = TextTrimming.CharacterEllipsis });
         Grid.SetColumn(sp, 1);
 
-        row.Children.Add(badge);
+        row.Children.Add(statusRow);
         row.Children.Add(sp);
         RecentFeedPanel.Children.Add(row);
     }

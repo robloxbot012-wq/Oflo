@@ -1,91 +1,92 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- Crisp 0px Monochrome Pixel-Terminal Focus Ring -->
+    <!-- Concentric Apple Liquid Glass Geometry Tokens -->
+    <CornerRadius x:Key="RadiusSheet">22</CornerRadius>
+    <CornerRadius x:Key="RadiusSidebar">22</CornerRadius>
+    <CornerRadius x:Key="RadiusCard">16</CornerRadius>
+    <CornerRadius x:Key="RadiusControl">12</CornerRadius>
+    <CornerRadius x:Key="RadiusButton">12</CornerRadius>
+    <CornerRadius x:Key="RadiusCapsule">10</CornerRadius>
+    <CornerRadius x:Key="RadiusMeter">4</CornerRadius>
+
+    <!-- Subtle Rounded Keyboard Focus Ring (No harsh white outline) -->
     <Style x:Key="AppleFocusVisual">
         <Setter Property="Control.Template">
             <Setter.Value>
                 <ControlTemplate>
                     <Border Margin="-2"
-                            CornerRadius="0"
-                            BorderBrush="{DynamicResource BorderActive}"
-                            BorderThickness="2"
+                            CornerRadius="12"
+                            BorderBrush="{DynamicResource BorderStrong}"
+                            BorderThickness="1"
+                            Opacity="0.6"
                             SnapsToDevicePixels="True"/>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
     </Style>
 
-    <!-- Primary Terminal Frame Card (Preserves x:Key="AppleCardStyle" for full view compatibility) -->
+    <!-- Borderless Tonal Surface Card (Zero white wireframe outlines) -->
     <Style x:Key="AppleCardStyle" TargetType="Border">
         <Setter Property="Background" Value="{DynamicResource SurfaceCard}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource GlassCardBorder}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CornerRadius" Value="0"/>
-        <Setter Property="Padding" Value="14,12"/>
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusCard}"/>
+        <Setter Property="Padding" Value="18,16"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
     </Style>
 
-    <!-- Crisp Terminal Input Box -->
+    <!-- Functional Floating Liquid Glass Capsule (Borderless) -->
+    <Style x:Key="GlassFloatingCapsuleStyle" TargetType="Border">
+        <Setter Property="Background" Value="{DynamicResource SurfaceGlassFloating}"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusSidebar}"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+    </Style>
+
+    <!-- Borderless Liquid Glass Pill Bar Track -->
+    <Style x:Key="GlassPillBarStyle" TargetType="Border">
+        <Setter Property="Background" Value="{DynamicResource SurfaceGlassFloating}"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="CornerRadius" Value="14"/>
+        <Setter Property="Padding" Value="3"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+    </Style>
+
+    <!-- Frosted Glass Input Box -->
     <Style x:Key="TerminalInputStyle" TargetType="TextBox">
-        <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
-        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="CaretBrush" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
-        <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-        <Setter Property="FontSize" Value="12"/>
-        <Setter Property="Padding" Value="8,5"/>
-        <Setter Property="SnapsToDevicePixels" Value="True"/>
-        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
-    </Style>
-
-    <Style x:Key="TerminalPasswordStyle" TargetType="PasswordBox">
-        <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
-        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="CaretBrush" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
-        <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-        <Setter Property="FontSize" Value="12"/>
-        <Setter Property="Padding" Value="8,5"/>
-        <Setter Property="SnapsToDevicePixels" Value="True"/>
-    </Style>
-
-    <Style x:Key="AppleSecondaryButton" TargetType="Button">
         <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+        <Setter Property="CaretBrush" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="Padding" Value="10,5"/>
-        <Setter Property="MinHeight" Value="28"/>
-        <Setter Property="MinWidth" Value="28"/>
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-        <Setter Property="FontSize" Value="11.5"/>
-        <Setter Property="FontWeight" Value="SemiBold"/>
-        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontSize" Value="12.5"/>
+        <Setter Property="Padding" Value="10,7"/>
+        <Setter Property="MinHeight" Value="32"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
-        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
-        <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
         <Setter Property="Template">
             <Setter.Value>
-                <ControlTemplate TargetType="Button">
+                <ControlTemplate TargetType="TextBox">
                     <Border x:Name="Bd"
                             Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="0"
+                            CornerRadius="{StaticResource RadiusControl}"
                             Padding="{TemplateBinding Padding}"
                             SnapsToDevicePixels="True">
-                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <ScrollViewer x:Name="PART_ContentHost" Focusable="False" VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
                         </Trigger>
-                        <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TerminalInvertBg}"/>
-                            <Setter Property="Foreground" Value="{DynamicResource TerminalInvertFg}"/>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceCardElevated}"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.45"/>
@@ -96,20 +97,62 @@
         </Setter>
     </Style>
 
-    <Style x:Key="ApplePrimaryButton" TargetType="Button">
-        <Setter Property="Background" Value="{DynamicResource AccentButtonBg}"/>
-        <Setter Property="Foreground" Value="{DynamicResource OnAccentText}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+    <Style x:Key="TerminalPasswordStyle" TargetType="PasswordBox">
+        <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="CaretBrush" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="Padding" Value="12,5"/>
-        <Setter Property="MinHeight" Value="28"/>
-        <Setter Property="MinWidth" Value="28"/>
         <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-        <Setter Property="FontSize" Value="11.5"/>
-        <Setter Property="FontWeight" Value="Bold"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Padding" Value="10,7"/>
+        <Setter Property="MinHeight" Value="32"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="PasswordBox">
+                    <Border x:Name="Bd"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="{TemplateBinding Padding}"
+                            SnapsToDevicePixels="True">
+                        <ScrollViewer x:Name="PART_ContentHost" Focusable="False" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceCardElevated}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Premium Tactile Apple Secondary Button (Subtle vertical sheen + whisper top bevel, zero harsh outline) -->
+    <Style x:Key="AppleSecondaryButton" TargetType="Button">
+        <Setter Property="Background" Value="{DynamicResource SurfaceButtonFill}"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource ButtonBevelBorder}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="13,6"/>
+        <Setter Property="MinHeight" Value="31"/>
+        <Setter Property="MinWidth" Value="31"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
-        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -118,17 +161,64 @@
                             Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="0"
+                            CornerRadius="10"
                             Padding="{TemplateBinding Padding}"
                             SnapsToDevicePixels="True">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Bd" Property="Opacity" Value="0.88"/>
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceButtonHoverFill}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Opacity" Value="0.82"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
-                            <Setter Property="Opacity" Value="0.45"/>
+                            <Setter Property="Opacity" Value="0.42"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Premium Tactile Apple Primary CTA Button -->
+    <Style x:Key="ApplePrimaryButton" TargetType="Button">
+        <Setter Property="Background" Value="{DynamicResource SurfacePrimaryButtonFill}"/>
+        <Setter Property="Foreground" Value="{DynamicResource OnAccentText}"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="15,6"/>
+        <Setter Property="MinHeight" Value="31"/>
+        <Setter Property="MinWidth" Value="31"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bd"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="10"
+                            Padding="{TemplateBinding Padding}"
+                            SnapsToDevicePixels="True">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Opacity" Value="0.92"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Opacity" Value="0.78"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.42"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -141,21 +231,21 @@
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="HorizontalContentAlignment" Value="Left"/>
-        <Setter Property="Padding" Value="10,6"/>
-        <Setter Property="MinHeight" Value="34"/>
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Padding" Value="10,7"/>
+        <Setter Property="MinHeight" Value="36"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontSize" Value="13"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
-        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
                     <Border x:Name="Bd"
                             Background="{TemplateBinding Background}"
-                            CornerRadius="0"
+                            CornerRadius="10"
                             Padding="{TemplateBinding Padding}"
                             SnapsToDevicePixels="True">
                         <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
@@ -180,29 +270,189 @@
         <Setter Property="CaretBrush" Value="Transparent"/>
         <Setter Property="SelectionBrush" Value="{DynamicResource BorderActive}"/>
         <Setter Property="SelectionOpacity" Value="0.30"/>
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
         <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
-        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Cursor" Value="IBeam"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="TextBox">
-                    <ScrollViewer x:Name="PART_ContentHost" Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden" Background="Transparent"/>
+                    <ScrollViewer x:Name="PART_ContentHost" Focusable="False" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled" Background="Transparent"/>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
     </Style>
 
-    <!-- Bespoke Monochrome Pixel-Terminal CheckBox (Global Default) -->
-    <Style x:Key="TerminalCheckBoxStyle" TargetType="CheckBox">
+    <!-- Apple HIG Liquid Glass Capsule Toggle Switch (Applied to CheckBox for primary switches) -->
+    <Style x:Key="AppleToggleSwitchStyle" TargetType="CheckBox">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-        <Setter Property="FontSize" Value="11.5"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontSize" Value="12.5"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
-        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="CheckBox">
+                    <Grid Background="Transparent" SnapsToDevicePixels="True">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border x:Name="Track"
+                                Grid.Column="0"
+                                Width="38"
+                                Height="22"
+                                CornerRadius="11"
+                                Background="{DynamicResource SurfaceControl}"
+                                BorderThickness="0"
+                                VerticalAlignment="Center"
+                                SnapsToDevicePixels="True">
+                            <Border x:Name="Knob"
+                                    Width="16"
+                                    Height="16"
+                                    CornerRadius="8"
+                                    Margin="3,0,3,0"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Center"
+                                    Background="{DynamicResource TextPrimary}"/>
+                        </Border>
+                        <ContentPresenter x:Name="ContentHost"
+                                          Grid.Column="1"
+                                          Margin="10,0,0,0"
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          HorizontalAlignment="Left"
+                                          RecognizesAccessKey="True"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="Content" Value="{x:Null}">
+                            <Setter TargetName="ContentHost" Property="Margin" Value="0"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource SignalLocal}"/>
+                            <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
+                            <Setter TargetName="Knob" Property="Background" Value="#FFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Track" Property="Opacity" Value="0.90"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Calm Declarative Tradeoff Advisory Callout (Content = OptionTradeoff; auto-collapses when Recommended) -->
+    <Style x:Key="TradeoffCalloutStyle" TargetType="ContentControl">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Margin" Value="0"/>
+        <Setter Property="ContentTemplate">
+            <Setter.Value>
+                <DataTemplate>
+                    <Border x:Name="BannerRoot"
+                            Background="{DynamicResource TintWarningBg}"
+                            BorderBrush="{DynamicResource BorderAdvisory}"
+                            BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="11,8"
+                            Margin="0,8,0,0"
+                            Visibility="Collapsed"
+                            SnapsToDevicePixels="True">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Path x:Name="BannerIcon"
+                                  Grid.Column="0"
+                                  Data="{StaticResource IconWarning}"
+                                  Width="14" Height="14"
+                                  Stretch="Uniform"
+                                  Stroke="{DynamicResource SignalWarning}"
+                                  StrokeThickness="1.5"
+                                  StrokeLineJoin="Round"
+                                  StrokeStartLineCap="Round"
+                                  StrokeEndLineCap="Round"
+                                  VerticalAlignment="Top"
+                                  Margin="0,2,9,0"/>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock x:Name="BannerHeadline"
+                                           Text="{Binding Headline}"
+                                           FontFamily="{StaticResource UiFontFamily}"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource SignalWarning}"
+                                           TextOptions.TextFormattingMode="Ideal"/>
+                                <TextBlock Text="{Binding DisadvantageNote}"
+                                           FontFamily="{StaticResource UiFontFamily}"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource TextPrimary}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,2,0,0"
+                                           TextOptions.TextFormattingMode="Ideal"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <DataTemplate.Triggers>
+                        <DataTrigger Binding="{Binding ShowBanner}" Value="True">
+                            <Setter TargetName="BannerRoot" Property="Visibility" Value="Visible"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding Severity}" Value="Warning">
+                            <Setter TargetName="BannerRoot" Property="Background" Value="{DynamicResource TintDangerBg}"/>
+                            <Setter TargetName="BannerRoot" Property="BorderBrush" Value="{DynamicResource SignalDanger}"/>
+                            <Setter TargetName="BannerIcon" Property="Stroke" Value="{DynamicResource SignalDanger}"/>
+                            <Setter TargetName="BannerHeadline" Property="Foreground" Value="{DynamicResource SignalDanger}"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding Severity}" Value="Info">
+                            <Setter TargetName="BannerIcon" Property="Data" Value="{StaticResource IconInfo}"/>
+                        </DataTrigger>
+                    </DataTemplate.Triggers>
+                </DataTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Smooth Liquid Glass Progress Capsule (Implicit Global Default on ProgressBar) -->
+    <Style x:Key="GlassProgressBarStyle" TargetType="ProgressBar">
+        <Setter Property="Height" Value="6"/>
+        <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
+        <Setter Property="Foreground" Value="{DynamicResource SignalLocal}"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ProgressBar">
+                    <Grid x:Name="TemplateRoot" SnapsToDevicePixels="True">
+                        <Border x:Name="PART_Track"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="{StaticResource RadiusMeter}"/>
+                        <Border x:Name="PART_Indicator"
+                                HorizontalAlignment="Left"
+                                Background="{TemplateBinding Foreground}"
+                                CornerRadius="{StaticResource RadiusMeter}"/>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="ProgressBar" BasedOn="{StaticResource GlassProgressBarStyle}"/>
+
+    <!-- Rounded Liquid Glass CheckBox (Global Default) -->
+    <Style x:Key="TerminalCheckBoxStyle" TargetType="CheckBox">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -214,34 +464,32 @@
                         </Grid.ColumnDefinitions>
                         <Border x:Name="CheckBoxFrame"
                                 Grid.Column="0"
-                                Width="16"
-                                Height="16"
+                                Width="17"
+                                Height="17"
                                 Margin="0,0,8,0"
                                 VerticalAlignment="Center"
-                                CornerRadius="0"
-                                Background="{DynamicResource SurfaceWindow}"
+                                CornerRadius="5"
+                                Background="{DynamicResource SurfaceControl}"
                                 BorderBrush="{DynamicResource BorderStrong}"
                                 BorderThickness="1"
                                 SnapsToDevicePixels="True">
                             <Grid>
-                                <!-- Inner crisp pixel-terminal check glyph -->
                                 <Path x:Name="CheckGlyph"
-                                      Data="M 3,8.5 L 6.5,12 L 13,4.5"
+                                      Data="M 3.5,8.8 L 6.8,12 L 13,4.8"
                                       Stroke="{DynamicResource SignalLocal}"
                                       StrokeThickness="2"
-                                      StrokeStartLineCap="Square"
-                                      StrokeEndLineCap="Square"
-                                      StrokeLineJoin="Miter"
-                                      SnapsToDevicePixels="True"
+                                      StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round"
+                                      StrokeLineJoin="Round"
                                       Visibility="Collapsed"/>
-                                <!-- Indeterminate pixel bar -->
-                                <Rectangle x:Name="IndeterminateBar"
-                                           Width="8"
-                                           Height="2"
-                                           Fill="{DynamicResource SignalLocal}"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center"
-                                           Visibility="Collapsed"/>
+                                <Border x:Name="IndeterminateBar"
+                                        Width="8"
+                                        Height="2"
+                                        CornerRadius="1"
+                                        Background="{DynamicResource SignalLocal}"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        Visibility="Collapsed"/>
                             </Grid>
                         </Border>
                         <ContentPresenter x:Name="ContentHost"
@@ -283,50 +531,45 @@
     </Style>
     <Style TargetType="CheckBox" BasedOn="{StaticResource TerminalCheckBoxStyle}"/>
 
-    <!-- Bespoke Monochrome Pixel-Terminal ComboBoxItem & ComboBox (Global Default) -->
+    <!-- Rounded Liquid Glass ComboBoxItem & ComboBox (Global Default) -->
     <Style x:Key="TerminalComboBoxItemStyle" TargetType="ComboBoxItem">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-        <Setter Property="FontSize" Value="11"/>
-        <Setter Property="Padding" Value="9,6"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Padding" Value="10,7"/>
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
-        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ComboBoxItem">
                     <Border x:Name="Bd"
                             Background="{TemplateBinding Background}"
-                            BorderBrush="Transparent"
-                            BorderThickness="2,0,0,0"
-                            CornerRadius="0"
+                            CornerRadius="7"
+                            Margin="2,1"
                             Padding="{TemplateBinding Padding}"
                             SnapsToDevicePixels="True">
                         <DockPanel>
-                            <TextBlock x:Name="SelectedTag"
-                                       DockPanel.Dock="Right"
-                                       Text="●"
-                                       FontFamily="{StaticResource MonoFontFamily}"
-                                       FontSize="8.5"
-                                       Foreground="{DynamicResource SignalLocal}"
-                                       VerticalAlignment="Center"
-                                       Margin="8,0,0,0"
-                                       Visibility="Collapsed"/>
+                            <Ellipse x:Name="SelectedTag"
+                                     DockPanel.Dock="Right"
+                                     Width="6" Height="6"
+                                     Fill="{DynamicResource SignalLocal}"
+                                     VerticalAlignment="Center"
+                                     Margin="8,0,0,0"
+                                     Visibility="Collapsed"/>
                             <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Left"/>
                         </DockPanel>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsHighlighted" Value="True">
                             <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
                         </Trigger>
                         <Trigger Property="IsSelected" Value="True">
                             <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TintLocalBg}"/>
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
                             <Setter Property="Foreground" Value="{DynamicResource SignalLocal}"/>
-                            <Setter Property="FontWeight" Value="Bold"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
                             <Setter TargetName="SelectedTag" Property="Visibility" Value="Visible"/>
                         </Trigger>
                         <MultiTrigger>
@@ -335,7 +578,6 @@
                                 <Condition Property="IsHighlighted" Value="True"/>
                             </MultiTrigger.Conditions>
                             <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
-                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
                         </MultiTrigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.45"/>
@@ -348,17 +590,17 @@
     <Style TargetType="ComboBoxItem" BasedOn="{StaticResource TerminalComboBoxItemStyle}"/>
 
     <Style x:Key="TerminalComboBoxStyle" TargetType="ComboBox">
-        <Setter Property="Background" Value="{DynamicResource SurfaceWindow}"/>
+        <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}"/>
-        <Setter Property="FontSize" Value="11"/>
-        <Setter Property="MinHeight" Value="30"/>
-        <Setter Property="Padding" Value="9,5"/>
+        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="MinHeight" Value="32"/>
+        <Setter Property="Padding" Value="10,6"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
-        <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>
+        <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
         <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
         <Setter Property="ItemContainerStyle" Value="{StaticResource TerminalComboBoxItemStyle}"/>
         <Setter Property="Template">
@@ -373,46 +615,38 @@
                             <ToggleButton.Template>
                                 <ControlTemplate TargetType="ToggleButton">
                                     <Border x:Name="Bd"
-                                            Background="{DynamicResource SurfaceWindow}"
-                                            BorderBrush="{DynamicResource BorderStrong}"
+                                            Background="{DynamicResource SurfaceControl}"
+                                            BorderBrush="{DynamicResource GlassCardBorder}"
                                             BorderThickness="1"
-                                            CornerRadius="0"
+                                            CornerRadius="{StaticResource RadiusControl}"
                                             SnapsToDevicePixels="True">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="28"/>
+                                                <ColumnDefinition Width="30"/>
                                             </Grid.ColumnDefinitions>
-                                            <Border x:Name="ChevronCap"
-                                                    Grid.Column="1"
-                                                    Background="{DynamicResource SurfaceControl}"
-                                                    BorderBrush="{DynamicResource BorderHairline}"
-                                                    BorderThickness="1,0,0,0"
-                                                    SnapsToDevicePixels="True">
-                                                <Path x:Name="ChevronPath"
-                                                      Data="M 0,0 L 4,4 L 8,0"
-                                                      Stroke="{DynamicResource TextSecondary}"
-                                                      StrokeThickness="1.6"
-                                                      StrokeStartLineCap="Square"
-                                                      StrokeEndLineCap="Square"
-                                                      HorizontalAlignment="Center"
-                                                      VerticalAlignment="Center"
-                                                      SnapsToDevicePixels="True"/>
-                                            </Border>
+                                            <Path x:Name="ChevronPath"
+                                                  Grid.Column="1"
+                                                  Data="M 0,0 L 4,4 L 8,0"
+                                                  Stroke="{DynamicResource TextSecondary}"
+                                                  StrokeThickness="1.6"
+                                                  StrokeStartLineCap="Round"
+                                                  StrokeEndLineCap="Round"
+                                                  StrokeLineJoin="Round"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center"/>
                                         </Grid>
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
-                                            <Setter TargetName="ChevronCap" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderStrong}"/>
                                             <Setter TargetName="ChevronPath" Property="Stroke" Value="{DynamicResource TextPrimary}"/>
                                         </Trigger>
                                         <Trigger Property="IsChecked" Value="True">
                                             <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
-                                            <Setter TargetName="ChevronCap" Property="Background" Value="{DynamicResource TintLocalBg}"/>
-                                            <Setter TargetName="ChevronCap" Property="BorderBrush" Value="{DynamicResource SignalLocal}"/>
                                             <Setter TargetName="ChevronPath" Property="Data" Value="M 0,4 L 4,0 L 8,4"/>
-                                            <Setter TargetName="ChevronPath" Property="Stroke" Value="{DynamicResource SignalLocal}"/>
+                                            <Setter TargetName="ChevronPath" Property="Stroke" Value="{DynamicResource TextPrimary}"/>
                                         </Trigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
@@ -424,25 +658,25 @@
                                           Content="{TemplateBinding SelectionBoxItem}"
                                           ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
                                           ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
-                                          Margin="9,5,34,5"
+                                          Margin="10,6,34,6"
                                           VerticalAlignment="Center"
                                           HorizontalAlignment="Left"/>
 
                         <Popup x:Name="Popup"
                                Placement="Bottom"
-                               VerticalOffset="2"
+                               VerticalOffset="4"
                                IsOpen="{TemplateBinding IsDropDownOpen}"
                                AllowsTransparency="True"
                                Focusable="False"
-                               PopupAnimation="None">
+                               PopupAnimation="Fade">
                             <Border x:Name="DropDownBorder"
                                     MinWidth="{TemplateBinding ActualWidth}"
                                     MaxHeight="280"
                                     Background="{DynamicResource SurfaceCardElevated}"
-                                    BorderBrush="{DynamicResource BorderActive}"
+                                    BorderBrush="{DynamicResource GlassSpecularBorder}"
                                     BorderThickness="1"
-                                    CornerRadius="0"
-                                    Padding="2"
+                                    CornerRadius="12"
+                                    Padding="4"
                                     SnapsToDevicePixels="True">
                                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                     <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
@@ -461,7 +695,7 @@
     </Style>
     <Style TargetType="ComboBox" BasedOn="{StaticResource TerminalComboBoxStyle}"/>
 
-    <!-- Square Pixel-Terminal Slim ScrollBar -->
+    <!-- Rounded Slim ScrollBar -->
     <Style x:Key="AdaptiveScrollThumb" TargetType="Thumb">
         <Setter Property="SnapsToDevicePixels" Value="True"/>
         <Setter Property="OverridesDefaultStyle" Value="True"/>
@@ -470,7 +704,7 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Thumb">
-                    <Border x:Name="ThumbBorder" Background="{DynamicResource ScrollThumbIdle}" CornerRadius="0" Margin="1"/>
+                    <Border x:Name="ThumbBorder" Background="{DynamicResource ScrollThumbIdle}" CornerRadius="3" Margin="1"/>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="ThumbBorder" Property="Background" Value="{DynamicResource ScrollThumbHover}"/>

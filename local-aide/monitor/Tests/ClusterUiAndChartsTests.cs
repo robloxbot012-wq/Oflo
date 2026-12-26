@@ -433,12 +433,12 @@ public sealed class ClusterUiAndChartsTests
     }
 
     [Fact]
-    public void ClusterSettingsPanel_DeduplicatesWorkerCardsByCanonicalMachineNameAndIp()
+    public void NetworkClusterSettingsPanel_DeduplicatesWorkerCardsByCanonicalMachineNameAndIp()
     {
-        Assert.Equal("DESKTOP-UG77E1I", ClusterSettingsPanel.CanonicalizeMachineName("node-DESKTOP-UG77E1I"));
-        Assert.Equal("DESKTOP-UG77E1I", ClusterSettingsPanel.CanonicalizeMachineName("server-DESKTOP-UG77E1I"));
-        Assert.Equal("DESKTOP-UG77E1I", ClusterSettingsPanel.CanonicalizeMachineName("host-DESKTOP-UG77E1I"));
-        Assert.Equal("DESKTOP-UG77E1I", ClusterSettingsPanel.CanonicalizeMachineName("local-host-DESKTOP-UG77E1I"));
+        Assert.Equal("DESKTOP-UG77E1I", NetworkClusterSettingsPanel.CanonicalizeMachineName("node-DESKTOP-UG77E1I"));
+        Assert.Equal("DESKTOP-UG77E1I", NetworkClusterSettingsPanel.CanonicalizeMachineName("server-DESKTOP-UG77E1I"));
+        Assert.Equal("DESKTOP-UG77E1I", NetworkClusterSettingsPanel.CanonicalizeMachineName("host-DESKTOP-UG77E1I"));
+        Assert.Equal("DESKTOP-UG77E1I", NetworkClusterSettingsPanel.CanonicalizeMachineName("local-host-DESKTOP-UG77E1I"));
 
         var rawNodes = new[]
         {
@@ -493,7 +493,7 @@ public sealed class ClusterUiAndChartsTests
             }
         };
 
-        var deduped = ClusterSettingsPanel.DeduplicateWorkerNodes(rawNodes, localMachineName: "DESKTOP-UG77E1I");
+        var deduped = NetworkClusterSettingsPanel.DeduplicateWorkerNodes(rawNodes, localMachineName: "DESKTOP-UG77E1I");
         Assert.Equal(2, deduped.Count);
 
         var desktop = Assert.Single(deduped, n => string.Equals(n.MachineName, "DESKTOP-UG77E1I", StringComparison.OrdinalIgnoreCase));
@@ -508,14 +508,14 @@ public sealed class ClusterUiAndChartsTests
     }
 
     [Fact]
-    public void ClusterSettingsPanel_ClassifiesTransitionalRelayCalmlyAndKeepsGenuineErrorsProminent()
+    public void NetworkClusterSettingsPanel_ClassifiesTransitionalRelayCalmlyAndKeepsGenuineErrorsProminent()
     {
-        Assert.True(ClusterSettingsPanel.IsBenignTransitionalRelayMessage("Waiting for llama.cpp RPC binary relay"));
-        Assert.True(ClusterSettingsPanel.IsBenignTransitionalRelayMessage("Waiting for llama.cpp RPC binary relay from 192.168.1.10"));
-        Assert.False(ClusterSettingsPanel.IsBenignTransitionalRelayMessage("ggml-rpc-server not found at C:\\oflo\\ggml-rpc-server.exe"));
-        Assert.False(ClusterSettingsPanel.IsBenignTransitionalRelayMessage("SHA-256 mismatch on llama.cpp binary relay"));
-        Assert.False(ClusterSettingsPanel.IsBenignTransitionalRelayMessage("Timed out waiting for llama.cpp RPC binary relay"));
-        Assert.False(ClusterSettingsPanel.IsBenignTransitionalRelayMessage("CUDA out of memory"));
+        Assert.True(NetworkClusterSettingsPanel.IsBenignTransitionalRelayMessage("Waiting for llama.cpp RPC binary relay"));
+        Assert.True(NetworkClusterSettingsPanel.IsBenignTransitionalRelayMessage("Waiting for llama.cpp RPC binary relay from 192.168.1.10"));
+        Assert.False(NetworkClusterSettingsPanel.IsBenignTransitionalRelayMessage("ggml-rpc-server not found at C:\\oflo\\ggml-rpc-server.exe"));
+        Assert.False(NetworkClusterSettingsPanel.IsBenignTransitionalRelayMessage("SHA-256 mismatch on llama.cpp binary relay"));
+        Assert.False(NetworkClusterSettingsPanel.IsBenignTransitionalRelayMessage("Timed out waiting for llama.cpp RPC binary relay"));
+        Assert.False(NetworkClusterSettingsPanel.IsBenignTransitionalRelayMessage("CUDA out of memory"));
 
         // Benign transitional relay message alone -> calm amber/info banner
         var relayNode = new ContributingGpuNodeDto
@@ -525,9 +525,9 @@ public sealed class ClusterUiAndChartsTests
             WorkerPhase = "error",
             WorkerError = "Waiting for llama.cpp RPC binary relay"
         };
-        Assert.Equal(WorkerIssueSeverity.Transitional, ClusterSettingsPanel.ClassifyWorkerIssue(relayNode.WorkerPhase, relayNode.WorkerError));
+        Assert.Equal(WorkerIssueSeverity.Transitional, NetworkClusterSettingsPanel.ClassifyWorkerIssue(relayNode.WorkerPhase, relayNode.WorkerError));
 
-        var calmBanner = ClusterSettingsPanel.BuildClusterBannerPresentation(new[] { relayNode });
+        var calmBanner = NetworkClusterSettingsPanel.BuildClusterBannerPresentation(new[] { relayNode });
         Assert.True(calmBanner.Visible);
         Assert.Equal(WorkerIssueSeverity.Transitional, calmBanner.Severity);
         Assert.Equal("SignalWarning", calmBanner.ToneResourceKey);
@@ -543,9 +543,9 @@ public sealed class ClusterUiAndChartsTests
             WorkerPhase = "error",
             WorkerError = "Failed spawning rpc-server: access denied"
         };
-        Assert.Equal(WorkerIssueSeverity.Error, ClusterSettingsPanel.ClassifyWorkerIssue(errNode.WorkerPhase, errNode.WorkerError));
+        Assert.Equal(WorkerIssueSeverity.Error, NetworkClusterSettingsPanel.ClassifyWorkerIssue(errNode.WorkerPhase, errNode.WorkerError));
 
-        var errBanner = ClusterSettingsPanel.BuildClusterBannerPresentation(new[] { relayNode, errNode });
+        var errBanner = NetworkClusterSettingsPanel.BuildClusterBannerPresentation(new[] { relayNode, errNode });
         Assert.True(errBanner.Visible);
         Assert.Equal(WorkerIssueSeverity.Error, errBanner.Severity);
         Assert.Equal("SignalDanger", errBanner.ToneResourceKey);

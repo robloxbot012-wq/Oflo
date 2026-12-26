@@ -4,496 +4,432 @@
              xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
              xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
              xmlns:settings="clr-namespace:LocalAideMonitor.Views.Settings"
+             xmlns:theming="clr-namespace:LocalAideMonitor.Theming"
              SnapsToDevicePixels="True"
              UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="SettingsSidebarItemStyle" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="Padding" Value="10,0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="NavBd"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="{StaticResource RadiusControl}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="NavBd" Property="Background" Value="{DynamicResource SurfaceControl}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
     <Grid x:Name="ScrimGrid" Background="{DynamicResource ScrimModal}" MouseLeftButtonDown="Scrim_MouseLeftButtonDown">
-        <Border x:Name="SheetCard"
-                Width="780"
-                MaxHeight="756"
-                Margin="20"
-                VerticalAlignment="Center"
-                HorizontalAlignment="Center"
-                Background="{DynamicResource SurfaceCardElevated}"
-                BorderBrush="{DynamicResource BorderActive}"
-                BorderThickness="1"
-                CornerRadius="0"
-                Padding="20,16"
-                MouseLeftButtonDown="SheetCard_MouseLeftButtonDown">
-            <Border.RenderTransform>
+        <Grid Width="920"
+              MaxHeight="720"
+              Margin="24,28"
+              VerticalAlignment="Stretch"
+              HorizontalAlignment="Center">
+            <Grid.RenderTransform>
                 <TranslateTransform x:Name="SheetTranslate" Y="20"/>
-            </Border.RenderTransform>
+            </Grid.RenderTransform>
+
+            <!-- Static Bitmap-Cached Backdrop Shadow (Never wraps scrolling content — eliminates Harnesses scroll & nav stutter) -->
+            <Border Background="{DynamicResource SurfaceCardElevated}"
+                    CornerRadius="{StaticResource RadiusSheet}"
+                    CacheMode="BitmapCache"
+                    IsHitTestVisible="False">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="24" ShadowDepth="6" Direction="270" Color="#000000" Opacity="{DynamicResource GlassShadowOpacity}"/>
+                </Border.Effect>
+            </Border>
+
+            <Border x:Name="SheetCard"
+                    Background="{DynamicResource SurfaceCardElevated}"
+                    BorderThickness="0"
+                    CornerRadius="{StaticResource RadiusSheet}"
+                    MouseLeftButtonDown="SheetCard_MouseLeftButtonDown">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
-                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <!-- Sheet Header -->
-                <DockPanel Grid.Row="0" Margin="0,0,0,12">
-                    <Button DockPanel.Dock="Right" Content="[ DONE ]" Style="{DynamicResource ApplePrimaryButton}"
-                            motion:FluidBehaviors.PressScaleEnabled="True" Click="SaveAndClose_Click"/>
-                    <Button DockPanel.Dock="Right" Content="[ CANCEL ]" Style="{DynamicResource AppleSecondaryButton}"
-                            Margin="0,0,8,0" motion:FluidBehaviors.PressScaleEnabled="True" Click="Cancel_Click"/>
-                    <StackPanel Margin="0,0,14,0">
-                        <TextBlock Text="[ OFLO SETTINGS ]" Style="{DynamicResource TypeLargeTitle}"/>
-                        <TextBlock Text="LAN pairing, harnesses, Ollama models &amp; slots, training schedule, server mode &amp; preferences"
-                                   Style="{DynamicResource TypeCallout}"/>
-                    </StackPanel>
-                </DockPanel>
-
-                <!-- Dynamic Scrollbar-Free Animated Wheel-Scrollable Tab Strip + Smoothly Fading Overflow Indicators -->
-                <Border Grid.Row="1"
-                        Background="{DynamicResource SurfaceWindow}"
-                        BorderBrush="{DynamicResource BorderStrong}"
-                        BorderThickness="1"
-                        CornerRadius="0"
-                        Padding="2"
-                        Margin="0,0,0,14"
-                        ClipToBounds="True">
-                    <Grid>
-                        <ScrollViewer x:Name="SettingsTabsScroller"
-                                      HorizontalScrollBarVisibility="Hidden"
-                                      VerticalScrollBarVisibility="Disabled"
-                                      CanContentScroll="False"
-                                      PreviewMouseWheel="SettingsTabsScroller_PreviewMouseWheel"
-                                      ScrollChanged="SettingsTabsScroller_ScrollChanged"
-                                      SizeChanged="SettingsTabsScroller_SizeChanged">
-                            <StackPanel x:Name="SettingsTabsStack"
-                                        Orientation="Horizontal"
-                                        VerticalAlignment="Center"/>
-                        </ScrollViewer>
-
-                        <!-- Smoothly fading Left Overflow Overlay (zero layout shift) -->
-                        <StackPanel x:Name="TabOverflowLeftOverlay"
-                                    Orientation="Horizontal"
-                                    HorizontalAlignment="Left"
-                                    VerticalAlignment="Stretch"
-                                    Opacity="0"
-                                    IsHitTestVisible="False">
-                            <StackPanel.RenderTransform>
-                                <TranslateTransform x:Name="TabOverflowLeftSlide" X="-6"/>
-                            </StackPanel.RenderTransform>
-                            <Button x:Name="TabOverflowLeftBtn"
-                                    Content="◂"
+                <!-- Sheet Header with Global Basic / Advanced Toggle -->
+                <Border Grid.Row="0"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="0,0,0,1"
+                        Padding="22,16,20,14">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <CheckBox x:Name="AdvancedModeToggle"
+                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                      Content="Advanced"
+                                      IsChecked="False"
+                                      Margin="0,0,16,0"
+                                      VerticalAlignment="Center"
+                                      ToolTip="Reveal technical overrides for KV cache, slot allocation, transport policy, storage leases, and environment paths"
+                                      Checked="AdvancedModeToggle_Changed"
+                                      Unchecked="AdvancedModeToggle_Changed"/>
+                            <Button Content="Cancel"
                                     Style="{DynamicResource AppleSecondaryButton}"
-                                    Background="{DynamicResource SurfaceWindow}"
-                                    BorderThickness="0,0,1,0"
-                                    BorderBrush="{DynamicResource BorderHairline}"
-                                    Padding="8,4"
-                                    MinWidth="28"
-                                    MinHeight="30"
-                                    FontSize="11"
-                                    ToolTip="Scroll tabs left"
-                                    Click="TabOverflowLeft_Click"/>
-                            <Border x:Name="TabOverflowLeftFadeEdge"
-                                    Width="22"
-                                    Background="Transparent"
-                                    IsHitTestVisible="False"/>
+                                    Margin="0,0,8,0"
+                                    motion:FluidBehaviors.PressScaleEnabled="True"
+                                    Click="Cancel_Click"/>
+                            <Button Content="Done"
+                                    Style="{DynamicResource ApplePrimaryButton}"
+                                    motion:FluidBehaviors.PressScaleEnabled="True"
+                                    Click="SaveAndClose_Click"/>
                         </StackPanel>
-
-                        <!-- Smoothly fading Right Overflow Overlay (zero layout shift, GPU-native gradient) -->
-                        <StackPanel x:Name="TabOverflowRightOverlay"
-                                    Orientation="Horizontal"
-                                    HorizontalAlignment="Right"
-                                    VerticalAlignment="Stretch"
-                                    Opacity="0"
-                                    IsHitTestVisible="False">
-                            <StackPanel.RenderTransform>
-                                <TranslateTransform x:Name="TabOverflowRightSlide" X="6"/>
-                            </StackPanel.RenderTransform>
-                            <Border x:Name="TabOverflowRightFadeEdge"
-                                    Width="26"
-                                    Background="Transparent"
-                                    IsHitTestVisible="False"/>
-                            <Button x:Name="TabOverflowRightBtn"
-                                    Content="MORE ▸"
-                                    Style="{DynamicResource AppleSecondaryButton}"
-                                    Background="{DynamicResource SurfaceWindow}"
-                                    BorderThickness="1,0,0,0"
-                                    BorderBrush="{DynamicResource BorderHairline}"
-                                    Padding="9,4"
-                                    MinHeight="30"
-                                    FontSize="10"
-                                    ToolTip="Scroll to see more settings tabs (or scroll mouse wheel)"
-                                    Click="TabOverflowRight_Click"/>
+                        <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                            <TextBlock Text="Settings" Style="{DynamicResource TypeLargeTitle}"/>
                         </StackPanel>
-                    </Grid>
+                    </DockPanel>
                 </Border>
 
-                <!-- Scrollable Tab Body -->
-                <ScrollViewer x:Name="SheetScrollViewer"
-                              Grid.Row="2"
-                              VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled"
-                              Padding="0,0,6,0">
-                    <Grid>
-                        <!-- Tab 0: CONNECT -->
-                        <settings:ConnectSettingsPanel x:Name="ConnectTabPanel" Visibility="Visible"/>
+                <!-- Two-Column Liquid Glass Settings Body -->
+                <Grid Grid.Row="1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="206"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
 
-                        <!-- Tab 1: HARNESSES -->
-                        <settings:HarnessesSettingsPanel x:Name="HarnessesTabPanel" Visibility="Collapsed"/>
-
-                        <!-- Tab 2: MODELS & SLOTS -->
-                        <settings:EngineSettingsPanel x:Name="EngineTabPanel" Visibility="Collapsed"/>
-
-                        <!-- Tab 3: TRAINING -->
-                        <settings:TrainingSettingsPanel x:Name="TrainingTabPanel" Visibility="Collapsed"/>
-
-                        <!-- Tab 4: SERVER (visible for This PC Only, GPU Server, and Cluster Server/Host; hidden for Client PC) -->
-                        <settings:ServerSettingsPanel x:Name="ServerTabPanel" Visibility="Collapsed"/>
-
-                        <!-- Tab 5: CLUSTER (visible when LAN Cluster mode is active) -->
-                        <settings:ClusterSettingsPanel x:Name="ClusterTabPanel" Visibility="Collapsed"/>
-
-                        <!-- Tab 6: TEST (local / cluster AI prompt tester, between CLUSTER and GENERAL) -->
-                        <settings:LocalAiTestSettingsPanel x:Name="TestTabPanel" Visibility="Collapsed"/>
-
-                        <!-- Tab 7: GENERAL -->
-                        <StackPanel x:Name="GeneralTabPanel" Visibility="Collapsed">
-                            <!-- Automatic Taskbar App Updates -->
-                            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
-                                <StackPanel>
-                                    <DockPanel Margin="0,0,0,6">
-                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                            <Border Background="{DynamicResource TintLocalBg}"
-                                                    BorderBrush="{DynamicResource SignalLocal}"
-                                                    BorderThickness="1"
-                                                    CornerRadius="0"
-                                                    Padding="6,2"
-                                                    Margin="0,0,6,0"
-                                                    VerticalAlignment="Center">
-                                                <TextBlock x:Name="AppVersionBadgeText"
-                                                           Text="v3.0.0"
-                                                           Style="{DynamicResource TypeCaption}"
-                                                           FontWeight="Bold"
-                                                           Foreground="{DynamicResource SignalLocal}"/>
-                                            </Border>
-                                            <Button x:Name="SyncServerUpdateBtn"
-                                                    Content="[ SYNC SERVER PC ]"
-                                                    Style="{DynamicResource AppleSecondaryButton}"
-                                                    Padding="9,3"
-                                                    MinHeight="24"
-                                                    FontSize="10"
-                                                    Margin="0,0,6,0"
-                                                    Visibility="Collapsed"
-                                                    ToolTip="Push this Host PC's current Oflo build directly to the paired Server PC over LAN/Ethernet"
-                                                    motion:FluidBehaviors.PressScaleEnabled="True"
-                                                    Click="SyncServerUpdate_Click"/>
-                                            <Button x:Name="CheckUpdateNowBtn"
-                                                    Content="[ CHECK &amp; UPDATE NOW ]"
-                                                    Style="{DynamicResource ApplePrimaryButton}"
-                                                    Padding="9,3"
-                                                    MinHeight="24"
-                                                    FontSize="10"
-                                                    motion:FluidBehaviors.PressScaleEnabled="True"
-                                                    Click="CheckUpdateNow_Click"/>
-                                        </StackPanel>
-                                        <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
-                                            <TextBlock Text="[ AUTOMATIC UPDATES — HOST &amp; SERVER PC ]" Style="{DynamicResource TypeCaption}"/>
-                                            <TextBlock x:Name="AutoUpdateStatusText"
-                                                       Text="Auto-updates your taskbar-pinned Oflo.exe and automatically pushes updates to your paired Server PC over LAN/Ethernet."
-                                                       Style="{DynamicResource TypeCallout}"
-                                                       FontSize="11"
-                                                       Margin="0,2,0,0"
-                                                       TextWrapping="Wrap"/>
-                                        </StackPanel>
-                                    </DockPanel>
-                                    <CheckBox x:Name="AutoUpdateEnabledBox"
-                                              Content="Automatically update taskbar-pinned Oflo and sync updates to paired Server PC over LAN/Ethernet"
-                                              IsChecked="True"
-                                              Foreground="{DynamicResource TextPrimary}"
-                                              FontFamily="{StaticResource MonoFontFamily}"
-                                              FontSize="11"
-                                              ToolTip="Checks GitHub Releases on launch &amp; every 15 minutes, and automatically pushes newer builds from Host PC to paired Server PC (defers during active LoRA training)"/>
-                                    <TextBlock x:Name="ServerUpdateSyncStatusText"
-                                               Text=""
-                                               Style="{DynamicResource TypeCaption}"
-                                               Foreground="{DynamicResource TextTertiary}"
-                                               FontSize="10"
-                                               Margin="0,6,0,0"
-                                               TextWrapping="Wrap"
-                                               Visibility="Collapsed"/>
-                                </StackPanel>
+                    <!-- Left Fixed 5-Section Sidebar -->
+                    <Border Grid.Column="0"
+                            Background="{DynamicResource SurfaceSidebar}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="0,0,1,0"
+                            CornerRadius="0,0,0,18"
+                            Padding="12,14">
+                        <Grid>
+                            <!-- Borderless HLSL Liquid Glass active section pill -->
+                            <Border x:Name="ActiveSectionPill"
+                                    Height="36"
+                                    VerticalAlignment="Top"
+                                    Background="{DynamicResource SurfaceGlassThumb}"
+                                    BorderThickness="0"
+                                    CornerRadius="{StaticResource RadiusControl}"
+                                    IsHitTestVisible="False">
+                                <Border x:Name="ActiveSectionPillGlare" Visibility="Collapsed"/>
                             </Border>
 
-                            <!-- Appearance & Workflow Layout -->
-                            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
-                                <StackPanel>
-                                    <TextBlock Text="[ APPEARANCE &amp; WORKFLOW ]" Style="{DynamicResource TypeCaption}" Margin="0,0,0,8"/>
-                                    <DockPanel Margin="0,0,0,10">
-                                        <TextBlock Text="Theme Mode (Dark Terminal / Light Paper)" Style="{DynamicResource TypeBody}" VerticalAlignment="Center"/>
-                                        <controls:SegmentedControl x:Name="ThemeSegmented" HorizontalAlignment="Right" MinWidth="220"/>
-                                    </DockPanel>
-                                    <CheckBox x:Name="ExpandIdleSlotsBox"
-                                              Content="Always expand idle Local-Aide slots to equal width"
-                                              Foreground="{DynamicResource TextPrimary}"
-                                              FontFamily="{StaticResource MonoFontFamily}"
-                                              FontSize="11.5"/>
-                                    <CheckBox x:Name="GraphifyAutoIndexBox"
-                                              Content="Auto-index workspace repos with Graphify by default"
-                                              IsChecked="True"
-                                              Margin="0,7,0,0"
-                                              Foreground="{DynamicResource TextPrimary}"
-                                              FontFamily="{StaticResource MonoFontFamily}"
-                                              FontSize="11.5"
-                                              ToolTip="Automatically build Graphify AST knowledge graphs in the background when an active workspace repo has no graphify-out/graph.json yet"/>
-                                </StackPanel>
-                            </Border>
+                            <StackPanel x:Name="SettingsNavStack">
+                                <Button x:Name="NavGeneralBtn" Tag="general" Style="{StaticResource SettingsSidebarItemStyle}" Margin="0,0,0,4" Click="SectionNavBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource IconSettings}" Width="15" Height="15" Stretch="Uniform"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,10,0"/>
+                                        <TextBlock Text="General" Style="{DynamicResource TypeBody}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
 
-                            <!-- Environment Auto-Discovery + Optional Path Overrides -->
-                            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
-                                <StackPanel>
-                                    <DockPanel Margin="0,0,0,8">
-                                        <Button x:Name="AutoDetectAllBtn"
-                                                DockPanel.Dock="Right"
-                                                Content="[ AUTO-DETECT ALL ]"
-                                                Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="9,3"
-                                                MinHeight="24"
-                                                FontSize="10.5"
-                                                motion:FluidBehaviors.PressScaleEnabled="True"
-                                                Click="AutoDetectAll_Click"/>
-                                        <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
-                                            <TextBlock Text="[ ENVIRONMENT AUTO-DISCOVERY ]" Style="{DynamicResource TypeCaption}"/>
-                                            <TextBlock x:Name="EnvDiscoverySummaryText"
-                                                       Text="Zero-config verification for all 6 runtime paths"
-                                                       Style="{DynamicResource TypeCallout}"
-                                                       FontSize="11"
-                                                       Margin="0,1,0,0"/>
+                                <Button x:Name="NavModelsBtn" Tag="models" Style="{StaticResource SettingsSidebarItemStyle}" Margin="0,0,0,4" Click="SectionNavBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource IconNavLocal}" Width="15" Height="15" Stretch="Uniform"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,10,0"/>
+                                        <TextBlock Text="Models" Style="{DynamicResource TypeBody}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="NavNetworkBtn" Tag="network" Style="{StaticResource SettingsSidebarItemStyle}" Margin="0,0,0,4" Click="SectionNavBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource IconNetwork}" Width="15" Height="15" Stretch="Uniform"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,10,0"/>
+                                        <TextBlock Text="Network &amp; Cluster" Style="{DynamicResource TypeBody}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="NavHarnessesBtn" Tag="harnesses" Style="{StaticResource SettingsSidebarItemStyle}" Margin="0,0,0,4" Click="SectionNavBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource IconHarnesses}" Width="15" Height="15" Stretch="Uniform"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,10,0"/>
+                                        <TextBlock Text="Harnesses" Style="{DynamicResource TypeBody}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="NavTrainingBtn" Tag="training" Style="{StaticResource SettingsSidebarItemStyle}" Margin="0,0,0,4" Click="SectionNavBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource IconActivity}" Width="15" Height="15" Stretch="Uniform"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,10,0"/>
+                                        <TextBlock Text="Training" Style="{DynamicResource TypeBody}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="NavServerBtn" Tag="server" Style="{StaticResource SettingsSidebarItemStyle}" Click="SectionNavBtn_Click">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource IconTrainingServer}" Width="15" Height="15" Stretch="Uniform"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,10,0"/>
+                                        <TextBlock Text="Server" Style="{DynamicResource TypeBody}" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- Right Content Pane -->
+                    <Grid x:Name="SheetContentHost"
+                          Grid.Column="1"
+                          theming:SettingsDisclosure.ShowAdvanced="False">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <ScrollViewer x:Name="SheetScrollViewer"
+                                      Grid.Row="0"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      Padding="20,16,18,14">
+                            <Grid>
+                                <!-- Section 1: General -->
+                                <StackPanel x:Name="GeneralTabPanel" Visibility="Visible">
+                                    <!-- Appearance & Accessibility (Basic) -->
+                                    <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <TextBlock Text="Appearance" Style="{DynamicResource TypeHeadline}" Margin="0,0,0,12"/>
+                                            <DockPanel Margin="0,0,0,12">
+                                                <TextBlock Text="Theme" Style="{DynamicResource TypeBody}" VerticalAlignment="Center"/>
+                                                <controls:SegmentedControl x:Name="ThemeSegmented" HorizontalAlignment="Right" MinWidth="220"/>
+                                            </DockPanel>
+                                            <CheckBox x:Name="ReduceTransparencyBox"
+                                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                                      Content="Reduce Transparency"
+                                                      IsChecked="False"
+                                                      Margin="0,0,0,10"
+                                                      Checked="ReduceTransparencyBox_Changed"
+                                                      Unchecked="ReduceTransparencyBox_Changed"/>
+                                            <CheckBox x:Name="GraphifyAutoIndexBox"
+                                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                                      Content="Auto-index repos with Graphify"
+                                                      IsChecked="True"
+                                                      ToolTip="Automatically build Graphify AST knowledge graphs in the background"/>
                                         </StackPanel>
-                                    </DockPanel>
-
-                                    <Border Background="{DynamicResource SurfaceWindow}"
-                                            BorderBrush="{DynamicResource BorderHairline}"
-                                            BorderThickness="1"
-                                            CornerRadius="0"
-                                            Padding="10,7"
-                                            Margin="0,0,0,10">
-                                        <StackPanel x:Name="EnvDiscoveryPanel"/>
                                     </Border>
 
-                                    <TextBlock Text="OPTIONAL PATH OVERRIDES (LEAVE BLANK FOR AUTO-DETECT)"
-                                               Style="{DynamicResource TypeCaption}"
-                                               Margin="0,0,0,6"/>
-                                    <UniformGrid Columns="2" Margin="0,0,0,6">
-                                        <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Antigravity Brain Path" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
-                                            <TextBox x:Name="AntigravityBrainPathBox" Style="{StaticResource TerminalInputStyle}" Padding="6,4" FontSize="11"/>
+                                    <!-- Automatic Updates (Basic) -->
+                                    <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,10">
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock x:Name="AppVersionBadgeText"
+                                                               Text="v3.0.0"
+                                                               Style="{DynamicResource TypeMonoCaption}"
+                                                               Foreground="{DynamicResource TextSecondary}"
+                                                               VerticalAlignment="Center"
+                                                               Margin="0,0,10,0"/>
+                                                    <Button x:Name="SyncServerUpdateBtn"
+                                                            Content="Sync Server"
+                                                            Style="{DynamicResource AppleSecondaryButton}"
+                                                            Margin="0,0,8,0"
+                                                            Visibility="Collapsed"
+                                                            ToolTip="Push this PC's current Oflo build to the paired Server PC"
+                                                            motion:FluidBehaviors.PressScaleEnabled="True"
+                                                            Click="SyncServerUpdate_Click"/>
+                                                    <Button x:Name="CheckUpdateNowBtn"
+                                                            Content="Check Now"
+                                                            Style="{DynamicResource ApplePrimaryButton}"
+                                                            motion:FluidBehaviors.PressScaleEnabled="True"
+                                                            Click="CheckUpdateNow_Click"/>
+                                                </StackPanel>
+                                                <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                                                    <TextBlock Text="Updates" Style="{DynamicResource TypeHeadline}"/>
+                                                    <TextBlock x:Name="AutoUpdateStatusText"
+                                                               Text="Up to date"
+                                                               Style="{DynamicResource TypeCallout}"
+                                                               theming:SettingsDisclosure.IsAdvanced="True"
+                                                               Visibility="Collapsed"
+                                                               Margin="0,2,0,0"
+                                                               TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </DockPanel>
+                                            <CheckBox x:Name="AutoUpdateEnabledBox"
+                                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                                      Content="Auto-update app and paired Server PC"
+                                                      IsChecked="True"
+                                                      ToolTip="Checks GitHub Releases on launch and every 15 minutes, deferring during active training"/>
+                                            <TextBlock x:Name="ServerUpdateSyncStatusText"
+                                                       Text=""
+                                                       Style="{DynamicResource TypeCaption}"
+                                                       Margin="0,6,0,0"
+                                                       TextWrapping="Wrap"
+                                                       Visibility="Collapsed"/>
                                         </StackPanel>
-                                        <StackPanel Margin="8,0,0,0">
-                                            <TextBlock Text="Graphify Python Path" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
-                                            <TextBox x:Name="GraphifyPythonBox" Style="{StaticResource TerminalInputStyle}" Padding="6,4" FontSize="11"/>
+                                    </Border>
+
+                                    <!-- Workflow Layout -->
+                                    <Border Style="{DynamicResource AppleCardStyle}"
+                                            Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <TextBlock Text="Workflow Layout" Style="{DynamicResource TypeHeadline}" Margin="0,0,0,8"/>
+                                            <CheckBox x:Name="ExpandIdleSlotsBox"
+                                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                                      Content="Always expand idle Local-Aide slots to equal width"/>
                                         </StackPanel>
-                                    </UniformGrid>
-                                    <UniformGrid Columns="2" Margin="0,0,0,6">
-                                        <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Ollama Models Directory" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
-                                            <TextBox x:Name="OllamaModelsDirBox" Style="{StaticResource TerminalInputStyle}" Padding="6,4" FontSize="11"/>
+                                    </Border>
+
+                                    <!-- Environment Auto-Discovery (Paths Auto-Detected; Manual Overrides in Advanced) -->
+                                    <Border Style="{DynamicResource AppleCardStyle}"
+                                            Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,10">
+                                                <Button x:Name="AutoDetectAllBtn"
+                                                        DockPanel.Dock="Right"
+                                                        Content="Re-Verify"
+                                                        Style="{DynamicResource AppleSecondaryButton}"
+                                                        motion:FluidBehaviors.PressScaleEnabled="True"
+                                                        Click="AutoDetectAll_Click"/>
+                                                <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                                                    <TextBlock Text="Environment" Style="{DynamicResource TypeHeadline}"/>
+                                                    <TextBlock x:Name="EnvDiscoverySummaryText"
+                                                               Text="Auto-detected runtime paths"
+                                                               Style="{DynamicResource TypeCallout}"
+                                                               theming:SettingsDisclosure.IsAdvanced="True"
+                                                               Visibility="Collapsed"
+                                                               Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                            </DockPanel>
+
+                                            <Border Background="{DynamicResource SurfaceControl}"
+                                                    BorderThickness="0"
+                                                    CornerRadius="{StaticResource RadiusControl}"
+                                                    Padding="0">
+                                                <StackPanel x:Name="EnvDiscoveryPanel"/>
+                                            </Border>
+
+                                            <StackPanel theming:SettingsDisclosure.IsAdvanced="True" Visibility="Collapsed" Margin="0,12,0,0">
+                                                <TextBlock Text="Manual Path Overrides (blank = auto-detect)"
+                                                           Style="{DynamicResource TypeCaption}"
+                                                           Margin="0,0,0,8"/>
+                                                <UniformGrid Columns="2" Margin="0,0,0,8">
+                                                    <StackPanel Margin="0,0,8,0">
+                                                        <TextBlock Text="Antigravity Brain Path" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
+                                                        <TextBox x:Name="AntigravityBrainPathBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                                                    </StackPanel>
+                                                    <StackPanel Margin="8,0,0,0">
+                                                        <TextBlock Text="Graphify Python Path" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
+                                                        <TextBox x:Name="GraphifyPythonBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                                                    </StackPanel>
+                                                </UniformGrid>
+                                                <UniformGrid Columns="2" Margin="0,0,0,8">
+                                                    <StackPanel Margin="0,0,8,0">
+                                                        <TextBlock Text="Ollama Models Directory" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
+                                                        <TextBox x:Name="OllamaModelsDirBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                                                    </StackPanel>
+                                                    <StackPanel Margin="8,0,0,0">
+                                                        <TextBlock Text="Local Training Directory" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
+                                                        <TextBox x:Name="TrainingDirBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                                                    </StackPanel>
+                                                </UniformGrid>
+                                                <StackPanel>
+                                                    <TextBlock Text="Server Mode Toolkit Override" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
+                                                    <TextBox x:Name="ServerModeToolkitPathBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                                                </StackPanel>
+                                            </StackPanel>
                                         </StackPanel>
-                                        <StackPanel Margin="8,0,0,0">
-                                            <TextBlock Text="Local Training Directory" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
-                                            <TextBox x:Name="TrainingDirBox" Style="{StaticResource TerminalInputStyle}" Padding="6,4" FontSize="11"/>
+                                    </Border>
+
+                                    <!-- Pricing Catalog (LiteLLM 24h Cache — Advanced) -->
+                                    <Border Style="{DynamicResource AppleCardStyle}"
+                                            Margin="0,0,0,12"
+                                            theming:SettingsDisclosure.IsAdvanced="True"
+                                            Visibility="Collapsed">
+                                        <StackPanel>
+                                            <DockPanel Margin="0,0,0,6">
+                                                <Button x:Name="RefreshPricingBtn"
+                                                        DockPanel.Dock="Right"
+                                                        Content="Refresh Pricing"
+                                                        Style="{DynamicResource AppleSecondaryButton}"
+                                                        motion:FluidBehaviors.PressScaleEnabled="True"
+                                                        Click="RefreshPricing_Click"/>
+                                                <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                                                    <TextBlock Text="Pricing Catalog (LiteLLM 24h Cache)" Style="{DynamicResource TypeHeadline}"/>
+                                                    <TextBlock x:Name="PricingCatalogStatusText"
+                                                               Text="Loading model pricing catalog..."
+                                                               Style="{DynamicResource TypeBody}"
+                                                               Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                            </DockPanel>
+                                            <TextBlock x:Name="PricingCatalogSubText"
+                                                       Text="Lookup order: User Overrides -> LiteLLM 24h Cache -> Embedded Baseline -> Unavailable ($0)."
+                                                       Style="{DynamicResource TypeCaption}"
+                                                       TextWrapping="Wrap"/>
                                         </StackPanel>
-                                    </UniformGrid>
-                                    <StackPanel>
-                                        <TextBlock Text="Server Mode Toolkit Override" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
-                                        <TextBox x:Name="ServerModeToolkitPathBox" Style="{StaticResource TerminalInputStyle}" Padding="6,4" FontSize="11"/>
-                                    </StackPanel>
+                                    </Border>
+
+                                    <!-- Telemetry Refresh & Cache (Advanced) -->
+                                    <Border Style="{DynamicResource AppleCardStyle}"
+                                            Margin="0,0,0,6"
+                                            theming:SettingsDisclosure.IsAdvanced="True"
+                                            Visibility="Collapsed">
+                                        <StackPanel>
+                                            <TextBlock Text="Telemetry Refresh &amp; Cache" Style="{DynamicResource TypeHeadline}" Margin="0,0,0,10"/>
+                                            <UniformGrid Columns="2" Margin="0,0,0,12">
+                                                <StackPanel Margin="0,0,8,0">
+                                                    <TextBlock Text="Cloud Refresh (sec)" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
+                                                    <TextBox x:Name="CloudIntervalBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                                                </StackPanel>
+                                                <StackPanel Margin="8,0,0,0">
+                                                    <TextBlock Text="GitHub Refresh (sec)" Style="{DynamicResource TypeCaption}" Margin="0,0,0,3"/>
+                                                    <TextBox x:Name="GhIntervalBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                                                </StackPanel>
+                                            </UniformGrid>
+                                            <Button Content="Rebuild Incremental Cloud Cache"
+                                                    Style="{DynamicResource AppleSecondaryButton}"
+                                                    HorizontalAlignment="Left"
+                                                    motion:FluidBehaviors.PressScaleEnabled="True"
+                                                    Click="RebuildCache_Click"/>
+                                        </StackPanel>
+                                    </Border>
                                 </StackPanel>
-                            </Border>
 
-                            <!-- Optional API Keys (6 Providers, Windows DPAPI Encrypted) -->
-                            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
-                                <StackPanel>
-                                    <TextBlock Text="[ OPTIONAL API KEYS — WINDOWS DPAPI ENCRYPTED ]" Style="{DynamicResource TypeCaption}"/>
-                                    <TextBlock Text="Leave blank for zero-setup local auto-discovery. Keys are encrypted per-user with Windows DPAPI."
-                                               Style="{DynamicResource TypeCallout}"
-                                               FontSize="11"
-                                               Margin="0,2,0,8"/>
+                                <!-- Section 2: Models -->
+                                <settings:EngineSettingsPanel x:Name="EngineTabPanel" Visibility="Collapsed"/>
 
-                                    <!-- 1. Anthropic -->
-                                    <Grid Margin="0,0,0,6">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="185"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="6"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="4"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                            <TextBlock Text="Anthropic" Style="{DynamicResource TypeBody}" FontWeight="SemiBold" FontSize="11.5"/>
-                                            <TextBlock x:Name="AnthropicKeyMaskText" Text="[ NOT SET ]" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                                        </StackPanel>
-                                        <PasswordBox x:Name="AnthropicKeyBox" Grid.Column="1" Style="{StaticResource TerminalPasswordStyle}" Padding="6,4" FontSize="11"/>
-                                        <Button Grid.Column="3" Tag="Anthropic" Content="[ SAVE ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="8,3" MinHeight="24" FontSize="10" Click="SaveProviderKey_Click"/>
-                                        <Button Grid.Column="5" Tag="Anthropic" Content="[ CLEAR ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="7,3" MinHeight="24" FontSize="10" Click="ClearProviderKey_Click"/>
-                                    </Grid>
+                                <!-- Section 3: Network & Cluster -->
+                                <settings:NetworkClusterSettingsPanel x:Name="NetworkClusterTabPanel" Visibility="Collapsed"/>
 
-                                    <!-- 2. OpenAI -->
-                                    <Grid Margin="0,0,0,6">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="185"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="6"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="4"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                            <TextBlock Text="OpenAI" Style="{DynamicResource TypeBody}" FontWeight="SemiBold" FontSize="11.5"/>
-                                            <TextBlock x:Name="OpenAiKeyMaskText" Text="[ NOT SET ]" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                                        </StackPanel>
-                                        <PasswordBox x:Name="OpenAiKeyBox" Grid.Column="1" Style="{StaticResource TerminalPasswordStyle}" Padding="6,4" FontSize="11"/>
-                                        <Button Grid.Column="3" Tag="OpenAi" Content="[ SAVE ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="8,3" MinHeight="24" FontSize="10" Click="SaveProviderKey_Click"/>
-                                        <Button Grid.Column="5" Tag="OpenAi" Content="[ CLEAR ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="7,3" MinHeight="24" FontSize="10" Click="ClearProviderKey_Click"/>
-                                    </Grid>
+                                <!-- Section 4: Harnesses -->
+                                <settings:HarnessesSettingsPanel x:Name="HarnessesTabPanel" Visibility="Collapsed"/>
 
-                                    <!-- 3. Gemini -->
-                                    <Grid Margin="0,0,0,6">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="185"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="6"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="4"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                            <TextBlock Text="Gemini" Style="{DynamicResource TypeBody}" FontWeight="SemiBold" FontSize="11.5"/>
-                                            <TextBlock x:Name="GeminiKeyMaskText" Text="[ NOT SET ]" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                                        </StackPanel>
-                                        <PasswordBox x:Name="GeminiKeyBox" Grid.Column="1" Style="{StaticResource TerminalPasswordStyle}" Padding="6,4" FontSize="11"/>
-                                        <Button Grid.Column="3" Tag="Gemini" Content="[ SAVE ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="8,3" MinHeight="24" FontSize="10" Click="SaveProviderKey_Click"/>
-                                        <Button Grid.Column="5" Tag="Gemini" Content="[ CLEAR ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="7,3" MinHeight="24" FontSize="10" Click="ClearProviderKey_Click"/>
-                                    </Grid>
+                                <!-- Section 5: Training -->
+                                <settings:TrainingSettingsPanel x:Name="TrainingTabPanel" Visibility="Collapsed"/>
 
-                                    <!-- 4. xAI -->
-                                    <Grid Margin="0,0,0,6">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="185"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="6"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="4"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                            <TextBlock Text="xAI (Grok)" Style="{DynamicResource TypeBody}" FontWeight="SemiBold" FontSize="11.5"/>
-                                            <TextBlock x:Name="XaiKeyMaskText" Text="[ NOT SET ]" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                                        </StackPanel>
-                                        <PasswordBox x:Name="XaiKeyBox" Grid.Column="1" Style="{StaticResource TerminalPasswordStyle}" Padding="6,4" FontSize="11"/>
-                                        <Button Grid.Column="3" Tag="Xai" Content="[ SAVE ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="8,3" MinHeight="24" FontSize="10" Click="SaveProviderKey_Click"/>
-                                        <Button Grid.Column="5" Tag="Xai" Content="[ CLEAR ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="7,3" MinHeight="24" FontSize="10" Click="ClearProviderKey_Click"/>
-                                    </Grid>
+                                <!-- Section 6: Server -->
+                                <settings:ServerSettingsPanel x:Name="ServerTabPanel" Visibility="Collapsed"/>
+                            </Grid>
+                        </ScrollViewer>
 
-                                    <!-- 5. OpenRouter -->
-                                    <Grid Margin="0,0,0,6">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="185"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="6"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="4"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                            <TextBlock Text="OpenRouter" Style="{DynamicResource TypeBody}" FontWeight="SemiBold" FontSize="11.5"/>
-                                            <TextBlock x:Name="OpenRouterKeyMaskText" Text="[ NOT SET ]" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                                        </StackPanel>
-                                        <PasswordBox x:Name="OpenRouterKeyBox" Grid.Column="1" Style="{StaticResource TerminalPasswordStyle}" Padding="6,4" FontSize="11"/>
-                                        <Button Grid.Column="3" Tag="OpenRouter" Content="[ SAVE ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="8,3" MinHeight="24" FontSize="10" Click="SaveProviderKey_Click"/>
-                                        <Button Grid.Column="5" Tag="OpenRouter" Content="[ CLEAR ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="7,3" MinHeight="24" FontSize="10" Click="ClearProviderKey_Click"/>
-                                    </Grid>
-
-                                    <!-- 6. DeepSeek -->
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="185"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="6"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="4"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                            <TextBlock Text="DeepSeek" Style="{DynamicResource TypeBody}" FontWeight="SemiBold" FontSize="11.5"/>
-                                            <TextBlock x:Name="DeepSeekKeyMaskText" Text="[ NOT SET ]" Style="{DynamicResource TypeCaption}" FontSize="9.5"/>
-                                        </StackPanel>
-                                        <PasswordBox x:Name="DeepSeekKeyBox" Grid.Column="1" Style="{StaticResource TerminalPasswordStyle}" Padding="6,4" FontSize="11"/>
-                                        <Button Grid.Column="3" Tag="DeepSeek" Content="[ SAVE ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="8,3" MinHeight="24" FontSize="10" Click="SaveProviderKey_Click"/>
-                                        <Button Grid.Column="5" Tag="DeepSeek" Content="[ CLEAR ]" Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="7,3" MinHeight="24" FontSize="10" Click="ClearProviderKey_Click"/>
-                                    </Grid>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- Pricing Catalog (LiteLLM 24h ETag Cache) -->
-                            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,10">
-                                <StackPanel>
-                                    <DockPanel Margin="0,0,0,4">
-                                        <Button x:Name="RefreshPricingBtn"
-                                                DockPanel.Dock="Right"
-                                                Content="[ REFRESH PRICING ]"
-                                                Style="{DynamicResource AppleSecondaryButton}"
-                                                Padding="9,3"
-                                                MinHeight="24"
-                                                FontSize="10.5"
-                                                motion:FluidBehaviors.PressScaleEnabled="True"
-                                                Click="RefreshPricing_Click"/>
-                                        <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
-                                            <TextBlock Text="[ PRICING CATALOG — LITELLM 24H CACHE ]" Style="{DynamicResource TypeCaption}"/>
-                                            <TextBlock x:Name="PricingCatalogStatusText"
-                                                       Text="Loading model pricing catalog..."
-                                                       Style="{DynamicResource TypeBody}"
-                                                       FontSize="11.5"
-                                                       Margin="0,2,0,0"/>
-                                        </StackPanel>
-                                    </DockPanel>
-                                    <TextBlock x:Name="PricingCatalogSubText"
-                                               Text="4-tier lookup: User Overrides -> LiteLLM 24h ETag Cache -> Embedded Baseline + Family-Tier Matcher -> Honest Unavailable ($0)"
-                                               Style="{DynamicResource TypeCaption}"
-                                               TextWrapping="Wrap"/>
-                                </StackPanel>
-                            </Border>
-
-                            <!-- Refresh Intervals & Cache Controls -->
-                            <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,8">
-                                <StackPanel>
-                                    <TextBlock Text="[ TELEMETRY REFRESH &amp; CACHE ]" Style="{DynamicResource TypeCaption}" Margin="0,0,0,8"/>
-                                    <UniformGrid Columns="2" Margin="0,0,0,10">
-                                        <StackPanel Margin="0,0,8,0">
-                                            <TextBlock Text="Cloud Refresh (sec)" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
-                                            <TextBox x:Name="CloudIntervalBox" Style="{StaticResource TerminalInputStyle}" Padding="6,4" FontSize="11"/>
-                                        </StackPanel>
-                                        <StackPanel Margin="8,0,0,0">
-                                            <TextBlock Text="GitHub Refresh (sec)" Style="{DynamicResource TypeCaption}" Margin="0,0,0,2"/>
-                                            <TextBox x:Name="GhIntervalBox" Style="{StaticResource TerminalInputStyle}" Padding="6,4" FontSize="11"/>
-                                        </StackPanel>
-                                    </UniformGrid>
-                                    <Button Content="[ REBUILD INCREMENTAL CLOUD CACHE ]" Style="{DynamicResource AppleSecondaryButton}"
-                                            HorizontalAlignment="Left" motion:FluidBehaviors.PressScaleEnabled="True" Click="RebuildCache_Click"/>
-                                </StackPanel>
-                            </Border>
-                        </StackPanel>
+                        <TextBlock x:Name="FeedbackText"
+                                   Grid.Row="1"
+                                   Text=""
+                                   Style="{DynamicResource TypeCallout}"
+                                   Foreground="{DynamicResource SignalLocal}"
+                                   Margin="20,4,20,12"/>
                     </Grid>
-                </ScrollViewer>
-
-                <TextBlock x:Name="FeedbackText" Grid.Row="3" Text="" Style="{DynamicResource TypeCallout}" Foreground="{DynamicResource SignalLocal}" Margin="0,8,0,0"/>
+                </Grid>
             </Grid>
-        </Border>
+            </Border>
+        </Grid>
     </Grid>
 </UserControl>

@@ -62,6 +62,7 @@ public sealed class GpuInfo
     [JsonPropertyName("vramUsedMb")] public int VramUsedMb { get; set; }
     [JsonPropertyName("vramTotalMb")] public int VramTotalMb { get; set; }
     [JsonPropertyName("tempC")] public double TempC { get; set; }
+    [JsonPropertyName("backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Backend { get; set; }
 }
 
 public sealed class OllamaModelInfo
@@ -193,6 +194,15 @@ public sealed class TrainingStatus
     [JsonPropertyName("parallelismMode")] public string ParallelismMode { get; set; } = "";
     [JsonPropertyName("clusterError")] public string ClusterError { get; set; } = "";
     [JsonPropertyName("degradedSoloReason")] public string DegradedSoloReason { get; set; } = "";
+    [JsonPropertyName("containerEngine")] public bool ContainerEngine { get; set; }
+    [JsonPropertyName("trainerBackend")] public string TrainerBackend { get; set; } = "";
+    [JsonPropertyName("hardwareBackend")] public string HardwareBackend { get; set; } = "";
+    [JsonPropertyName("runtimeMode")] public string RuntimeMode { get; set; } = "";
+    [JsonPropertyName("activeLinkClass")] public string ActiveLinkClass { get; set; } = "";
+    [JsonPropertyName("rttMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? RttMs { get; set; }
+    [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? GoodputMbps { get; set; }
+    [JsonPropertyName("telemetryUrl"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TelemetryUrl { get; set; }
+    [JsonPropertyName("devices")] public List<ClusterTrainingDeviceTelemetryDto> Devices { get; set; } = new();
 }
 
 public sealed class AaProbeDeltaModel

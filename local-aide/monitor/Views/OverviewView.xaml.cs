@@ -108,10 +108,10 @@ public partial class OverviewView : UserControl
             bool multi = nodes.Count > 1;
             ClusterGpuPoolBanner.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
             ClusterGpuPoolHeadline.Text = multi
-                ? $"[ CLUSTER CONTRIBUTING GPU POOL · {nodes.Count} GPUS POOLED ]"
+                ? $"Cluster Contributing GPU Pool · {nodes.Count} GPUs Pooled"
                 : (nodes[0].IsLocalMachine
-                    ? "[ CLUSTER GPU POOL · 1 ACTIVE GPU ]"
-                    : "[ CLUSTER SERVER GPU · SERVER + NODES ONLY ]");
+                    ? "Cluster GPU Pool · 1 Active GPU"
+                    : "Cluster Server GPU · Server + Nodes Only");
             ClusterGpuPoolHeadline.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
 
             string summary = FormatOverviewClusterSummary(snap);
@@ -132,7 +132,7 @@ public partial class OverviewView : UserControl
         else
         {
             ClusterGpuPoolBanner.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
-            ClusterGpuPoolHeadline.Text = "[ CLUSTER HOST · WAITING FOR MAIN SERVER PC ]";
+            ClusterGpuPoolHeadline.Text = "Cluster Host · Waiting for Main Server";
             ClusterGpuPoolHeadline.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
             ClusterGpuPoolDetail.Text = FormatOverviewClusterSummary(snap);
             ClusterGpuPoolVramBadgeText.Text = "WAITING";
@@ -230,7 +230,7 @@ public partial class OverviewView : UserControl
         OverviewDailyChart.SetCacheEfficiencySeries(
             $"DAILY PROMPT CACHE EFFICIENCY ({winLabel.ToUpperInvariant()})",
             agg.DailySeries,
-            $"{agg.DailySeries.Count}d trend · hover bars for cache hit % & daily API value");
+            $"{agg.DailySeries.Count}d · hover for details");
 
         RenderTokenAccountingLedger(agg, avoidedUsd, avoidedIsExact);
     }
@@ -400,10 +400,10 @@ public partial class OverviewView : UserControl
 
             var track = new Border
             {
-                Height = 6,
-                CornerRadius = new CornerRadius(0),
+                Height = 8,
+                CornerRadius = new CornerRadius(4),
                 Background = (Brush)FindResource("SurfaceControl"),
-                Margin = new Thickness(0, 5, 0, 0),
+                Margin = new Thickness(0, 6, 0, 0),
                 ClipToBounds = true
             };
             string fillKey = m.Family switch
@@ -416,14 +416,19 @@ public partial class OverviewView : UserControl
                 ModelFamily.DeepSeek => "SignalCursor",
                 _ => "SignalCursor"
             };
-            track.Child = new Border
+            double ratio = maxTotal > 0 && displayedTokens > 0 ? Math.Clamp((double)displayedTokens / maxTotal, 0.04, 1.0) : 0.04;
+            var barGrid = new Grid();
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(ratio, GridUnitType.Star) });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0001, 1.0 - ratio), GridUnitType.Star) });
+            var fillBar = new Border
             {
-                Height = 6,
-                CornerRadius = new CornerRadius(0),
-                HorizontalAlignment = HorizontalAlignment.Left,
-                Background = (Brush)FindResource(fillKey),
-                Width = displayedTokens > 0 ? Math.Max(10, 320.0 * displayedTokens / maxTotal) : 10
+                Height = 8,
+                CornerRadius = new CornerRadius(4),
+                Background = (Brush)FindResource(fillKey)
             };
+            Grid.SetColumn(fillBar, 0);
+            barGrid.Children.Add(fillBar);
+            track.Child = barGrid;
             row.Children.Add(track);
             FavoriteModelsPanel.Children.Add(row);
         }
@@ -433,54 +438,46 @@ public partial class OverviewView : UserControl
     {
         string text;
         string fgKey;
-        string bgKey;
         string tip;
 
         if (isLocal)
         {
-            text = "✓ Exact";
+            text = "Exact";
             fgKey = "SignalLocal";
-            bgKey = "TintLocalBg";
             tip = "Exact local inference telemetry ($0 cloud API cost).";
         }
         else if (dataProv == DataProvenance.Unavailable || pr.Source == PricingSource.Unavailable || pr.MatchKind == PricingMatchKind.Unavailable)
         {
-            text = "UNAVAILABLE";
+            text = "—";
             fgKey = "TextTertiary";
-            bgKey = "SurfaceControl";
             tip = "Pricing or token telemetry unavailable — never fabricated.";
         }
         else if (pr.MatchKind == PricingMatchKind.FamilyLatest)
         {
-            text = "FAMILY";
-            fgKey = "SignalWarning";
-            bgKey = "TintWarningBg";
+            text = "Est.";
+            fgKey = "TextTertiary";
             tip = $"Family-tier rate matched via {pr.MatchedModel} ({pr.Source}).";
         }
         else
         {
-            text = "✓ Exact";
+            text = "Exact";
             fgKey = "SignalLocal";
-            bgKey = "TintLocalBg";
             tip = $"Exact model pricing ({pr.MatchedModel}, {pr.Source}).";
         }
 
         var border = new Border
         {
-            CornerRadius = new CornerRadius(0),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(6, 1, 6, 1),
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = tip,
-            Background = (Brush)FindResource(bgKey),
-            BorderBrush = (Brush)FindResource("BorderHairline")
+            ToolTip = tip
         };
         border.Child = new TextBlock
         {
             Text = text,
-            FontFamily = TryFindResource("MonoFontFamily") as FontFamily ?? new FontFamily("Cascadia Mono, Consolas"),
-            FontSize = 9.5,
-            FontWeight = FontWeights.Bold,
+            FontSize = 11,
+            FontWeight = FontWeights.Medium,
             Foreground = (Brush)FindResource(fgKey)
         };
         return border;

@@ -748,6 +748,7 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
         vram_mb_override: Some(24_576),
         kv_cache_type_override: Some("q8_0".into()),
         dry_run: true,
+        ..EnginePlanOptions::default()
     };
     let dry_plan = build_engine_plan_with_options(&cfg, &model_tag, Some(4), &catalog, &dry_opts)
         .expect("dry-run engine plan");
@@ -888,4 +889,139 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
     let serialized = serde_json::to_value(&default_report).unwrap();
     assert_eq!(serialized["routingMode"], "medium");
     assert_eq!(serialized["checks"].as_array().unwrap().len(), 8);
+}
+
+#[test]
+fn auto_kv_cache_and_manual_context_window_parity_and_never_emit_auto() {
+    use oflo_core::cluster::compute_planner::{plan_inference_pool_with_options, InferencePoolOptions};
+    use oflo_core::cluster::models::ClusterNodeCapability;
+    use oflo_core::slots::{
+        calculate_slots_with_context, clamp_manual_context, estimate_worker_kv_cache_mb,
+    };
+    use oflo_core::{ContextWindowMode, GgufHeaderInfo, SlotAllocationMode, VramFitStatus};
+
+    let gguf_128k = GgufHeaderInfo {
+        gguf_version: 3,
+        architecture: "qwen2".into(),
+        quantization: "Q4_K_M".into(),
+        block_count: 32,
+        kv_layer_count: 32,
+        head_count: 32,
+        head_count_kv: 8,
+        head_dim_k: 128,
+        head_dim_v: 128,
+        context_length: 131_072,
+        expert_count: 0,
+        expert_used_count: 0,
+        has_mtp_tensors: false,
+        has_chat_template: true,
+        param_billions_est: 14.0,
+        ..Default::default()
+    };
+
+    // 1. Abundant VRAM (48GB + 4GB model) -> Auto KV upgrades to f16
+    let abundant = calculate_slots_with_context(
+        4 * 1024 * 1024 * 1024,
+        Some(&gguf_128k),
+        49_152,
+        16,
+        32_768,
+        SlotAllocationMode::Auto,
+        4,
+        "auto",
+        ContextWindowMode::Auto,
+        None,
+    );
+    assert_eq!(abundant.kv_cache_type, "auto");
+    assert_eq!(abundant.resolved_kv_cache_type, "f16");
+    assert_eq!(abundant.effective_kv_cache_type(), "f16");
+    assert_eq!(abundant.fit_status, VramFitStatus::FitsVram);
+
+    // 2. Balanced VRAM (16GB + 8GB model, Auto 32K) -> Auto KV selects q8_0
+    let balanced = calculate_slots_with_context(
+        8 * 1024 * 1024 * 1024,
+        Some(&gguf_128k),
+        16_384,
+        16,
+        32_768,
+        SlotAllocationMode::Auto,
+        4,
+        "auto",
+        ContextWindowMode::Auto,
+        None,
+    );
+    assert_eq!(balanced.kv_cache_type, "auto");
+    assert_eq!(balanced.resolved_kv_cache_type, "q8_0");
+    assert_eq!(balanced.effective_kv_cache_type(), "q8_0");
+
+    // 3. Tight VRAM (12GB + 7.5GB model + Manual 64K ctx) -> Auto KV steps down to q4_0
+    let tight = calculate_slots_with_context(
+        7_500 * 1024 * 1024,
+        Some(&gguf_128k),
+        12_288,
+        16,
+        32_768,
+        SlotAllocationMode::Auto,
+        4,
+        "auto",
+        ContextWindowMode::Manual,
+        Some(65_536),
+    );
+    assert_eq!(tight.kv_cache_type, "auto");
+    assert_eq!(tight.resolved_kv_cache_type, "q4_0");
+    assert_eq!(tight.context_mode, ContextWindowMode::Manual);
+    assert_eq!(tight.manual_context_tokens, Some(65_536));
+    assert_eq!(tight.kv_per_slot_tokens, 65_536);
+
+    // 4. Context clamping to native max and 4096 multiple
+    assert_eq!(clamp_manual_context(131_072, 32_768), 32_768);
+    assert_eq!(clamp_manual_context(25_000, 131_072), 24_576);
+    assert_eq!(clamp_manual_context(1024, 32_768), 4096);
+
+    // 5. build_llama_server_args NEVER emits "--cache-type-k auto" even if kvType is "auto"
+    let args = oflo_core::build_llama_server_args(
+        &json!({ "kvType": "auto", "ctxTotal": 65536, "nParallel": 2, "flashAttn": true }),
+        "127.0.0.1",
+        11436,
+        "model.gguf",
+    );
+    let k_idx = args.iter().position(|a| a == "--cache-type-k").unwrap();
+    assert_eq!(args[k_idx + 1], "q8_0");
+
+    // 6. compute_planner topology fingerprint invalidates when kv_cache_type or ctx_size changes
+    let primary = ClusterNodeCapability {
+        node_id: "srv-1".into(),
+        preferred_ip: "192.168.1.10".into(),
+        vram_total_mb: 24_576,
+        online: true,
+        contribute_hardware: true,
+        ..Default::default()
+    };
+    let kv_mb = estimate_worker_kv_cache_mb(Some(&gguf_128k), "q8_0", 32_768, 2);
+    assert!(kv_mb > 2048);
+    let fp_q8 = plan_inference_pool_with_options(
+        1, "192.168.1.10", "tok", &primary, &[], "m:q4", "sha", 8000, kv_mb, 2, 32_768,
+        &InferencePoolOptions { kv_cache_type: Some("q8_0".into()), ..Default::default() },
+    )
+    .desired_topology_fingerprint;
+    let fp_f16 = plan_inference_pool_with_options(
+        1, "192.168.1.10", "tok", &primary, &[], "m:q4", "sha", 8000, kv_mb, 2, 32_768,
+        &InferencePoolOptions { kv_cache_type: Some("f16".into()), ..Default::default() },
+    )
+    .desired_topology_fingerprint;
+    let fp_64k = plan_inference_pool_with_options(
+        1, "192.168.1.10", "tok", &primary, &[], "m:q4", "sha", 8000, kv_mb, 2, 65_536,
+        &InferencePoolOptions { kv_cache_type: Some("q8_0".into()), ..Default::default() },
+    )
+    .desired_topology_fingerprint;
+    assert_ne!(fp_q8, fp_f16, "KV precision change must invalidate topology fingerprint");
+    assert_ne!(fp_q8, fp_64k, "Context window change must invalidate topology fingerprint");
+
+    // 7. Backward-compatible legacy SlotConfig JSON deserialization
+    let legacy_json = r#"{"mode":"Auto","manualCount":4,"resolvedCount":4,"kvPerSlotTokens":32768,"ctxTotalTokens":131072,"kvCacheType":"q8_0","fitStatus":"FitsVram","rationale":"legacy"}"#;
+    let parsed: SlotConfig = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.kv_cache_type, "q8_0");
+    assert_eq!(parsed.effective_kv_cache_type(), "q8_0");
+    assert_eq!(parsed.context_mode, ContextWindowMode::Auto);
+    assert_eq!(parsed.manual_context_tokens, None);
 }

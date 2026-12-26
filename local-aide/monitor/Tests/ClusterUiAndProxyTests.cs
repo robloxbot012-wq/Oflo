@@ -202,7 +202,7 @@ public sealed class ClusterUiAndProxyTests
         };
 
         // 55 GB model fits on fastest NVMe C:\ cleanly with zero advisory.
-        var okSel = ClusterSettingsPanel.EvaluateLocalFastestDrive(
+        var okSel = NetworkClusterSettingsPanel.EvaluateLocalFastestDrive(
             drives,
             FastestDrivePolicyDto.AutoPolicy,
             requiredBytes: 55L * 1024 * 1024 * 1024);
@@ -211,7 +211,7 @@ public sealed class ClusterUiAndProxyTests
         Assert.Null(okSel.LowSpaceAdvisory);
 
         // 135 GB model exceeds fastest NVMe C:\ (80 GB free): MUST surface explicit advisory instead of silent HDD fallback!
-        var lowSel = ClusterSettingsPanel.EvaluateLocalFastestDrive(
+        var lowSel = NetworkClusterSettingsPanel.EvaluateLocalFastestDrive(
             drives,
             FastestDrivePolicyDto.AutoPolicy,
             requiredBytes: 135L * 1024 * 1024 * 1024);
@@ -221,7 +221,7 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains(@"D:\", lowSel.LowSpaceAdvisory!);
 
         // Manual override to D:\ clears the advisory for 135 GB model.
-        var manualSel = ClusterSettingsPanel.EvaluateLocalFastestDrive(
+        var manualSel = NetworkClusterSettingsPanel.EvaluateLocalFastestDrive(
             drives,
             FastestDrivePolicyDto.ManualPolicy(@"D:\"),
             requiredBytes: 135L * 1024 * 1024 * 1024);
@@ -252,7 +252,7 @@ public sealed class ClusterUiAndProxyTests
 
         // 1. Declining Wi-Fi Backbone confirmation blocks promotion cleanly.
         bool prompted = false;
-        var denied = ClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "backbone", _ =>
+        var denied = NetworkClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "backbone", _ =>
         {
             prompted = true;
             return false;
@@ -263,14 +263,14 @@ public sealed class ClusterUiAndProxyTests
         Assert.Contains("Elastic Helper", denied.AdvisoryMessage);
 
         // 2. Confirming Wi-Fi Backbone enables manualWifiOverride with mandatory advisory.
-        var confirmed = ClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "backbone", _ => true);
+        var confirmed = NetworkClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "backbone", _ => true);
         Assert.True(confirmed.Allowed);
         Assert.True(confirmed.ManualWifiOverride);
         Assert.Contains("Wi-Fi Backbone override", confirmed.AdvisoryMessage);
 
         // 3. Keeping Wi-Fi as Elastic Helper requires zero confirmation.
         bool helperPrompted = false;
-        var helper = ClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "helper", _ =>
+        var helper = NetworkClusterSettingsPanel.EvaluateWifiBackboneOverride(wifiPeer, "helper", _ =>
         {
             helperPrompted = true;
             return false;
@@ -281,7 +281,7 @@ public sealed class ClusterUiAndProxyTests
 
         // 4. Promoting Wired Ethernet peer to Backbone requires zero confirmation.
         bool wiredPrompted = false;
-        var wired = ClusterSettingsPanel.EvaluateWifiBackboneOverride(wiredPeer, "backbone", _ =>
+        var wired = NetworkClusterSettingsPanel.EvaluateWifiBackboneOverride(wiredPeer, "backbone", _ =>
         {
             wiredPrompted = true;
             return false;
@@ -1440,38 +1440,20 @@ public sealed class ClusterUiAndProxyTests
     }
 
     [Fact]
-    public void SettingsPanels_UiOwnership_ConsolidatesClusterControlsStrictlyInClusterTab()
+    public void SettingsPanels_UiOwnership_ConsolidatesNetworkAndClusterControlsInUnifiedPanel()
     {
         const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 
-        var connectFields = typeof(ConnectSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
         var serverFields = typeof(ServerSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
-        var clusterFields = typeof(ClusterSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+        var networkClusterFields = typeof(NetworkClusterSettingsPanel).GetFields(Flags).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+        var asm = typeof(SettingsSheet).Assembly;
 
-        // 1. ConnectSettingsPanel MUST NOT own Cluster Role, Contribute, or LAN CLUSTER Connect & Pair blocks
-        Assert.DoesNotContain("ClusterMainServerBtn", connectFields);
-        Assert.DoesNotContain("ClusterWorkerNodeBtn", connectFields);
-        Assert.DoesNotContain("ClusterModeServerBtn", connectFields);
-        Assert.DoesNotContain("ClusterModeHostBtn", connectFields);
-        Assert.DoesNotContain("ClusterModeSwitchGrid", connectFields);
-        Assert.DoesNotContain("ClusterContributeHostBox", connectFields);
-        Assert.DoesNotContain("ClusterContributeBox", connectFields);
-        Assert.DoesNotContain("ClusterContributeToggleBtn", connectFields);
-        Assert.DoesNotContain("ClusterCard", connectFields);
-        Assert.DoesNotContain("ClusterRoleStatusBadge", connectFields);
-        Assert.DoesNotContain("OpenClusterSettingsBtn", connectFields);
-        Assert.DoesNotContain("ClusterCoordIpBox", connectFields);
-        Assert.DoesNotContain("ClusterCoordPinBox", connectFields);
-        Assert.DoesNotContain("ClusterJoinNowBtn", connectFields);
-        Assert.DoesNotContain("ClusterScanLanBtn", connectFields);
+        // Obsolete panels are permanently deleted
+        Assert.Null(asm.GetType("LocalAideMonitor.Views.Settings.LocalAiTestSettingsPanel"));
+        Assert.Null(asm.GetType("LocalAideMonitor.Views.Settings.ConnectSettingsPanel"));
+        Assert.Null(asm.GetType("LocalAideMonitor.Views.Settings.ClusterSettingsPanel"));
 
-        // ConnectSettingsPanel DOES own LAN | Ethernet switches on GPU Server & Client PC cards
-        Assert.Contains("HostLinkLanBtn", connectFields);
-        Assert.Contains("HostLinkEthBtn", connectFields);
-        Assert.Contains("ClientLinkLanBtn", connectFields);
-        Assert.Contains("ClientLinkEthBtn", connectFields);
-
-        // 2. ServerSettingsPanel MUST NOT own Network Link (LAN/Ethernet) or Cluster Role / Contribute controls
+        // 1. ServerSettingsPanel MUST NOT own Network Link or Cluster Role / Contribute controls
         Assert.DoesNotContain("NetworkLinkCard", serverFields);
         Assert.DoesNotContain("NetworkLanCardBtn", serverFields);
         Assert.DoesNotContain("NetworkEthernetCardBtn", serverFields);
@@ -1479,36 +1461,41 @@ public sealed class ClusterUiAndProxyTests
         Assert.DoesNotContain("ServerClusterServerBtn", serverFields);
         Assert.DoesNotContain("ServerClusterHostBtn", serverFields);
         Assert.DoesNotContain("ServerContributeHostToggle", serverFields);
-        // ServerSettingsPanel DOES stay laser-focused on Windows Server Mode (Low/Medium/Aggressive + Restore)
+        // ServerSettingsPanel stays laser-focused on Windows Server Mode (Low/Medium/Aggressive + Restore)
         Assert.Contains("LevelLowCardBtn", serverFields);
         Assert.Contains("LevelMediumCardBtn", serverFields);
         Assert.Contains("LevelAggressiveCardBtn", serverFields);
         Assert.Contains("ApplyServerModeBtn", serverFields);
         Assert.Contains("RestoreDesktopBtn", serverFields);
 
-        // 3. ClusterSettingsPanel IS the single unified home for ALL cluster controls (including LAN/Ethernet Connect & Pair)
-        //    and auto-activates without manual Start/Stop gate buttons
-        Assert.Contains("ClusterRoleServerBtn", clusterFields);
-        Assert.Contains("ClusterRoleHostBtn", clusterFields);
-        Assert.Contains("ClusterContributeHostBox", clusterFields);
-        Assert.Contains("ClusterLinkLanBtn", clusterFields);
-        Assert.Contains("ClusterLinkEthBtn", clusterFields);
-        Assert.Contains("TransportModeCombo", clusterFields);
-        Assert.Contains("ClusterPairCard", clusterFields);
-        Assert.Contains("ClusterPairFeedbackBanner", clusterFields);
-        Assert.Contains("ClusterCoordIpBox", clusterFields);
-        Assert.Contains("ClusterCoordPinBox", clusterFields);
-        Assert.Contains("ClusterJoinNowBtn", clusterFields);
-        Assert.Contains("ClusterScanBtn", clusterFields);
-        Assert.Contains("ClusterGeneratePinBtn", clusterFields);
-        Assert.Contains("AutoFastestDriveBox", clusterFields);
-        Assert.Contains("AutoHaldaBox", clusterFields);
-        Assert.Contains("AutoNetcodeBox", clusterFields);
-        Assert.Contains("AutoBinaryRelayBox", clusterFields);
-        Assert.Contains("PeerListPanel", clusterFields);
-        Assert.Contains("RebalanceClusterBtn", clusterFields);
-        Assert.DoesNotContain("StartClusterBtn", clusterFields);
-        Assert.DoesNotContain("StopClusterBtn", clusterFields);
+        // 2. NetworkClusterSettingsPanel is the single unified home for Machine Role, Link Mode, Pairing,
+        //    Synced Context Window, and Advanced Cluster controls (without manual Start/Stop gate buttons)
+        Assert.Contains("ModeStandaloneBtn", networkClusterFields);
+        Assert.Contains("ClusterRoleServerBtn", networkClusterFields);
+        Assert.Contains("ClusterRoleHostBtn", networkClusterFields);
+        Assert.Contains("MultiNodePoolToggle", networkClusterFields);
+        Assert.Contains("ClusterContributeHostBox", networkClusterFields);
+        Assert.Contains("ClusterLinkAutoBtn", networkClusterFields);
+        Assert.Contains("ClusterLinkLanBtn", networkClusterFields);
+        Assert.Contains("ClusterLinkEthBtn", networkClusterFields);
+        Assert.Contains("ClusterLinkWifiBtn", networkClusterFields);
+        Assert.Contains("TransportModeCombo", networkClusterFields);
+        Assert.Contains("ClusterPairCard", networkClusterFields);
+        Assert.Contains("ClusterPairFeedbackBanner", networkClusterFields);
+        Assert.Contains("ClusterCoordIpBox", networkClusterFields);
+        Assert.Contains("ClusterCoordPinBox", networkClusterFields);
+        Assert.Contains("ClusterJoinNowBtn", networkClusterFields);
+        Assert.Contains("ClusterScanBtn", networkClusterFields);
+        Assert.Contains("ClusterGeneratePinBtn", networkClusterFields);
+        Assert.Contains("ClusterContextSegmented", networkClusterFields);
+        Assert.Contains("AutoFastestDriveBox", networkClusterFields);
+        Assert.Contains("AutoHaldaBox", networkClusterFields);
+        Assert.Contains("AutoNetcodeBox", networkClusterFields);
+        Assert.Contains("AutoBinaryRelayBox", networkClusterFields);
+        Assert.Contains("PeerListPanel", networkClusterFields);
+        Assert.Contains("RebalanceClusterBtn", networkClusterFields);
+        Assert.DoesNotContain("StartClusterBtn", networkClusterFields);
+        Assert.DoesNotContain("StopClusterBtn", networkClusterFields);
     }
 
     [Fact]
@@ -1690,15 +1677,7 @@ public sealed class ClusterUiAndProxyTests
         Assert.Equal("169.254.22.10", norm2);
         Assert.False(LanAddressPolicy.TryValidateClusterLanIp("100.64.10.1:11435", allowEthernetDirectLinkLocal: true, out _, out _));
 
-        // 2. Smooth tab overflow fade transitions gradually from 1.0 -> 0.5 -> 0.0 (never snaps abruptly)
-        Assert.Equal(0.0, SettingsSheet.ComputeTabOverflowFade(0.0));
-        Assert.Equal(0.0, SettingsSheet.ComputeTabOverflowFade(0.4));
-        double mid = SettingsSheet.ComputeTabOverflowFade(32.0, 64.0);
-        Assert.InRange(mid, 0.45, 0.55);
-        Assert.Equal(1.0, SettingsSheet.ComputeTabOverflowFade(64.0, 64.0));
-        Assert.Equal(1.0, SettingsSheet.ComputeTabOverflowFade(180.0, 64.0));
-
-        // 3. ServerSettingsPanel shows local Host telemetry strictly when Contribute == ON (hidden when OFF)
+        // 2. ServerSettingsPanel shows local Host telemetry strictly when Contribute == ON (hidden when OFF)
         var hostOptIn = OfloConfig.Default with
         {
             Role = OfloRole.Cluster,
@@ -2088,9 +2067,9 @@ public sealed class ClusterUiAndProxyTests
     [Fact]
     public async Task HostToServerLanPushUpdate_EnforcesAuthAndChecksum_StreamsZip_AndFormatsVersionBadge()
     {
-        // 1. Top-left brand version badge formats cleanly in brackets
-        Assert.Equal("[v2.4.0]", LocalAideMonitor.MainWindow.FormatBrandVersionLabel("2.4.0"));
-        Assert.Equal("[v2.4.2]", LocalAideMonitor.MainWindow.FormatBrandVersionLabel("v2.4.2"));
+        // 1. Top-left brand version badge formats cleanly without brackets
+        Assert.Equal("v2.4.0", LocalAideMonitor.MainWindow.FormatBrandVersionLabel("2.4.0"));
+        Assert.Equal("v2.4.2", LocalAideMonitor.MainWindow.FormatBrandVersionLabel("v2.4.2"));
 
         string rootDir = Path.Combine(Path.GetTempPath(), $"oflo-lan-push-test-{Guid.NewGuid():N}");
         string serverStateDir = Path.Combine(rootDir, "server-state");
@@ -3021,107 +3000,34 @@ public sealed class ClusterUiAndProxyTests
     }
 
     [Fact]
-    public void LocalAiTestSettingsPanel_ResolvesTargetsAcrossRoles_AndParsesStreamingDeltas()
-    {
-        var standalone = OfloConfig.Default with
-        {
-            Role = OfloRole.Standalone,
-            ActiveModel = ActiveModelSelection.Empty with { Tag = "qwen3:8b" }
-        };
-        var localTarget = LocalAiTestSettingsPanel.ResolveInferenceTarget(standalone);
-        Assert.Equal("http://127.0.0.1:11434/v1/chat/completions", localTarget.ChatCompletionsUrl);
-        Assert.False(localTarget.IsRemoteHost);
-        Assert.Equal("qwen3:8b", localTarget.ConfiguredModelTag);
-
-        var clusterHost = OfloConfig.Default with
-        {
-            Role = OfloRole.Cluster,
-            Cluster = ClusterConfigDto.Default with { Enabled = true, NodeMode = ClusterMachineRole.Host, ContributeHostHardware = true },
-            LanHost = new LanHostBinding(Ip: "192.168.137.1", HostName: "ServerPC", RouterPort: 11434, MonitorPort: 11435, PairedAtUtc: DateTimeOffset.UtcNow),
-            ActiveModel = ActiveModelSelection.Empty with { Tag = "qwen4-35b-a3b:iq4xs" }
-        };
-        var remoteTarget = LocalAiTestSettingsPanel.ResolveInferenceTarget(clusterHost);
-        Assert.Equal("http://192.168.137.1:11434/v1/chat/completions", remoteTarget.ChatCompletionsUrl);
-        Assert.True(remoteTarget.IsRemoteHost);
-        Assert.Contains("ServerPC", remoteTarget.HostLabel);
-
-        var delta = LocalAiTestSettingsPanel.TryExtractStreamDelta(
-            @"data: {""model"":""qwen4-35b-a3b:iq4xs"",""choices"":[{""delta"":{""content"":""Hello""}}],""usage"":{""completion_tokens"":4},""timings"":{""predicted_per_second"":48.2}}");
-        Assert.False(delta.IsDone);
-        Assert.Equal("Hello", delta.ContentDelta);
-        Assert.Equal("qwen4-35b-a3b:iq4xs", delta.ModelName);
-        Assert.Equal(4, delta.CompletionTokens);
-        Assert.Equal(48.2, delta.ReportedTokPerSec);
-
-        var done = LocalAiTestSettingsPanel.TryExtractStreamDelta("data: [DONE]");
-        Assert.True(done.IsDone);
-
-        string summary = LocalAiTestSettingsPanel.FormatMetricsSummary("DONE", "qwen4-35b-a3b:iq4xs", 240.4, 32, 48.2, 0.91);
-        Assert.Contains("DONE", summary);
-        Assert.Contains("240 ms", summary);
-        Assert.Contains("48.2 tok/s", summary);
-    }
-
-    [Fact]
-    public void SettingsSheet_TestTab_PositionedBetweenClusterAndGeneralInXamlAndCodeBehind()
+    public void SettingsSheet_HasFiveFixedSections_AndNoTestTab()
     {
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
         string sheetCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml.cs"));
-        int clusterIdx = sheetCs.IndexOf("new TabSpec(\"cluster\", \"CLUSTER\")", StringComparison.Ordinal);
-        int testIdx = sheetCs.IndexOf("new TabSpec(\"test\", \"TEST\")", StringComparison.Ordinal);
-        int generalIdx = sheetCs.IndexOf("new TabSpec(\"general\", \"GENERAL\")", StringComparison.Ordinal);
+        string sheetXaml = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Views", "SettingsSheet.xaml"));
 
-        Assert.True(clusterIdx > 0, "Expected CLUSTER tab in SettingsSheet.xaml.cs");
-        Assert.True(testIdx > clusterIdx, "Expected TEST tab right after CLUSTER");
-        Assert.True(generalIdx > testIdx, "Expected TEST tab right before GENERAL");
+        Assert.Contains("new(\"general\", \"General\", 0)", sheetCs, StringComparison.Ordinal);
+        Assert.Contains("new(\"models\", \"Models\", 1)", sheetCs, StringComparison.Ordinal);
+        Assert.Contains("new(\"network\", \"Network & Cluster\", 2)", sheetCs, StringComparison.Ordinal);
+        Assert.Contains("new(\"harnesses\", \"Harnesses\", 3)", sheetCs, StringComparison.Ordinal);
+        Assert.Contains("new(\"training\", \"Training\", 4)", sheetCs, StringComparison.Ordinal);
+        Assert.Contains("new(\"server\", \"Server\", 5)", sheetCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("LocalAiTestSettingsPanel", sheetCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("LocalAiTestSettingsPanel", sheetXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("TestTabPanel", sheetXaml, StringComparison.Ordinal);
     }
 
     [Fact]
     public void StatusConsistency_PlainEnglishOfflineAlert_AndLocalGpuFallbackCard()
     {
-        // 1. TEST tab never claims green ONLINE when Oflo on ServerPC is offline and only raw Ollama answers :11434
-        var ollamaOnly = LocalAiTestSettingsPanel.ClassifyTargetAvailability(
-            routerOnline: false,
-            openAiModelsOnline: true,
-            ofloMonitorOnline: false,
-            isRemoteHost: true,
-            hostLabel: "ServerPC (192.168.137.1:11434)");
-        Assert.Equal("OLLAMA ONLY", ollamaOnly.PillText);
-        Assert.False(ollamaOnly.IsOnline);
-        Assert.True(ollamaOnly.IsWarning);
-
-        var fullOffline = LocalAiTestSettingsPanel.ClassifyTargetAvailability(
-            routerOnline: false,
-            openAiModelsOnline: false,
-            ofloMonitorOnline: false,
-            isRemoteHost: true,
-            hostLabel: "ServerPC (192.168.137.1:11434)");
-        Assert.Equal("SERVER OFFLINE", fullOffline.PillText);
-        Assert.False(fullOffline.IsOnline);
-        Assert.False(fullOffline.IsWarning);
-
-        var routerUp = LocalAiTestSettingsPanel.ClassifyTargetAvailability(
-            routerOnline: true,
-            openAiModelsOnline: true,
-            ofloMonitorOnline: true,
-            isRemoteHost: true,
-            hostLabel: "ServerPC (192.168.137.1:11434)");
-        Assert.Equal("ONLINE", routerUp.PillText);
-        Assert.True(routerUp.IsOnline);
-
-        Assert.Null(LocalAiTestSettingsPanel.ParseMaxTokensInput("Unlimited"));
-        Assert.Null(LocalAiTestSettingsPanel.ParseMaxTokensInput("0"));
-        Assert.Equal(4096, LocalAiTestSettingsPanel.ParseMaxTokensInput("4096"));
-        Assert.Equal(32768, LocalAiTestSettingsPanel.ParseMaxTokensInput("99999"));
-
-        // 2. No confusing "fail-open to cloud" wording in workflow alerts
+        // 1. No confusing "fail-open to cloud" wording in workflow alerts
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
         string coordCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Services", "JStackWorkflowCoordinator.cs"));
         string treeCs = File.ReadAllText(Path.Combine(repoRoot, "local-aide", "monitor", "Controls", "WorkflowTreeControl.xaml.cs"));
         Assert.DoesNotContain("Routing fail-open to cloud", coordCs, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("FAIL-OPEN TO CLOUD", treeCs, StringComparison.OrdinalIgnoreCase);
 
-        // 3. When ServerPC is offline, Workflow GPU card still surfaces local Host PC GPU from LatestLocalClusterStatus.Peers
+        // 2. When ServerPC is offline, Workflow GPU card still surfaces local Host PC GPU from LatestLocalClusterStatus.Peers
         const string localWorkerJson = @"{
             ""active"": false,
             ""daemonOnline"": true,

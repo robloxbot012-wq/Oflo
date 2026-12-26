@@ -5,12 +5,10 @@
              SnapsToDevicePixels="True"
              UseLayoutRounding="True"
              SizeChanged="OnTreeLayoutChanged">
-    <ScrollViewer x:Name="TreeScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-        <Grid x:Name="TreeRootGrid"
-              MinHeight="{Binding ViewportHeight, ElementName=TreeScroll}"
-              Margin="2,0,4,2">
-            <!-- Pixel-Snapped Orthogonal Connector Layer (Behind Cards & Caption Border) -->
-            <Canvas x:Name="ConnectorCanvas" IsHitTestVisible="False" RenderOptions.EdgeMode="Aliased"/>
+    <!-- Unified into WorkflowChatBody's single page ScrollViewer (no independent scrolling island) -->
+    <Grid x:Name="TreeRootGrid" Margin="2,0,4,2">
+            <!-- Smooth Anti-Aliased Rounded-Corner Connector Layer -->
+            <Canvas x:Name="ConnectorCanvas" IsHitTestVisible="False" RenderOptions.EdgeMode="Unspecified"/>
 
             <!-- Adaptive Proportional Organizational Tree (Cluster GPU Strip -> Cloud Lead -> Compact Slots -> 0-LLM Tools -> Verify) -->
             <Grid x:Name="TierGrid" SizeChanged="OnTreeLayoutChanged">
@@ -18,35 +16,36 @@
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="0.88*" MinHeight="56"/>
+                    <RowDefinition Height="1.0*" MinHeight="68"/>
                     <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*" MinHeight="8" MaxHeight="20"/>
-                    <RowDefinition Height="0.90*" MinHeight="64"/>
-                    <RowDefinition Height="*" MinHeight="8" MaxHeight="18"/>
-                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="16"/>
+                    <RowDefinition Height="0.92*" MinHeight="72"/>
+                    <RowDefinition Height="0"/>
+                    <RowDefinition Height="0"/>
                 </Grid.RowDefinitions>
 
-                <!-- TIER 0 (ABOVE CLOUD LEAD): CLUSTER COMPUTERS · GPU ACTIVITY & EXPECTED LOAD -->
+                <!-- TIER 0 (ABOVE CLOUD LEAD): COMPACT CLUSTER GPUS STRIP -->
                 <Border x:Name="ClusterGpuFleetCard"
                         Grid.Row="0"
                         HorizontalAlignment="Stretch"
                         Background="{DynamicResource SurfaceCard}"
-                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderBrush="{DynamicResource GlassCardBorder}"
                         BorderThickness="1"
-                        Padding="10,5"
-                        Margin="18,2,18,5"
+                        CornerRadius="{StaticResource RadiusCard}"
+                        Padding="14,8"
+                        Margin="4,0,4,8"
                         Visibility="Collapsed">
                     <StackPanel>
-                        <Grid Margin="0,0,0,3">
+                        <Grid Margin="0,0,0,5">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="[00] CLUSTER GPUS · " Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalLocal}" VerticalAlignment="Center"/>
-                                <TextBlock x:Name="ClusterGpuModeText" Text="SOLO" Style="{DynamicResource TypeCaption}" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+                                <TextBlock Text="Cluster GPUs · " Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="ClusterGpuModeText" Text="Solo" Style="{DynamicResource TypeCaption}" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
                             </StackPanel>
-                            <TextBlock x:Name="ClusterGpuSummaryText" Grid.Column="1" Text="" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="ClusterGpuSummaryText" Grid.Column="1" Text="" Style="{DynamicResource TypeMonoCaption}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
                         </Grid>
                         <StackPanel x:Name="ClusterGpuRowsPanel"/>
                     </StackPanel>
@@ -57,23 +56,25 @@
                         Grid.Row="1"
                         HorizontalAlignment="Stretch"
                         Background="{DynamicResource SurfaceCard}"
-                        BorderBrush="{DynamicResource SignalCloud}"
+                        BorderBrush="{DynamicResource GlassCardBorder}"
                         BorderThickness="1"
-                        Padding="12,7"
+                        CornerRadius="{StaticResource RadiusCard}"
+                        Padding="14,10"
                         Margin="18,2,18,0">
                     <StackPanel>
-                        <Grid Margin="0,0,0,2">
+                        <Grid Margin="0,0,0,3">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="[01] CLOUD LEAD · " Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalCloud}" VerticalAlignment="Center"/>
+                                <Path Data="{StaticResource IconNavCloud}" Width="12" Height="12" Stretch="Uniform" Stroke="{DynamicResource SignalCloud}" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="Cloud Lead · " Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
                                 <TextBlock x:Name="CloudModelText" Text="—" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
-                                <Rectangle x:Name="CloudStatusSquare" Width="7" Height="7" Fill="{DynamicResource SignalLocal}" Margin="0,0,5,0" VerticalAlignment="Center"/>
-                                <TextBlock x:Name="CloudStatusText" Text="IDLE" Style="{DynamicResource TypeCaption}"/>
+                                <Path x:Name="CloudStatusSquare" Data="{StaticResource IconActivity}" Width="11" Height="11" Stretch="Uniform" Stroke="{DynamicResource SignalLocal}" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="CloudStatusText" Text="Idle" Style="{DynamicResource TypeCaption}"/>
                             </StackPanel>
                         </Grid>
 
@@ -86,7 +87,7 @@
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock x:Name="CloudStepsLabel" Grid.Column="0" Text="steps 0/0" Style="{DynamicResource TypeCaption}" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                            <controls:PixelProgressBar x:Name="CloudStepsBar" Grid.Column="1" BarHeight="6" VerticalAlignment="Center"/>
+                            <ProgressBar x:Name="CloudStepsBar" Grid.Column="1" Minimum="0" Maximum="1" Height="6" VerticalAlignment="Center"/>
                             <TextBlock x:Name="CloudTokensText" Grid.Column="2" Text="0 in · 0 cache · 0 out" Style="{DynamicResource TypeCaption}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" Margin="8,0,0,0" VerticalAlignment="Center"/>
                         </Grid>
 
@@ -102,8 +103,8 @@
                         </Grid>
 
                         <!-- Collapsible Child Cloud Subagents Drawer -->
-                        <Border x:Name="SubagentsDrawer" Visibility="Collapsed" Margin="0,5,0,0"
-                                Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" Padding="8,4">
+                        <Border x:Name="SubagentsDrawer" Visibility="Collapsed" Margin="0,6,0,0"
+                                Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" Padding="10,6">
                             <ItemsControl x:Name="SubagentsList">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
@@ -125,27 +126,25 @@
                       Visibility="Collapsed"
                       Margin="4,2,4,0"/>
 
-                <!-- Fan-out caption + Stop All button + optional Lockout Banner -->
-                <StackPanel x:Name="DelegateCaptionPanel" Grid.Row="2" Margin="4,4,4,5">
+                <!-- Fan-out caption (left-aligned off tree centerlines) + Stop All button + optional Lockout Banner -->
+                <StackPanel x:Name="DelegateCaptionPanel" Grid.Row="2" Margin="6,6,6,5">
                     <Grid>
-                        <Border Background="{DynamicResource SurfaceWindow}" HorizontalAlignment="Center" Padding="6,1">
-                            <TextBlock x:Name="DelegateCaptionText"
-                                       Text="delegate to subagents · local-aide (Oflo local slots)"
-                                       Style="{DynamicResource TypeCaption}"
-                                       Foreground="{DynamicResource TextSecondary}"
-                                       TextTrimming="CharacterEllipsis"/>
-                        </Border>
+                        <TextBlock x:Name="DelegateCaptionText"
+                                   Text="Delegate to local-aide subagent slots"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Foreground="{DynamicResource TextTertiary}"
+                                   HorizontalAlignment="Left"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"/>
                         <Button x:Name="StopAllSlotsBtn"
-                                Content="[ ■ STOP ALL ]"
+                                Content="Stop All"
                                 Visibility="Collapsed"
                                 HorizontalAlignment="Right"
                                 VerticalAlignment="Center"
                                 Style="{DynamicResource AppleSecondaryButton}"
-                                BorderBrush="{DynamicResource SignalDanger}"
-                                Foreground="{DynamicResource SignalDanger}"
-                                Padding="6,1"
-                                MinHeight="19"
-                                FontSize="9.5"
+                                Padding="10,2"
+                                MinHeight="24"
+                                FontSize="11"
                                 ToolTip="Stop all running local agents and release active slots"
                                 Click="StopAllSlots_Click"/>
                     </Grid>
@@ -154,8 +153,9 @@
                             Background="{DynamicResource TintWarningBg}"
                             BorderBrush="{DynamicResource SignalWarning}"
                             BorderThickness="1"
-                            Padding="8,4"
-                            Margin="4,4,4,0">
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="10,6"
+                            Margin="4,6,4,0">
                         <TextBlock x:Name="SlotLockoutText" Text="" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalWarning}" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                     </Border>
                 </StackPanel>
@@ -164,23 +164,23 @@
                 <Grid x:Name="Tier3SlotsGrid" Grid.Row="3" Margin="2,0,2,0"/>
 
                 <!-- Optional Selected Slot Inspector -->
-                <Border x:Name="SlotDetailDrawer" Grid.Row="4" Visibility="Collapsed" Margin="4,4,4,4"
-                        Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderStrong}" BorderThickness="1" Padding="10,6">
+                <Border x:Name="SlotDetailDrawer" Grid.Row="4" Visibility="Collapsed" Margin="4,6,4,4"
+                        Background="{DynamicResource SurfaceCard}" BorderBrush="{DynamicResource GlassCardBorder}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" Padding="12,8">
                     <DockPanel>
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
                             <Button x:Name="SlotDetailStopBtn"
-                                    Content="[ ■ STOP ]"
+                                    Content="Stop"
                                     Visibility="Collapsed"
                                     Style="{DynamicResource AppleSecondaryButton}"
                                     BorderBrush="{DynamicResource SignalDanger}"
                                     Foreground="{DynamicResource SignalDanger}"
-                                    Padding="6,1"
-                                    MinHeight="20"
-                                    FontSize="10"
-                                    Margin="0,0,5,0"
+                                    Padding="9,2"
+                                    MinHeight="24"
+                                    FontSize="11"
+                                    Margin="0,0,6,0"
                                     ToolTip="Stop the local agent working on this slot"
                                     Click="StopSelectedSlot_Click"/>
-                            <Button Content="x" Style="{DynamicResource AppleSecondaryButton}" Padding="6,1" MinHeight="20" Click="CloseSlotDetail_Click"/>
+                            <Button Content="Close" Style="{DynamicResource AppleSecondaryButton}" Padding="8,2" MinHeight="24" Click="CloseSlotDetail_Click"/>
                         </StackPanel>
                         <StackPanel>
                             <TextBlock x:Name="SlotDetailHeader" Text="" Style="{DynamicResource TypeHeadline}"/>
@@ -194,77 +194,72 @@
                         Grid.Row="6"
                         Margin="4,0,4,0"
                         Background="{DynamicResource SurfaceCard}"
-                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderBrush="{DynamicResource GlassCardBorder}"
                         BorderThickness="1"
-                        Padding="10,7">
+                        CornerRadius="{StaticResource RadiusCard}"
+                        Padding="11,7">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
-                        <Grid Grid.Row="0" Margin="0,0,0,6">
+                        <Grid Grid.Row="0" Margin="0,0,0,8">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock x:Name="Tier4HeaderText" Grid.Column="0" Text="[03] 0-LLM LOCAL TOOLS · DETERMINISTIC LAYER" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis"/>
-                            <TextBlock Grid.Column="1" Text="0 CLOUD TOKENS" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource SignalLocal}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="Tier4HeaderText" Grid.Column="0" Text="0-LLM Local Tools" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Grid.Column="1" Text="0 Cloud Tokens" Style="{DynamicResource TypeCaption}" Foreground="{DynamicResource TextSecondary}" Margin="8,0,0,0" VerticalAlignment="Center"/>
                         </Grid>
                         <UniformGrid Grid.Row="1" Columns="5">
-                            <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" Padding="8,5" Margin="0,0,4,0">
+                            <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" Padding="9,7" Margin="0,0,4,0">
                                 <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="ZERO-LLM" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock x:Name="ZeroParserText" Text="0 calls" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
-                                    <TextBlock x:Name="ZeroParserSub" Text="skel 0 · map 0" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="Zero-LLM" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock x:Name="ZeroParserText" Text="0 Calls" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                    <TextBlock x:Name="ZeroParserSub" Text="Skel 0 · Map 0" Style="{DynamicResource TypeMonoCaption}" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
                             </Border>
-                            <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" Padding="8,5" Margin="2,0">
+                            <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" Padding="9,7" Margin="2,0">
                                 <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="FAST / TRI" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock x:Name="ZeroDirectText" Text="0 calls" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
-                                    <TextBlock x:Name="ZeroDirectSub" Text="fast 0 · tri 0" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="Fast / Triage" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock x:Name="ZeroDirectText" Text="0 Calls" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                    <TextBlock x:Name="ZeroDirectSub" Text="Fast 0 · Tri 0" Style="{DynamicResource TypeMonoCaption}" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
                             </Border>
-                            <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" Padding="8,5" Margin="2,0">
+                            <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" Padding="9,7" Margin="2,0">
                                 <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="DISTILL" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock x:Name="ZeroDistillText" Text="0% hit" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
-                                    <TextBlock x:Name="ZeroDistillSub" Text="0 cached" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="Distill" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock x:Name="ZeroDistillText" Text="0% Hit" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                    <TextBlock x:Name="ZeroDistillSub" Text="0 Cached" Style="{DynamicResource TypeMonoCaption}" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
                             </Border>
-                            <Border x:Name="GraphifyToolTile" Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" Padding="8,5" Margin="2,0">
+                            <Border x:Name="GraphifyToolTile" Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" Padding="9,7" Margin="2,0">
                                 <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="GRAPHIFY" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock x:Name="ZeroGraphifyText" Text="0 queried" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
-                                    <TextBlock x:Name="ZeroGraphifySub" Text="0 full reads" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="Graphify" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock x:Name="ZeroGraphifyText" Text="0 Queried" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                    <TextBlock x:Name="ZeroGraphifySub" Text="0 Full Reads" Style="{DynamicResource TypeMonoCaption}" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
                             </Border>
-                            <Border Background="{DynamicResource SurfaceWindow}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" Padding="8,5" Margin="4,0,0,0">
+                            <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" Padding="9,7" Margin="4,0,0,0">
                                 <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="HOOK GUARDS" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock x:Name="ZeroHooksText" Text="0 blocks" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
-                                    <TextBlock Text="offloads" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="Hook Guards" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock x:Name="ZeroHooksText" Text="0 Blocks" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                    <TextBlock Text="Offloads" Style="{DynamicResource TypeMonoCaption}" TextTrimming="CharacterEllipsis"/>
                                 </StackPanel>
                             </Border>
                         </UniformGrid>
                     </Grid>
                 </Border>
 
-                <!-- TIER 4: BACK TO CLOUD REVIEW + VERIFY -->
+                <!-- TIER 4: Review & Verification pill removed per user request (retained collapsed for bindings) -->
                 <Border x:Name="Tier5Card"
                         Grid.Row="8"
-                        HorizontalAlignment="Stretch"
-                        Background="{DynamicResource SurfaceCard}"
-                        BorderBrush="{DynamicResource BorderHairline}"
-                        BorderThickness="1"
-                        Padding="12,7"
-                        Margin="18,0,18,2">
-                    <StackPanel VerticalAlignment="Center">
-                        <TextBlock x:Name="Tier5HeaderText" Text="[04] BACK TO CLOUD LEAD · REVIEW + VERIFY" Style="{DynamicResource TypeHeadline}" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock x:Name="VerifyFooterText" Text="state: STANDBY · 0 files touched · 0 saved locally" Style="{DynamicResource TypeCaption}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-                    </StackPanel>
+                        Visibility="Collapsed">
+                    <DockPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="Tier5HeaderText" DockPanel.Dock="Left" Text="Review &amp; Verification"/>
+                        <TextBlock x:Name="VerifyFooterText" Text=""/>
+                    </DockPanel>
                 </Border>
             </Grid>
         </Grid>
-    </ScrollViewer>
 </UserControl>

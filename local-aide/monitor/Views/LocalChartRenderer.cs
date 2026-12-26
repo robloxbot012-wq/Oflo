@@ -19,7 +19,7 @@ internal static class LocalChartRenderer
         Color testColor)
     {
         if (testHist.Count == 0) return;
-        RenderOptions.SetEdgeMode(canvas, EdgeMode.Aliased);
+        RenderOptions.SetEdgeMode(canvas, EdgeMode.Unspecified);
         double totalW = canvas.ActualWidth;
         double totalH = canvas.ActualHeight;
         if (totalW < 60 || totalH < 40) return;
@@ -42,22 +42,25 @@ internal static class LocalChartRenderer
 
         if (pts.Count >= 2)
         {
-            var geo = BuildSmoothPath(pts, false, 0);
+            var geo = BuildMonotoneBezierPath(pts, false, 0);
             canvas.Children.Add(new Path
             {
                 Data = geo,
-                Stroke = new SolidColorBrush(Color.FromArgb(220, testColor.R, testColor.G, testColor.B)),
+                Stroke = new SolidColorBrush(Color.FromArgb(230, testColor.R, testColor.G, testColor.B)),
                 StrokeThickness = 2.0,
-                StrokeDashArray = new DoubleCollection { 5, 3 }
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeDashArray = new DoubleCollection { 4, 3 }
             });
         }
 
         var fillBrush = new SolidColorBrush(testColor);
         foreach (var pt in pts)
         {
-            var marker = new Rectangle { Width = 6, Height = 6, Fill = fillBrush };
-            Canvas.SetLeft(marker, Math.Round(pt.X - 3));
-            Canvas.SetTop(marker, Math.Round(pt.Y - 3));
+            var marker = new Ellipse { Width = 6.5, Height = 6.5, Fill = fillBrush };
+            Canvas.SetLeft(marker, pt.X - 3.25);
+            Canvas.SetTop(marker, pt.Y - 3.25);
             canvas.Children.Add(marker);
         }
     }
@@ -76,7 +79,7 @@ internal static class LocalChartRenderer
         string? emptyMessage = null)
     {
         canvas.Children.Clear();
-        RenderOptions.SetEdgeMode(canvas, EdgeMode.Aliased);
+        RenderOptions.SetEdgeMode(canvas, EdgeMode.Unspecified);
         double totalW = canvas.ActualWidth;
         double totalH = canvas.ActualHeight;
         if (totalW < 60 || totalH < 40) return;
@@ -99,7 +102,7 @@ internal static class LocalChartRenderer
             {
                 X1 = padL, X2 = padL + plotW, Y1 = y, Y2 = y,
                 Stroke = gridStroke, StrokeThickness = 1,
-                StrokeDashArray = f == 0 ? null : new DoubleCollection { 3, 4 }
+                Opacity = f == 0 ? 0.65 : 0.35
             });
             double val = yMax * f;
             string yLabel = unit switch
@@ -108,13 +111,14 @@ internal static class LocalChartRenderer
                 "loss" => yMax >= 10 ? $"{val:0.0}" : $"{val:0.00}",
                 _ => $"{val:0}"
             };
+            var uiFont = Application.Current?.TryFindResource("UiFontFamily") as FontFamily ?? new FontFamily("Segoe UI Variable, Segoe UI");
             var lbl = new TextBlock
             {
                 Text = yLabel,
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontFamily = uiFont,
                 FontSize = 10.5,
                 Foreground = labelBrush,
-                Width = padL - 5,
+                Width = padL - 6,
                 TextAlignment = TextAlignment.Right
             };
             Canvas.SetLeft(lbl, 0);
@@ -123,22 +127,14 @@ internal static class LocalChartRenderer
         }
 
         var xTicks = customXTicks ?? new[] { (0.0, "-2m"), (0.5, "-1m"), (1.0, "now") };
+        var xFont = Application.Current?.TryFindResource("UiFontFamily") as FontFamily ?? new FontFamily("Segoe UI Variable, Segoe UI");
         foreach (var (frac, text) in xTicks)
         {
             double x = padL + plotW * frac;
-            if (frac > 0 && frac < 1)
-            {
-                canvas.Children.Add(new Line
-                {
-                    X1 = x, X2 = x, Y1 = padT, Y2 = padT + plotH,
-                    Stroke = gridStroke, StrokeThickness = 1,
-                    StrokeDashArray = new DoubleCollection { 2, 4 }
-                });
-            }
             var xl = new TextBlock
             {
                 Text = text,
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontFamily = xFont,
                 FontSize = 10.5,
                 Foreground = labelBrush
             };
@@ -165,12 +161,15 @@ internal static class LocalChartRenderer
         if (secondary != null && secondary.Count >= 2)
         {
             var secPts = MapPoints(secondary, padL, padT, plotW, plotH, yMax, fitToWidth);
-            var secGeo = BuildSmoothPath(secPts, false, 0);
+            var secGeo = BuildMonotoneBezierPath(secPts, false, 0);
             canvas.Children.Add(new Path
             {
                 Data = secGeo,
-                Stroke = new SolidColorBrush(Color.FromArgb(180, secondaryColor.R, secondaryColor.G, secondaryColor.B)),
-                StrokeThickness = 1.4,
+                Stroke = new SolidColorBrush(Color.FromArgb(165, secondaryColor.R, secondaryColor.G, secondaryColor.B)),
+                StrokeThickness = 1.6,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
                 StrokeDashArray = new DoubleCollection { 4, 3 }
             });
         }
@@ -194,41 +193,41 @@ internal static class LocalChartRenderer
 
         var pts = MapPoints(primary, padL, padT, plotW, plotH, yMax, fitToWidth);
 
-        var areaGeo = BuildSmoothPath(pts, true, padT + plotH);
+        var areaGeo = BuildMonotoneBezierPath(pts, true, padT + plotH);
         var grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-        grad.GradientStops.Add(new GradientStop(Color.FromArgb(95, primaryColor.R, primaryColor.G, primaryColor.B), 0.0));
-        grad.GradientStops.Add(new GradientStop(Color.FromArgb(20, primaryColor.R, primaryColor.G, primaryColor.B), 0.75));
+        grad.GradientStops.Add(new GradientStop(Color.FromArgb(82, primaryColor.R, primaryColor.G, primaryColor.B), 0.0));
+        grad.GradientStops.Add(new GradientStop(Color.FromArgb(24, primaryColor.R, primaryColor.G, primaryColor.B), 0.65));
         grad.GradientStops.Add(new GradientStop(Color.FromArgb(0, primaryColor.R, primaryColor.G, primaryColor.B), 1.0));
         canvas.Children.Add(new Path { Data = areaGeo, Fill = grad });
 
-        var lineGeo = BuildSmoothPath(pts, false, 0);
+        var lineGeo = BuildMonotoneBezierPath(pts, false, 0);
         canvas.Children.Add(new Path
         {
             Data = lineGeo,
             Stroke = new SolidColorBrush(primaryColor),
-            StrokeThickness = 2.0,
-            StrokeLineJoin = PenLineJoin.Miter,
-            StrokeStartLineCap = PenLineCap.Flat,
-            StrokeEndLineCap = PenLineCap.Flat
+            StrokeThickness = 2.25,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round
         });
 
         var lastPt = pts[^1];
-        var halo = new Rectangle
+        var halo = new Ellipse
         {
-            Width = 10, Height = 10,
-            Fill = new SolidColorBrush(Color.FromArgb(80, primaryColor.R, primaryColor.G, primaryColor.B))
+            Width = 12, Height = 12,
+            Fill = new SolidColorBrush(Color.FromArgb(64, primaryColor.R, primaryColor.G, primaryColor.B))
         };
-        Canvas.SetLeft(halo, Math.Round(lastPt.X - 5));
-        Canvas.SetTop(halo, Math.Round(lastPt.Y - 5));
+        Canvas.SetLeft(halo, lastPt.X - 6);
+        Canvas.SetTop(halo, lastPt.Y - 6);
         canvas.Children.Add(halo);
 
-        var dot = new Rectangle
+        var dot = new Ellipse
         {
-            Width = 6, Height = 6,
+            Width = 6.5, Height = 6.5,
             Fill = new SolidColorBrush(primaryColor)
         };
-        Canvas.SetLeft(dot, Math.Round(lastPt.X - 3));
-        Canvas.SetTop(dot, Math.Round(lastPt.Y - 3));
+        Canvas.SetLeft(dot, lastPt.X - 3.25);
+        Canvas.SetTop(dot, lastPt.Y - 3.25);
         canvas.Children.Add(dot);
     }
 
@@ -262,23 +261,74 @@ internal static class LocalChartRenderer
         return pts;
     }
 
-    private static PathGeometry BuildSmoothPath(List<Point> pts, bool closedArea, double baselineY)
+    public static PathGeometry BuildMonotoneBezierPath(List<Point> pts, bool closedArea, double baselineY)
     {
-        var start = new Point(Math.Round(pts[0].X), Math.Round(pts[0].Y));
+        var geo = new PathGeometry();
+        if (pts == null || pts.Count == 0) return geo;
+
+        var start = pts[0];
         var fig = new PathFigure { StartPoint = start, IsClosed = closedArea };
-        var segPts = new PointCollection(pts.Count);
-        for (int i = 1; i < pts.Count; i++)
+        int n = pts.Count;
+
+        if (n == 2)
         {
-            segPts.Add(new Point(Math.Round(pts[i].X), Math.Round(pts[i].Y)));
+            fig.Segments.Add(new LineSegment(pts[1], true));
         }
-        fig.Segments.Add(new PolyLineSegment(segPts, true));
+        else if (n > 2)
+        {
+            var dx = new double[n - 1];
+            var m = new double[n - 1];
+            for (int i = 0; i < n - 1; i++)
+            {
+                dx[i] = pts[i + 1].X - pts[i].X;
+                m[i] = Math.Abs(dx[i]) > 1e-6 ? (pts[i + 1].Y - pts[i].Y) / dx[i] : 0.0;
+            }
+
+            var t = new double[n];
+            t[0] = m[0];
+            t[n - 1] = m[n - 2];
+            for (int i = 1; i < n - 1; i++)
+            {
+                if (m[i - 1] * m[i] <= 0.0)
+                    t[i] = 0.0;
+                else
+                    t[i] = (m[i - 1] + m[i]) * 0.5;
+            }
+
+            // Fritsch-Carlson monotonicity clamp prevents any overshoot past data bounds.
+            for (int i = 0; i < n - 1; i++)
+            {
+                if (Math.Abs(m[i]) < 1e-6)
+                {
+                    t[i] = 0.0;
+                    t[i + 1] = 0.0;
+                    continue;
+                }
+                double a = t[i] / m[i];
+                double b = t[i + 1] / m[i];
+                double normSq = a * a + b * b;
+                if (normSq > 9.0)
+                {
+                    double tau = 3.0 / Math.Sqrt(normSq);
+                    t[i] = tau * a * m[i];
+                    t[i + 1] = tau * b * m[i];
+                }
+            }
+
+            for (int i = 0; i < n - 1; i++)
+            {
+                double step = dx[i] / 3.0;
+                var cp1 = new Point(pts[i].X + step, pts[i].Y + t[i] * step);
+                var cp2 = new Point(pts[i + 1].X - step, pts[i + 1].Y - t[i + 1] * step);
+                fig.Segments.Add(new BezierSegment(cp1, cp2, pts[i + 1], true));
+            }
+        }
+
         if (closedArea)
         {
-            double by = Math.Round(baselineY);
-            fig.Segments.Add(new LineSegment(new Point(Math.Round(pts[^1].X), by), false));
-            fig.Segments.Add(new LineSegment(new Point(start.X, by), false));
+            fig.Segments.Add(new LineSegment(new Point(pts[^1].X, baselineY), false));
+            fig.Segments.Add(new LineSegment(new Point(start.X, baselineY), false));
         }
-        var geo = new PathGeometry();
         geo.Figures.Add(fig);
         return geo;
     }

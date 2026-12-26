@@ -10,45 +10,49 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <!-- Sub-Header: Status + Sub-View Segmented Control + Training Controls -->
+        <!-- Clean Non-Overlapping Local Header: Single Trimmed Status Line Left | Liquid Glass Controls Right -->
         <Grid Grid.Row="0" Margin="0,0,0,14">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
 
-            <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border x:Name="StatusPill" CornerRadius="0" BorderThickness="1" BorderBrush="{DynamicResource BorderHairline}" Padding="10,4" Background="{DynamicResource TintLocalBg}" VerticalAlignment="Center" Margin="0,0,8,2">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Rectangle x:Name="StatusDot" Width="8" Height="8" Fill="{DynamicResource SignalLocal}" Margin="0,0,6,0"/>
-                            <TextBlock x:Name="StatusLabel" Text="Host Online" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SignalLocal}"/>
-                        </StackPanel>
-                    </Border>
-                    <Button x:Name="SchedulePillBtn"
-                            Style="{DynamicResource AppleSecondaryButton}"
-                            Margin="0,0,8,2"
-                            Padding="10,4"
-                            MinHeight="26"
-                            FontSize="11"
-                            VerticalAlignment="Center"
-                            motion:FluidBehaviors.PressScaleEnabled="True"
-                            Click="SchedulePillBtn_Click"
-                            ToolTip="Configure dedicated daily training schedule window (Settings -> TRAINING)">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Rectangle x:Name="SchedulePillDot" Width="7" Height="7" Fill="{DynamicResource TextTertiary}" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                            <TextBlock x:Name="SchedulePillLabel" Text="[ SET TRAIN WINDOW ]" FontFamily="{StaticResource MonoFontFamily}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}"/>
-                        </StackPanel>
-                    </Button>
-                    <Border x:Name="TrainingStagePill" Visibility="Collapsed" Margin="0,0,8,2" CornerRadius="0" BorderThickness="1" BorderBrush="{DynamicResource BorderHairline}" Padding="10,4" Background="{DynamicResource TintBlueBg}" VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Rectangle x:Name="TrainingStageDot" Width="7" Height="7" Fill="{DynamicResource AccentPrimary}" Margin="0,0,6,0"/>
-                            <TextBlock x:Name="TrainingStageLabel" Text="Training" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource AccentPrimary}" MaxWidth="180" TextTrimming="CharacterEllipsis"/>
-                        </StackPanel>
-                    </Border>
-                </WrapPanel>
-                <TextBox x:Name="SubtitleText" Style="{DynamicResource SelectableReadOnlyText}" Text="Local GPU inference slots, scheduled multi-method training (SFT / GRPO / DPO) &amp; saved loss history" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,4,0,0"/>
-            </StackPanel>
+            <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,20,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <Border x:Name="StatusPill" Grid.Column="0" Background="Transparent" BorderThickness="0" Padding="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="{DynamicResource SignalLocal}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="StatusLabel" Text="Online" Style="{DynamicResource TypeHeadline}" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
+
+                <TextBlock x:Name="SubtitleText"
+                           Grid.Column="1"
+                           Text="Local GPU inference &amp; training"
+                           Style="{DynamicResource TypeCallout}"
+                           Foreground="{DynamicResource TextSecondary}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+
+                <!-- Retired header pills kept collapsed for code-behind compatibility -->
+                <Button x:Name="SchedulePillBtn" Visibility="Collapsed" Click="SchedulePillBtn_Click">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="SchedulePillDot" Width="6" Height="6"/>
+                        <TextBlock x:Name="SchedulePillLabel" Text="Schedule"/>
+                    </StackPanel>
+                </Button>
+                <Border x:Name="TrainingStagePill" Visibility="Collapsed">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="TrainingStageDot" Width="6" Height="6"/>
+                        <TextBlock x:Name="TrainingStageLabel" Text=""/>
+                    </StackPanel>
+                </Border>
+            </Grid>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                 <controls:SegmentedControl x:Name="SubViewSegmented" Margin="0,0,10,0"/>
@@ -61,10 +65,14 @@
             </StackPanel>
         </Grid>
 
-        <!-- Sub-View Content Host -->
+        <!-- Sub-View Content Host: Single Unified Adaptive ScrollViewer for Inference & Training -->
         <Grid Grid.Row="1">
-            <views:LocalInferenceView x:Name="InferencePanel" Visibility="Visible"/>
-            <views:LocalTrainingView x:Name="TrainingPanel" Visibility="Collapsed"/>
+            <ScrollViewer x:Name="LocalScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <Grid MinHeight="{Binding ViewportHeight, ElementName=LocalScroll}" Margin="0,0,4,4">
+                    <views:LocalInferenceView x:Name="InferencePanel" Visibility="Visible"/>
+                    <views:LocalTrainingView x:Name="TrainingPanel" Visibility="Collapsed"/>
+                </Grid>
+            </ScrollViewer>
             <controls:LossHistoryView x:Name="EmbeddedLossView" ShowPopOutButton="True" Visibility="Collapsed"/>
         </Grid>
     </Grid>

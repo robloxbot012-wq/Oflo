@@ -1,16 +1,31 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- Monochrome Pixel-Terminal Surfaces (Dark Default) -->
-    <Color x:Key="SurfaceWindowColor">#080809</Color>
-    <Color x:Key="SurfaceSidebarColor">#0C0C0E</Color>
-    <Color x:Key="SurfaceCardColor">#101012</Color>
-    <Color x:Key="SurfaceCardElevatedColor">#17171A</Color>
-    <Color x:Key="SurfaceControlColor">#1D1D21</Color>
-    <Color x:Key="SurfaceControlHoverColor">#28282E</Color>
-    <Color x:Key="BorderHairlineColor">#33333A</Color>
-    <Color x:Key="BorderStrongColor">#666672</Color>
-    <Color x:Key="BorderActiveColor">#F4F4F2</Color>
-    <Color x:Key="ScrimModalColor">#CC000000</Color>
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=mscorlib">
+    <!-- Apple Liquid Glass Two-Layer Frosted Glassmorphism (Dark: Translucent Mica + Refractive Glass Sidebar & Cards) -->
+    <Color x:Key="SurfaceWindowColor">#E608080C</Color>
+    <Color x:Key="SurfaceSidebarColor">#DF13141B</Color>
+    <Color x:Key="SurfaceCardColor">#EC14151D</Color>
+    <Color x:Key="SurfaceCardElevatedColor">#F21C1D27</Color>
+    <Color x:Key="SurfaceControlColor">#D4222430</Color>
+    <Color x:Key="SurfaceControlHoverColor">#E42C2F3E</Color>
+    <Color x:Key="BorderHairlineColor">#0DFFFFFF</Color>
+    <Color x:Key="BorderStrongColor">#14FFFFFF</Color>
+    <Color x:Key="BorderActiveColor">#28FFFFFF</Color>
+    <Color x:Key="ScrimModalColor">#B2000000</Color>
+
+    <!-- Single-Source Opaque Fallbacks for Reduce Transparency -->
+    <Color x:Key="SurfaceWindowOpaqueColor">#FF07070A</Color>
+    <Color x:Key="SurfaceSidebarOpaqueColor">#FF18181F</Color>
+    <Color x:Key="SurfaceCardOpaqueColor">#FF111116</Color>
+    <Color x:Key="SurfaceCardElevatedOpaqueColor">#FF1A1A22</Color>
+    <Color x:Key="SurfaceControlOpaqueColor">#FF22222B</Color>
+    <Color x:Key="SurfaceControlHoverOpaqueColor">#FF2E2E3A</Color>
+    <Color x:Key="BorderHairlineOpaqueColor">#FF282832</Color>
+    <Color x:Key="MiniBarBackgroundOpaqueColor">#FF14141A</Color>
+    <Color x:Key="TintWarningBgOpaqueColor">#FF291F0D</Color>
+    <Color x:Key="TintDangerBgOpaqueColor">#FF2B1214</Color>
+
+    <sys:Double x:Key="GlassShadowOpacity">0.34</sys:Double>
 
     <SolidColorBrush x:Key="SurfaceWindow" Color="{StaticResource SurfaceWindowColor}"/>
     <SolidColorBrush x:Key="SurfaceSidebar" Color="{StaticResource SurfaceSidebarColor}"/>
@@ -23,68 +38,112 @@
     <SolidColorBrush x:Key="BorderActive" Color="{StaticResource BorderActiveColor}"/>
     <SolidColorBrush x:Key="ScrimModal" Color="{StaticResource ScrimModalColor}"/>
 
-    <!-- Opaque Monochrome Pixel Mini-Bar -->
-    <SolidColorBrush x:Key="MiniBarBackground" Color="#FA080809"/>
-    <SolidColorBrush x:Key="MiniBarHighlightBorder" Color="#F4F4F2"/>
+    <!-- Preview-2 Calibrated Smoked Liquid Glass Sidebar, Translucent Trough, Clear Optical Lens & Premium Buttons -->
+    <LinearGradientBrush x:Key="SurfaceGlassSidebar" StartPoint="0,0" EndPoint="0.18,1">
+        <GradientStop Color="#B8161822" Offset="0.0"/>
+        <GradientStop Color="#AC10121A" Offset="0.48"/>
+        <GradientStop Color="#B6131620" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="SurfaceGlassFloating" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#B00A0B11" Offset="0.0"/>
+        <GradientStop Color="#A60F1119" Offset="0.52"/>
+        <GradientStop Color="#B2131621" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="SurfaceGlassThumb" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#58364054" Offset="0.0"/>
+        <GradientStop Color="#38252C3B" Offset="0.48"/>
+        <GradientStop Color="#4C30394C" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="SurfaceButtonFill" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#EA2B2E3C" Offset="0.0"/>
+        <GradientStop Color="#E6222531" Offset="0.55"/>
+        <GradientStop Color="#EA1E202B" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="SurfaceButtonHoverFill" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#F2363A4B" Offset="0.0"/>
+        <GradientStop Color="#EE2B2F3E" Offset="0.55"/>
+        <GradientStop Color="#F2262936" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="SurfacePrimaryButtonFill" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#FFFFFFFF" Offset="0.0"/>
+        <GradientStop Color="#FFECEEF3" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="ButtonBevelBorder" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#22FFFFFF" Offset="0.0"/>
+        <GradientStop Color="#06FFFFFF" Offset="0.35"/>
+        <GradientStop Color="#00FFFFFF" Offset="1.0"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="GlassMeniscusGlare" Color="Transparent"/>
 
-    <!-- Monochrome Foregrounds + Selective Restrained Signal Accents (All >= 5.60:1 across all 4 surfaces) -->
-    <SolidColorBrush x:Key="TextPrimary" Color="#F4F4F2"/>
-    <SolidColorBrush x:Key="TextSecondary" Color="#B8B8BE"/>
-    <SolidColorBrush x:Key="TextTertiary" Color="#909098"/>
+    <!-- Borderless Tonal Edges (White Outlines Deleted) -->
+    <SolidColorBrush x:Key="GlassSpecularBorder" Color="Transparent"/>
+    <SolidColorBrush x:Key="GlassLensBorder" Color="Transparent"/>
+    <SolidColorBrush x:Key="GlassCardBorder" Color="Transparent"/>
 
-    <!-- Monochrome Primary Highlight & Inverted Terminal CTA -->
-    <SolidColorBrush x:Key="AccentPrimary" Color="#F0F0F2"/>
-    <SolidColorBrush x:Key="AccentButtonBg" Color="#F4F4F2"/>
-    <SolidColorBrush x:Key="OnAccentText" Color="#080809"/>
-    <SolidColorBrush x:Key="TerminalInvertBg" Color="#F4F4F2"/>
-    <SolidColorBrush x:Key="TerminalInvertFg" Color="#080809"/>
+    <!-- Frosted Liquid Glass Mini-Bar -->
+    <SolidColorBrush x:Key="MiniBarBackground" Color="#EA16161B"/>
+    <SolidColorBrush x:Key="MiniBarHighlightBorder" Color="#55FFFFFF"/>
 
-    <SolidColorBrush x:Key="SignalLocal" Color="#3FE070"/>
-    <SolidColorBrush x:Key="SignalCloud" Color="#58B8FF"/>
-    <SolidColorBrush x:Key="SignalGemini" Color="#A8A6FF"/>
-    <SolidColorBrush x:Key="SignalGrok" Color="#F2A83B"/>
-    <SolidColorBrush x:Key="SignalCursor" Color="#4CC9F0"/>
-    <SolidColorBrush x:Key="SignalGitHub" Color="#C490FF"/>
-    <SolidColorBrush x:Key="SignalWarning" Color="#F2A83B"/>
-    <SolidColorBrush x:Key="SignalDanger" Color="#FF6B63"/>
-    <SolidColorBrush x:Key="FitHealthy" Color="#3FE070"/>
-    <SolidColorBrush x:Key="FitOverfit" Color="#FF6B63"/>
-    <SolidColorBrush x:Key="FitUnderfit" Color="#F2A83B"/>
-    <SolidColorBrush x:Key="FitPlateau" Color="#58B8FF"/>
-    <SolidColorBrush x:Key="FitWarming" Color="#A8A6FF"/>
+    <!-- Monochrome Foregrounds + Selective Restrained Signal Accents (WCAG AA >= 4.5:1 even under worst-case compositing) -->
+    <SolidColorBrush x:Key="TextPrimary" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="TextSecondary" Color="#BEBEC6"/>
+    <SolidColorBrush x:Key="TextTertiary" Color="#A9A9B4"/>
 
-    <!-- Subtle Terminal Badge Tints -->
-    <SolidColorBrush x:Key="TintLocalBg" Color="#0D2414"/>
-    <SolidColorBrush x:Key="TintBlueBg" Color="#0D1E2E"/>
-    <SolidColorBrush x:Key="TintWarningBg" Color="#291E0B"/>
-    <SolidColorBrush x:Key="TintDangerBg" Color="#2C1111"/>
-    <SolidColorBrush x:Key="TintPurpleBg" Color="#1E142C"/>
+    <!-- Monochrome Primary Highlight & Inverted CTA -->
+    <SolidColorBrush x:Key="AccentPrimary" Color="#F2F2F5"/>
+    <SolidColorBrush x:Key="AccentButtonBg" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="OnAccentText" Color="#0D0D10"/>
+    <SolidColorBrush x:Key="TerminalInvertBg" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="TerminalInvertFg" Color="#0D0D10"/>
 
-    <!-- Workflow Tree, Pixel Bars & Graphify Monochrome Tokens -->
-    <SolidColorBrush x:Key="TreeConnectorStroke" Color="#5A5A64"/>
-    <SolidColorBrush x:Key="TreeConnectorActive" Color="#F4F4F2"/>
-    <SolidColorBrush x:Key="PixelBlockFilled" Color="#E8E8EC"/>
-    <SolidColorBrush x:Key="PixelBlockEmpty" Color="#242429"/>
-    <SolidColorBrush x:Key="GraphNodeFill" Color="#101012"/>
+    <!-- Standardized 5-Color Semantic System (Monochrome + Sage Local + Slate Blue Cloud + Warm Amber Peak; Red strictly for errors) -->
+    <SolidColorBrush x:Key="SignalLocal" Color="#6EC488"/>
+    <SolidColorBrush x:Key="SignalCloud" Color="#7EB6E0"/>
+    <SolidColorBrush x:Key="SignalGemini" Color="#7EB6E0"/>
+    <SolidColorBrush x:Key="SignalGrok" Color="#D9B273"/>
+    <SolidColorBrush x:Key="SignalCursor" Color="#7EB6E0"/>
+    <SolidColorBrush x:Key="SignalGitHub" Color="#7EB6E0"/>
+    <SolidColorBrush x:Key="SignalWarning" Color="#D9B273"/>
+    <SolidColorBrush x:Key="SignalDanger" Color="#E3908A"/>
+    <SolidColorBrush x:Key="FitHealthy" Color="#6EC488"/>
+    <SolidColorBrush x:Key="FitOverfit" Color="#E3908A"/>
+    <SolidColorBrush x:Key="FitUnderfit" Color="#D9B273"/>
+    <SolidColorBrush x:Key="FitPlateau" Color="#7EB6E0"/>
+    <SolidColorBrush x:Key="FitWarming" Color="#D9B273"/>
+
+    <!-- Restrained Glass Badge & Tradeoff Advisory Tints -->
+    <SolidColorBrush x:Key="TintLocalBg" Color="#E615221A"/>
+    <SolidColorBrush x:Key="TintBlueBg" Color="#E6151E28"/>
+    <SolidColorBrush x:Key="TintWarningBg" Color="#EB241E15"/>
+    <SolidColorBrush x:Key="TintDangerBg" Color="#EB261717"/>
+    <SolidColorBrush x:Key="TintPurpleBg" Color="#E6151E28"/>
+    <SolidColorBrush x:Key="BorderAdvisory" Color="#55D9B273"/>
+
+    <!-- Workflow Tree, Meters & Graphify Tokens -->
+    <SolidColorBrush x:Key="TreeConnectorStroke" Color="#5A5A66"/>
+    <SolidColorBrush x:Key="TreeConnectorActive" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="PixelBlockFilled" Color="#E8E8EE"/>
+    <SolidColorBrush x:Key="PixelBlockEmpty" Color="#26262E"/>
+    <SolidColorBrush x:Key="GraphNodeFill" Color="#1A1A20"/>
     <SolidColorBrush x:Key="GraphNodeStroke" Color="#72727E"/>
-    <SolidColorBrush x:Key="GraphNodeTouchedStroke" Color="#3FE070"/>
-    <SolidColorBrush x:Key="GraphEdgeStroke" Color="#3A3A44"/>
-    <SolidColorBrush x:Key="GraphEdgeTouchedStroke" Color="#F4F4F2"/>
+    <SolidColorBrush x:Key="GraphNodeTouchedStroke" Color="#6EC488"/>
+    <SolidColorBrush x:Key="GraphEdgeStroke" Color="#3E3E48"/>
+    <SolidColorBrush x:Key="GraphEdgeTouchedStroke" Color="#F5F5F7"/>
 
     <!-- Chart Grid & Scrollbar -->
-    <SolidColorBrush x:Key="ChartGridStroke" Color="#2CF4F4F2"/>
-    <SolidColorBrush x:Key="ChartCrosshairStroke" Color="#B0F4F4F2"/>
-    <SolidColorBrush x:Key="ScrollThumbIdle" Color="#3A3A42"/>
-    <SolidColorBrush x:Key="ScrollThumbHover" Color="#666672"/>
-    <SolidColorBrush x:Key="ScrollThumbDrag" Color="#F4F4F2"/>
+    <SolidColorBrush x:Key="ChartGridStroke" Color="#24F5F5F7"/>
+    <SolidColorBrush x:Key="ChartCrosshairStroke" Color="#A8F5F5F7"/>
+    <SolidColorBrush x:Key="ScrollThumbIdle" Color="#3E3E48"/>
+    <SolidColorBrush x:Key="ScrollThumbHover" Color="#686876"/>
+    <SolidColorBrush x:Key="ScrollThumbDrag" Color="#F5F5F7"/>
 
     <!-- Backward-Compatible Aliases -->
-    <SolidColorBrush x:Key="BgCanvas" Color="#080809"/>
-    <SolidColorBrush x:Key="BgCard" Color="#101012"/>
-    <SolidColorBrush x:Key="BgCardAlt" Color="#17171A"/>
-    <SolidColorBrush x:Key="AccentGreen" Color="#3FE070"/>
-    <SolidColorBrush x:Key="AccentBlue" Color="#58B8FF"/>
-    <SolidColorBrush x:Key="AccentAmber" Color="#F2A83B"/>
-    <SolidColorBrush x:Key="AccentRed" Color="#FF6B63"/>
-    <SolidColorBrush x:Key="AccentPurple" Color="#C490FF"/>
+    <SolidColorBrush x:Key="BgCanvas" Color="{StaticResource SurfaceWindowColor}"/>
+    <SolidColorBrush x:Key="BgCard" Color="{StaticResource SurfaceCardColor}"/>
+    <SolidColorBrush x:Key="BgCardAlt" Color="{StaticResource SurfaceCardElevatedColor}"/>
+    <SolidColorBrush x:Key="AccentGreen" Color="#6EC488"/>
+    <SolidColorBrush x:Key="AccentBlue" Color="#7EB6E0"/>
+    <SolidColorBrush x:Key="AccentAmber" Color="#D9B273"/>
+    <SolidColorBrush x:Key="AccentRed" Color="#E3908A"/>
+    <SolidColorBrush x:Key="AccentPurple" Color="#B5A3C9"/>
 </ResourceDictionary>

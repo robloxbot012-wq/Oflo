@@ -483,7 +483,7 @@ public sealed class OllamaCatalogService
             entry.SizeBytes, gguf, gpuTotalVramMb,
             mode: SlotAllocationMode.Auto,
             manualCount: 4,
-            kvCacheType: "q8_0");
+            kvCacheType: "auto");
 
         return new OllamaModelDescriptor(
             Tag: entry.Tag,
@@ -519,7 +519,7 @@ public sealed class OllamaCatalogService
             sizeBytes, gguf, gpuTotalVramMb,
             mode: SlotAllocationMode.Auto,
             manualCount: 4,
-            kvCacheType: "q8_0");
+            kvCacheType: "auto");
 
         return new OllamaModelDescriptor(
             Tag: disk.Tag,
@@ -548,7 +548,7 @@ public sealed class OllamaCatalogService
             cached.SizeBytes, cached.Gguf, gpuTotalVramMb,
             mode: SlotAllocationMode.Auto,
             manualCount: 4,
-            kvCacheType: "q8_0");
+            kvCacheType: "auto");
         return cached with { Capabilities = caps, AutoSlotPreview = autoSlot };
     }
 
@@ -618,7 +618,7 @@ public sealed class OllamaCatalogService
                     sizeBytes, null, gpuTotalVramMb,
                     mode: SlotAllocationMode.Auto,
                     manualCount: 4,
-                    kvCacheType: "q8_0");
+                    kvCacheType: "auto");
                 results.Add(new OllamaModelDescriptor(
                     Tag: tag,
                     Digest: digest,
@@ -837,7 +837,7 @@ public sealed class OllamaCatalogService
             totalBytes, gguf, gpuTotalVramMb,
             mode: SlotAllocationMode.Auto,
             manualCount: 4,
-            kvCacheType: "q8_0");
+            kvCacheType: "auto");
 
         return new OllamaModelDescriptor(
             Tag: tag,
@@ -1238,6 +1238,134 @@ public sealed class OllamaCatalogService
         }
 
         return null;
+    }
+
+    public bool DeleteModel(string rawTag, out string message, string? modelsDirOverride = null)
+    {
+        message = "";
+        string tag = (rawTag ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(tag))
+        {
+            message = "Model tag is required.";
+            return false;
+        }
+        var cfg = _configStore.Load();
+        if (string.Equals(cfg.ActiveModel.Tag?.Trim(), tag, StringComparison.OrdinalIgnoreCase))
+        {
+            message = $"Cannot delete active model '{tag}'; switch to another model first.";
+            return false;
+        }
+
+        string modelsRoot = !string.IsNullOrWhiteSpace(modelsDirOverride)
+            ? modelsDirOverride
+            : _configStore.ResolveDefaultOllamaModelsDir(cfg);
+        string manifestsRoot = Path.Combine(modelsRoot, "manifests");
+        string manifestsV2Root = Path.Combine(modelsRoot, "manifests-v2");
+        string blobsRoot = Path.Combine(modelsRoot, "blobs");
+
+        var deletedManifests = new List<string>();
+        var candidateBlobs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        static IEnumerable<string> ExtractShaDigests(string manifestText)
+        {
+            var outList = new List<string>();
+            try
+            {
+                using var doc = JsonDocument.Parse(manifestText);
+                if (doc.RootElement.TryGetProperty("config", out var cfgEl)
+                    && cfgEl.TryGetProperty("digest", out var cd))
+                {
+                    string d = (cd.GetString() ?? "").Trim();
+                    if (d.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)) outList.Add(d);
+                }
+                if (doc.RootElement.TryGetProperty("layers", out var layers) && layers.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var l in layers.EnumerateArray())
+                    {
+                        if (l.TryGetProperty("digest", out var ld))
+                        {
+                            string d = (ld.GetString() ?? "").Trim();
+                            if (d.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)) outList.Add(d);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return outList;
+        }
+
+        foreach (string rootDir in new[] { manifestsRoot, manifestsV2Root })
+        {
+            if (!Directory.Exists(rootDir)) continue;
+            foreach (string manifestPath in Directory.EnumerateFiles(rootDir, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var desc = ParseManifestFile(rootDir, blobsRoot, manifestPath, 0);
+                    if (desc != null && desc.Tag.Equals(tag, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string raw = File.ReadAllText(manifestPath, System.Text.Encoding.UTF8);
+                        foreach (string d in ExtractShaDigests(raw)) candidateBlobs.Add(d);
+                        File.Delete(manifestPath);
+                        deletedManifests.Add(manifestPath);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        if (deletedManifests.Count == 0)
+        {
+            message = $"Model '{tag}' not found in local Ollama store.";
+            return false;
+        }
+
+        // Collect all still-referenced digests across remaining manifests before removing blobs.
+        var stillReferenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rootDir in new[] { manifestsRoot, manifestsV2Root })
+        {
+            if (!Directory.Exists(rootDir)) continue;
+            foreach (string manifestPath in Directory.EnumerateFiles(rootDir, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    string raw = File.ReadAllText(manifestPath, System.Text.Encoding.UTF8);
+                    foreach (string d in ExtractShaDigests(raw)) stillReferenced.Add(d);
+                }
+                catch { }
+            }
+        }
+
+        long freedBytes = 0;
+        int deletedBlobs = 0;
+        foreach (string dig in candidateBlobs)
+        {
+            if (stillReferenced.Contains(dig)) continue;
+            string hex = dig["sha256:".Length..].Trim();
+            string blobPath = Path.Combine(blobsRoot, $"sha256-{hex}");
+            try
+            {
+                if (File.Exists(blobPath))
+                {
+                    freedBytes += new FileInfo(blobPath).Length;
+                    File.Delete(blobPath);
+                    deletedBlobs++;
+                }
+            }
+            catch { }
+        }
+
+        // Refresh persistent cache immediately so deleted model vanishes from /oflo/models
+        try
+        {
+            var remaining = ScanInstalledModels(0, modelsDirOverride, forceRefresh: false).ToList();
+            SaveCatalogCache(remaining);
+        }
+        catch { }
+
+        double freedGb = freedBytes / (1024.0 * 1024.0 * 1024.0);
+        message = $"Deleted '{tag}' ({deletedBlobs} blob(s), freed {freedGb:0.00} GB).";
+        return true;
     }
 
     public static string ResolveOllamaExe()

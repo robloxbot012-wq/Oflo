@@ -55,9 +55,46 @@ public partial class TrainingSettingsPanel : UserControl
     public event Action<OfloConfig>? ConfigUpdated;
     public event Action? OpenFullDashboardRequested;
 
+    private static readonly (string Start, string End, string Label)[] PresetWindows =
+    {
+        ("08:00", "12:00", "08:00–12:00"),
+        ("13:00", "17:00", "13:00–17:00"),
+        ("22:00", "06:00", "22:00–06:00"),
+        ("00:00", "06:00", "00:00–06:00")
+    };
+
     public TrainingSettingsPanel()
     {
         InitializeComponent();
+
+        PresetsSegmented.SetItems("08:00–12:00", "13:00–17:00", "22:00–06:00", "00:00–06:00");
+        TrainingMethodSegmented.SetItems("SFT (rsLoRA)", "RL (GRPO)", "DPO");
+        ClusterStrategySegmented.SetItems("DiLoCo Async", "Sync DDP");
+
+        PresetsSegmented.SelectionChanged += idx =>
+        {
+            if (!IsInitialized || _suppressEvents || idx < 0 || idx >= PresetWindows.Length) return;
+            ApplyPresetWindow(PresetWindows[idx].Start, PresetWindows[idx].End);
+        };
+
+        TrainingMethodSegmented.SelectionChanged += idx =>
+        {
+            if (!IsInitialized || _suppressEvents) return;
+            var method = idx switch
+            {
+                1 => TrainingMethod.Grpo,
+                2 => TrainingMethod.Dpo,
+                _ => TrainingMethod.Sft
+            };
+            SelectMethod(method);
+        };
+
+        ClusterStrategySegmented.SelectionChanged += idx =>
+        {
+            if (!IsInitialized || _suppressEvents) return;
+            _clusterSyncStrategy = idx == 1 ? ClusterTrainSyncStrategy.SyncDdpGloo : ClusterTrainSyncStrategy.DiLoCo;
+            PersistClusterTrainingSettingsImmediate();
+        };
 
         _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
         _statusTimer.Tick += (_, _) => UpdateLiveScheduleStatus();
@@ -228,8 +265,8 @@ public partial class TrainingSettingsPanel : UserControl
 
             ScheduleEnableToggle.IsChecked = sched.Enabled;
             ScheduleEnableToggle.Content = sched.Enabled
-                ? "[ ■ AUTO-TRAIN ON SCHEDULE: ON ]"
-                : "[ □ AUTO-TRAIN ON SCHEDULE: OFF ]";
+                ? "Auto-Train on Schedule: On"
+                : "Auto-Train on Schedule: Off";
 
             if (!string.Equals(StartTimeBox.Text, sched.StartTimeLocal, StringComparison.Ordinal))
                 StartTimeBox.Text = sched.StartTimeLocal;
@@ -257,7 +294,7 @@ public partial class TrainingSettingsPanel : UserControl
             _autoDatasetPacks = tr.AutoDatasetPacks;
             _autoPackRationale = tr.AutoPackRationale ?? "";
             AutoPacksToggle.IsChecked = _autoDatasetPacks;
-            AutoPacksToggle.Content = _autoDatasetPacks ? "[ AUTO ] DATASET PACKS: ON" : "[ AUTO ] DATASET PACKS: OFF";
+            AutoPacksToggle.Content = _autoDatasetPacks ? "Auto Dataset Packs: On" : "Auto Dataset Packs: Off";
 
             if (_autoDatasetPacks && string.IsNullOrWhiteSpace(_autoPackRationale))
             {
@@ -371,20 +408,6 @@ public partial class TrainingSettingsPanel : UserControl
         PersistClusterTrainingSettingsImmediate();
     }
 
-    private void ClusterStratDiLoCoBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _suppressEvents) return;
-        _clusterSyncStrategy = ClusterTrainSyncStrategy.DiLoCo;
-        PersistClusterTrainingSettingsImmediate();
-    }
-
-    private void ClusterStratDdpBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _suppressEvents) return;
-        _clusterSyncStrategy = ClusterTrainSyncStrategy.SyncDdpGloo;
-        PersistClusterTrainingSettingsImmediate();
-    }
-
     private void ClusterSyncCadenceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!IsInitialized || _suppressEvents || ClusterSyncCadenceCombo == null) return;
@@ -439,38 +462,30 @@ public partial class TrainingSettingsPanel : UserControl
         ClusterTrainingEnableToggle.IsEnabled = inClusterMode;
         ClusterTrainingEnableToggle.IsChecked = inClusterMode && _clusterTrainEnabled;
         ClusterTrainingEnableToggle.Content = (inClusterMode && _clusterTrainEnabled)
-            ? "[ ■ POOL CLUSTER GPUS FOR TRAINING: ON ]"
-            : "[ □ POOL CLUSTER GPUS FOR TRAINING: OFF ]";
+            ? "Pool Cluster GPUs for Training: On"
+            : "Pool Cluster GPUs for Training";
 
-        if (ClusterStratDiLoCoBtn != null && ClusterStratDdpBtn != null)
+        if (ClusterStrategySegmented != null)
         {
-            bool controlsActive = inClusterMode && _clusterTrainEnabled;
-            ClusterStratDiLoCoBtn.IsEnabled = inClusterMode;
-            ClusterStratDdpBtn.IsEnabled = inClusterMode;
+            ClusterStrategySegmented.IsEnabled = inClusterMode;
             if (ClusterSyncCadenceCombo != null)
                 ClusterSyncCadenceCombo.IsEnabled = inClusterMode;
 
-            var activeBg = TryFindBrush("SurfaceCard", Brushes.Black);
-            var activeBorder = TryFindBrush("BorderActive", Brushes.White);
-            var activeFg = TryFindBrush("TextPrimary", Brushes.White);
-            var idleFg = TryFindBrush("TextSecondary", Brushes.Gray);
-            ApplyMethodSegment(ClusterStratDiLoCoBtn, ClusterStratDiLoCoLabel, _clusterSyncStrategy == ClusterTrainSyncStrategy.DiLoCo, activeBg, activeBorder, activeFg, idleFg);
-            ApplyMethodSegment(ClusterStratDdpBtn, ClusterStratDdpLabel, _clusterSyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo, activeBg, activeBorder, activeFg, idleFg);
-
-            if (ClusterTrainingCard != null)
-                ClusterTrainingCard.BorderBrush = TryFindBrush(controlsActive ? "SignalLocal" : "BorderStrong", Brushes.Gray);
+            bool prevSup = _suppressEvents;
+            _suppressEvents = true;
+            ClusterStrategySegmented.SelectIndex(_clusterSyncStrategy == ClusterTrainSyncStrategy.SyncDdpGloo ? 1 : 0, raiseEvent: false);
+            _suppressEvents = prevSup;
         }
 
         if (!inClusterMode)
         {
             if (ClusterTrainPoolBadge != null && ClusterTrainPoolBadgeText != null)
             {
-                ClusterTrainPoolBadgeText.Text = "CLUSTER MODE REQUIRED";
+                ClusterTrainPoolBadgeText.Text = "Cluster Mode Required";
                 ClusterTrainPoolBadge.Background = TryFindBrush("SurfaceControl", Brushes.Transparent);
-                ClusterTrainPoolBadge.BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray);
                 ClusterTrainPoolBadgeText.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
             }
-            ClusterTrainParticipantsHeadline.Text = "Switch to [04] LAN CLUSTER in Settings -> CONNECT to pool multiple PCs/GPUs for training.";
+            ClusterTrainParticipantsHeadline.Text = "Switch to LAN Cluster in Network & Cluster to pool multiple GPUs.";
             ClusterTrainParticipantsDetail.Text = "When Cluster Mode is active, Server GPU + contributing Workstation Host GPU + paired OfloNode GPUs train the single selected model together.";
             if (ClusterTrainExcludedHostNotice != null)
                 ClusterTrainExcludedHostNotice.Visibility = Visibility.Collapsed;
@@ -553,57 +568,47 @@ public partial class TrainingSettingsPanel : UserControl
     {
         if (!IsInitialized || ScheduleTargetBadge == null || ScheduleTargetBadgeText == null) return;
 
+        ScheduleTargetBadge.Background = Brushes.Transparent;
+        ScheduleTargetBadge.BorderBrush = Brushes.Transparent;
+        ScheduleTargetBadge.BorderThickness = new Thickness(0);
+
         var mode = OfloConfigStore.ResolveEngineTargetMode(cfg);
         if (OfloConfigStore.IsClusterConsumerHost(cfg))
         {
             if (mode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
             {
-                ScheduleTargetBadgeText.Text = $"UNIFIED SERVER PC ({cfg.LanHost.Ip})";
-                ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
-                ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+                ScheduleTargetBadgeText.Text = $"Server PC ({cfg.LanHost.Ip})";
                 ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
             }
             else
             {
-                ScheduleTargetBadgeText.Text = "CLUSTER HOST (UNPAIRED)";
-                ScheduleTargetBadge.Background = TryFindBrush("TintWarningBg", Brushes.Transparent);
-                ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalWarning", Brushes.Orange);
+                ScheduleTargetBadgeText.Text = "Cluster Host · Unpaired";
                 ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalWarning", Brushes.Orange);
             }
         }
         else if (mode == EngineTargetMode.ClientPaired && cfg.LanHost != null)
         {
-            ScheduleTargetBadgeText.Text = $"PAIRED GPU SERVER ({cfg.LanHost.Ip})";
-            ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
-            ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleTargetBadgeText.Text = $"Paired Server ({cfg.LanHost.Ip})";
             ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
         }
         else if (mode == EngineTargetMode.ClientUnpaired)
         {
-            ScheduleTargetBadgeText.Text = "CLIENT PC (UNPAIRED)";
-            ScheduleTargetBadge.Background = TryFindBrush("TintWarningBg", Brushes.Transparent);
-            ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalWarning", Brushes.Orange);
+            ScheduleTargetBadgeText.Text = "Client · Unpaired";
             ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalWarning", Brushes.Orange);
         }
         else if (OfloConfigStore.IsClusterServer(cfg))
         {
-            ScheduleTargetBadgeText.Text = "CLUSTER SERVER (MULTI-GPU)";
-            ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
-            ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleTargetBadgeText.Text = "Cluster Server · Multi-GPU";
             ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
         }
         else if (cfg.Role == OfloRole.Host)
         {
-            ScheduleTargetBadgeText.Text = "GPU SERVER (LOCAL)";
-            ScheduleTargetBadge.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
-            ScheduleTargetBadge.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
+            ScheduleTargetBadgeText.Text = "GPU Server · Local";
             ScheduleTargetBadgeText.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
         }
         else
         {
-            ScheduleTargetBadgeText.Text = "THIS PC ONLY";
-            ScheduleTargetBadge.Background = TryFindBrush("SurfaceControl", Brushes.Transparent);
-            ScheduleTargetBadge.BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray);
+            ScheduleTargetBadgeText.Text = "This PC";
             ScheduleTargetBadgeText.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
         }
     }
@@ -615,8 +620,8 @@ public partial class TrainingSettingsPanel : UserControl
         if (!IsInitialized || _suppressEvents) return;
         bool on = ScheduleEnableToggle.IsChecked == true;
         ScheduleEnableToggle.Content = on
-            ? "[ ■ AUTO-TRAIN ON SCHEDULE: ON ]"
-            : "[ □ AUTO-TRAIN ON SCHEDULE: OFF ]";
+            ? "Auto-Train on Schedule: On"
+            : "Auto-Train on Schedule: Off";
         MarkDirtyAndRefresh();
     }
 
@@ -626,20 +631,15 @@ public partial class TrainingSettingsPanel : UserControl
         MarkDirtyAndRefresh();
     }
 
-    private void PresetWindow_Click(object sender, RoutedEventArgs e)
+    private void ApplyPresetWindow(string start, string end)
     {
-        if (!IsInitialized || _suppressEvents) return;
-        if (sender is not FrameworkElement fe || fe.Tag is not string raw) return;
-        var parts = raw.Split('|');
-        if (parts.Length != 2) return;
-
         _suppressEvents = true;
         try
         {
-            StartTimeBox.Text = parts[0].Trim();
-            EndTimeBox.Text = parts[1].Trim();
+            StartTimeBox.Text = start;
+            EndTimeBox.Text = end;
             ScheduleEnableToggle.IsChecked = true;
-            ScheduleEnableToggle.Content = "[ ■ AUTO-TRAIN ON SCHEDULE: ON ]";
+            ScheduleEnableToggle.Content = "Auto-Train on Schedule: On";
 
             if (CollectCheckedDays().Count == 0)
             {
@@ -676,28 +676,10 @@ public partial class TrainingSettingsPanel : UserControl
     {
         _hasUnsavedEdits = true;
         UpdateLiveScheduleStatus();
-        SetFeedback("Unsaved changes — click [ SAVE SCHEDULE ] to apply.", "SignalWarning");
+        SetFeedback("Unsaved changes — click Save Schedule to apply.", "SignalWarning");
     }
 
     // ── Method & Auto-Pack Event Handlers ────────────────────────────────────
-
-    private void MethodSftBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _suppressEvents) return;
-        SelectMethod(TrainingMethod.Sft);
-    }
-
-    private void MethodGrpoBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _suppressEvents) return;
-        SelectMethod(TrainingMethod.Grpo);
-    }
-
-    private void MethodDpoBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized || _suppressEvents) return;
-        SelectMethod(TrainingMethod.Dpo);
-    }
 
     private void SelectMethod(TrainingMethod method)
     {
@@ -705,7 +687,7 @@ public partial class TrainingSettingsPanel : UserControl
         _hasUnsavedEdits = true;
         UpdateMethodVisuals();
         RefreshAdvisorSummary();
-        SetFeedback("Unsaved training method change — click [ SAVE SCHEDULE ] or [ SAVE METHOD & PACKS ].", "SignalWarning");
+        SetFeedback("Unsaved training method change — click Save Method to persist.", "SignalWarning");
     }
 
     private void AutoPacksToggle_Click(object sender, RoutedEventArgs e)
@@ -713,7 +695,7 @@ public partial class TrainingSettingsPanel : UserControl
         if (!IsInitialized || _suppressEvents) return;
         bool enableAuto = AutoPacksToggle.IsChecked == true;
         _autoDatasetPacks = enableAuto;
-        AutoPacksToggle.Content = enableAuto ? "[ AUTO ] DATASET PACKS: ON" : "[ AUTO ] DATASET PACKS: OFF";
+        AutoPacksToggle.Content = enableAuto ? "Auto Dataset Packs: On" : "Auto Dataset Packs";
 
         if (enableAuto)
         {
@@ -732,7 +714,7 @@ public partial class TrainingSettingsPanel : UserControl
         _hasUnsavedEdits = true;
         UpdatePackMixDisplay();
         RefreshAdvisorSummary();
-        SetFeedback("Unsaved dataset pack mode change — click [ SAVE METHOD & PACKS ] to persist.", "SignalWarning");
+        SetFeedback("Unsaved dataset pack change — click Save Method to persist.", "SignalWarning");
     }
 
     private void OpenDashboardBtn_Click(object sender, RoutedEventArgs e)
@@ -1153,8 +1135,8 @@ public partial class TrainingSettingsPanel : UserControl
         StartTimeBox.BorderBrush = TryFindBrush(startValid ? "BorderStrong" : "SignalDanger", Brushes.Gray);
         EndTimeBox.BorderBrush = TryFindBrush(endValid ? "BorderStrong" : "SignalDanger", Brushes.Gray);
         ScheduleEnableToggle.Content = sched.Enabled
-            ? "[ ■ AUTO-TRAIN ON SCHEDULE: ON ]"
-            : "[ □ AUTO-TRAIN ON SCHEDULE: OFF ]";
+            ? "Auto-Train on Schedule: On"
+            : "Auto-Train on Schedule: Off";
 
         string normStart = startValid ? $"{sh:00}:{sm:00}" : sched.StartTimeLocal;
         string normEnd = endValid ? $"{eh:00}:{em:00}" : sched.EndTimeLocal;
@@ -1203,21 +1185,19 @@ public partial class TrainingSettingsPanel : UserControl
         if (!status.Enabled)
         {
             ScheduleLiveStatusCard.Background = TryFindBrush("SurfaceWindow", Brushes.Transparent);
-            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray);
             ScheduleLiveDot.Fill = TryFindBrush("TextTertiary", Brushes.Gray);
             ScheduleLiveHeadline.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
-            ScheduleLiveHeadline.Text = "AUTO-TRAINING SCHEDULE: OFF";
+            ScheduleLiveHeadline.Text = "Schedule Off";
             ScheduleLiveDetail.Text = startValid && endValid
-                ? $"Saved window: {normStart}–{normEnd} ({daysShort}) · Toggle ON above to arm automatic runs."
-                : "Toggle ON above and enter valid 24h start/end times to arm automatic runs.";
+                ? $"Window {normStart}–{normEnd} ({daysShort}) · Enable above to arm automatic runs."
+                : "Enable above and enter valid 24h start and end times.";
         }
         else if (!startValid || !endValid)
         {
             ScheduleLiveStatusCard.Background = TryFindBrush("TintDangerBg", Brushes.Transparent);
-            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("SignalDanger", Brushes.Red);
             ScheduleLiveDot.Fill = TryFindBrush("SignalDanger", Brushes.Red);
             ScheduleLiveHeadline.Foreground = TryFindBrush("SignalDanger", Brushes.Red);
-            ScheduleLiveHeadline.Text = "INVALID TIME FORMAT — USE 24H HH:MM";
+            ScheduleLiveHeadline.Text = "Invalid time format — use 24h HH:mm";
             ScheduleLiveDetail.Text = "Enter valid 24-hour local times (00:00–23:59), e.g. 08:00 to 12:00 or 22:00 to 06:00.";
         }
         else if (status.Active)
@@ -1225,20 +1205,18 @@ public partial class TrainingSettingsPanel : UserControl
             int remH = status.RemainingSeconds / 3600;
             int remM = (status.RemainingSeconds % 3600) / 60;
             ScheduleLiveStatusCard.Background = TryFindBrush("TintLocalBg", Brushes.Transparent);
-            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("SignalLocal", Brushes.LightGreen);
             ScheduleLiveDot.Fill = TryFindBrush("SignalLocal", Brushes.LightGreen);
             ScheduleLiveHeadline.Foreground = TryFindBrush("SignalLocal", Brushes.LightGreen);
-            ScheduleLiveHeadline.Text = $"ACTIVE NOW · {remH:00}h {remM:00}m remaining";
+            ScheduleLiveHeadline.Text = $"Active Now · {remH:00}h {remM:00}m remaining";
             ScheduleLiveDetail.Text = $"Window {normStart}–{normEnd} · {daysShort} · {pauseNote}";
         }
         else if (dayCount == 0 || status.NextStartLabel.Contains("No days", StringComparison.OrdinalIgnoreCase))
         {
             ScheduleLiveStatusCard.Background = TryFindBrush("TintWarningBg", Brushes.Transparent);
-            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("SignalWarning", Brushes.Orange);
             ScheduleLiveDot.Fill = TryFindBrush("SignalWarning", Brushes.Orange);
             ScheduleLiveHeadline.Foreground = TryFindBrush("SignalWarning", Brushes.Orange);
-            ScheduleLiveHeadline.Text = "NO WEEKDAYS SELECTED";
-            ScheduleLiveDetail.Text = "Enable at least one weekday chip (MON–SUN) above to schedule runs.";
+            ScheduleLiveHeadline.Text = "No Weekdays Selected";
+            ScheduleLiveDetail.Text = "Select at least one weekday above to schedule runs.";
         }
         else
         {
@@ -1250,63 +1228,67 @@ public partial class TrainingSettingsPanel : UserControl
             string whenPart = parenIdx > 0 ? core.Substring(0, parenIdx).Trim() : core;
 
             ScheduleLiveStatusCard.Background = TryFindBrush("SurfaceWindow", Brushes.Transparent);
-            ScheduleLiveStatusCard.BorderBrush = TryFindBrush("BorderActive", Brushes.White);
             ScheduleLiveDot.Fill = TryFindBrush("SignalLocal", Brushes.LightGreen);
             ScheduleLiveHeadline.Foreground = TryFindBrush("TextPrimary", Brushes.White);
-            ScheduleLiveHeadline.Text = $"NEXT SCHEDULED RUN: {whenPart} ({normStart}–{normEnd} · {daysShort})";
+            ScheduleLiveHeadline.Text = $"Next Run · {whenPart} ({normStart}–{normEnd} · {daysShort})";
             ScheduleLiveDetail.Text = $"{status.NextStartLabel} · {pauseNote}";
         }
     }
 
     private void UpdatePresetHighlights(string normStart, string normEnd)
     {
-        var presets = new[] { PresetMorningBtn, PresetAfternoonBtn, PresetOvernightBtn, PresetLateNightBtn };
-        string currentPair = $"{normStart}|{normEnd}";
+        if (PresetsSegmented == null) return;
 
-        var activeBg = TryFindBrush("TintLocalBg", Brushes.Transparent);
-        var activeBorder = TryFindBrush("SignalLocal", Brushes.LightGreen);
-        var activeFg = TryFindBrush("SignalLocal", Brushes.LightGreen);
-        var idleBg = TryFindBrush("SurfaceControl", Brushes.Transparent);
-        var idleBorder = TryFindBrush("BorderStrong", Brushes.Gray);
-        var idleFg = TryFindBrush("TextPrimary", Brushes.White);
-
-        foreach (var btn in presets)
+        int matchIdx = -1;
+        for (int i = 0; i < PresetWindows.Length; i++)
         {
-            if (btn == null) continue;
-            bool match = string.Equals(btn.Tag as string, currentPair, StringComparison.OrdinalIgnoreCase);
-            btn.Background = match ? activeBg : idleBg;
-            btn.BorderBrush = match ? activeBorder : idleBorder;
-            btn.Foreground = match ? activeFg : idleFg;
+            if (string.Equals(PresetWindows[i].Start, normStart, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(PresetWindows[i].End, normEnd, StringComparison.OrdinalIgnoreCase))
+            {
+                matchIdx = i;
+                break;
+            }
+        }
+
+        bool prevSup = _suppressEvents;
+        _suppressEvents = true;
+        try
+        {
+            if (matchIdx >= 0)
+                PresetsSegmented.SelectIndex(matchIdx, raiseEvent: false);
+            else
+                PresetsSegmented.ClearSelection();
+        }
+        finally
+        {
+            _suppressEvents = prevSup;
         }
     }
 
     private void UpdateMethodVisuals()
     {
-        if (!IsInitialized || MethodSftBtn == null || MethodGrpoBtn == null || MethodDpoBtn == null) return;
+        if (!IsInitialized || TrainingMethodSegmented == null) return;
 
-        var activeBg = TryFindBrush("SurfaceCard", Brushes.Black);
-        var activeBorder = TryFindBrush("BorderActive", Brushes.White);
-        var activeFg = TryFindBrush("TextPrimary", Brushes.White);
-        var idleFg = TryFindBrush("TextSecondary", Brushes.Gray);
+        int methodIdx = _selectedMethod switch
+        {
+            TrainingMethod.Grpo => 1,
+            TrainingMethod.Dpo => 2,
+            _ => 0
+        };
 
-        ApplyMethodSegment(MethodSftBtn, MethodSftLabel, _selectedMethod == TrainingMethod.Sft, activeBg, activeBorder, activeFg, idleFg);
-        ApplyMethodSegment(MethodGrpoBtn, MethodGrpoLabel, _selectedMethod == TrainingMethod.Grpo, activeBg, activeBorder, activeFg, idleFg);
-        ApplyMethodSegment(MethodDpoBtn, MethodDpoLabel, _selectedMethod == TrainingMethod.Dpo, activeBg, activeBorder, activeFg, idleFg);
-    }
+        bool prevSup = _suppressEvents;
+        _suppressEvents = true;
+        TrainingMethodSegmented.SelectIndex(methodIdx, raiseEvent: false);
+        _suppressEvents = prevSup;
 
-    private static void ApplyMethodSegment(
-        Button btn,
-        TextBlock label,
-        bool isSelected,
-        Brush activeBg,
-        Brush activeBorder,
-        Brush activeFg,
-        Brush idleFg)
-    {
-        btn.Background = isSelected ? activeBg : Brushes.Transparent;
-        btn.BorderBrush = isSelected ? activeBorder : Brushes.Transparent;
-        label.Foreground = isSelected ? activeFg : idleFg;
-        label.FontWeight = isSelected ? FontWeights.Bold : FontWeights.SemiBold;
+        if (TrainingMethodTradeoffBanner != null && _lastRecommendation != null)
+        {
+            TrainingMethodTradeoffBanner.Content = OptionTradeoffCatalog.ForTrainingMethod(
+                matchesRecommendation: _selectedMethod == _lastRecommendation.RecommendedMethod,
+                selected: _selectedMethod,
+                recommended: _lastRecommendation.RecommendedMethod,
+                advisorReason: _lastRecommendation.Rationale);
+        }
     }
 
     private void UpdatePackMixDisplay()
@@ -1358,13 +1340,13 @@ public partial class TrainingSettingsPanel : UserControl
 
         _lastRecommendation = rec;
 
-        UpdateMethodPill(MethodSftPillBorder, MethodSftPillText, rec.MethodMatrix.TryGetValue("sft", out var sftF) ? sftF : null, MethodSftBtn);
-        UpdateMethodPill(MethodGrpoPillBorder, MethodGrpoPillText, rec.MethodMatrix.TryGetValue("grpo", out var grpoF) ? grpoF : null, MethodGrpoBtn);
-        UpdateMethodPill(MethodDpoPillBorder, MethodDpoPillText, rec.MethodMatrix.TryGetValue("dpo", out var dpoF) ? dpoF : null, MethodDpoBtn);
+        UpdateMethodStatus(MethodSftStatusText, rec.MethodMatrix.TryGetValue("sft", out var sftF) ? sftF : null);
+        UpdateMethodStatus(MethodGrpoStatusText, rec.MethodMatrix.TryGetValue("grpo", out var grpoF) ? grpoF : null);
+        UpdateMethodStatus(MethodDpoStatusText, rec.MethodMatrix.TryGetValue("dpo", out var dpoF) ? dpoF : null);
 
         string recKey = TrainingMethodAdvisor.ToMethodKey(rec.RecommendedMethod).ToUpperInvariant();
         int confPct = (int)Math.Round(Math.Clamp(rec.Confidence, 0.0, 1.0) * 100.0);
-        AdvisorBadgeText.Text = $"ADVISOR: {recKey} · {confPct}%";
+        AdvisorBadgeText.Text = $"Advisor · {recKey} {confPct}%";
 
         (string fgKey, string bgKey) = rec.RecommendedMethod switch
         {
@@ -1375,7 +1357,6 @@ public partial class TrainingSettingsPanel : UserControl
 
         var fg = TryFindBrush(fgKey, Brushes.LightGreen);
         AdvisorBadgeBorder.Background = TryFindBrush(bgKey, Brushes.Transparent);
-        AdvisorBadgeBorder.BorderBrush = fg;
         AdvisorBadgeDot.Fill = fg;
         AdvisorBadgeText.Foreground = fg;
 
@@ -1383,54 +1364,46 @@ public partial class TrainingSettingsPanel : UserControl
         AdvisorRationaleText.Text = rec.Rationale;
     }
 
-    private void UpdateMethodPill(Border? pillBorder, TextBlock? pillText, MethodFeasibility? feas, Button? hostBtn)
+    private void UpdateMethodStatus(TextBlock? statusText, MethodFeasibility? feas)
     {
-        if (pillBorder == null || pillText == null || hostBtn == null) return;
+        if (statusText == null) return;
 
         if (feas == null)
         {
-            pillText.Text = "—";
-            pillText.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
-            pillBorder.BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray);
-            pillBorder.Background = TryFindBrush("SurfaceCardElevated", Brushes.Transparent);
+            statusText.Text = "—";
+            statusText.Foreground = TryFindBrush("TextSecondary", Brushes.Gray);
+            statusText.ToolTip = null;
             return;
         }
 
-        string estStr = string.Format(CultureInfo.InvariantCulture, "{0:0.0}G", feas.EstimatedVramGb);
+        string estStr = string.Format(CultureInfo.InvariantCulture, "{0:0.0} GB", feas.EstimatedVramGb);
         string status;
         string fgKey;
-        string bgKey;
 
         if (!feas.FitsVram)
         {
-            status = feas.Note.Contains("No GPU", StringComparison.OrdinalIgnoreCase) ? "NO GPU" : $"{estStr} OOM";
+            status = feas.Note.Contains("No GPU", StringComparison.OrdinalIgnoreCase) ? "No GPU" : $"{estStr} · OOM";
             fgKey = "SignalDanger";
-            bgKey = "TintDangerBg";
         }
         else if (!feas.SupportedByPacks)
         {
-            status = "NO PACK";
+            status = "Needs Pack";
             fgKey = "SignalWarning";
-            bgKey = "TintWarningBg";
         }
         else if (feas.Note.Contains("tight", StringComparison.OrdinalIgnoreCase))
         {
-            status = $"{estStr} TIGHT";
+            status = $"{estStr} · Tight";
             fgKey = "SignalWarning";
-            bgKey = "TintWarningBg";
         }
         else
         {
-            status = $"{estStr} OK";
+            status = $"{estStr} · Ready";
             fgKey = "SignalLocal";
-            bgKey = "TintLocalBg";
         }
 
-        pillText.Text = status;
-        pillText.Foreground = TryFindBrush(fgKey, Brushes.LightGreen);
-        pillBorder.BorderBrush = TryFindBrush(fgKey, Brushes.LightGreen);
-        pillBorder.Background = TryFindBrush(bgKey, Brushes.Transparent);
-        hostBtn.ToolTip = feas.Note;
+        statusText.Text = status;
+        statusText.Foreground = TryFindBrush(fgKey, Brushes.LightGreen);
+        statusText.ToolTip = feas.Note;
     }
 
     private void SetFeedback(string text, string brushKey)

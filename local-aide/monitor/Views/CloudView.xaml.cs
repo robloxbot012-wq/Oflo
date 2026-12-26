@@ -9,10 +9,13 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using LocalAideMonitor.Controls;
 using LocalAideMonitor.Domain;
 using LocalAideMonitor.Models;
+using LocalAideMonitor.Motion;
 using LocalAideMonitor.Services;
 using LocalAideMonitor.Theming;
 
@@ -40,6 +43,9 @@ public partial class CloudView : UserControl
     private TimeWindow _lastWindow = TimeWindow.Days7;
     private string _selectedHarnessId = "all";
     private string _lastTabsFingerprint = "";
+    private readonly List<(string Id, Button Btn, TextBlock Label)> _harnessTabButtons = new();
+    private readonly FluidGlassLensController _harnessLens;
+    private bool _hasHarnessPillPositioned;
     private bool _showProjectsInsteadOfTools;
 
     private string _cachedTelemetryPath = "";
@@ -51,6 +57,7 @@ public partial class CloudView : UserControl
     {
         InitializeComponent();
         OverallProvenanceSlot.Content = _overallBadge;
+        _harnessLens = new FluidGlassLensController(HarnessActivePill, FluidLensAxis.Horizontal, animateWidth: true, glareElement: HarnessActivePillGlare);
 
         RightListToggle.SetItems("Tools", "Projects");
         RightListToggle.SelectionChanged += idx =>
@@ -65,6 +72,11 @@ public partial class CloudView : UserControl
             ThemeManager.Instance.ThemeChanged += OnThemeChanged;
             RebuildHarnessTabs(new List<(string Id, string Label, bool HasData)> { ("all", "All Connected Harnesses", true) }, force: true);
             Render(_lastSnap, _lastWindow);
+        };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible)
+                Dispatcher.BeginInvoke(new Action(() => UpdateHarnessTabVisuals(animate: false)), DispatcherPriority.Loaded);
         };
         Unloaded += (_, _) => ThemeManager.Instance.ThemeChanged -= OnThemeChanged;
 
@@ -362,20 +374,21 @@ public partial class CloudView : UserControl
 
     private void RebuildHarnessTabs(List<(string Id, string Label, bool HasData)> tabs, bool force)
     {
-        string fp = _selectedHarnessId + "|" + string.Join(";", tabs.Select(t => $"{t.Id}:{t.Label}:{t.HasData}"));
-        if (!force && fp == _lastTabsFingerprint && HarnessTabStrip.Children.Count == tabs.Count)
+        string structureFp = string.Join(";", tabs.Select(t => $"{t.Id}:{t.Label}:{t.HasData}"));
+        if (!force && structureFp == _lastTabsFingerprint && _harnessTabButtons.Count == tabs.Count)
+        {
+            UpdateHarnessTabVisuals(animate: _hasHarnessPillPositioned);
             return;
-        _lastTabsFingerprint = fp;
+        }
+        _lastTabsFingerprint = structureFp;
 
         HarnessTabStrip.Children.Clear();
-        var invertBg = TryFindBrush("TerminalInvertBg", Brushes.White);
-        var invertFg = TryFindBrush("TerminalInvertFg", Brushes.Black);
-        var borderActive = TryFindBrush("BorderActive", Brushes.White);
+        _harnessTabButtons.Clear();
         var textPrimary = TryFindBrush("TextPrimary", Brushes.White);
         var textSecondary = TryFindBrush("TextSecondary", Brushes.Gray);
         var textTertiary = TryFindBrush("TextTertiary", Brushes.DimGray);
         var cloudAccent = TryFindBrush("SignalCloud", Brushes.DeepSkyBlue);
-        var monoFont = TryFindResource("MonoFontFamily") as FontFamily ?? new FontFamily("Cascadia Mono, Consolas");
+        var uiFont = TryFindResource("UiFontFamily") as FontFamily ?? new FontFamily("Segoe UI Variable Text, Segoe UI");
 
         foreach (var (id, label, hasData) in tabs)
         {
@@ -385,48 +398,47 @@ public partial class CloudView : UserControl
             var contentStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             if (!string.Equals(id, "all", StringComparison.OrdinalIgnoreCase))
             {
-                contentStack.Children.Add(new Rectangle
+                contentStack.Children.Add(new Ellipse
                 {
-                    Width = 5,
-                    Height = 5,
-                    Fill = selected ? invertFg : (hasData ? cloudAccent : textTertiary),
-                    Margin = new Thickness(0, 0, 5, 0),
+                    Width = 5.5,
+                    Height = 5.5,
+                    Fill = hasData ? cloudAccent : textTertiary,
+                    Margin = new Thickness(0, 0, 6, 0),
                     VerticalAlignment = VerticalAlignment.Center
                 });
             }
-            contentStack.Children.Add(new TextBlock
+            var labelTb = new TextBlock
             {
                 Text = label,
-                FontFamily = monoFont,
+                FontFamily = uiFont,
                 FontSize = 11.5,
-                FontWeight = selected ? FontWeights.Bold : FontWeights.Medium,
-                Foreground = selected ? invertFg : (hasData ? textPrimary : textSecondary),
+                FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium,
+                Foreground = selected ? textPrimary : textSecondary,
                 VerticalAlignment = VerticalAlignment.Center
-            });
+            };
+            contentStack.Children.Add(labelTb);
 
             var btn = new Button
             {
                 Content = contentStack,
-                Background = selected ? invertBg : Brushes.Transparent,
-                BorderBrush = selected ? borderActive : Brushes.Transparent,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 4, 10, 4),
+                Background = Brushes.Transparent,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(11, 4, 11, 4),
                 MinHeight = 26,
                 Margin = new Thickness(0, 0, 2, 0),
                 Cursor = Cursors.Hand,
+                Focusable = false,
+                FocusVisualStyle = null,
                 ToolTip = string.Equals(id, "all", StringComparison.OrdinalIgnoreCase)
                     ? "Show aggregated usage & equivalent API value across all connected harnesses"
                     : (hasData ? $"Filter telemetry to {label}" : $"{label} (connected — no cloud tokens in selected window)")
             };
-            btn.SetResourceReference(Control.FocusVisualStyleProperty, "AppleFocusVisual");
 
             var tpl = new ControlTemplate(typeof(Button));
             var bd = new FrameworkElementFactory(typeof(Border));
-            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
-            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
-            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+            bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
             bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(0));
             var cp = new FrameworkElementFactory(typeof(ContentPresenter));
             cp.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
             cp.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
@@ -439,13 +451,58 @@ public partial class CloudView : UserControl
                 if (!string.Equals(_selectedHarnessId, capturedId, StringComparison.OrdinalIgnoreCase))
                 {
                     _selectedHarnessId = capturedId;
-                    _lastTabsFingerprint = "";
+                    UpdateHarnessTabVisuals(animate: true);
                     Render(_lastSnap, _lastWindow);
                 }
             };
 
+            _harnessTabButtons.Add((id, btn, labelTb));
             HarnessTabStrip.Children.Add(btn);
         }
+
+        _hasHarnessPillPositioned = false;
+        if (IsVisible)
+            Dispatcher.BeginInvoke(new Action(() => UpdateHarnessTabVisuals(animate: false)), DispatcherPriority.Loaded);
+    }
+
+    private void HarnessTabHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (IsVisible)
+            UpdateHarnessTabVisuals(animate: false);
+    }
+
+    private void UpdateHarnessTabVisuals(bool animate)
+    {
+        if (_harnessTabButtons.Count == 0) return;
+
+        var textPrimary = TryFindBrush("TextPrimary", Brushes.White);
+        var textSecondary = TryFindBrush("TextSecondary", Brushes.Gray);
+        Button? activeBtn = null;
+
+        foreach (var (id, btn, labelTb) in _harnessTabButtons)
+        {
+            bool selected = string.Equals(id, _selectedHarnessId, StringComparison.OrdinalIgnoreCase);
+            labelTb.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Medium;
+            labelTb.Foreground = selected ? textPrimary : textSecondary;
+            if (selected) activeBtn = btn;
+        }
+
+        // Never self-requeue when hidden/unmeasured — HarnessTabHost_SizeChanged and IsVisibleChanged position the pill once visible.
+        activeBtn ??= _harnessTabButtons[0].Btn;
+        if (!IsVisible || activeBtn.ActualWidth <= 0 || HarnessTabHost.ActualWidth <= 0)
+            return;
+
+        double targetX = activeBtn.TransformToAncestor(HarnessTabHost).Transform(new Point(0, 0)).X;
+        double targetW = activeBtn.ActualWidth;
+
+        if (!animate || !_hasHarnessPillPositioned)
+        {
+            _harnessLens.SnapImmediate(targetX, targetW);
+            _hasHarnessPillPositioned = true;
+            return;
+        }
+
+        _harnessLens.GlideTo(targetX, targetW);
     }
 
     private static List<ProviderSummary> ResolveAllCloudCards(
@@ -617,9 +674,11 @@ public partial class CloudView : UserControl
 
             var card = new Border
             {
-                Style = (Style)FindResource("AppleCardStyle"),
-                Padding = new Thickness(14, 12, 14, 12),
-                Margin = new Thickness(hasLeft ? 5 : 0, hasTop ? 8 : 0, hasRight ? 5 : 0, 0)
+                Background = Brushes.Transparent,
+                BorderBrush = hasLeft ? (Brush)FindResource("BorderHairline") : Brushes.Transparent,
+                BorderThickness = new Thickness(hasLeft ? 1 : 0, 0, 0, 0),
+                Padding = new Thickness(hasLeft ? 12 : 2, hasTop ? 6 : 0, hasRight ? 10 : 2, 0),
+                ToolTip = string.IsNullOrWhiteSpace(summary.ProvenanceNote) ? null : summary.ProvenanceNote
             };
             var sp = new StackPanel();
             var top = new DockPanel();
@@ -634,7 +693,9 @@ public partial class CloudView : UserControl
             top.Children.Add(new TextBlock
             {
                 Text = title,
-                Style = (Style)FindResource("TypeTitle2"),
+                Style = (Style)FindResource("TypeCaption"),
+                FontWeight = FontWeights.SemiBold,
+                Foreground = (Brush)FindResource("TextSecondary"),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
             });
@@ -645,19 +706,14 @@ public partial class CloudView : UserControl
             int reqCount = summary.Totals.RequestCount;
             decimal cost = summary.Totals.EffectiveCostUsd;
             string kpiLine = allTok == 0 && reqCount > 0
-                ? $"{reqCount:N0} ops  ·  Metadata only"
-                : $"{Formatters.FormatCount(allTok)} all-in  ·  {Formatters.FormatCount(mainTok)} main  ·  {Formatters.FormatCost(cost, summary.Totals.HasEstimatedCost)}";
+                ? $"{reqCount:N0} ops"
+                : $"{Formatters.FormatCount(allTok)} · {Formatters.FormatCount(mainTok)} main";
             sp.Children.Add(new TextBlock
             {
                 Text = kpiLine,
-                Style = (Style)FindResource("TypeKpiValue"),
-                Margin = new Thickness(0, 6, 0, 2),
-                TextTrimming = TextTrimming.CharacterEllipsis
-            });
-            sp.Children.Add(new TextBlock
-            {
-                Text = string.IsNullOrWhiteSpace(summary.ProvenanceNote) ? "No data detected" : summary.ProvenanceNote,
-                Style = (Style)FindResource("TypeCallout"),
+                Style = (Style)FindResource("TypeBody"),
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 3, 0, 0),
                 TextTrimming = TextTrimming.CharacterEllipsis
             });
             card.Child = sp;
@@ -749,47 +805,40 @@ public partial class CloudView : UserControl
     {
         string label;
         string fgKey;
-        string bgKey;
         string tip;
 
         if (dataProv == DataProvenance.Unavailable || pr.Source == PricingSource.Unavailable || pr.MatchKind == PricingMatchKind.Unavailable)
         {
-            label = "UNAVAILABLE";
+            label = "—";
             fgKey = "TextTertiary";
-            bgKey = "SurfaceControl";
             tip = "Model rate or token telemetry unavailable — never fabricated.";
         }
         else if (pr.MatchKind == PricingMatchKind.FamilyLatest)
         {
-            label = "FAMILY";
-            fgKey = "SignalWarning";
-            bgKey = "TintWarningBg";
+            label = "Est.";
+            fgKey = "TextTertiary";
             tip = $"Family-tier pricing matched via {pr.MatchedModel} ({pr.Source}).";
         }
         else
         {
-            label = "EXACT";
+            label = "Exact";
             fgKey = "SignalLocal";
-            bgKey = "TintLocalBg";
             tip = $"Exact model pricing ({pr.MatchedModel}, {pr.Source}).";
         }
 
         var border = new Border
         {
-            CornerRadius = new CornerRadius(0),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(6, 1, 6, 1),
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = tip,
-            Background = TryFindBrush(bgKey, Brushes.Transparent),
-            BorderBrush = TryFindBrush("BorderHairline", Brushes.DimGray)
+            ToolTip = tip
         };
         border.Child = new TextBlock
         {
             Text = label,
-            FontFamily = TryFindResource("MonoFontFamily") as FontFamily ?? new FontFamily("Cascadia Mono, Consolas"),
-            FontSize = 9.5,
-            FontWeight = FontWeights.Bold,
+            FontSize = 11,
+            FontWeight = FontWeights.Medium,
             Foreground = TryFindBrush(fgKey, Brushes.Gray)
         };
         return border;
@@ -907,21 +956,25 @@ public partial class CloudView : UserControl
 
             var track = new Border
             {
-                Height = 5,
-                CornerRadius = new CornerRadius(0),
+                Height = 7,
+                CornerRadius = new CornerRadius(3.5),
                 Background = (Brush)FindResource("SurfaceControl"),
-                Margin = new Thickness(0, 4, 0, 0),
+                Margin = new Thickness(0, 5, 0, 0),
                 ClipToBounds = true
             };
-            double ratio = maxTok > 0 ? Math.Clamp((double)item.MainTokens / maxTok, 0.0, 1.0) : 0.0;
-            track.Child = new Border
+            double ratio = maxTok > 0 ? Math.Clamp((double)item.MainTokens / maxTok, 0.04, 1.0) : 0.04;
+            var barGrid = new Grid();
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(ratio, GridUnitType.Star) });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0001, 1.0 - ratio), GridUnitType.Star) });
+            var fill = new Border
             {
-                Height = 5,
-                CornerRadius = new CornerRadius(0),
-                HorizontalAlignment = HorizontalAlignment.Left,
-                Background = (Brush)FindResource("AccentPrimary"),
-                Width = Math.Max(8, 220.0 * ratio)
+                Height = 7,
+                CornerRadius = new CornerRadius(3.5),
+                Background = (Brush)FindResource("AccentPrimary")
             };
+            Grid.SetColumn(fill, 0);
+            barGrid.Children.Add(fill);
+            track.Child = barGrid;
             sp.Children.Add(track);
             RightLeaderboardPanel.Children.Add(sp);
         }

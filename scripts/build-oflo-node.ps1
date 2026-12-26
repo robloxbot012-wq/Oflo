@@ -30,14 +30,17 @@ $NodeAssetIcon         = Join-Path $NodeUiDir 'Assets\app.ico'
 $FallbackAssetIcon     = Join-Path $RepoRoot 'local-aide\monitor\Assets\app.ico'
 $AssetIcon             = if (Test-Path -LiteralPath $NodeAssetIcon) { $NodeAssetIcon } else { $FallbackAssetIcon }
 $ServerModeSrcDir      = Join-Path $RepoRoot 'server-mode'
+$TrainingClusterSrcDir = Join-Path $RepoRoot 'training-cluster'
 $DistNodeDir           = Join-Path $RepoRoot 'dist-node'
 $DistNodeExe           = Join-Path $DistNodeDir 'OfloNode.exe'
 $DistDaemonExe         = Join-Path $DistNodeDir 'oflo-node.exe'
 $DistServerModeDir     = Join-Path $DistNodeDir 'server-mode'
+$DistTrainingCluster   = Join-Path $DistNodeDir 'training-cluster'
 $StageDir              = Join-Path $RepoRoot 'dist-node-stage'
 $StageUiExe            = Join-Path $StageDir 'OfloNode.exe'
 $StageDaemonExe        = Join-Path $StageDir 'oflo-node.exe'
 $StageServerModeDir    = Join-Path $StageDir 'server-mode'
+$StageTrainingCluster  = Join-Path $StageDir 'training-cluster'
 $CargoProfile          = if ($DebugBuild) { 'debug' } else { 'release' }
 $DotnetConfig          = if ($DebugBuild) { 'Debug' } else { 'Release' }
 $AppUserModelId        = 'Oflo.Node'
@@ -112,6 +115,48 @@ function Copy-CleanServerModeBundle {
     if (Test-Path -LiteralPath $scriptsSrc) {
         Copy-Item -Force -Recurse -Path (Join-Path $scriptsSrc '*') -Destination (Join-Path $TargetDir 'scripts')
     }
+}
+
+function Copy-CleanTrainingClusterBundle {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$TargetDir
+    )
+    if (-not (Test-Path -LiteralPath $SourceDir)) {
+        Write-Warning "training-cluster directory not found at $SourceDir; skipping container training staging."
+        return $false
+    }
+    if (Test-Path -LiteralPath $TargetDir) {
+        Remove-Item -LiteralPath $TargetDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+
+    $excludedDirNames = @('__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.venv', 'venv', '.git', 'dist', 'build', 'node_modules')
+    $srcFull = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
+    Get-ChildItem -LiteralPath $SourceDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        $itemFull = $_.FullName
+        if ($itemFull.Length -le $srcFull.Length) { return }
+        $rel = $itemFull.Substring($srcFull.Length + 1)
+        $segments = $rel -split '[\\/]'
+        foreach ($seg in $segments) {
+            if ($excludedDirNames -contains $seg) { return }
+            if ($seg -like '*.egg-info') { return }
+        }
+        $dstPath = Join-Path $TargetDir $rel
+        if ($_.PSIsContainer) {
+            if (-not (Test-Path -LiteralPath $dstPath)) {
+                New-Item -ItemType Directory -Path $dstPath -Force | Out-Null
+            }
+        } else {
+            if ($_.Extension -ieq '.pyc' -or $_.Extension -ieq '.pyo') { return }
+            $dstParent = Split-Path -Parent $dstPath
+            if ($dstParent -and -not (Test-Path -LiteralPath $dstParent)) {
+                New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+            }
+            Copy-Item -Force -LiteralPath $itemFull -Destination $dstPath
+        }
+    }
+    return $true
 }
 
 function Resolve-NodeDaemonBinary {
@@ -241,6 +286,10 @@ if (Test-Path -LiteralPath $AssetIcon) {
     Copy-Item -Force -LiteralPath $AssetIcon -Destination (Join-Path $StageDir 'app.ico')
 }
 Copy-CleanServerModeBundle -SourceDir $ServerModeSrcDir -TargetDir $StageServerModeDir
+$stagedTrainingCluster = Copy-CleanTrainingClusterBundle -SourceDir $TrainingClusterSrcDir -TargetDir $StageTrainingCluster
+if ($stagedTrainingCluster) {
+    Write-Host "      Staged clean training-cluster\ bundle into $StageTrainingCluster." -ForegroundColor Green
+}
 
 # Remove debug symbols/noise from stage directory
 foreach ($noise in @('*.pdb', '*.deps.json', '*.runtimeconfig.json')) {
@@ -285,7 +334,8 @@ try {
 if ($StageOnly) {
     $uiMb = [Math]::Round((Get-Item -LiteralPath $StageUiExe).Length / 1MB, 2)
     $daemonMb = [Math]::Round((Get-Item -LiteralPath $StageDaemonExe).Length / 1MB, 2)
-    Write-Host "StageOnly complete: verified $StageDir (OfloNode.exe=$uiMb MB, oflo-node.exe=$daemonMb MB, server-mode\ staged; --self-test exit 0). Running processes and dist-node\ untouched." -ForegroundColor Green
+    $tcNote = if ($stagedTrainingCluster) { ', training-cluster\ staged' } else { '' }
+    Write-Host "StageOnly complete: verified $StageDir (OfloNode.exe=$uiMb MB, oflo-node.exe=$daemonMb MB, server-mode\ staged$tcNote; --self-test exit 0). Running processes and dist-node\ untouched." -ForegroundColor Green
     exit 0
 }
 
@@ -303,6 +353,9 @@ if (Test-Path -LiteralPath (Join-Path $StageDir 'app.ico')) {
     Copy-Item -Force -LiteralPath (Join-Path $StageDir 'app.ico') -Destination (Join-Path $DistNodeDir 'app.ico')
 }
 Copy-CleanServerModeBundle -SourceDir $StageServerModeDir -TargetDir $DistServerModeDir
+if ($stagedTrainingCluster) {
+    [void](Copy-CleanTrainingClusterBundle -SourceDir $StageTrainingCluster -TargetDir $DistTrainingCluster)
+}
 
 if (-not $SkipStartupRegistration) {
     $deployedIcon = if (Test-Path -LiteralPath (Join-Path $DistNodeDir 'app.ico')) { Join-Path $DistNodeDir 'app.ico' } else { $DistNodeExe }

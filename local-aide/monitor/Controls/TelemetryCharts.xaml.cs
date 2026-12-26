@@ -19,7 +19,7 @@ public partial class TelemetryCharts : UserControl
 
     private const double PadLeft = 44.0;
     private const double PadRight = 8.0;
-    private const double PadTop = 16.0;
+    private const double PadTop = 24.0;
     private const double PadBottom = 22.0;
 
     private ChartMode _mode = ChartMode.None;
@@ -85,7 +85,7 @@ public partial class TelemetryCharts : UserControl
         _defaultReadout = summaryHint;
         TitleText.Text = title;
         HoverReadout.Text = summaryHint;
-        SetLegend(("Cache Hit %", "SignalGemini"), ("API Value ($)", "SignalWarning"));
+        SetLegend(("Cache Hit %", "SignalCloud"), ("API Value ($)", "SignalWarning"));
         AutomationProperties.SetName(PlotCanvas, $"{title}. {summaryHint}");
         Redraw();
     }
@@ -111,7 +111,7 @@ public partial class TelemetryCharts : UserControl
             {
                 Width = 8,
                 Height = 8,
-                CornerRadius = new CornerRadius(0),
+                CornerRadius = new CornerRadius(4),
                 Background = Res(key, Color.FromRgb(71, 163, 255)),
                 Margin = new Thickness(0, 0, 4, 0),
                 VerticalAlignment = VerticalAlignment.Center
@@ -253,18 +253,9 @@ public partial class TelemetryCharts : UserControl
                 double totalH = Math.Max(4.0, (mainTot / (double)maxVal) * plotH);
                 double hLocal = d.LocalTokens > 0 ? Math.Max(2.0, totalH * (d.LocalTokens / (double)mainTot)) : 0.0;
                 double hCloud = Math.Max(0.0, totalH - hLocal);
+                double y = PadTop + plotH - totalH;
 
-                double y = PadTop + plotH;
-                if (hLocal > 0.5)
-                {
-                    y -= hLocal;
-                    AddBar(x, y, barW, hLocal, localBrush, 2.5);
-                }
-                if (hCloud > 0.5)
-                {
-                    y -= hCloud;
-                    AddBar(x, y, barW, hCloud, cloudBrush, 2.5);
-                }
+                AddUnifiedStackedBar(x, PadTop + plotH, barW, hLocal, localBrush, hCloud, cloudBrush, 6.0);
 
                 if (showTopLabels)
                 {
@@ -289,8 +280,8 @@ public partial class TelemetryCharts : UserControl
         if (_daily.Count == 0) return;
         DrawYAxisAndGrid(plotW, plotH, 100L, v => $"{v}%", labelBrush, gridBrush);
 
-        var cacheBrush = Res("SignalGemini", Color.FromRgb(167, 139, 250));
-        var costBrush = Res("SignalWarning", Color.FromRgb(255, 179, 64));
+        var cacheBrush = Res("SignalCloud", Color.FromRgb(126, 182, 224));
+        var costBrush = Res("SignalWarning", Color.FromRgb(217, 178, 115));
 
         double slotW = plotW / _daily.Count;
         double barW = ComputeDailyBarWidth(plotW, _daily.Count);
@@ -310,24 +301,28 @@ public partial class TelemetryCharts : UserControl
 
             if (totalIn > 0 && hitPct > 0.1)
             {
-                double h = Math.Max(4.0, (hitPct / 100.0) * plotH);
-                double y = PadTop + plotH - h;
-                AddBar(x, y, barW, h, cacheBrush, 2.5);
+                double totalH = Math.Max(4.0, (hitPct / 100.0) * plotH);
+                double y = PadTop + plotH - totalH;
 
-                // Overlay a crisp API-cost cap strip at the top of the bar proportional to spend intensity
-                if (d.CostUsd > 0m && maxCost > 0m)
-                {
-                    double capW = Math.Max(4.0, barW * (double)(d.CostUsd / maxCost));
-                    double capX = x + (barW - capW) / 2.0;
-                    AddBar(capX, Math.Max(PadTop, y - 3.0), capW, 3.0, costBrush, 0);
-                }
+                // Coherent single-silhouette stacked bar: top amber slice represents relative daily API spend;
+                // top chamfer clips the whole unified bar once so it stays solely on the amber portion unless
+                // the amber portion is shorter than the chamfer radius, in which case it flows cleanly onto the base.
+                double costShare = (d.CostUsd > 0m && maxCost > 0m)
+                    ? Math.Clamp((double)(d.CostUsd / maxCost), 0.0, 1.0)
+                    : 0.0;
+                double topH = costShare > 0.0
+                    ? Math.Clamp(totalH * (0.08 + costShare * 0.24), 2.0, Math.Min(totalH, 32.0))
+                    : 0.0;
+                double bottomH = Math.Max(0.0, totalH - topH);
+
+                AddUnifiedStackedBar(x, PadTop + plotH, barW, bottomH, cacheBrush, topH, costBrush, 6.0);
 
                 if (showTopLabels)
                 {
                     string lbl = _daily.Count == 1
                         ? $"{hitPct:0.0}% cache hit ({Formatters.FormatCount(d.CacheReadTokens)} cached · {Formatters.FormatCost(d.CostUsd, false)})"
                         : $"{hitPct:0}%";
-                    AddTopValueLabel(slotX, slotW, y - 16, lbl, labelBrush);
+                    AddTopValueLabel(slotX, slotW, y - 14, lbl, labelBrush);
                 }
             }
             else
@@ -483,7 +478,7 @@ public partial class TelemetryCharts : UserControl
                 Y2 = y,
                 Stroke = gridBrush,
                 StrokeThickness = 1,
-                StrokeDashArray = step == 0 ? null : new DoubleCollection { 3, 3 }
+                Opacity = step == 0 ? 0.65 : 0.32
             });
 
             var tb = new TextBlock
@@ -504,15 +499,15 @@ public partial class TelemetryCharts : UserControl
     {
         var rect = new Rectangle
         {
-            Width = Math.Max(4, Math.Round(slotW)),
-            Height = Math.Round(plotH + 4),
-            RadiusX = 0,
-            RadiusY = 0,
+            Width = Math.Max(6, slotW),
+            Height = plotH + 4,
+            RadiusX = 8,
+            RadiusY = 8,
             Fill = Res("SurfaceControl", Color.FromArgb(30, 255, 255, 255)),
-            Opacity = 0.55
+            Opacity = 0.45
         };
-        Canvas.SetLeft(rect, Math.Round(slotX));
-        Canvas.SetTop(rect, Math.Round(PadTop - 2));
+        Canvas.SetLeft(rect, slotX);
+        Canvas.SetTop(rect, PadTop - 2);
         PlotCanvas.Children.Add(rect);
     }
 
@@ -543,7 +538,7 @@ public partial class TelemetryCharts : UserControl
             TextAlignment = TextAlignment.Center
         };
         Canvas.SetLeft(tb, Math.Clamp(slotX + (slotW - tb.Width) / 2.0, PadLeft - 6, Math.Max(PadLeft, PlotCanvas.ActualWidth - tb.Width)));
-        Canvas.SetTop(tb, y);
+        Canvas.SetTop(tb, Math.Max(2.0, y));
         PlotCanvas.Children.Add(tb);
     }
 
@@ -555,13 +550,122 @@ public partial class TelemetryCharts : UserControl
         return i == 0 || i == count - 1 || i % stride == 0;
     }
 
-    private void AddBar(double x, double y, double w, double h, Brush fill, double radius)
+    private void AddUnifiedStackedBar(
+        double x,
+        double bottomY,
+        double w,
+        double bottomH,
+        Brush bottomFill,
+        double topH,
+        Brush topFill,
+        double radius)
     {
-        _ = radius;
-        var rect = new Rectangle { Width = Math.Max(2, Math.Round(w)), Height = Math.Max(2, Math.Round(h)), Fill = fill, RadiusX = 0, RadiusY = 0 };
-        Canvas.SetLeft(rect, Math.Round(x));
-        Canvas.SetTop(rect, Math.Round(y));
-        PlotCanvas.Children.Add(rect);
+        double bw = Math.Max(2.0, w);
+        double bhBottom = Math.Max(0.0, bottomH);
+        double bhTop = Math.Max(0.0, topH);
+        double totalH = Math.Max(2.0, bhBottom + bhTop);
+        double r = Math.Clamp(Math.Max(radius, bw * 0.24), 0.0, Math.Min(9.0, Math.Min(bw * 0.44, totalH * 0.5)));
+
+        var host = new Canvas
+        {
+            Width = bw,
+            Height = totalH,
+            Clip = BuildTopRoundedRectGeometry(bw, totalH, r),
+            SnapsToDevicePixels = false
+        };
+
+        if (bhTop > 0.2)
+        {
+            var topRect = new Rectangle
+            {
+                Width = bw,
+                Height = bhTop + (bhBottom > 0.2 ? 0.6 : 0.0),
+                Fill = BuildSoftBarBrush(topFill, bhTop)
+            };
+            Canvas.SetLeft(topRect, 0);
+            Canvas.SetTop(topRect, 0);
+            host.Children.Add(topRect);
+        }
+
+        if (bhBottom > 0.2)
+        {
+            var botRect = new Rectangle
+            {
+                Width = bw,
+                Height = bhBottom,
+                Fill = BuildSoftBarBrush(bottomFill, bhBottom)
+            };
+            Canvas.SetLeft(botRect, 0);
+            Canvas.SetTop(botRect, bhTop);
+            host.Children.Add(botRect);
+        }
+
+        Canvas.SetLeft(host, x);
+        Canvas.SetTop(host, bottomY - totalH);
+        PlotCanvas.Children.Add(host);
+    }
+
+    private static PathGeometry BuildTopRoundedRectGeometry(double w, double h, double r)
+    {
+        double cr = Math.Clamp(r, 0.0, Math.Min(w / 2.0, h));
+        var fig = new PathFigure { StartPoint = new Point(0, h), IsClosed = true };
+        fig.Segments.Add(new LineSegment(new Point(0, cr), true));
+        if (cr > 0.2)
+            fig.Segments.Add(new ArcSegment(new Point(cr, 0), new Size(cr, cr), 0, false, SweepDirection.Clockwise, true));
+        fig.Segments.Add(new LineSegment(new Point(w - cr, 0), true));
+        if (cr > 0.2)
+            fig.Segments.Add(new ArcSegment(new Point(w, cr), new Size(cr, cr), 0, false, SweepDirection.Clockwise, true));
+        fig.Segments.Add(new LineSegment(new Point(w, h), true));
+        var geo = new PathGeometry();
+        geo.Figures.Add(fig);
+        geo.Freeze();
+        return geo;
+    }
+
+    private static Brush BuildSoftBarBrush(Brush fill, double bh)
+    {
+        if (fill is SolidColorBrush sb && bh >= 8.0)
+        {
+            var c = sb.Color;
+            var grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            grad.GradientStops.Add(new GradientStop(c, 0.0));
+            grad.GradientStops.Add(new GradientStop(Color.FromArgb((byte)(c.A * 0.84), c.R, c.G, c.B), 1.0));
+            grad.Freeze();
+            return grad;
+        }
+        return fill;
+    }
+
+    private void AddBar(double x, double y, double w, double h, Brush fill, double radius, bool roundTop = true, bool roundBottom = false)
+    {
+        double bw = Math.Max(2.0, w);
+        double bh = Math.Max(2.0, h);
+        double maxR = Math.Min(bw * 0.42, bh * 0.5);
+        double cap = Math.Max(0.0, Math.Min(9.0, maxR));
+        double topR = roundTop ? Math.Clamp(Math.Max(radius, bw * 0.24), 0.0, cap) : 0.0;
+        double botR = roundBottom ? Math.Min(topR, 4.0) : 0.0;
+
+        Brush barFill = fill;
+        if (fill is SolidColorBrush sb && bh >= 8.0)
+        {
+            var c = sb.Color;
+            var grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            grad.GradientStops.Add(new GradientStop(c, 0.0));
+            grad.GradientStops.Add(new GradientStop(Color.FromArgb((byte)(c.A * 0.78), c.R, c.G, c.B), 1.0));
+            barFill = grad;
+        }
+
+        var bar = new Border
+        {
+            Width = bw,
+            Height = bh,
+            Background = barFill,
+            CornerRadius = new CornerRadius(topR, topR, botR, botR),
+            SnapsToDevicePixels = false
+        };
+        Canvas.SetLeft(bar, x);
+        Canvas.SetTop(bar, y);
+        PlotCanvas.Children.Add(bar);
     }
 
     private Brush Res(string key, Color fallback)

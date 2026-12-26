@@ -1,10 +1,12 @@
-using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Input;
-using System.Windows.Media;
 
 namespace LocalAideMonitor.Motion;
 
+/// <summary>
+/// Hit-test-safe press feedback for interactive controls.
+/// Uses pure opacity response rather than shrinking ScaleTransform bounds so edge clicks never miss.
+/// </summary>
 public static class FluidBehaviors
 {
     public static readonly DependencyProperty PressScaleEnabledProperty =
@@ -13,8 +15,6 @@ public static class FluidBehaviors
             typeof(bool),
             typeof(FluidBehaviors),
             new PropertyMetadata(false, OnPressScaleChanged));
-
-    private static readonly ConditionalWeakTable<FrameworkElement, SpringChannel> ScaleChannels = new();
 
     public static bool GetPressScaleEnabled(DependencyObject obj) => (bool)obj.GetValue(PressScaleEnabledProperty);
     public static void SetPressScaleEnabled(DependencyObject obj, bool value) => obj.SetValue(PressScaleEnabledProperty, value);
@@ -41,49 +41,12 @@ public static class FluidBehaviors
     private static void Fe_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is FrameworkElement fe)
-            GetOrCreateScaleChannel(fe).SetTarget(0.97, SpringSpec.PressFeedback);
+            fe.Opacity = 0.84;
     }
 
     private static void Fe_Release(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement fe)
-            GetOrCreateScaleChannel(fe).SetTarget(1.0, SpringSpec.PressFeedback);
-    }
-
-    private static SpringChannel GetOrCreateScaleChannel(FrameworkElement fe)
-    {
-        if (ScaleChannels.TryGetValue(fe, out var existing))
-            return existing;
-
-        fe.RenderTransformOrigin = new Point(0.5, 0.5);
-        ScaleTransform st;
-        if (fe.RenderTransform is ScaleTransform s)
-        {
-            st = s;
-        }
-        else if (fe.RenderTransform is TransformGroup tg)
-        {
-            st = new ScaleTransform(1.0, 1.0);
-            tg.Children.Add(st);
-        }
-        else
-        {
-            st = new ScaleTransform(1.0, 1.0);
-            fe.RenderTransform = st;
-        }
-
-        var ch = new SpringChannel(
-            1.0,
-            val =>
-            {
-                st.ScaleX = val;
-                st.ScaleY = val;
-            },
-            SpringSpec.PressFeedback,
-            positionEpsilon: 0.0005,
-            velocityEpsilon: 0.005);
-
-        ScaleChannels.Add(fe, ch);
-        return ch;
+            fe.Opacity = 1.0;
     }
 }

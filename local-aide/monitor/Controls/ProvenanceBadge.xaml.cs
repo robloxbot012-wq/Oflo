@@ -26,8 +26,8 @@ public partial class ProvenanceBadge : UserControl
         GlyphText.Text = glyph;
         LabelText.Text = label;
 
-        PillBorder.SetResourceReference(Border.BackgroundProperty, bgKey);
-        PillBorder.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+        PillBorder.Background = System.Windows.Media.Brushes.Transparent;
+        PillBorder.BorderThickness = new Thickness(0);
         GlyphText.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
         LabelText.SetResourceReference(TextBlock.ForegroundProperty, fgKey);
 

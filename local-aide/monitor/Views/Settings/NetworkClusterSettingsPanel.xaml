@@ -1,0 +1,1142 @@
+<UserControl x:Class="LocalAideMonitor.Views.Settings.NetworkClusterSettingsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:LocalAideMonitor.Controls"
+             xmlns:motion="clr-namespace:LocalAideMonitor.Motion"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+    <UserControl.Resources>
+        <Style x:Key="ClusterChoiceCardStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource SurfaceControl}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="12,10"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource AppleFocusVisual}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="CardBd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{StaticResource RadiusControl}"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CardBd" Property="Background" Value="{DynamicResource SurfaceControlHover}"/>
+                                <Setter TargetName="CardBd" Property="BorderBrush" Value="{DynamicResource BorderActive}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
+    <StackPanel>
+        <!-- Card 1: Machine Role & Multi-Node Hardware Contribution -->
+        <Border Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12">
+            <StackPanel>
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock Text="Machine Role"
+                                   Style="{DynamicResource TypeHeadline}"/>
+                        <TextBlock x:Name="ClusterSubtitleText"
+                                   Text=""
+                                   Style="{DynamicResource TypeCallout}"
+                                   Visibility="Collapsed"/>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="ClusterTrainingSummaryPill"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Padding="0"
+                                Margin="0,0,10,0"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                            <TextBlock x:Name="ClusterTrainingSummaryPillText"
+                                       Text="DiLoCo"
+                                       Style="{DynamicResource TypeCaption}"
+                                       FontWeight="Medium"
+                                       Foreground="{DynamicResource SignalLocal}"/>
+                        </Border>
+                        <Border x:Name="ClusterStatusPill"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Padding="0"
+                                Margin="0,0,12,0"
+                                VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse x:Name="ClusterStatusDot" Width="7" Height="7" Fill="{DynamicResource TextTertiary}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="ClusterStatusPillText"
+                                           Text="Standby"
+                                           Style="{DynamicResource TypeCaption}"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextPrimary}"/>
+                            </StackPanel>
+                        </Border>
+                        <Button x:Name="RefreshClusterBtn"
+                                Content="Refresh"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="10,4"
+                                MinHeight="28"
+                                ToolTip="Refresh network interfaces, cluster peers, drives, and Roofline estimate"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="RefreshCluster_Click"/>
+                    </StackPanel>
+                </Grid>
+
+                <!-- 3-Card Basic Machine Mode Selector -->
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Button x:Name="ModeStandaloneBtn"
+                            Grid.Column="0"
+                            Tag="Standalone"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Machine Mode This PC Only"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="MachineModeBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ModeStandaloneBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusCapsule}"
+                                        Padding="6,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ModeStandaloneBadgeText"
+                                               Text="Select"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="ModeStandaloneTitle"
+                                           Text="This PC Only"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ModeStandaloneTagline"
+                                       Text="Standalone"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Local GPU only, no LAN traffic."
+                                       Style="{DynamicResource TypeCallout}"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClusterRoleServerBtn"
+                            Grid.Column="2"
+                            Tag="Server"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Machine Mode Main Server"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="MachineModeBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterRoleServerBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource TerminalInvertBg}"
+                                        BorderBrush="{DynamicResource BorderActive}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusCapsule}"
+                                        Padding="6,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterRoleServerBadgeText"
+                                               Text="Active"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TerminalInvertFg}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterRoleServerTitle"
+                                           Text="Main Server"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterRoleServerTagline"
+                                       Text="Hosts Models &amp; Pool"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Serves models and coordinates GPU pool."
+                                       Style="{DynamicResource TypeCallout}"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClusterRoleHostBtn"
+                            Grid.Column="4"
+                            Tag="Host"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Machine Mode Client or Host"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="MachineModeBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterRoleHostBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusCapsule}"
+                                        Padding="6,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterRoleHostBadgeText"
+                                               Text="Select"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterRoleHostTitle"
+                                           Text="Client / Host"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterRoleHostTagline"
+                                       Text="Connects to Server"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Uses Main Server models and optional pool."
+                                       Style="{DynamicResource TypeCallout}"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- Multi-Node Pool Switch (Visible when Main Server is selected) -->
+                <Border x:Name="MultiNodePoolPanel"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="12,9"
+                        Margin="0,0,0,8"
+                        Visibility="Collapsed">
+                    <StackPanel>
+                        <DockPanel>
+                            <Border x:Name="MultiNodePoolStatusBadge"
+                                    DockPanel.Dock="Right"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    Padding="0"
+                                    VerticalAlignment="Center"
+                                    Margin="8,0,0,0"
+                                    Visibility="Collapsed">
+                                <TextBlock x:Name="MultiNodePoolStatusText"
+                                           Text="Single Server"
+                                           Style="{DynamicResource TypeCaption}"
+                                           Foreground="{DynamicResource TextSecondary}"/>
+                            </Border>
+                            <CheckBox x:Name="MultiNodePoolToggle"
+                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                      Content="Multi-Node GPU Pool"
+                                      IsChecked="False"
+                                      VerticalAlignment="Center"
+                                      Checked="MultiNodePoolToggle_Changed"
+                                      Unchecked="MultiNodePoolToggle_Changed"/>
+                        </DockPanel>
+                        <TextBlock x:Name="MultiNodePoolHintText"
+                                   Text="Combine GPU and RAM across paired PCs."
+                                   Style="{DynamicResource TypeCaption}"
+                                   Margin="0,5,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Contribute Host Hardware Toggle (Visible when Client / Host is selected) -->
+                <Border x:Name="ClusterContributeHostPanel"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="12,9"
+                        Margin="0,0,0,8"
+                        Visibility="Collapsed">
+                    <StackPanel>
+                        <DockPanel>
+                            <Border x:Name="ClusterContributeStatusBadge"
+                                    DockPanel.Dock="Right"
+                                    Background="{DynamicResource TintLocalBg}"
+                                    BorderBrush="{DynamicResource SignalLocal}"
+                                    BorderThickness="1"
+                                    CornerRadius="{StaticResource RadiusCapsule}"
+                                    Padding="8,2"
+                                    VerticalAlignment="Center"
+                                    Margin="8,0,0,0">
+                                <TextBlock x:Name="ClusterContributeStatusText"
+                                           Text="Pool On"
+                                           Style="{DynamicResource TypeCaption}"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource SignalLocal}"/>
+                            </Border>
+                            <CheckBox x:Name="ClusterContributeHostBox"
+                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                      Content="Contribute this PC's GPU &amp; RAM to cluster"
+                                      IsChecked="False"
+                                      VerticalAlignment="Center"
+                                      Checked="ClusterContributeHost_Changed"
+                                      Unchecked="ClusterContributeHost_Changed"/>
+                        </DockPanel>
+                        <TextBlock x:Name="ClusterContributeHintText"
+                                   Text="On pools this PC's GPU &amp; RAM with the Main Server. Off connects as a lightweight Client with zero local GPU load."
+                                   Style="{DynamicResource TypeCaption}"
+                                   Margin="0,5,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Calm Role Summary Strip (collapsed to reduce copy bloat; retained for runtime binding) -->
+                <Border x:Name="ClusterServerPrimaryNote"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="ClusterRoleSummaryText" Text=""/>
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 2: Unified Network Links (Ethernet + Wi-Fi Automatically Mix Across Paired PCs) -->
+        <Border x:Name="NetworkLinkModeCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12" Visibility="Collapsed">
+            <StackPanel>
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" MinWidth="220"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock Text="Network Links"
+                                   Style="{DynamicResource TypeHeadline}"/>
+                        <TextBlock Text="Ethernet and Wi-Fi bridge automatically across paired PCs."
+                                   Style="{DynamicResource TypeCallout}"
+                                   Margin="0,2,0,0"/>
+                    </StackPanel>
+                    <Border x:Name="NicBadgeBorder"
+                            Grid.Column="1"
+                            MaxWidth="280"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="0"
+                            VerticalAlignment="Center">
+                        <TextBlock x:Name="NicReadoutText"
+                                   Text="Scanning interfaces..."
+                                   Style="{DynamicResource TypeMonoCaption}"
+                                   Foreground="{DynamicResource SignalLocal}"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </Border>
+                </Grid>
+
+                <!-- Legacy 4-card selector kept collapsed for binding compatibility; hybrid Ethernet+Wi-Fi is always active -->
+                <Grid Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="8"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Button x:Name="ClusterLinkAutoBtn"
+                            Grid.Column="0"
+                            Tag="auto"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Network Link Mode Auto"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterNetworkLinkBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterLinkAutoBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource TerminalInvertBg}"
+                                        BorderBrush="{DynamicResource BorderActive}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusCapsule}"
+                                        Padding="5,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterLinkAutoBadgeText"
+                                               Text="Active"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TerminalInvertFg}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterLinkAutoTitle"
+                                           Text="Auto"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterLinkAutoTagline"
+                                       Text="Recommended"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Hybrid wired + Wi-Fi auto link."
+                                       Style="{DynamicResource TypeCallout}"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClusterLinkEthBtn"
+                            Grid.Column="2"
+                            Tag="ethernet"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Network Link Mode Ethernet"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterNetworkLinkBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterLinkEthBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusCapsule}"
+                                        Padding="5,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterLinkEthBadgeText"
+                                               Text="Select"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterLinkEthTitle"
+                                           Text="Ethernet"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterLinkEthTagline"
+                                       Text="Direct / Switch"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Wired NICs only; Wi-Fi stays free."
+                                       Style="{DynamicResource TypeCallout}"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClusterLinkLanBtn"
+                            Grid.Column="4"
+                            Tag="mixed"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Network Link Mode Mixed LAN"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterNetworkLinkBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterLinkLanBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusCapsule}"
+                                        Padding="5,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterLinkLanBadgeText"
+                                               Text="Select"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterLinkLanTitle"
+                                           Text="Mixed LAN"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterLinkLanTagline"
+                                       Text="Wired + Wi-Fi"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Wired backbone + Wi-Fi helpers."
+                                       Style="{DynamicResource TypeCallout}"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="ClusterLinkWifiBtn"
+                            Grid.Column="6"
+                            Tag="wifi"
+                            Style="{StaticResource ClusterChoiceCardStyle}"
+                            AutomationProperties.Name="Network Link Mode Wi-Fi"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ClusterNetworkLinkBtn_Click">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <Border x:Name="ClusterLinkWifiBadge"
+                                        DockPanel.Dock="Right"
+                                        Background="{DynamicResource SurfaceCard}"
+                                        BorderBrush="{DynamicResource BorderHairline}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusCapsule}"
+                                        Padding="5,1"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="ClusterLinkWifiBadgeText"
+                                               Text="Select"
+                                               Style="{DynamicResource TypeCaption}"
+                                               Foreground="{DynamicResource TextTertiary}"/>
+                                </Border>
+                                <TextBlock x:Name="ClusterLinkWifiTitle"
+                                           Text="Wi-Fi"
+                                           Style="{DynamicResource TypeHeadline}"
+                                           VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ClusterLinkWifiTagline"
+                                       Text="25s Lease"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,0,0,3"/>
+                            <TextBlock Text="Wireless private LAN with 25s lease and lossless zstd deltas."
+                                       Style="{DynamicResource TypeCallout}"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- Tradeoff Callout shown only if user selects manual transport override in Advanced -->
+                <StackPanel x:Name="AdvancedTransportSection" Visibility="Collapsed" Margin="0,10,0,0">
+                    <ContentControl x:Name="LinkModeTradeoffBanner" Style="{DynamicResource TradeoffCalloutStyle}" Margin="0,0,0,8"/>
+                    <TextBlock Text="Transport Policy" Style="{DynamicResource TypeCaption}" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="TransportModeCombo"
+                              SelectionChanged="TransportModeCombo_SelectionChanged">
+                        <ComboBoxItem Tag="Auto" Content="Auto (Hybrid Wired + Wi-Fi · Direct Cable 169.254.x.x)"/>
+                        <ComboBoxItem Tag="EthernetDirect" Content="Direct Ethernet Cable (RFC 3927 169.254.0.0/16 + Wi-Fi Internet)"/>
+                        <ComboBoxItem Tag="EthernetSwitch" Content="Wired Ethernet Switch (RFC1918 Wired NICs Only)"/>
+                        <ComboBoxItem Tag="MixedLan" Content="Mixed LAN (Wired Backbone + Wi-Fi Async / Tier-3 Helpers)"/>
+                        <ComboBoxItem Tag="WifiLan" Content="Wi-Fi LAN (Wireless Private LAN · 25s Lease + Lossless zstd)"/>
+                    </ComboBox>
+
+                    <TextBlock x:Name="TransportHintText"
+                               Text="Auto pins backbone traffic to wired Ethernet when available. Public IPs and Tailscale CGNAT (100.64.0.0/10) are always blocked."
+                               Style="{DynamicResource TypeCaption}"
+                               Margin="0,5,0,0"
+                               TextWrapping="Wrap"/>
+
+                    <Border x:Name="BoundEndpointsBanner"
+                            Background="{DynamicResource SurfaceControl}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="9,6"
+                            Margin="0,8,0,0"
+                            Visibility="Collapsed">
+                        <TextBlock x:Name="BoundEndpointsText"
+                                   Text=""
+                                   Style="{DynamicResource TypeMonoCaption}"
+                                   Foreground="{DynamicResource SignalLocal}"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 3: Connect & Pair (adapts dynamically to Main Server vs Client/Host) -->
+        <Border x:Name="ClusterPairCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12" Visibility="Collapsed">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,10">
+                    <Border x:Name="ClusterPairModeBadge"
+                            DockPanel.Dock="Right"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="0"
+                            VerticalAlignment="Center"
+                            Margin="10,0,0,0">
+                        <TextBlock x:Name="ClusterPairModeBadgeText"
+                                   Text="Auto"
+                                   Style="{DynamicResource TypeCaption}"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource SignalLocal}"/>
+                    </Border>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="ClusterPairHeaderText"
+                                   Text="Connect &amp; Pair"
+                                   Style="{DynamicResource TypeHeadline}"/>
+                        <TextBlock x:Name="ClusterPairSubtitleText"
+                                   Text="Pair your Main Server and Client or Host PCs directly over private LAN or Ethernet."
+                                   Style="{DynamicResource TypeCallout}"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <!-- SERVER Mode: Local LAN / Ethernet IPs + 6-Digit PIN Generator + Paired Hosts -->
+                <StackPanel x:Name="ClusterServerPairPanel">
+                    <Border Background="{DynamicResource SurfaceControl}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="11,7"
+                            Margin="0,0,0,10">
+                        <DockPanel>
+                            <TextBlock x:Name="ClusterLocalIpsLabel"
+                                       Text="Main Server LAN IPs"
+                                       Style="{DynamicResource TypeCaption}"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,12,0"/>
+                            <TextBox x:Name="ClusterLocalIpsBox"
+                                     Style="{DynamicResource SelectableReadOnlyText}"
+                                     Text="Scanning LAN / Ethernet interfaces..."
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     Foreground="{DynamicResource TextPrimary}"/>
+                        </DockPanel>
+                    </Border>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Border Grid.Column="0"
+                                Background="{DynamicResource SurfaceControl}"
+                                BorderBrush="{DynamicResource BorderStrong}"
+                                BorderThickness="1"
+                                CornerRadius="{StaticResource RadiusControl}"
+                                Padding="14,9"
+                                Margin="0,0,10,0">
+                            <StackPanel>
+                                <TextBlock Text="Active Pairing PIN" Style="{DynamicResource TypeCaption}"/>
+                                <TextBox x:Name="ClusterPinValueBox"
+                                         Style="{DynamicResource SelectableReadOnlyText}"
+                                         Text="--- ---"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="22"
+                                         FontWeight="Bold"
+                                         Foreground="{DynamicResource SignalLocal}"
+                                         Margin="0,2,0,2"/>
+                                <TextBlock x:Name="ClusterPinCountdownText"
+                                           Text="Generate a 6-digit PIN to pair a Client, Cluster Host, or OfloNode."
+                                           Style="{DynamicResource TypeCaption}"
+                                           TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                            <Button x:Name="ClusterGeneratePinBtn"
+                                    Content="Generate 6-Digit PIN"
+                                    Style="{DynamicResource ApplePrimaryButton}"
+                                    Margin="0,0,0,6"
+                                    motion:FluidBehaviors.PressScaleEnabled="True"
+                                    Click="ClusterGeneratePin_Click"/>
+                            <Button x:Name="ClusterRevokeClientsBtn"
+                                    Content="Revoke All"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    BorderBrush="{DynamicResource SignalDanger}"
+                                    Foreground="{DynamicResource SignalDanger}"
+                                    motion:FluidBehaviors.PressScaleEnabled="True"
+                                    Click="ClusterRevokeClients_Click"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock Text="Paired PCs" Style="{DynamicResource TypeCaption}" Margin="0,0,0,4"/>
+                    <Border Background="{DynamicResource SurfaceControl}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="11,8">
+                        <StackPanel x:Name="ClusterPairedClientsPanel">
+                            <TextBlock Text="No paired PCs recorded yet." Style="{DynamicResource TypeCallout}"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- HOST Mode: Paired Server Banner + Scan (LAN or Ethernet) + Manual IP & PIN -->
+                <StackPanel x:Name="ClusterHostPairPanel" Visibility="Collapsed">
+                    <Border x:Name="ClusterPairedServerBanner"
+                            Background="{DynamicResource TintLocalBg}"
+                            BorderBrush="{DynamicResource SignalLocal}"
+                            BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="11,7"
+                            Margin="0,0,0,10"
+                            Visibility="Collapsed">
+                        <DockPanel>
+                            <Button x:Name="ClusterUnpairBtn"
+                                    DockPanel.Dock="Right"
+                                    Content="Unpair"
+                                    Style="{DynamicResource AppleSecondaryButton}"
+                                    Padding="10,4"
+                                    MinHeight="26"
+                                    VerticalAlignment="Center"
+                                    Click="UnpairClusterHost_Click"/>
+                            <TextBlock x:Name="ClusterPairedServerText"
+                                       Text=""
+                                       Style="{DynamicResource TypeBody}"
+                                       Foreground="{DynamicResource SignalLocal}"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,10,0"
+                                       TextWrapping="Wrap"/>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Active Host Wired Ethernet NIC Status Strip (visible when Ethernet selected) -->
+                    <Border x:Name="ClusterHostEthernetBanner"
+                            Background="{DynamicResource SurfaceControl}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="11,7"
+                            Margin="0,0,0,10"
+                            Visibility="Collapsed">
+                        <TextBlock x:Name="ClusterHostEthernetText"
+                                   Text="Scanning physical wired Ethernet interfaces..."
+                                   Style="{DynamicResource TypeCaption}"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+
+                    <DockPanel Margin="0,0,0,8">
+                        <Button x:Name="ClusterScanBtn"
+                                DockPanel.Dock="Right"
+                                Content="Scan LAN for Main Server"
+                                Style="{DynamicResource AppleSecondaryButton}"
+                                Padding="11,5"
+                                MinHeight="28"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="ClusterScan_Click"/>
+                        <TextBlock x:Name="ClusterScanHeaderText"
+                                   Text="Discover Main Server on Private LAN (UDP 11437)"
+                                   Style="{DynamicResource TypeCaption}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,10,0"
+                                   TextWrapping="Wrap"/>
+                    </DockPanel>
+
+                    <Border x:Name="ClusterDiscoveredServersBorder"
+                            Background="{DynamicResource SurfaceControl}"
+                            BorderBrush="{DynamicResource BorderHairline}"
+                            BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusControl}"
+                            Padding="10,8"
+                            Margin="0,0,0,10"
+                            Visibility="Collapsed">
+                        <StackPanel x:Name="ClusterDiscoveredServersPanel"/>
+                    </Border>
+
+                    <Grid Margin="0,0,0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.25*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="0.9*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock x:Name="ClusterManualIpLabel"
+                                       Text="Main Server LAN IP (e.g. 192.168.1.50)"
+                                       Style="{DynamicResource TypeCaption}"
+                                       Margin="0,0,0,4"/>
+                            <TextBox x:Name="ClusterCoordIpBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="6-Digit Pairing PIN" Style="{DynamicResource TypeCaption}" Margin="0,0,0,4"/>
+                            <TextBox x:Name="ClusterCoordPinBox" Style="{StaticResource TerminalInputStyle}" FontFamily="{StaticResource MonoFontFamily}" MaxLength="16"/>
+                        </StackPanel>
+                        <Button x:Name="ClusterJoinNowBtn"
+                                Grid.Column="4"
+                                Content="Connect"
+                                Style="{DynamicResource ApplePrimaryButton}"
+                                VerticalAlignment="Bottom"
+                                motion:FluidBehaviors.PressScaleEnabled="True"
+                                Click="ClusterJoinNow_Click"/>
+                    </Grid>
+                </StackPanel>
+
+                <!-- Inline Connect & Pair Status / Error Banner -->
+                <Border x:Name="ClusterPairFeedbackBanner"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource BorderStrong}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="10,7"
+                        Margin="0,10,0,0"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="ClusterPairFeedbackText"
+                               Text=""
+                               Style="{DynamicResource TypeCallout}"
+                               TextWrapping="Wrap"/>
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 4: Synced Cluster Context Window (Basic Mode when Server or Paired Host/Client) -->
+        <Border x:Name="ClusterContextCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12" Visibility="Collapsed">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                    <TextBlock x:Name="ClusterContextSummaryText"
+                               DockPanel.Dock="Right"
+                               Text="Auto · synced with Models"
+                               Style="{DynamicResource TypeMonoCaption}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock Text="Context Window"
+                               Style="{DynamicResource TypeHeadline}"
+                               VerticalAlignment="Center"/>
+                </DockPanel>
+                <DockPanel Margin="0,0,0,4">
+                    <Button x:Name="ApplyClusterContextBtn"
+                            DockPanel.Dock="Right"
+                            Content="Apply"
+                            Style="{DynamicResource ApplePrimaryButton}"
+                            Margin="10,0,0,0"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="ApplyClusterContext_Click"/>
+                    <controls:SegmentedControl x:Name="ClusterContextSegmented" HorizontalAlignment="Stretch"/>
+                </DockPanel>
+                <ContentControl x:Name="ClusterContextTradeoffBanner" Style="{DynamicResource TradeoffCalloutStyle}"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 5: Hardware, Storage, Cache & Auto-Engine Flags (Advanced Mode Only) -->
+        <Border x:Name="AdvancedHardwareCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12" Visibility="Collapsed">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                    <CheckBox x:Name="AutoFastestDriveBox"
+                              DockPanel.Dock="Right"
+                              Style="{DynamicResource AppleToggleSwitchStyle}"
+                              Content="Auto Fastest Drive"
+                              IsChecked="True"
+                              VerticalAlignment="Center"
+                              Checked="FastestDriveMode_Changed"
+                              Unchecked="FastestDriveMode_Changed"/>
+                    <StackPanel Margin="0,0,10,0">
+                        <TextBlock Text="Storage &amp; Cluster Automation"
+                                   Style="{DynamicResource TypeHeadline}"/>
+                        <TextBlock x:Name="DriveRoutingSummaryText"
+                                   Text="Auto benchmarks fixed NVMe/SATA volumes and stages models on the fastest eligible drive."
+                                   Style="{DynamicResource TypeCallout}"
+                                   Margin="0,2,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <ComboBox x:Name="ManualDriveCombo"
+                          Margin="0,2,0,6"
+                          IsEnabled="False"
+                          SelectionChanged="ManualDriveCombo_SelectionChanged"/>
+
+                <ContentControl x:Name="FastestDriveTradeoffBanner" Style="{DynamicResource TradeoffCalloutStyle}" Margin="0,0,0,8"/>
+
+                <Border x:Name="DriveLowSpaceBanner"
+                        Background="{DynamicResource TintWarningBg}"
+                        BorderBrush="{DynamicResource SignalWarning}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="10,7"
+                        Margin="0,0,0,10"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="DriveLowSpaceText"
+                               Text=""
+                               Style="{DynamicResource TypeCallout}"
+                               Foreground="{DynamicResource SignalWarning}"
+                               TextWrapping="Wrap"/>
+                </Border>
+
+                <!-- 5 Auto-Engine Switches (Advanced) -->
+                <StackPanel x:Name="AdvancedAutoEngineSection" Margin="0,4,0,4">
+                    <UniformGrid Columns="2" Margin="0,0,0,4">
+                        <CheckBox x:Name="AutoRolesBox"
+                                  Style="{DynamicResource AppleToggleSwitchStyle}"
+                                  Content="Auto Node Roles"
+                                  IsChecked="True"
+                                  Margin="0,3,8,5"
+                                  Checked="AutoToggle_Changed"
+                                  Unchecked="AutoToggle_Changed"/>
+                        <CheckBox x:Name="AutoHaldaBox"
+                                  Style="{DynamicResource AppleToggleSwitchStyle}"
+                                  Content="Auto Halda Layer Placement"
+                                  IsChecked="True"
+                                  Margin="8,3,0,5"
+                                  Checked="AutoToggle_Changed"
+                                  Unchecked="AutoToggle_Changed"/>
+                        <CheckBox x:Name="AutoNetcodeBox"
+                                  Style="{DynamicResource AppleToggleSwitchStyle}"
+                                  Content="Auto Lossless Netcode"
+                                  IsChecked="True"
+                                  Margin="0,3,8,5"
+                                  Checked="AutoToggle_Changed"
+                                  Unchecked="AutoToggle_Changed"/>
+                        <CheckBox x:Name="AutoBinaryRelayBox"
+                                  Style="{DynamicResource AppleToggleSwitchStyle}"
+                                  Content="Auto LAN Binary Relay"
+                                  IsChecked="True"
+                                  Margin="8,3,0,5"
+                                  Checked="AutoToggle_Changed"
+                                  Unchecked="AutoToggle_Changed"/>
+                    </UniformGrid>
+
+                    <CheckBox x:Name="ForcePipelinePoolBox"
+                              Style="{DynamicResource AppleToggleSwitchStyle}"
+                              Content="Force Pipeline Pool (always split layers across LAN GPUs)"
+                              IsChecked="False"
+                              Margin="0,4,0,2"
+                              Checked="AutoToggle_Changed"
+                              Unchecked="AutoToggle_Changed"/>
+
+                    <ContentControl x:Name="AutoEngineTradeoffBanner" Style="{DynamicResource TradeoffCalloutStyle}"/>
+                </StackPanel>
+
+                <!-- Model Cache Cap (GB) & Lease TTL (sec) -->
+                <Grid x:Name="AdvancedStorageLeaseSection" Margin="0,12,0,2">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="190"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Model Cache Cap (GB · blank = Auto)"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Margin="0,0,0,4"/>
+                        <TextBox x:Name="ModelCacheCapBox"
+                                 Style="{StaticResource TerminalInputStyle}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 ToolTip="Maximum LRU disk cache size in GB for relayed base models. Leave blank for Auto."
+                                 LostFocus="CacheOrLeaseInput_LostFocus"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="Lease TTL (6–15s wired · 25s Wi-Fi)"
+                                   Style="{DynamicResource TypeCaption}"
+                                   Margin="0,0,0,4"/>
+                        <TextBox x:Name="LeaseTtlSecBox"
+                                 Text="12"
+                                 Style="{StaticResource TerminalInputStyle}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 ToolTip="Wired Ethernet failover TTL (6–15s). Wi-Fi peers automatically use a 25s lease."
+                                 LostFocus="CacheOrLeaseInput_LostFocus"/>
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 6: Contributing Peer Pool (Basic when Multi-Node Pool Active) -->
+        <Border x:Name="ClusterPeerPoolCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,12" Visibility="Collapsed">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                    <TextBlock x:Name="PeerSummaryCountText"
+                               DockPanel.Dock="Right"
+                               Text="0 peers online"
+                               Style="{DynamicResource TypeCaption}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock Text="Active Peer Pool"
+                               Style="{DynamicResource TypeHeadline}"
+                               VerticalAlignment="Center"/>
+                </DockPanel>
+
+                <!-- Containerized Multi-Vendor Training Engine Controls -->
+                <Border x:Name="ContainerTrainingEnginePanel"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="11,9"
+                        Margin="0,0,0,8">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,6">
+                            <Border x:Name="ContainerEngineStatusBadge"
+                                    DockPanel.Dock="Right"
+                                    Background="{DynamicResource TintLocalBg}"
+                                    BorderBrush="{DynamicResource SignalLocal}"
+                                    BorderThickness="1"
+                                    CornerRadius="{StaticResource RadiusCapsule}"
+                                    Padding="8,2"
+                                    VerticalAlignment="Center"
+                                    Margin="8,0,0,0">
+                                <TextBlock x:Name="ContainerEngineStatusText"
+                                           Text="CONTAINER READY"
+                                           Style="{DynamicResource TypeMonoCaption}"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource SignalLocal}"/>
+                            </Border>
+                            <CheckBox x:Name="ContainerTrainingEngineBox"
+                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                      Content="Containerized Training Engine (CUDA / ROCm / XPU / MPS / CPU)"
+                                      IsChecked="True"
+                                      VerticalAlignment="Center"
+                                      Checked="ContainerTrainingControl_Changed"
+                                      Unchecked="ContainerTrainingControl_Changed"/>
+                        </DockPanel>
+
+                        <Grid Margin="0,2,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="170"/>
+                                <ColumnDefinition Width="12"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <TextBlock Grid.Column="0"
+                                       Text="Trainer Backend"
+                                       Style="{DynamicResource TypeCaption}"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,8,0"/>
+                            <ComboBox x:Name="ClusterTrainerBackendCombo"
+                                      Grid.Column="1"
+                                      FontFamily="{StaticResource MonoFontFamily}"
+                                      FontSize="10.5"
+                                      SelectionChanged="ClusterTrainerBackendCombo_SelectionChanged"
+                                      ToolTip="Free open-source training framework used by the containerized cluster">
+                                <ComboBoxItem Tag="native" Content="Native"/>
+                                <ComboBoxItem Tag="trl" Content="HF TRL"/>
+                                <ComboBoxItem Tag="unsloth" Content="Unsloth"/>
+                                <ComboBoxItem Tag="llama_factory" Content="LLaMA-Factory"/>
+                                <ComboBoxItem Tag="axolotl" Content="Axolotl"/>
+                                <ComboBoxItem Tag="torchtune" Content="TorchTune"/>
+                            </ComboBox>
+                            <CheckBox x:Name="ClusterRequireClusterBox"
+                                      Grid.Column="3"
+                                      Style="{DynamicResource AppleToggleSwitchStyle}"
+                                      Content="Fail-Loud Strict Cluster (no silent solo)"
+                                      IsChecked="True"
+                                      VerticalAlignment="Center"
+                                      ToolTip="Defaults ON when peers are paired: refuses silent solo fallback if a remote worker fails preflight or crashes"
+                                      Checked="ContainerTrainingControl_Changed"
+                                      Unchecked="ContainerTrainingControl_Changed"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Actionable Cluster / Worker Error Banner (zero silent failure) -->
+                <Border x:Name="ClusterErrorsBanner"
+                        Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource SignalDanger}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="10,7"
+                        Margin="0,0,0,8"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="ClusterErrorsBannerText"
+                               Text=""
+                               Style="{DynamicResource TypeMonoCaption}"
+                               Foreground="{DynamicResource SignalDanger}"
+                               TextWrapping="Wrap"/>
+                </Border>
+
+                <!-- Live Per-Node Worker Telemetry Cards (from :11438 leases) -->
+                <StackPanel x:Name="ClusterWorkerLeasesPanel"
+                            Margin="0,0,0,8"
+                            Visibility="Collapsed"/>
+
+                <!-- Active Contributing GPU Pool Capacity Summary -->
+                <Border x:Name="ContributingPoolSummaryBanner"
+                        Background="{DynamicResource TintLocalBg}"
+                        BorderBrush="{DynamicResource SignalLocal}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="10,7"
+                        Margin="0,0,0,8"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="ContributingPoolSummaryText"
+                               Text=""
+                               Style="{DynamicResource TypeCaption}"
+                               Foreground="{DynamicResource SignalLocal}"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap"/>
+                </Border>
+
+                <Border Background="{DynamicResource SurfaceControl}"
+                        BorderBrush="{DynamicResource BorderHairline}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="10,8"
+                        Margin="0,0,0,8">
+                    <StackPanel x:Name="PeerListPanel">
+                        <TextBlock Text="Cluster discovers peers automatically. Pair a Host PC above or install OfloNode on dedicated cluster PCs."
+                                   Style="{DynamicResource TypeCallout}"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Border>
+
+                <Border x:Name="WifiOverrideAdvisoryBanner"
+                        Background="{DynamicResource TintWarningBg}"
+                        BorderBrush="{DynamicResource SignalWarning}"
+                        BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusControl}"
+                        Padding="10,7"
+                        Visibility="Collapsed">
+                    <TextBlock x:Name="WifiOverrideAdvisoryText"
+                               Text="Manual Wi-Fi Backbone override active: Halda widens k* to amortize Wi-Fi RTT, but closing or sleeping the Wi-Fi peer will trigger Backbone fail-open."
+                               Style="{DynamicResource TypeCallout}"
+                               Foreground="{DynamicResource SignalWarning}"
+                               TextWrapping="Wrap"/>
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <!-- Card 7: Roofline Projection, Live Telemetry & Rebalance (Advanced Mode Only) -->
+        <Border x:Name="AdvancedRooflineCard" Style="{DynamicResource AppleCardStyle}" Margin="0,0,0,6" Visibility="Collapsed">
+            <StackPanel>
+                <TextBlock Text="Roofline Projection &amp; Cluster Lifecycle"
+                           Style="{DynamicResource TypeHeadline}"
+                           Margin="0,0,0,10"/>
+
+                <UniformGrid Columns="4" Margin="0,0,0,8">
+                    <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="10" Padding="10,8" Margin="0,0,6,0">
+                        <StackPanel>
+                            <TextBlock Text="Predicted" Style="{DynamicResource TypeCaption}"/>
+                            <TextBlock x:Name="RooflinePredTpsText" Text="-- tok/s" Style="{DynamicResource TypeMonoMetric}" Foreground="{DynamicResource AccentPrimary}" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="10" Padding="10,8" Margin="3,0,3,0">
+                        <StackPanel>
+                            <TextBlock Text="Live Speed" Style="{DynamicResource TypeCaption}"/>
+                            <TextBlock x:Name="RooflineLiveTpsText" Text="-- tok/s" Style="{DynamicResource TypeMonoMetric}" Foreground="{DynamicResource SignalLocal}" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="10" Padding="10,8" Margin="3,0,3,0">
+                        <StackPanel>
+                            <TextBlock Text="Accept α / k*" Style="{DynamicResource TypeCaption}"/>
+                            <TextBlock x:Name="RooflineAlphaKText" Text="-- / k=--" Style="{DynamicResource TypeMonoMetric}" Foreground="{DynamicResource TextPrimary}" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{DynamicResource SurfaceControl}" BorderBrush="{DynamicResource BorderHairline}" BorderThickness="1" CornerRadius="10" Padding="10,8" Margin="6,0,0,0">
+                        <StackPanel>
+                            <TextBlock Text="Saguaro Hit" Style="{DynamicResource TypeCaption}"/>
+                            <TextBlock x:Name="RooflineHitRateText" Text="--%" Style="{DynamicResource TypeMonoMetric}" Foreground="{DynamicResource SignalGitHub}" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Border>
+                </UniformGrid>
+
+                <TextBlock x:Name="RooflineBottleneckText"
+                           Text="Bottleneck: awaiting cluster plan probe..."
+                           Style="{DynamicResource TypeCaption}"
+                           Margin="0,0,0,10"
+                           TextWrapping="Wrap"/>
+
+                <DockPanel>
+                    <Button x:Name="RebalanceClusterBtn"
+                            DockPanel.Dock="Right"
+                            Content="Rebalance Pool"
+                            Style="{DynamicResource AppleSecondaryButton}"
+                            motion:FluidBehaviors.PressScaleEnabled="True"
+                            Click="RebalanceCluster_Click"/>
+                    <TextBlock x:Name="ClusterAutoEngineText"
+                               Text="Cluster activates and pools hardware automatically when multi-node pool is enabled."
+                               Style="{DynamicResource TypeCaption}"
+                               Foreground="{DynamicResource SignalLocal}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,10,0"
+                               TextWrapping="Wrap"/>
+                </DockPanel>
+            </StackPanel>
+        </Border>
+
+        <TextBlock x:Name="ClusterFeedbackText"
+                   Text=""
+                   Style="{DynamicResource TypeCallout}"
+                   Foreground="{DynamicResource SignalLocal}"
+                   TextWrapping="Wrap"
+                   Margin="0,2,0,4"/>
+    </StackPanel>
+</UserControl>

@@ -1,3 +1,10 @@
+use crate::cluster::container_train::{
+    build_container_launch_spec, detect_local_hardware, discover_ranked_physical_nics,
+    probe_docker_runtime, resolve_native_python_exe, resolve_training_cluster_dir,
+    write_private_token_env_file, ContainerLaunchRequest, ContainerLaunchRole,
+    ContainerProcessLauncher, ContainerRuntimeMode, InferenceDrainHooks, InferenceDrainResult,
+    LiveContainerProcessLauncher, LiveInferenceDrainHooks, DEFAULT_TELEMETRY_PORT,
+};
 use crate::cluster::halda::rank_drives_fastest_first;
 use crate::cluster::lease::resolve_lease_ttl_for_link;
 use crate::cluster::model_relay::{
@@ -514,6 +521,14 @@ impl WorkerControlHandle {
     pub fn coordinator_url(&self) -> String {
         self.agent.endpoint_pool.current()
     }
+
+    pub async fn drain_inference_now(&self) -> InferenceDrainResult {
+        self.agent.drain_inference_now().await
+    }
+
+    pub async fn restore_inference_now(&self) {
+        self.agent.restore_inference_now().await;
+    }
 }
 
 pub fn select_worker_workspace_root(
@@ -582,6 +597,7 @@ const PYTHON_CRASH_BACKOFF_SEC: u64 = 15;
 const PYTHON_QUICK_CRASH_SEC: u64 = 30;
 const RPC_MISSING_BACKOFF_SEC: u64 = 30;
 const WORKER_TRAIN_LOG_FILE: &str = "worker-train.log";
+const WORKER_CONTAINER_TRAIN_LOG_FILE: &str = "worker-container-train.log";
 const WORKER_RPC_LOG_FILE: &str = "worker-rpc.log";
 const WORKER_SLOT_LOG_FILE: &str = "worker-slot.log";
 const RPC_MISSING_WAIT_MSG: &str =
@@ -1591,6 +1607,11 @@ struct ActiveWorkerHandles {
     python_child: Option<ZeroZombieChildGuard>,
     python_started_at: Option<Instant>,
     python_retry_not_before: Option<Instant>,
+    container_child: Option<ZeroZombieChildGuard>,
+    container_name: Option<String>,
+    container_token_file: Option<PathBuf>,
+    container_started_at: Option<Instant>,
+    container_retry_not_before: Option<Instant>,
     venv_bootstrap_child: Option<ZeroZombieChildGuard>,
 }
 
@@ -1618,6 +1639,8 @@ pub struct WorkerAgent {
     heartbeat_http_client: reqwest::Client,
     http_client: reqwest::Client,
     download_client: reqwest::Client,
+    container_launcher: Mutex<Arc<dyn ContainerProcessLauncher>>,
+    container_drain_hooks: Mutex<Arc<dyn InferenceDrainHooks>>,
 }
 
 impl WorkerAgent {
@@ -1674,6 +1697,7 @@ impl WorkerAgent {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let node_id_for_drain = config.node_id.clone();
         Self {
             config: Mutex::new(config),
             contribute_hardware: AtomicBool::new(contribute),
@@ -1696,7 +1720,69 @@ impl WorkerAgent {
             heartbeat_http_client,
             http_client,
             download_client,
+            container_launcher: Mutex::new(Arc::new(LiveContainerProcessLauncher)),
+            container_drain_hooks: Mutex::new(Arc::new(LiveInferenceDrainHooks::new(
+                node_id_for_drain,
+                None,
+            ))),
         }
+    }
+
+    pub fn set_container_hooks(
+        &self,
+        launcher: Arc<dyn ContainerProcessLauncher>,
+        drain_hooks: Arc<dyn InferenceDrainHooks>,
+    ) {
+        *self
+            .container_launcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = launcher;
+        *self
+            .container_drain_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = drain_hooks;
+    }
+
+    /// Immediately drains all active inference workloads on this worker (both worker-managed
+    /// `SlotWorker`/`RpcBackbone`/`DraftHelper` guards AND local `ollama`/`llama-server`/`rpc-server`
+    /// daemons) so GPU VRAM is clean before containerized training preflight starts.
+    pub async fn drain_inference_now(&self) -> InferenceDrainResult {
+        self.set_phase(WorkerPhase::Draining, None);
+        self.stop_active_workload().await;
+        let hooks = Arc::clone(
+            &self
+                .container_drain_hooks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let res = hooks.drain_local().await;
+        if res.ok {
+            self.set_phase(WorkerPhase::Ready, None);
+        } else {
+            self.set_phase(
+                WorkerPhase::Error,
+                Some(
+                    res.error
+                        .clone()
+                        .unwrap_or_else(|| "Local inference drain failed".to_string()),
+                ),
+            );
+        }
+        res
+    }
+
+    /// Notifies this worker that training has finished so it can wake and resume inference leases.
+    pub async fn restore_inference_now(&self) {
+        let cur = self
+            .active_work_unit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if matches!(cur, WorkUnitSpec::ContainerTrainWorker { .. }) {
+            self.stop_active_workload().await;
+        }
+        self.set_phase(WorkerPhase::Ready, None);
+        self.wake_notify.notify_one();
     }
 
     pub fn control_handle(self: &Arc<Self>) -> WorkerControlHandle {
@@ -2090,12 +2176,15 @@ impl WorkerAgent {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_draft_helper_unit(
         &self,
         cfg: &WorkerAgentConfig,
         draft_model_path: &str,
         draft_port: u16,
         coordinator_ip: &str,
+        kv_cache_type: &str,
+        ctx_size: Option<u32>,
         ttl: Duration,
     ) -> bool {
         let coord_ip: IpAddr = match coordinator_ip.parse() {
@@ -2124,6 +2213,8 @@ impl WorkerAgent {
         let draft_has_mtp = crate::gguf::read_gguf_header_from_path(&model_path)
             .map(|h| h.has_mtp_tensors)
             .unwrap_or(false);
+        let concrete_kv = crate::slots::resolve_concrete_kv_fallback(Some(kv_cache_type), None);
+        let effective_ctx = ctx_size.unwrap_or(32768).max(4096);
         let mut llama_args = vec![
             "--host".to_string(),
             "127.0.0.1".to_string(),
@@ -2134,15 +2225,15 @@ impl WorkerAgent {
             "--parallel".to_string(),
             "1".to_string(),
             "--ctx-size".to_string(),
-            "32768".to_string(),
+            effective_ctx.to_string(),
             "--n-gpu-layers".to_string(),
             "999".to_string(),
             "--flash-attn".to_string(),
             "on".to_string(),
             "--cache-type-k".to_string(),
-            "q8_0".to_string(),
+            concrete_kv.to_string(),
             "--cache-type-v".to_string(),
-            "q8_0".to_string(),
+            concrete_kv.to_string(),
         ];
         if draft_has_mtp {
             llama_args.push("--spec-type".to_string());
@@ -2270,6 +2361,22 @@ impl WorkerAgent {
                 p.terminate_now();
             }
             h.python_started_at = None;
+            if let Some(mut c) = h.container_child.take() {
+                c.terminate_now();
+            }
+            if let Some(cname) = h.container_name.take() {
+                let launcher = Arc::clone(
+                    &self
+                        .container_launcher
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                launcher.cleanup_container(&cname);
+            }
+            if let Some(tok_file) = h.container_token_file.take() {
+                let _ = fs::remove_file(tok_file);
+            }
+            h.container_started_at = None;
         }
         set_training_keep_awake(false);
         *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
@@ -2365,6 +2472,102 @@ impl WorkerAgent {
         }
     }
 
+    /// Checks whether the active `ContainerTrainWorker` child is still alive.
+    /// If it exited unexpectedly, captures the last 12 lines of `worker-container-train.log`
+    /// and bubbles stderr/exit loudly into `WorkerPhase::Error` -> Coordinator `clusterErrors`.
+    async fn check_container_child_health(&self) -> bool {
+        enum ContainerExit {
+            Alive,
+            NotRunning,
+            Crashed(String),
+            ExitedCleanly,
+        }
+
+        let outcome = {
+            let mut h = self.handles.lock().await;
+            match h.container_child.as_mut() {
+                Some(child) => {
+                    if child.is_alive() {
+                        ContainerExit::Alive
+                    } else {
+                        h.container_child = None;
+                        if let Some(cname) = h.container_name.take() {
+                            let launcher = Arc::clone(
+                                &self
+                                    .container_launcher
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()),
+                            );
+                            launcher.cleanup_container(&cname);
+                        }
+                        if let Some(tok_file) = h.container_token_file.take() {
+                            let _ = fs::remove_file(tok_file);
+                        }
+                        let elapsed = h
+                            .container_started_at
+                            .take()
+                            .map(|t| t.elapsed())
+                            .unwrap_or_default();
+                        h.container_retry_not_before =
+                            Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                        let log_path = self
+                            .workspace_root
+                            .join("logs")
+                            .join(WORKER_CONTAINER_TRAIN_LOG_FILE);
+                        let tail = read_log_tail(&log_path, 12);
+                        if log_indicates_error(&tail)
+                            || elapsed < Duration::from_secs(PYTHON_QUICK_CRASH_SEC)
+                        {
+                            let snippet = if tail.is_empty() {
+                                format!(
+                                    "container worker exited after {:.1}s with no output",
+                                    elapsed.as_secs_f64()
+                                )
+                            } else {
+                                tail
+                            };
+                            ContainerExit::Crashed(snippet)
+                        } else {
+                            ContainerExit::ExitedCleanly
+                        }
+                    }
+                }
+                None => {
+                    // Mock launcher in unit tests returns Ok(None) while keeping container_started_at set.
+                    if h.container_started_at.is_some() {
+                        ContainerExit::Alive
+                    } else {
+                        ContainerExit::NotRunning
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            ContainerExit::Alive => true,
+            ContainerExit::NotRunning => false,
+            ContainerExit::Crashed(tail_snippet) => {
+                *self
+                    .active_work_unit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+                self.set_phase(
+                    WorkerPhase::Error,
+                    Some(format!("Container training worker crashed: {tail_snippet}")),
+                );
+                false
+            }
+            ContainerExit::ExitedCleanly => {
+                *self
+                    .active_work_unit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = WorkUnitSpec::Standby;
+                self.set_phase(WorkerPhase::Ready, None);
+                false
+            }
+        }
+    }
+
     fn phase_for_active_work_unit(work_unit: &WorkUnitSpec) -> WorkerPhase {
         match work_unit {
             WorkUnitSpec::Standby => WorkerPhase::Ready,
@@ -2372,9 +2575,9 @@ impl WorkerAgent {
             WorkUnitSpec::SlotWorker { .. } | WorkUnitSpec::DraftHelper { .. } => {
                 WorkerPhase::SlotServing
             }
-            WorkUnitSpec::TrainShard { .. } | WorkUnitSpec::TrainPipelineStage { .. } => {
-                WorkerPhase::Training
-            }
+            WorkUnitSpec::TrainShard { .. }
+            | WorkUnitSpec::TrainPipelineStage { .. }
+            | WorkUnitSpec::ContainerTrainWorker { .. } => WorkerPhase::Training,
             WorkUnitSpec::TrainEvalOffload { .. } => WorkerPhase::EvalOffload,
         }
     }
@@ -2420,6 +2623,19 @@ impl WorkerAgent {
             DEFAULT_LEASE_TTL_SEC,
         ));
         let mut current = self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        if matches!(current, WorkUnitSpec::ContainerTrainWorker { .. }) {
+            let cont_alive = self.check_container_child_health().await;
+            current = self
+                .active_work_unit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if cont_alive && current == directive.work_unit {
+                self.clear_transient_reconnect_error(&directive.work_unit);
+                return;
+            }
+        }
 
         if matches!(
             current,
@@ -2487,6 +2703,22 @@ impl WorkerAgent {
                 }
                 return;
             }
+        }
+
+        let target_is_container_train =
+            matches!(directive.work_unit, WorkUnitSpec::ContainerTrainWorker { .. });
+        if target_is_container_train {
+            let backoff_active = self
+                .handles
+                .lock()
+                .await
+                .container_retry_not_before
+                .is_some_and(|until| Instant::now() < until);
+            if backoff_active {
+                return;
+            }
+        } else {
+            self.handles.lock().await.container_retry_not_before = None;
         }
 
         let target_is_training = matches!(
@@ -2578,6 +2810,7 @@ impl WorkerAgent {
                 ctx_size,
                 gpu_layers,
                 coordinator_ip,
+                kv_cache_type,
                 ..
             } => {
                 self.start_slot_worker_unit(
@@ -2589,6 +2822,7 @@ impl WorkerAgent {
                     *ctx_size,
                     *gpu_layers,
                     coordinator_ip,
+                    kv_cache_type,
                     ttl,
                 )
                 .await
@@ -2597,15 +2831,58 @@ impl WorkerAgent {
                 draft_model_path,
                 draft_port,
                 coordinator_ip,
+                kv_cache_type,
+                ctx_size,
                 ..
             } => {
-                self.start_draft_helper_unit(&cfg, draft_model_path, *draft_port, coordinator_ip, ttl)
-                    .await
+                self.start_draft_helper_unit(
+                    &cfg,
+                    draft_model_path,
+                    *draft_port,
+                    coordinator_ip,
+                    kv_cache_type,
+                    *ctx_size,
+                    ttl,
+                )
+                .await
             }
             WorkUnitSpec::TrainShard { .. }
             | WorkUnitSpec::TrainPipelineStage { .. }
             | WorkUnitSpec::TrainEvalOffload { .. } => {
                 self.start_python_worker_unit(&cfg, &next).await
+            }
+            WorkUnitSpec::ContainerTrainWorker {
+                run_id,
+                coordinator_host,
+                control_port,
+                tensor_port,
+                expected_nodes,
+                workload,
+                trainer_backend,
+                parallelism_mode,
+                cluster_token,
+                image_tag,
+                runtime_mode,
+                advertise_ip,
+                drain_inference_before_launch,
+            } => {
+                self.start_container_worker_unit(
+                    &cfg,
+                    run_id,
+                    coordinator_host,
+                    *control_port,
+                    *tensor_port,
+                    *expected_nodes,
+                    workload,
+                    trainer_backend,
+                    parallelism_mode,
+                    cluster_token,
+                    image_tag.as_deref(),
+                    runtime_mode.as_deref(),
+                    advertise_ip.as_deref(),
+                    *drain_inference_before_launch,
+                )
+                .await
             }
         };
         *self.active_work_unit.lock().unwrap_or_else(|e| e.into_inner()) = if started {
@@ -2706,7 +2983,7 @@ impl WorkerAgent {
     async fn start_slot_worker_unit(
         &self, cfg: &WorkerAgentConfig, model_digest: &str, slot_guard_port: u16,
         local_llama_port: u16, parallel_slots: u32, ctx_size: u32, gpu_layers: i32,
-        coordinator_ip: &str, ttl: Duration,
+        coordinator_ip: &str, kv_cache_type: &str, ttl: Duration,
     ) -> bool {
         let coord_ip: IpAddr = match coordinator_ip.parse() {
             Ok(ip) => ip,
@@ -2774,9 +3051,9 @@ impl WorkerAgent {
             "--flash-attn".to_string(),
             "on".to_string(),
             "--cache-type-k".to_string(),
-            "q8_0".to_string(),
+            crate::slots::resolve_concrete_kv_fallback(Some(kv_cache_type), None).to_string(),
             "--cache-type-v".to_string(),
-            "q8_0".to_string(),
+            crate::slots::resolve_concrete_kv_fallback(Some(kv_cache_type), None).to_string(),
             "--spec-type".to_string(),
             spec_type.to_string(),
             "--slots".to_string(),
@@ -2853,6 +3130,199 @@ impl WorkerAgent {
             Err(e) => {
                 let mut c = child; c.terminate_now();
                 self.set_phase(WorkerPhase::Error, Some(format!("Failed starting slot_guard :{slot_guard_port}: {e}")));
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_container_worker_unit(
+        &self,
+        cfg: &WorkerAgentConfig,
+        run_id: &str,
+        coordinator_host: &str,
+        control_port: u16,
+        tensor_port: u16,
+        expected_nodes: u32,
+        workload: &str,
+        trainer_backend: &str,
+        parallelism_mode: &str,
+        cluster_token: &str,
+        image_tag_override: Option<&str>,
+        runtime_mode_override: Option<&str>,
+        advertise_ip_override: Option<&str>,
+        drain_inference_before_launch: bool,
+    ) -> bool {
+        // 1. Pre-launch local inference drain (fixes t=0s VRAM poison on workers!).
+        if drain_inference_before_launch {
+            self.set_phase(WorkerPhase::Draining, None);
+            let hooks = Arc::clone(
+                &self
+                    .container_drain_hooks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let drain_res = hooks.drain_local().await;
+            if !drain_res.ok {
+                let err_msg = format!(
+                    "Worker pre-flight inference drain failed before container launch: {}",
+                    drain_res.error.unwrap_or_else(|| "unknown error".to_string())
+                );
+                self.handles.lock().await.container_retry_not_before =
+                    Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                self.set_phase(WorkerPhase::Error, Some(err_msg));
+                return false;
+            }
+        }
+
+        // 2. Write private token env-file (never pass raw secret in CLI argv).
+        let effective_token = if !cluster_token.trim().is_empty() {
+            cluster_token.trim().to_string()
+        } else {
+            cfg.auth_token.trim().to_string()
+        };
+        let token_file = self.workspace_root.join(format!(
+            "oflo-worker-train-{}.env",
+            run_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(24)
+                .collect::<String>()
+        ));
+        if let Err(e) = write_private_token_env_file(&token_file, &effective_token) {
+            self.handles.lock().await.container_retry_not_before =
+                Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+            self.set_phase(
+                WorkerPhase::Error,
+                Some(format!("Failed writing worker token env-file: {e}")),
+            );
+            return false;
+        }
+
+        // 3. Detect local hardware backend & runtime mode (Docker GPU passthrough vs native fallback).
+        let hw = detect_local_hardware();
+        let docker_probe = probe_docker_runtime(hw.primary_backend, true, false);
+        let runtime_mode = runtime_mode_override
+            .map(ContainerRuntimeMode::parse_loose)
+            .unwrap_or(docker_probe.recommended_mode);
+        let advertise_ip = advertise_ip_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                discover_ranked_physical_nics(cfg.transport_mode, cfg.preferred_nic_name.as_deref())
+                    .into_iter()
+                    .next()
+                    .map(|n| n.ip)
+            })
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+
+        let hf_cache_dir = self.workspace_root.join("hf-cache");
+        let output_dir = self.workspace_root.join("container-train-output");
+        let _ = fs::create_dir_all(&hf_cache_dir);
+        let _ = fs::create_dir_all(&output_dir);
+
+        let coord_clean = coordinator_host.trim();
+        let coordinator_endpoint = if coord_clean.contains(':') {
+            coord_clean.to_string()
+        } else {
+            format!("{coord_clean}:{control_port}")
+        };
+
+        let req = ContainerLaunchRequest {
+            run_id: run_id.to_string(),
+            role: ContainerLaunchRole::Worker,
+            node_id: cfg.node_id.clone(),
+            model_id: String::new(),
+            workload: workload.to_string(),
+            trainer_backend: trainer_backend.to_string(),
+            parallelism_mode: parallelism_mode.to_string(),
+            expected_nodes: expected_nodes.max(2),
+            require_cluster: true,
+            allow_degraded: false,
+            advertise_ip,
+            coordinator_endpoint: Some(coordinator_endpoint),
+            control_port,
+            tensor_port,
+            telemetry_port: DEFAULT_TELEMETRY_PORT,
+            host_pid: std::process::id(),
+            token_env_file: token_file.clone(),
+            oflo_state_dir: cfg.state_dir.clone(),
+            hf_cache_dir,
+            output_dir,
+            dataset_path: None,
+            reward_plugin: None,
+            steps: None,
+            max_seq_len: None,
+            diloco_sync_steps: None,
+            hardware_backend: hw.primary_backend,
+            runtime_mode,
+            image_tag: image_tag_override
+                .map(String::from)
+                .unwrap_or_else(|| docker_probe.image_tag.clone()),
+            training_cluster_src_dir: resolve_training_cluster_dir(
+                cfg.bundle_source_dir.as_deref().and_then(|p| p.parent()).and_then(|p| p.parent()),
+            ),
+            native_python_exe: resolve_native_python_exe(None),
+        };
+        let spec = build_container_launch_spec(&req);
+        let log_path = self
+            .workspace_root
+            .join("logs")
+            .join(WORKER_CONTAINER_TRAIN_LOG_FILE);
+
+        let launcher = Arc::clone(
+            &self
+                .container_launcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        match launcher.launch(&spec, &log_path) {
+            Ok(mut child_opt) => {
+                if let Some(ref mut child) = child_opt {
+                    // Brief startup check so immediate container/CLI crashes bubble loudly right away!
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if !child.is_alive() {
+                        let tail = read_log_tail(&log_path, 12);
+                        if let Some(ref cname) = spec.container_name {
+                            launcher.cleanup_container(cname);
+                        }
+                        let _ = fs::remove_file(&token_file);
+                        self.handles.lock().await.container_retry_not_before =
+                            Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                        let msg = if tail.is_empty() {
+                            format!(
+                                "Container training worker ({:?}) exited immediately after launch",
+                                spec.runtime_mode
+                            )
+                        } else {
+                            format!("Container training worker exited immediately: {tail}")
+                        };
+                        self.set_phase(WorkerPhase::Error, Some(msg));
+                        return false;
+                    }
+                }
+                {
+                    let mut h = self.handles.lock().await;
+                    h.container_child = child_opt;
+                    h.container_name = spec.container_name.clone();
+                    h.container_token_file = Some(token_file);
+                    h.container_started_at = Some(Instant::now());
+                    h.container_retry_not_before = None;
+                }
+                set_training_keep_awake(true);
+                self.set_phase(WorkerPhase::Training, None);
+                self.wake_notify.notify_one();
+                true
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&token_file);
+                self.handles.lock().await.container_retry_not_before =
+                    Some(Instant::now() + Duration::from_secs(PYTHON_CRASH_BACKOFF_SEC));
+                self.set_phase(
+                    WorkerPhase::Error,
+                    Some(format!("Failed launching container training worker: {err}")),
+                );
                 false
             }
         }
@@ -4844,5 +5314,181 @@ mod tests {
         fs::write(d2.join("mmproj-vision.gguf"), build_minimal_gguf(None, 800)).unwrap();
         let single = stage_gguf_shards_for_worker(d2).expect("should pick standalone model");
         assert_eq!(single, d2.join("sha256-main"));
+    }
+
+    #[tokio::test]
+    async fn container_train_worker_directive_drains_inference_before_launch_and_bubbles_errors_loudly() {
+        use crate::cluster::container_train::{
+            BoxFuture, ContainerLaunchSpec, ContainerProcessLauncher, InferenceDrainHooks,
+            InferenceDrainResult, WorkerDrainTarget,
+        };
+        use crate::cluster::models::{InferenceRole, LeaseState};
+
+        let log_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct MockWorkerDrain {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl InferenceDrainHooks for MockWorkerDrain {
+            fn drain_local(&self) -> BoxFuture<'_, InferenceDrainResult> {
+                let ev = Arc::clone(&self.events);
+                Box::pin(async move {
+                    ev.lock().unwrap().push("worker:drain_local".into());
+                    InferenceDrainResult {
+                        node_id: "worker-1".into(),
+                        target_ip: Some("127.0.0.1".into()),
+                        ok: true,
+                        stopped_processes: vec!["rpc-server.exe".into()],
+                        vram_free_mb_after: Some(12_000),
+                        error: None,
+                    }
+                })
+            }
+            fn drain_remote_worker(&self, t: WorkerDrainTarget) -> BoxFuture<'_, InferenceDrainResult> {
+                Box::pin(async move {
+                    InferenceDrainResult {
+                        node_id: t.node_id,
+                        target_ip: Some(t.peer_ip),
+                        ok: true,
+                        stopped_processes: Vec::new(),
+                        vram_free_mb_after: None,
+                        error: None,
+                    }
+                })
+            }
+            fn restore_local(&self) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn restore_remote_worker(&self, _: WorkerDrainTarget) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct MockWorkerLauncher {
+            events: Arc<Mutex<Vec<String>>>,
+            fail: AtomicBool,
+            last_args: Mutex<Vec<String>>,
+        }
+        impl ContainerProcessLauncher for MockWorkerLauncher {
+            fn launch(
+                &self,
+                spec: &ContainerLaunchSpec,
+                _log_file: &Path,
+            ) -> Result<Option<ZeroZombieChildGuard>, String> {
+                self.events.lock().unwrap().push("worker:launch".into());
+                *self.last_args.lock().unwrap() = spec.args.clone();
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err("stderr: CUDA OOM during container init".into());
+                }
+                Ok(None)
+            }
+            fn cleanup_container(&self, name: &str) {
+                self.events.lock().unwrap().push(format!("worker:cleanup:{name}"));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = WorkerAgentConfig::default_for_node(
+            "http://127.0.0.1:11438".into(),
+            "0123456789abcdef0123456789abcdef".into(),
+            "worker-1".into(),
+            "WORKER-PC".into(),
+            "node".into(),
+            tmp.path().join("state"),
+            tmp.path().join("engine"),
+        );
+        let wake = Arc::new(Notify::new());
+        let agent = Arc::new(WorkerAgent::new_with_workspace(
+            cfg,
+            tmp.path().join("workspace"),
+            100_000_000_000,
+            wake,
+        ));
+        let mock_launcher = Arc::new(MockWorkerLauncher {
+            events: Arc::clone(&log_events),
+            fail: AtomicBool::new(false),
+            last_args: Mutex::new(Vec::new()),
+        });
+        agent.set_container_hooks(
+            Arc::clone(&mock_launcher) as Arc<dyn ContainerProcessLauncher>,
+            Arc::new(MockWorkerDrain {
+                events: Arc::clone(&log_events),
+            }),
+        );
+
+        let secret = "fedcba9876543210fedcba9876543210";
+        let dir = HeartbeatDirective {
+            ok: true,
+            cluster_epoch: 1,
+            lease_state: LeaseState::Active,
+            lease_ttl_sec: 12,
+            expires_utc: Utc::now() + chrono::Duration::seconds(12),
+            next_heartbeat_sec: 3,
+            assigned_training_tier: TrainingTier::FullGpu,
+            assigned_inference_role: InferenceRole::Offline,
+            work_unit_id: Some("ct-run-1".into()),
+            work_unit: WorkUnitSpec::ContainerTrainWorker {
+                run_id: "ct-run-1".into(),
+                coordinator_host: "169.254.42.10".into(),
+                control_port: 29500,
+                tensor_port: 29510,
+                expected_nodes: 2,
+                workload: "sft".into(),
+                trainer_backend: "native".into(),
+                parallelism_mode: "pipeline_1f1b".into(),
+                cluster_token: secret.into(),
+                image_tag: None,
+                runtime_mode: Some("docker_nat".into()),
+                advertise_ip: Some("169.254.42.11".into()),
+                drain_inference_before_launch: true,
+            },
+            training_bundle_version: None,
+            engine_bundle_version: None,
+            desired_model_digest: None,
+            desired_model_tag: None,
+            coordinator_base_url: None,
+            effective_link_class: Some(WireLinkClass::EthernetDirect),
+            preferred_delta_format: None,
+            message: "container train".into(),
+        };
+
+        agent.apply_directive(&dir).await;
+        let snap = agent.snapshot();
+        assert_eq!(snap.phase, WorkerPhase::Training);
+        assert!(snap.worker_error.is_none());
+        {
+            let ev = log_events.lock().unwrap();
+            assert_eq!(ev.as_slice(), &["worker:drain_local", "worker:launch"]);
+        }
+        {
+            let args = mock_launcher.last_args.lock().unwrap();
+            assert!(
+                !args.iter().any(|a| a.contains(secret)),
+                "Raw secret must never appear on worker container argv"
+            );
+        }
+
+        // Transition back to Standby cleans up container + token file
+        let mut standby = dir.clone();
+        standby.work_unit = WorkUnitSpec::Standby;
+        agent.apply_directive(&standby).await;
+        assert_eq!(agent.snapshot().phase, WorkerPhase::Ready);
+
+        // Launch failure MUST bubble loud stderr error into WorkerPhase::Error
+        mock_launcher.fail.store(true, Ordering::SeqCst);
+        let mut dir_fail = dir;
+        if let WorkUnitSpec::ContainerTrainWorker { ref mut run_id, .. } = dir_fail.work_unit {
+            *run_id = "ct-run-fail".into();
+        }
+        agent.apply_directive(&dir_fail).await;
+        let err_snap = agent.snapshot();
+        assert_eq!(err_snap.phase, WorkerPhase::Error);
+        assert!(
+            err_snap
+                .worker_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("CUDA OOM")
+        );
     }
 }

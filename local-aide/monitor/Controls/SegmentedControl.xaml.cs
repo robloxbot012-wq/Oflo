@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using LocalAideMonitor.Motion;
 
@@ -10,19 +12,29 @@ namespace LocalAideMonitor.Controls;
 
 public partial class SegmentedControl : UserControl
 {
+    private const double ScrubDragThresholdPx = 18.0;
+
     private readonly List<Button> _buttons = new();
-    private readonly SpringChannel _thumbX;
-    private readonly SpringChannel _thumbW;
+    private readonly FluidGlassLensController _lens;
     private int _selectedIndex;
+    private int _scrubHoverIndex = -1;
     private bool _hasPositionedOnce;
+
+    // Reliable click + wide-drag scrubbing state
+    private bool _pointerDown;
+    private bool _isScrubbing;
+    private int _downIndex = -1;
+    private Point _downPoint;
+    private double _lastScrubX;
+    private double _scrubVelocity;
+    private long _lastScrubTimestamp;
 
     public event Action<int>? SelectionChanged;
 
     public SegmentedControl()
     {
         InitializeComponent();
-        _thumbX = new SpringChannel(0.0, x => ThumbTranslate.X = x, SpringSpec.Indicator, 0.05, 0.05);
-        _thumbW = new SpringChannel(0.0, w => ThumbBorder.Width = Math.Max(0.0, w), SpringSpec.Indicator, 0.05, 0.05);
+        _lens = new FluidGlassLensController(ThumbBorder, FluidLensAxis.Horizontal, animateWidth: false);
     }
 
     public int SelectedIndex
@@ -50,18 +62,18 @@ public partial class SegmentedControl : UserControl
                 Content = labels[i],
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Padding = new Thickness(12, 4, 12, 4),
-                MinHeight = 28,
-                FontSize = 12,
+                Padding = new Thickness(7, 4, 7, 4),
+                MinHeight = 26,
+                FontSize = 11.5,
                 FontWeight = FontWeights.Medium,
-                Cursor = System.Windows.Input.Cursors.Hand,
-                Focusable = true
+                Cursor = Cursors.Hand,
+                Focusable = false,
+                FocusVisualStyle = null,
+                IsHitTestVisible = false
             };
-            btn.SetResourceReference(Control.FocusVisualStyleProperty, "AppleFocusVisual");
             AutomationProperties.SetName(btn, labels[i]);
-            FluidBehaviors.SetPressScaleEnabled(btn, true);
 
-            // Minimal transparent template so hover doesn't paint opaque box over sliding thumb
+            // Minimal transparent template so hover doesn't paint opaque box over the HLSL glass lens
             var tpl = new ControlTemplate(typeof(Button));
             var bd = new FrameworkElementFactory(typeof(Border));
             bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
@@ -73,12 +85,14 @@ public partial class SegmentedControl : UserControl
             tpl.VisualTree = bd;
             btn.Template = tpl;
 
-            btn.Click += (_, _) => SelectIndex(idx, raiseEvent: true);
             _buttons.Add(btn);
             ItemsPanel.Children.Add(btn);
         }
 
+        RootGrid.Cursor = Cursors.Hand;
+
         if (_selectedIndex >= _buttons.Count) _selectedIndex = 0;
+        _scrubHoverIndex = -1;
         UpdateVisualSelection(animate: false);
     }
 
@@ -87,9 +101,18 @@ public partial class SegmentedControl : UserControl
         if (index < 0 || index >= _buttons.Count) return;
         bool changed = _selectedIndex != index;
         _selectedIndex = index;
+        _scrubHoverIndex = -1;
         UpdateVisualSelection(animate: _hasPositionedOnce);
         if (changed && raiseEvent)
             SelectionChanged?.Invoke(index);
+    }
+
+    public void ClearSelection()
+    {
+        _selectedIndex = -1;
+        _scrubHoverIndex = -1;
+        ThumbBorder.Visibility = Visibility.Collapsed;
+        UpdateLabelHighlights(-1);
     }
 
     private void RootGrid_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -97,33 +120,149 @@ public partial class SegmentedControl : UserControl
         UpdateVisualSelection(animate: false);
     }
 
-    private void UpdateVisualSelection(bool animate)
+    private void RootGrid_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_buttons.Count == 0 || RootGrid.ActualWidth <= 0) return;
+        _pointerDown = true;
+        _isScrubbing = false;
+        _downPoint = e.GetPosition(RootGrid);
+        double segW = RootGrid.ActualWidth / _buttons.Count;
+        _downIndex = Math.Clamp((int)Math.Floor(_downPoint.X / segW), 0, _buttons.Count - 1);
+        _lastScrubX = _downPoint.X;
+        _scrubVelocity = 0.0;
+        _lastScrubTimestamp = Stopwatch.GetTimestamp();
+        RootGrid.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void RootGrid_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_pointerDown || e.LeftButton != MouseButtonState.Pressed || _buttons.Count <= 1) return;
+
+        double totalW = RootGrid.ActualWidth;
+        if (totalW <= 0) return;
+
+        var pos = e.GetPosition(RootGrid);
+        if (!_isScrubbing && Math.Abs(pos.X - _downPoint.X) > ScrubDragThresholdPx)
+        {
+            _isScrubbing = true;
+        }
+
+        if (!_isScrubbing) return;
+
+        double segW = totalW / _buttons.Count;
+        double maxLeft = totalW - segW;
+        double rawLeft = pos.X - (segW * 0.5);
+
+        // Apple Rubber-Banding past the left & right boundaries of the glass trough
+        double visualLeft;
+        if (rawLeft < 0.0)
+            visualLeft = SpringSolver.RubberBand(rawLeft, segW * 0.65);
+        else if (rawLeft > maxLeft)
+            visualLeft = maxLeft + SpringSolver.RubberBand(rawLeft - maxLeft, segW * 0.65);
+        else
+            visualLeft = rawLeft;
+
+        long now = Stopwatch.GetTimestamp();
+        double dt = (now - _lastScrubTimestamp) / (double)Stopwatch.Frequency;
+        if (dt > 0.001)
+        {
+            double instVel = (pos.X - _lastScrubX) / dt;
+            _scrubVelocity = (_scrubVelocity * 0.6) + (instVel * 0.4);
+            _lastScrubX = pos.X;
+            _lastScrubTimestamp = now;
+        }
+
+        ThumbBorder.Width = Math.Max(0.0, segW);
+        _lens.ScrubTo(visualLeft, _scrubVelocity, liftScale: 1.045);
+
+        int hoverIdx = Math.Clamp((int)Math.Floor(pos.X / segW), 0, _buttons.Count - 1);
+        if (hoverIdx != _scrubHoverIndex)
+        {
+            _scrubHoverIndex = hoverIdx;
+            UpdateLabelHighlights(hoverIdx);
+        }
+        e.Handled = true;
+    }
+
+    private void RootGrid_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_pointerDown) return;
+        bool wasScrubbing = _isScrubbing;
+        _pointerDown = false;
+        _isScrubbing = false;
+
+        if (RootGrid.IsMouseCaptured)
+            RootGrid.ReleaseMouseCapture();
+
+        double totalW = RootGrid.ActualWidth;
+        if (totalW > 0 && _buttons.Count > 0)
+        {
+            double segW = totalW / _buttons.Count;
+            var pos = e.GetPosition(RootGrid);
+            int targetIdx = wasScrubbing
+                ? Math.Clamp((int)Math.Floor(pos.X / segW), 0, _buttons.Count - 1)
+                : (_downIndex >= 0 ? _downIndex : Math.Clamp((int)Math.Floor(pos.X / segW), 0, _buttons.Count - 1));
+            bool changed = _selectedIndex != targetIdx;
+            _selectedIndex = targetIdx;
+            _scrubHoverIndex = -1;
+            UpdateLabelHighlights(_selectedIndex);
+            _lens.GlideTo(_selectedIndex * segW, segW, initialVelocity: wasScrubbing ? _scrubVelocity * 0.5 : null);
+            if (changed)
+                SelectionChanged?.Invoke(targetIdx);
+        }
+        _downIndex = -1;
+        e.Handled = true;
+    }
+
+    private void RootGrid_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_isScrubbing && !_pointerDown) return;
+        _pointerDown = false;
+        _isScrubbing = false;
+        _downIndex = -1;
+        _scrubHoverIndex = -1;
+        UpdateVisualSelection(animate: true);
+    }
+
+    private void UpdateLabelHighlights(int activeIndex)
     {
         for (int i = 0; i < _buttons.Count; i++)
         {
-            bool active = i == _selectedIndex;
-            _buttons[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
+            bool active = i == activeIndex;
+            _buttons[i].FontWeight = active ? FontWeights.Bold : FontWeights.Medium;
             _buttons[i].SetResourceReference(
                 Control.ForegroundProperty,
                 active ? "TextPrimary" : "TextSecondary");
         }
+    }
+
+    private void UpdateVisualSelection(bool animate)
+    {
+        UpdateLabelHighlights(_selectedIndex);
+
+        if (_selectedIndex < 0 || _selectedIndex >= _buttons.Count)
+        {
+            ThumbBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ThumbBorder.Visibility = Visibility.Visible;
 
         double totalW = RootGrid.ActualWidth;
         if (totalW <= 0 || _buttons.Count == 0) return;
 
         double segW = totalW / _buttons.Count;
         double targetX = _selectedIndex * segW;
+        ThumbBorder.Width = Math.Max(0.0, segW);
 
         if (!animate || !_hasPositionedOnce)
         {
-            _thumbX.SetImmediate(targetX);
-            _thumbW.SetImmediate(segW);
+            _lens.SnapImmediate(targetX, segW);
             _hasPositionedOnce = true;
+            return;
         }
-        else
-        {
-            _thumbX.SetTarget(targetX, SpringSpec.Indicator);
-            _thumbW.SetTarget(segW, SpringSpec.Indicator);
-        }
+
+        _lens.GlideTo(targetX, segW);
     }
 }

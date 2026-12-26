@@ -255,6 +255,14 @@ impl Default for ActiveModelSelection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextWindowMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlotConfig {
@@ -270,10 +278,25 @@ pub struct SlotConfig {
     pub ctx_total_tokens: i32,
     #[serde(default = "default_kv_cache_type")]
     pub kv_cache_type: String,
+    #[serde(default = "default_resolved_kv_cache_type")]
+    pub resolved_kv_cache_type: String,
+    #[serde(default)]
+    pub context_mode: ContextWindowMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_context_tokens: Option<i32>,
     #[serde(default)]
     pub fit_status: VramFitStatus,
     #[serde(default)]
     pub rationale: String,
+}
+
+impl SlotConfig {
+    pub fn effective_kv_cache_type(&self) -> &'static str {
+        crate::slots::resolve_concrete_kv_fallback(
+            Some(self.resolved_kv_cache_type.as_str()),
+            Some(self.kv_cache_type.as_str()),
+        )
+    }
 }
 
 fn default_slots_four() -> i32 {
@@ -286,6 +309,9 @@ fn default_ctx_total() -> i32 {
     131072
 }
 fn default_kv_cache_type() -> String {
+    "auto".to_string()
+}
+fn default_resolved_kv_cache_type() -> String {
     "q8_0".to_string()
 }
 
@@ -297,7 +323,10 @@ impl Default for SlotConfig {
             resolved_count: 4,
             kv_per_slot_tokens: 32768,
             ctx_total_tokens: 131072,
-            kv_cache_type: "q8_0".to_string(),
+            kv_cache_type: "auto".to_string(),
+            resolved_kv_cache_type: "q8_0".to_string(),
+            context_mode: ContextWindowMode::Auto,
+            manual_context_tokens: None,
             fit_status: VramFitStatus::UnknownHardware,
             rationale: "Pending GPU VRAM probe".to_string(),
         }
@@ -944,6 +973,10 @@ pub struct OfloApplyModelRequest {
     pub allow_ollama_fallback: bool,
     #[serde(default = "default_true")]
     pub restart_engine: bool,
+    #[serde(default)]
+    pub context_mode: Option<ContextWindowMode>,
+    #[serde(default)]
+    pub manual_context_tokens: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -956,6 +989,10 @@ pub struct OfloApplySlotsRequest {
     pub kv_cache_type: Option<String>,
     #[serde(default = "default_true")]
     pub restart_engine: bool,
+    #[serde(default)]
+    pub context_mode: Option<ContextWindowMode>,
+    #[serde(default)]
+    pub manual_context_tokens: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1594,6 +1631,8 @@ pub struct TrainingStatus {
     #[serde(default)]
     pub grpo_pass_rate: Option<f64>,
     #[serde(default)]
+    pub grpo_kl_divergence: Option<f64>,
+    #[serde(default)]
     pub dpo_reward_margin: Option<f64>,
     #[serde(default)]
     pub dpo_win_accuracy: Option<f64>,
@@ -1623,6 +1662,30 @@ pub struct TrainingStatus {
     pub cluster_training_active: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     pub participating_nodes: Vec<String>,
+    #[serde(default)]
+    pub sync_strategy: String,
+    #[serde(default)]
+    pub combined_vram_mb: u64,
+    #[serde(default)]
+    pub cluster_sync_round: i32,
+    #[serde(default)]
+    pub cluster_coordinator_url: String,
+    #[serde(default)]
+    pub container_engine: bool,
+    #[serde(default)]
+    pub trainer_backend: String,
+    #[serde(default)]
+    pub hardware_backend: String,
+    #[serde(default)]
+    pub runtime_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_link_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goodput_mbps: Option<f64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub devices: Vec<crate::cluster::container_train::ContainerNodeTelemetryDto>,
 }
 
 fn default_idle() -> String {
@@ -1703,6 +1766,7 @@ impl Default for TrainingStatus {
             base_model_digest: String::new(),
             grpo_mean_reward: None,
             grpo_pass_rate: None,
+            grpo_kl_divergence: None,
             dpo_reward_margin: None,
             dpo_win_accuracy: None,
             training_session_id: String::new(),
@@ -1718,6 +1782,18 @@ impl Default for TrainingStatus {
             candidate_version: String::new(),
             cluster_training_active: false,
             participating_nodes: Vec::new(),
+            sync_strategy: String::new(),
+            combined_vram_mb: 0,
+            cluster_sync_round: 0,
+            cluster_coordinator_url: String::new(),
+            container_engine: false,
+            trainer_backend: String::new(),
+            hardware_backend: String::new(),
+            runtime_mode: String::new(),
+            active_link_class: None,
+            rtt_ms: None,
+            goodput_mbps: None,
+            devices: Vec::new(),
         }
     }
 }

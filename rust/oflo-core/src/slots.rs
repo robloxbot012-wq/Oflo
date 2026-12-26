@@ -1,8 +1,49 @@
-use crate::models::{GgufHeaderInfo, GpuInfo, SlotAllocationMode, SlotConfig, SlotOptionPreview, VramFitStatus};
+use crate::models::{
+    ContextWindowMode, GgufHeaderInfo, GpuInfo, SlotAllocationMode, SlotConfig, SlotOptionPreview,
+    VramFitStatus,
+};
 use std::process::Command;
 
 const MIB: f64 = 1024.0 * 1024.0;
 const CONTEXT_LADDER: [i32; 4] = [32768, 16384, 8192, 4096];
+
+pub fn normalize_kv_cache_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => "auto",
+        "f16" | "fp16" | "bf16" => "f16",
+        "q4_0" | "q4_1" => "q4_0",
+        "q8_0" => "q8_0",
+        _ => "q8_0",
+    }
+}
+
+pub fn resolve_concrete_kv_fallback(
+    resolved_kv: Option<&str>,
+    requested_kv: Option<&str>,
+) -> &'static str {
+    if let Some(first) = resolved_kv {
+        match first.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" | "bf16" => return "f16",
+            "q4_0" | "q4_1" => return "q4_0",
+            "q8_0" => return "q8_0",
+            _ => {}
+        }
+    }
+    if let Some(second) = requested_kv {
+        match second.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" | "bf16" => return "f16",
+            "q4_0" | "q4_1" => return "q4_0",
+            _ => {}
+        }
+    }
+    "q8_0"
+}
+
+pub fn clamp_manual_context(requested_tokens: i32, native_ctx: i32) -> i32 {
+    let max_allowed = native_ctx.clamp(4096, 131072);
+    let clamped = requested_tokens.clamp(4096, max_allowed);
+    ((clamped / 4096) * 4096).max(4096)
+}
 
 pub fn kv_bytes_per_token(gguf: Option<&GgufHeaderInfo>, kv_type: &str) -> f64 {
     let kv_layers = gguf
@@ -19,13 +60,88 @@ pub fn kv_bytes_per_token(gguf: Option<&GgufHeaderInfo>, kv_type: &str) -> f64 {
     let dim_k = gguf.map(|g| g.head_dim_k).unwrap_or(128).max(32);
     let dim_v = gguf.map(|g| g.head_dim_v).unwrap_or(dim_k).max(32);
 
-    let quant_factor = match kv_type.trim().to_ascii_lowercase().as_str() {
-        "f16" | "fp16" | "bf16" => 2.0,
-        "q4_0" | "q4_1" => 0.5625,
+    let quant_factor = match resolve_concrete_kv_fallback(Some(kv_type), None) {
+        "f16" => 2.0,
+        "q4_0" => 0.5625,
         _ => 1.0625, // q8_0: 34 bytes per 32 elements
     };
 
     (kv_layers as f64) * (kv_heads as f64) * ((dim_k + dim_v) as f64) * quant_factor
+}
+
+pub fn estimate_worker_kv_cache_mb(
+    gguf: Option<&GgufHeaderInfo>,
+    kv_cache_type: &str,
+    ctx_per_slot: u32,
+    worker_slots: u32,
+) -> u64 {
+    let concrete = resolve_concrete_kv_fallback(Some(kv_cache_type), None);
+    let per_tok = kv_bytes_per_token(gguf, concrete);
+    let total_tokens = (ctx_per_slot.max(4096) as f64) * (worker_slots.max(1) as f64);
+    ((per_tok * total_tokens) / MIB).ceil().max(256.0) as u64
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_auto_kv_cache_type(
+    model_size_bytes: i64,
+    gguf: Option<&GgufHeaderInfo>,
+    gpu_total_vram_mb: i64,
+    host_cap: i32,
+    slot_mode: SlotAllocationMode,
+    manual_count: i32,
+    context_mode: ContextWindowMode,
+    manual_context_tokens: Option<i32>,
+    kv_cache_type: &str,
+) -> &'static str {
+    let mode_key = normalize_kv_cache_mode(kv_cache_type);
+    if mode_key != "auto" {
+        return mode_key;
+    }
+
+    if gpu_total_vram_mb <= 0 || model_size_bytes <= 0 {
+        return "q8_0";
+    }
+
+    let model_mb = (model_size_bytes as f64) / MIB;
+    let safety_mb = ((gpu_total_vram_mb as f64) * 0.06).max(1024.0);
+    let compute_mb = (model_mb * 0.04 + 256.0).clamp(384.0, 1280.0);
+    let avail_kv_mb = (gpu_total_vram_mb as f64) - model_mb - safety_mb - compute_mb;
+
+    if avail_kv_mb <= 64.0 {
+        return "q4_0";
+    }
+
+    let native_ctx = gguf
+        .map(|g| g.context_length)
+        .filter(|&c| c > 0)
+        .unwrap_or(32768)
+        .max(4096);
+    let clamped_manual = manual_count.clamp(1, 8);
+    let probe_ctx = match (context_mode, manual_context_tokens) {
+        (ContextWindowMode::Manual, Some(req)) => clamp_manual_context(req, native_ctx),
+        _ => native_ctx.min(32768),
+    };
+    let safe_host_cap = host_cap.clamp(1, 8);
+    let comfort_slots = if slot_mode == SlotAllocationMode::Manual {
+        clamped_manual
+    } else {
+        safe_host_cap.clamp(1, 4)
+    };
+    let min_parallel = if slot_mode == SlotAllocationMode::Manual {
+        clamped_manual
+    } else {
+        safe_host_cap.clamp(1, 2)
+    };
+
+    let slot_mb = |kv: &str| ((kv_bytes_per_token(gguf, kv) * probe_ctx as f64) / MIB).max(1.0);
+
+    if slot_mb("f16") * (comfort_slots as f64) <= avail_kv_mb * 0.70 {
+        "f16"
+    } else if slot_mb("q8_0") * (min_parallel as f64) <= avail_kv_mb {
+        "q8_0"
+    } else {
+        "q4_0"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -39,34 +155,52 @@ pub fn calculate_slots(
     manual_count: i32,
     kv_cache_type: &str,
 ) -> SlotConfig {
-    let clamped_manual = manual_count.clamp(1, 8);
-    let clean_kv = if kv_cache_type.trim().is_empty() {
-        "q8_0".to_string()
-    } else {
-        kv_cache_type.trim().to_ascii_lowercase()
-    };
-    let native_ctx = gguf.map(|g| g.context_length).unwrap_or(32768).max(4096);
+    calculate_slots_with_context(
+        model_size_bytes,
+        gguf,
+        gpu_total_vram_mb,
+        logical_cores,
+        free_system_ram_mb,
+        mode,
+        manual_count,
+        kv_cache_type,
+        ContextWindowMode::Auto,
+        None,
+    )
+}
 
-    if gpu_total_vram_mb <= 0 || model_size_bytes <= 0 {
-        let fallback_slots = if mode == SlotAllocationMode::Manual {
-            clamped_manual
-        } else {
-            2
-        };
-        let fallback_ctx = native_ctx.min(16384);
-        return SlotConfig {
-            mode,
-            manual_count: clamped_manual,
-            resolved_count: fallback_slots,
-            kv_per_slot_tokens: fallback_ctx,
-            ctx_total_tokens: fallback_slots * fallback_ctx,
-            kv_cache_type: clean_kv,
-            fit_status: VramFitStatus::UnknownHardware,
-            rationale:
-                "No NVIDIA GPU VRAM telemetry detected; using conservative default slot budget."
-                    .to_string(),
-        };
-    }
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_slots_with_context(
+    model_size_bytes: i64,
+    gguf: Option<&GgufHeaderInfo>,
+    gpu_total_vram_mb: i64,
+    logical_cores: usize,
+    free_system_ram_mb: i64,
+    mode: SlotAllocationMode,
+    manual_count: i32,
+    kv_cache_type: &str,
+    context_mode: ContextWindowMode,
+    manual_context_tokens: Option<i32>,
+) -> SlotConfig {
+    let clamped_manual = manual_count.clamp(1, 8);
+    let requested_kv = normalize_kv_cache_mode(kv_cache_type);
+    let native_ctx = gguf
+        .map(|g| g.context_length)
+        .filter(|&c| c > 0)
+        .unwrap_or(32768)
+        .max(4096);
+    let use_manual_ctx =
+        context_mode == ContextWindowMode::Manual && manual_context_tokens.is_some();
+    let normalized_manual_ctx = if use_manual_ctx {
+        manual_context_tokens.map(|req| clamp_manual_context(req, native_ctx))
+    } else {
+        None
+    };
+    let effective_ctx_mode = if normalized_manual_ctx.is_some() {
+        ContextWindowMode::Manual
+    } else {
+        ContextWindowMode::Auto
+    };
 
     let cores = if logical_cores > 0 {
         logical_cores
@@ -84,11 +218,52 @@ pub fn calculate_slots(
     };
     let host_cap = cpu_cap.min(ram_cap).max(1);
 
+    let resolved_kv = resolve_auto_kv_cache_type(
+        model_size_bytes,
+        gguf,
+        gpu_total_vram_mb,
+        host_cap,
+        mode,
+        clamped_manual,
+        effective_ctx_mode,
+        normalized_manual_ctx,
+        requested_kv,
+    );
+    let kv_label = if requested_kv == "auto" {
+        format!("auto ({resolved_kv})")
+    } else {
+        resolved_kv.to_string()
+    };
+
+    if gpu_total_vram_mb <= 0 || model_size_bytes <= 0 {
+        let fallback_slots = if mode == SlotAllocationMode::Manual {
+            clamped_manual
+        } else {
+            2
+        };
+        let fallback_ctx = normalized_manual_ctx.unwrap_or_else(|| native_ctx.min(16384));
+        return SlotConfig {
+            mode,
+            manual_count: clamped_manual,
+            resolved_count: fallback_slots,
+            kv_per_slot_tokens: fallback_ctx,
+            ctx_total_tokens: fallback_slots * fallback_ctx,
+            kv_cache_type: requested_kv.to_string(),
+            resolved_kv_cache_type: resolved_kv.to_string(),
+            context_mode: effective_ctx_mode,
+            manual_context_tokens: normalized_manual_ctx,
+            fit_status: VramFitStatus::UnknownHardware,
+            rationale: format!(
+                "No NVIDIA GPU VRAM telemetry detected; using conservative default slot budget ({kv_label})."
+            ),
+        };
+    }
+
     let model_mb = (model_size_bytes as f64) / MIB;
     let safety_mb = ((gpu_total_vram_mb as f64) * 0.06).max(1024.0);
     let compute_mb = (model_mb * 0.04 + 256.0).clamp(384.0, 1280.0);
     let avail_kv_mb = (gpu_total_vram_mb as f64) - model_mb - safety_mb - compute_mb;
-    let kv_per_tok_bytes = kv_bytes_per_token(gguf, &clean_kv);
+    let kv_per_tok_bytes = kv_bytes_per_token(gguf, resolved_kv);
 
     if avail_kv_mb <= 64.0 {
         let slots = if mode == SlotAllocationMode::Manual {
@@ -96,25 +271,98 @@ pub fn calculate_slots(
         } else {
             1
         };
-        let min_ctx = native_ctx.min(4096);
+        let min_ctx = normalized_manual_ctx.unwrap_or_else(|| native_ctx.min(4096));
         return SlotConfig {
             mode,
             manual_count: clamped_manual,
             resolved_count: slots,
             kv_per_slot_tokens: min_ctx,
             ctx_total_tokens: slots * min_ctx,
-            kv_cache_type: clean_kv,
+            kv_cache_type: requested_kv.to_string(),
+            resolved_kv_cache_type: resolved_kv.to_string(),
+            context_mode: effective_ctx_mode,
+            manual_context_tokens: normalized_manual_ctx,
             fit_status: VramFitStatus::CpuOffloadRisk,
             rationale: format!(
-                "{:.1} GB VRAM - {:.1} GB model - {:.1} GB overhead = {:.0} MiB KV -> CPU offload risk ({} slot @ {}k).",
+                "{:.1} GB VRAM - {:.1} GB model - {:.1} GB overhead = {:.0} MiB KV -> CPU offload risk ({} slot @ {}k {}).",
                 gpu_total_vram_mb as f64 / 1024.0,
                 model_mb / 1024.0,
                 (safety_mb + compute_mb) / 1024.0,
                 avail_kv_mb.max(0.0),
                 slots,
-                min_ctx / 1024
+                min_ctx / 1024,
+                kv_label
             ),
         };
+    }
+
+    if let (ContextWindowMode::Manual, Some(chosen_ctx)) =
+        (effective_ctx_mode, normalized_manual_ctx)
+    {
+        let kv_slot_mb = ((kv_per_tok_bytes * chosen_ctx as f64) / MIB).max(1.0);
+        if mode == SlotAllocationMode::Auto {
+            let vram_slots = (avail_kv_mb / kv_slot_mb).floor() as i32;
+            let best_slots = vram_slots.max(1).min(host_cap).clamp(1, 8);
+            let fit = if vram_slots >= 1 {
+                VramFitStatus::FitsVram
+            } else {
+                VramFitStatus::CpuOffloadRisk
+            };
+            let rationale = format!(
+                "{:.1} GB VRAM - {:.1} GB model - {:.1} GB overhead = {:.2} GB KV; {:.0} MiB/slot @ manual {}k {} -> {} slots (host cap {}).",
+                gpu_total_vram_mb as f64 / 1024.0,
+                model_mb / 1024.0,
+                (safety_mb + compute_mb) / 1024.0,
+                avail_kv_mb / 1024.0,
+                kv_slot_mb,
+                chosen_ctx / 1024,
+                kv_label,
+                best_slots,
+                host_cap
+            );
+            return SlotConfig {
+                mode: SlotAllocationMode::Auto,
+                manual_count: clamped_manual,
+                resolved_count: best_slots,
+                kv_per_slot_tokens: chosen_ctx,
+                ctx_total_tokens: best_slots * chosen_ctx,
+                kv_cache_type: requested_kv.to_string(),
+                resolved_kv_cache_type: resolved_kv.to_string(),
+                context_mode: ContextWindowMode::Manual,
+                manual_context_tokens: Some(chosen_ctx),
+                fit_status: fit,
+                rationale,
+            };
+        } else {
+            let needed_kv_mb = kv_slot_mb * (clamped_manual as f64);
+            let fit = if needed_kv_mb <= avail_kv_mb {
+                VramFitStatus::FitsVram
+            } else {
+                VramFitStatus::CpuOffloadRisk
+            };
+            let rationale = format!(
+                "Manual {} slots @ manual {}k {}: needs {:.2} GB KV vs {:.2} GB free KV VRAM ({:?}).",
+                clamped_manual,
+                chosen_ctx / 1024,
+                kv_label,
+                needed_kv_mb / 1024.0,
+                avail_kv_mb / 1024.0,
+                fit
+            );
+            return SlotConfig {
+                mode: SlotAllocationMode::Manual,
+                manual_count: clamped_manual,
+                resolved_count: clamped_manual,
+                kv_per_slot_tokens: chosen_ctx,
+                ctx_total_tokens: clamped_manual * chosen_ctx,
+                kv_cache_type: requested_kv.to_string(),
+                resolved_kv_cache_type: resolved_kv.to_string(),
+                context_mode: ContextWindowMode::Manual,
+                manual_context_tokens: Some(chosen_ctx),
+                fit_status: fit,
+                rationale,
+            };
+        }
     }
 
     if mode == SlotAllocationMode::Auto {
@@ -150,7 +398,7 @@ pub fn calculate_slots(
             avail_kv_mb / 1024.0,
             best_kv_per_slot_mb,
             best_ctx / 1024,
-            clean_kv,
+            kv_label,
             best_slots,
             host_cap
         );
@@ -160,7 +408,10 @@ pub fn calculate_slots(
             resolved_count: best_slots,
             kv_per_slot_tokens: best_ctx,
             ctx_total_tokens: best_slots * best_ctx,
-            kv_cache_type: clean_kv,
+            kv_cache_type: requested_kv.to_string(),
+            resolved_kv_cache_type: resolved_kv.to_string(),
+            context_mode: ContextWindowMode::Auto,
+            manual_context_tokens: None,
             fit_status: fit,
             rationale,
         }
@@ -189,7 +440,7 @@ pub fn calculate_slots(
             "Manual {} slots @ {}k {}: needs {:.2} GB KV vs {:.2} GB free KV VRAM ({:?}).",
             clamped_manual,
             chosen_ctx / 1024,
-            clean_kv,
+            kv_label,
             needed_kv_mb / 1024.0,
             avail_kv_mb / 1024.0,
             fit
@@ -200,7 +451,10 @@ pub fn calculate_slots(
             resolved_count: clamped_manual,
             kv_per_slot_tokens: chosen_ctx,
             ctx_total_tokens: clamped_manual * chosen_ctx,
-            kv_cache_type: clean_kv,
+            kv_cache_type: requested_kv.to_string(),
+            resolved_kv_cache_type: resolved_kv.to_string(),
+            context_mode: ContextWindowMode::Auto,
+            manual_context_tokens: None,
             fit_status: fit,
             rationale,
         }
@@ -216,7 +470,6 @@ pub fn build_slot_table(
     kv_cache_type: &str,
 ) -> Vec<SlotOptionPreview> {
     let mut table = Vec::with_capacity(8);
-    let kv_per_tok = kv_bytes_per_token(gguf, kv_cache_type);
     let model_mb = ((model_size_bytes as f64) / MIB).ceil() as i64;
     for n in 1..=8 {
         let res = calculate_slots(
@@ -229,6 +482,7 @@ pub fn build_slot_table(
             n,
             kv_cache_type,
         );
+        let kv_per_tok = kv_bytes_per_token(gguf, res.effective_kv_cache_type());
         let kv_total_mb = ((kv_per_tok * res.ctx_total_tokens as f64) / MIB).ceil() as i64;
         table.push(SlotOptionPreview {
             slots: n,

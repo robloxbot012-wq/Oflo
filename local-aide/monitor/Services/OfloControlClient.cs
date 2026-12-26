@@ -94,14 +94,18 @@ public sealed record OfloApplyModelRequest(
     [property: JsonPropertyName("manualSlots")] int? ManualSlots = null,
     [property: JsonPropertyName("kvCacheType")] string? KvCacheType = null,
     [property: JsonPropertyName("allowOllamaFallback")] bool AllowOllamaFallback = true,
-    [property: JsonPropertyName("restartEngine")] bool RestartEngine = true
+    [property: JsonPropertyName("restartEngine")] bool RestartEngine = true,
+    [property: JsonPropertyName("contextMode")] ContextWindowMode? ContextMode = null,
+    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null
 );
 
 public sealed record OfloApplySlotsRequest(
     [property: JsonPropertyName("mode")] SlotAllocationMode Mode,
     [property: JsonPropertyName("manualCount")] int? ManualCount = null,
     [property: JsonPropertyName("kvCacheType")] string? KvCacheType = null,
-    [property: JsonPropertyName("restartEngine")] bool RestartEngine = true
+    [property: JsonPropertyName("restartEngine")] bool RestartEngine = true,
+    [property: JsonPropertyName("contextMode")] ContextWindowMode? ContextMode = null,
+    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null
 );
 
 public sealed record OfloTrainingConfigResponse(
@@ -555,9 +559,11 @@ public sealed class OfloControlClient : IDisposable
         string? hostIp = null,
         int? monitorPort = null,
         string? bearerToken = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ContextWindowMode? contextMode = null,
+        int? manualContextTokens = null)
     {
-        var req = new OfloApplyModelRequest(tag, slotMode, manualSlots, kvCacheType, allowOllamaFallback, restartEngine);
+        var req = new OfloApplyModelRequest(tag, slotMode, manualSlots, kvCacheType, allowOllamaFallback, restartEngine, contextMode, manualContextTokens);
         return ApplyModelAsync(req, hostIp, monitorPort, bearerToken, ct);
     }
 
@@ -588,9 +594,11 @@ public sealed class OfloControlClient : IDisposable
         string? hostIp = null,
         int? monitorPort = null,
         string? bearerToken = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ContextWindowMode? contextMode = null,
+        int? manualContextTokens = null)
     {
-        var req = new OfloApplySlotsRequest(mode, manualCount, kvCacheType, restartEngine);
+        var req = new OfloApplySlotsRequest(mode, manualCount, kvCacheType, restartEngine, contextMode, manualContextTokens);
         return ApplySlotsAsync(req, hostIp, monitorPort, bearerToken, ct);
     }
 
@@ -1039,7 +1047,72 @@ public sealed class OfloControlClient : IDisposable
             ct: ct);
     }
 
+    public static ClusterTrainingPlanRequest BuildClusterTrainingPlanRequest(
+        OfloConfig? cfg,
+        bool hasPairedPeers = false,
+        bool? freshSessionOverride = null,
+        string? parallelismModeOverride = null,
+        string? trainerBackendOverride = null,
+        bool? containerEngineOverride = null,
+        bool? requireClusterOverride = null,
+        int? totalRounds = null)
+    {
+        var cluster = cfg?.Cluster ?? ClusterConfigDto.Default;
+        var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
+        var tr = cfg?.Training ?? TrainingSelectionConfig.Default;
+
+        string baseModel = !string.IsNullOrWhiteSpace(tr.BaseModelTag)
+            ? tr.BaseModelTag.Trim()
+            : (!string.IsNullOrWhiteSpace(cfg?.ActiveModel?.Tag) ? cfg!.ActiveModel.Tag.Trim() : "");
+        string method = tr.Method switch
+        {
+            TrainingMethod.Grpo => "grpo",
+            TrainingMethod.Dpo => "dpo",
+            _ => "sft"
+        };
+        var effParallelism = !string.IsNullOrWhiteSpace(parallelismModeOverride)
+            ? ClusterEnumExtensions.ParseParallelismMode(parallelismModeOverride)
+            : trainCfg.ParallelismMode;
+        string parallelismWire = effParallelism switch
+        {
+            ClusterParallelismMode.DataParallel => "data_parallel",
+            ClusterParallelismMode.PipelineModelParallel => "pipeline_model_parallel",
+            ClusterParallelismMode.Hybrid => "hybrid",
+            _ => "auto"
+        };
+        bool effectiveContainer = containerEngineOverride ?? trainCfg.ContainerEngine;
+        string effectiveBackend = ClusterTrainerBackendCatalog.Normalize(
+            !string.IsNullOrWhiteSpace(trainerBackendOverride) ? trainerBackendOverride : trainCfg.TrainerBackend);
+        bool effectiveRequireCluster = requireClusterOverride ?? trainCfg.EffectiveRequireCluster(hasPairedPeers);
+        bool effectiveAllowDegraded = !effectiveRequireCluster && (trainCfg.AllowDegradedSolo == true || !hasPairedPeers);
+        bool effectiveFresh = freshSessionOverride ?? trainCfg.FreshSession;
+
+        return new ClusterTrainingPlanRequest
+        {
+            BaseModel = string.IsNullOrWhiteSpace(baseModel) ? null : baseModel,
+            Method = method,
+            SyncStrategy = trainCfg.SyncStrategy,
+            ParallelismMode = parallelismWire,
+            ContainerEngine = effectiveContainer,
+            TrainerBackend = effectiveBackend,
+            RequireCluster = effectiveRequireCluster,
+            FreshSession = effectiveFresh,
+            AllowDegraded = effectiveAllowDegraded,
+            SyncEverySteps = Math.Clamp(trainCfg.SyncEverySteps > 0 ? trainCfg.SyncEverySteps : 8, 1, 256),
+            TotalRounds = totalRounds,
+            IncludeContributingHost = trainCfg.IncludeContributingHost
+        };
+    }
+
     public Task<OfloApiResult<ClusterTrainingActionResponse>> StopClusterTrainingAsync(
+        string? hostIp = null,
+        int? monitorPort = null,
+        string? bearerToken = null,
+        CancellationToken ct = default)
+        => StopClusterTrainingAsync(force: false, hostIp, monitorPort, bearerToken, ct);
+
+    public Task<OfloApiResult<ClusterTrainingActionResponse>> StopClusterTrainingAsync(
+        bool force,
         string? hostIp = null,
         int? monitorPort = null,
         string? bearerToken = null,
@@ -1048,7 +1121,7 @@ public sealed class OfloControlClient : IDisposable
         return SendClusterJsonAsync<ClusterTrainingActionResponse>(
             HttpMethod.Post,
             "/oflo/cluster/train/stop",
-            bodyObj: new { },
+            bodyObj: new { force },
             hostIpOverride: hostIp,
             monitorPortOverride: monitorPort,
             bearerTokenOverride: bearerToken,
@@ -1450,20 +1523,18 @@ public sealed class OfloControlClient : IDisposable
             using var doc = JsonDocument.Parse(rawBody);
             if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
-                if (doc.RootElement.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String)
+                foreach (string key in new[] { "clusterError", "cluster_error", "error", "detail", "message" })
                 {
-                    var s = errEl.GetString();
-                    if (!string.IsNullOrWhiteSpace(s)) return s;
-                }
-                if (doc.RootElement.TryGetProperty("message", out var msgEl) && msgEl.ValueKind == JsonValueKind.String)
-                {
-                    var s = msgEl.GetString();
-                    if (!string.IsNullOrWhiteSpace(s)) return s;
+                    if (doc.RootElement.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String)
+                    {
+                        var s = prop.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) return s.Trim();
+                    }
                 }
             }
         }
         catch { }
-        return rawBody.Length > 240 ? rawBody[..240] : rawBody;
+        return rawBody.Length > 512 ? rawBody[..512] : rawBody;
     }
 
     public void Dispose()

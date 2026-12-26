@@ -10,6 +10,13 @@ namespace LocalAideMonitor.Tests;
 public sealed class ThemeContrastTests
 {
     private static readonly string[] Surfaces = { "SurfaceCard", "SurfaceWindow", "SurfaceSidebar", "SurfaceCardElevated" };
+    private static readonly string[] OpaqueSurfaceKeys =
+    {
+        "SurfaceCardOpaqueColor",
+        "SurfaceWindowOpaqueColor",
+        "SurfaceSidebarOpaqueColor",
+        "SurfaceCardElevatedOpaqueColor"
+    };
 
     private static readonly string[] ForegroundTokens =
     {
@@ -20,34 +27,53 @@ public sealed class ThemeContrastTests
     };
 
     [Theory]
-    [InlineData("Colors.Light.xaml")]
-    [InlineData("Colors.Dark.xaml")]
-    public void AllForegroundAndSignalColors_PassWcagAA_AcrossAllSurfaces(string filename)
+    [InlineData("Colors.Light.xaml", "#FFFFFF", "#B4B4BE", "#000000")]
+    [InlineData("Colors.Dark.xaml", "#08080A", "#52525C", "#FFFFFF")]
+    public void AllForegroundAndSignalColors_PassWcagAA_AcrossGlassAndOpaqueSurfaces(
+        string filename,
+        string typicalBackdrop,
+        string worstMicaBackdrop,
+        string extremeBackdrop)
     {
         string themePath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Themes", filename));
         Assert.True(File.Exists(themePath), $"Missing theme dictionary at {themePath}");
 
-        var colors = ParseSolidBrushHexes(themePath);
+        var (rawColors, brushes) = ParseThemeColors(themePath);
 
         foreach (string fg in ForegroundTokens)
         {
-            Assert.True(colors.TryGetValue(fg, out string? fgHex), $"Missing {fg} in {filename}");
+            Assert.True(brushes.TryGetValue(fg, out string? fgHex), $"Missing {fg} in {filename}");
             foreach (string bg in Surfaces)
             {
-                Assert.True(colors.TryGetValue(bg, out string? bgHex), $"Missing {bg} in {filename}");
-                double cr = ContrastAudit.ContrastRatio(fgHex!, bgHex!);
-                Assert.True(cr >= 4.5, $"{filename}: {fg} ({fgHex}) vs {bg} ({bgHex}) CR={cr:F2} < 4.50");
+                Assert.True(brushes.TryGetValue(bg, out string? bgHex), $"Missing {bg} in {filename}");
+                double worstCr = ContrastAudit.WorstCaseContrastRatio(fgHex!, bgHex!, typicalBackdrop, worstMicaBackdrop, extremeBackdrop);
+                Assert.True(worstCr >= 4.5, $"{filename} (Glass): {fg} ({fgHex}) vs {bg} ({bgHex}) worst-case CR={worstCr:F2} < 4.50");
+            }
+
+            foreach (string opaqueBgKey in OpaqueSurfaceKeys)
+            {
+                Assert.True(rawColors.TryGetValue(opaqueBgKey, out string? opaqueBgHex), $"Missing {opaqueBgKey} in {filename}");
+                double opaqueCr = ContrastAudit.ContrastRatio(fgHex!, opaqueBgHex!);
+                Assert.True(opaqueCr >= 4.5, $"{filename} (Reduce Transparency): {fg} ({fgHex}) vs {opaqueBgKey} ({opaqueBgHex}) CR={opaqueCr:F2} < 4.50");
             }
         }
 
-        double ctaCr = ContrastAudit.ContrastRatio(colors["OnAccentText"], colors["AccentButtonBg"]);
+        double ctaCr = ContrastAudit.ContrastRatio(brushes["OnAccentText"], brushes["AccentButtonBg"]);
         Assert.True(ctaCr >= 4.5, $"{filename}: OnAccentText vs AccentButtonBg CR={ctaCr:F2} < 4.50");
 
-        double invCr = ContrastAudit.ContrastRatio(colors["TerminalInvertFg"], colors["TerminalInvertBg"]);
+        double invCr = ContrastAudit.ContrastRatio(brushes["TerminalInvertFg"], brushes["TerminalInvertBg"]);
         Assert.True(invCr >= 4.5, $"{filename}: TerminalInvertFg vs TerminalInvertBg CR={invCr:F2} < 4.50");
+
+        double warnGlassCr = ContrastAudit.WorstCaseContrastRatio(
+            brushes["SignalWarning"], brushes["TintWarningBg"], typicalBackdrop, worstMicaBackdrop);
+        Assert.True(warnGlassCr >= 4.5, $"{filename} (Glass): SignalWarning vs TintWarningBg CR={warnGlassCr:F2} < 4.50");
+
+        double warnOpaqueCr = ContrastAudit.ContrastRatio(
+            brushes["SignalWarning"], rawColors["TintWarningBgOpaqueColor"]);
+        Assert.True(warnOpaqueCr >= 4.5, $"{filename} (Opaque): SignalWarning vs TintWarningBgOpaqueColor CR={warnOpaqueCr:F2} < 4.50");
     }
 
-    private static Dictionary<string, string> ParseSolidBrushHexes(string xamlPath)
+    private static (Dictionary<string, string> RawColors, Dictionary<string, string> Brushes) ParseThemeColors(string xamlPath)
     {
         var doc = XDocument.Load(xamlPath);
         XNamespace wpfx = "http://schemas.microsoft.com/winfx/2006/xaml";
@@ -77,6 +103,6 @@ public sealed class ThemeContrastTests
             if (col.StartsWith("#", StringComparison.Ordinal))
                 brushes[key] = col;
         }
-        return brushes;
+        return (rawColors, brushes);
     }
 }

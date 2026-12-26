@@ -88,10 +88,10 @@ public partial class GitHubContributionCalendar : UserControl
         int totalDays = today.DayNumber - gridStart.DayNumber + 1;
         int numWeeks = Math.Max(1, (totalDays + 6) / 7);
 
-        double availW = w - PadLeft - 4;
-        double step = Math.Clamp(availW / numWeeks, 7.0, 15.0);
-        double gap = Math.Max(1.5, Math.Round(step * 0.22));
-        double cell = Math.Max(4.5, step - gap);
+        double availW = w - PadLeft - 2;
+        double step = Math.Clamp(availW / numWeeks, 7.0, 24.0);
+        double gap = Math.Max(2.0, Math.Round(step * 0.20));
+        double cell = Math.Max(5.0, step - gap);
 
         CalendarCanvas.Height = PadTop + 7 * step + 4;
 
@@ -143,8 +143,8 @@ public partial class GitHubContributionCalendar : UserControl
                 {
                     Width = rCell,
                     Height = rCell,
-                    RadiusX = 0,
-                    RadiusY = 0,
+                    RadiusX = 3,
+                    RadiusY = 3,
                     Fill = palette[level]
                 };
                 Canvas.SetLeft(rect, rx);

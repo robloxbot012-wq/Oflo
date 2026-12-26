@@ -40,18 +40,21 @@ public sealed record ClusterBannerPresentation(
     string BackgroundResourceKey
 );
 
-public partial class ClusterSettingsPanel : UserControl
+public partial class NetworkClusterSettingsPanel : UserControl
 {
     private static readonly JsonSerializerOptions PairJsonOpts = new()
     {
         PropertyNameCaseInsensitive = true
     };
 
+    private static readonly int?[] ClusterContextOptions = { null, 8192, 16384, 32768, 65536, 131072 };
+
     private OfloConfigStore? _configStore;
     private OfloControlClient? _controlClient;
     private ClusterDaemonService? _daemonService;
     private LanDiscoveryService? _discoveryService;
     private LanPairingManager? _pairingManager;
+    private EngineOrchestratorService? _engineOrchestrator;
     private LanPairingManager? _subscribedPairingManager;
     private OfloConfigStore? _subscribedConfigStore;
     private StatsPoller? _subscribedPoller;
@@ -59,8 +62,11 @@ public partial class ClusterSettingsPanel : UserControl
     private DateTimeOffset? _activePinExpiresUtc;
     private bool _suppressUiEvents = true;
     private bool _hasPendingLocalEdits;
+    private bool _isAdvancedMode;
     private ClusterMachineRole _nodeMode = ClusterMachineRole.Server;
     private bool _contributeHostHardware = true;
+    private ContextWindowMode _selectedClusterContextMode = ContextWindowMode.Auto;
+    private int? _selectedClusterManualCtx;
     private ClusterStatusSnapshot? _lastStatus;
     private List<StorageDriveProfileDto> _knownDrives = new();
 
@@ -71,10 +77,26 @@ public partial class ClusterSettingsPanel : UserControl
 
     public event Action<OfloConfig>? ConfigUpdated;
 
-    public ClusterSettingsPanel()
+    public NetworkClusterSettingsPanel()
     {
         _suppressUiEvents = true;
         InitializeComponent();
+        ClusterContextSegmented.SetItems("Auto", "8K", "16K", "32K", "64K", "128K");
+        ClusterContextSegmented.SelectionChanged += idx =>
+        {
+            if (_suppressUiEvents) return;
+            if (idx <= 0 || idx >= ClusterContextOptions.Length)
+            {
+                _selectedClusterContextMode = ContextWindowMode.Auto;
+                _selectedClusterManualCtx = null;
+            }
+            else
+            {
+                _selectedClusterContextMode = ContextWindowMode.Manual;
+                _selectedClusterManualCtx = ClusterContextOptions[idx];
+            }
+            UpdateClusterContextUi(_configStore?.Load() ?? OfloConfig.Default);
+        };
         SelectTransportModeInCombo(ClusterTransportMode.Auto);
         _pinTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _pinTimer.Tick += (_, _) => UpdateClusterPinCountdown();
@@ -87,7 +109,8 @@ public partial class ClusterSettingsPanel : UserControl
         OfloControlClient? controlClient = null,
         ClusterDaemonService? daemonService = null,
         LanDiscoveryService? discoveryService = null,
-        LanPairingManager? pairingManager = null)
+        LanPairingManager? pairingManager = null,
+        EngineOrchestratorService? engineOrchestrator = null)
     {
         UnsubscribeLiveEvents();
         _configStore = configStore;
@@ -95,8 +118,20 @@ public partial class ClusterSettingsPanel : UserControl
         _daemonService = daemonService;
         _discoveryService = discoveryService;
         _pairingManager = pairingManager ?? App.Instance?.PairingManager ?? App.Instance?.StatsPoller?.PairingManager;
+        _engineOrchestrator = engineOrchestrator ?? App.Instance?.EngineOrchestrator;
         SubscribeLiveEvents();
         RefreshView();
+    }
+
+    public void SetAdvancedMode(bool isAdvanced)
+    {
+        _isAdvancedMode = isAdvanced;
+        if (_configStore != null)
+        {
+            var cfg = _configStore.Load();
+            ApplyViewState(cfg);
+            UpdateTradeoffBanners(cfg);
+        }
     }
 
     private void SubscribeLiveEvents()
@@ -153,7 +188,17 @@ public partial class ClusterSettingsPanel : UserControl
         Dispatcher.BeginInvoke(() =>
         {
             if (_suppressUiEvents) return;
-            RefreshClusterPairCard(cfg, cfg.Cluster ?? ClusterConfigDto.Default);
+            var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+            _suppressUiEvents = true;
+            try
+            {
+                SyncContextWindowFromConfig(cfg);
+                UpdateRoleAndLinkToggleVisuals(cfg, cluster);
+                ApplyViewState(cfg);
+                UpdateTradeoffBanners(cfg);
+            }
+            finally { _suppressUiEvents = false; }
+            RefreshClusterPairCard(cfg, cluster);
         });
     }
 
@@ -295,7 +340,8 @@ public partial class ClusterSettingsPanel : UserControl
             _nodeMode = cluster.NodeMode;
             _contributeHostHardware = cluster.ContributeHostHardware;
             SelectTransportModeInCombo(cluster.TransportMode);
-            UpdateRoleAndLinkToggleVisuals(cluster);
+            SyncContextWindowFromConfig(cfg);
+            UpdateRoleAndLinkToggleVisuals(cfg, cluster);
             UpdateClusterTrainingSummaryPill(cfg, cluster);
             AutoRolesBox.IsChecked = cluster.AutoRoleAssignment;
             AutoHaldaBox.IsChecked = cluster.AutoHaldaPlacement;
@@ -303,6 +349,18 @@ public partial class ClusterSettingsPanel : UserControl
             AutoBinaryRelayBox.IsChecked = cluster.AutoBinaryRelay;
             if (ForcePipelinePoolBox != null)
                 ForcePipelinePoolBox.IsChecked = cluster.ForcePipelinePool;
+            var trainCfg = cluster.Training ?? ClusterTrainingConfigDto.Default;
+            bool hasPairedPeers = cfg.LanHost != null
+                || (cluster.ManualPeerIps is { Count: > 0 })
+                || (cluster.PeerOverrides is { Count: > 0 })
+                || (_lastStatus?.Peers is { Count: >= 2 })
+                || (_pairingManager?.GetPairedClients().Count > 0);
+            if (ContainerTrainingEngineBox != null)
+                ContainerTrainingEngineBox.IsChecked = trainCfg.ContainerEngine;
+            SelectTrainerBackendInCombo(trainCfg.TrainerBackend);
+            if (ClusterRequireClusterBox != null)
+                ClusterRequireClusterBox.IsChecked = trainCfg.EffectiveRequireCluster(hasPairedPeers);
+            UpdateContainerEngineStatusPill(_lastStatus, trainCfg);
             AutoFastestDriveBox.IsChecked = cluster.FastestDriveAuto;
             ManualDriveCombo.IsEnabled = !cluster.FastestDriveAuto;
             if (ModelCacheCapBox != null)
@@ -315,6 +373,8 @@ public partial class ClusterSettingsPanel : UserControl
                 || cluster.PeerOverrides.Any(p => p.ManualWifiOverride)
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+            ApplyViewState(cfg);
+            UpdateTradeoffBanners(cfg);
         }
         finally
         {
@@ -325,6 +385,122 @@ public partial class ClusterSettingsPanel : UserControl
         RefreshClusterPairCard(cfg, cluster);
         PopulateLocalDrivesFallback(cluster, cfg.ActiveModel?.SizeBytes ?? 0);
         _ = EnsureActiveAndPollStatusAsync();
+    }
+
+    private void SyncContextWindowFromConfig(OfloConfig cfg)
+    {
+        var slots = cfg.Slots ?? SlotConfig.DefaultAuto;
+        _selectedClusterContextMode = slots.ContextMode;
+        _selectedClusterManualCtx = slots.ContextMode == ContextWindowMode.Manual
+            ? (slots.ManualContextTokens ?? slots.KvPerSlotTokens)
+            : null;
+        int idx = 0;
+        if (_selectedClusterContextMode == ContextWindowMode.Manual && _selectedClusterManualCtx.HasValue)
+        {
+            int bestIdx = 1;
+            int bestDist = int.MaxValue;
+            for (int i = 1; i < ClusterContextOptions.Length; i++)
+            {
+                int opt = ClusterContextOptions[i]!.Value;
+                int dist = Math.Abs(opt - _selectedClusterManualCtx.Value);
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestIdx = i;
+                }
+            }
+            idx = bestIdx;
+        }
+        ClusterContextSegmented.SelectIndex(idx, raiseEvent: false);
+        UpdateClusterContextUi(cfg);
+    }
+
+    private void UpdateClusterContextUi(OfloConfig cfg)
+    {
+        int nativeMax = cfg.ActiveModel?.NativeContextLength > 0 ? cfg.ActiveModel.NativeContextLength : 131072;
+        if (ClusterContextSummaryText != null)
+        {
+            if (_selectedClusterContextMode == ContextWindowMode.Auto || !_selectedClusterManualCtx.HasValue)
+            {
+                int resolved = cfg.Slots?.KvPerSlotTokens > 0 ? cfg.Slots.KvPerSlotTokens : 32768;
+                ClusterContextSummaryText.Text = $"Auto ({resolved / 1024}K) · synced with Models";
+            }
+            else
+            {
+                int clamped = VramSlotCalculator.ClampManualContext(_selectedClusterManualCtx.Value, nativeMax);
+                ClusterContextSummaryText.Text = $"Manual ({clamped / 1024}K) · synced with Models";
+            }
+        }
+        if (ClusterContextTradeoffBanner != null)
+        {
+            ClusterContextTradeoffBanner.Content = OptionTradeoffCatalog.ForContextWindow(
+                _selectedClusterContextMode,
+                _selectedClusterManualCtx,
+                nativeMax,
+                VramFitStatus.FitsVram);
+        }
+    }
+
+    private void ApplyViewState(OfloConfig cfg)
+    {
+        bool hasPairedHost = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+        var view = NetworkClusterViewState.Compute(cfg, _isAdvancedMode, hasPairedHost);
+
+        if (MultiNodePoolPanel != null)
+            MultiNodePoolPanel.Visibility = view.ShowMultiNodePoolSwitch ? Visibility.Visible : Visibility.Collapsed;
+        if (ClusterContributeHostPanel != null)
+            ClusterContributeHostPanel.Visibility = view.ShowContributeHardwareToggle ? Visibility.Visible : Visibility.Collapsed;
+        if (NetworkLinkModeCard != null)
+            NetworkLinkModeCard.Visibility = view.ShowNetworkLinkMode ? Visibility.Visible : Visibility.Collapsed;
+        if (AdvancedTransportSection != null)
+            AdvancedTransportSection.Visibility = view.ShowAdvancedTransportSection ? Visibility.Visible : Visibility.Collapsed;
+        if (ClusterPairCard != null)
+            ClusterPairCard.Visibility = (view.ShowServerPairingCard || view.ShowClientPairingCard) ? Visibility.Visible : Visibility.Collapsed;
+        if (ClusterServerPairPanel != null)
+            ClusterServerPairPanel.Visibility = view.ShowServerPairingCard ? Visibility.Visible : Visibility.Collapsed;
+        if (ClusterHostPairPanel != null)
+            ClusterHostPairPanel.Visibility = view.ShowClientPairingCard ? Visibility.Visible : Visibility.Collapsed;
+        if (ClusterContextCard != null)
+            ClusterContextCard.Visibility = view.ShowSyncedContextCard ? Visibility.Visible : Visibility.Collapsed;
+        if (ClusterPeerPoolCard != null)
+            ClusterPeerPoolCard.Visibility = view.ShowPeerPoolSummary ? Visibility.Visible : Visibility.Collapsed;
+        if (AdvancedHardwareCard != null)
+            AdvancedHardwareCard.Visibility = view.ShowAdvancedClusterSection ? Visibility.Visible : Visibility.Collapsed;
+        if (AdvancedAutoEngineSection != null)
+            AdvancedAutoEngineSection.Visibility = view.ShowAdvancedAutoEngineSection ? Visibility.Visible : Visibility.Collapsed;
+        if (AdvancedStorageLeaseSection != null)
+            AdvancedStorageLeaseSection.Visibility = view.ShowAdvancedStorageLeaseSection ? Visibility.Visible : Visibility.Collapsed;
+        if (AdvancedRooflineCard != null)
+            AdvancedRooflineCard.Visibility = view.ShowAdvancedRooflineSection ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateTradeoffBanners(OfloConfig cfg)
+    {
+        var cluster = cfg.Cluster ?? ClusterConfigDto.Default;
+        string linkKey = NetworkClusterViewState.ResolveBasicLinkModeKey(cfg);
+        if (LinkModeTradeoffBanner != null)
+            LinkModeTradeoffBanner.Content = OptionTradeoffCatalog.ForNetworkLinkMode(linkKey);
+
+        if (FastestDriveTradeoffBanner != null)
+            FastestDriveTradeoffBanner.Content = OptionTradeoffCatalog.ForClusterAutoFlag("autoFastestDrive", cluster.FastestDriveAuto);
+
+        if (AutoEngineTradeoffBanner != null)
+        {
+            OptionTradeoff? activeTradeoff = null;
+            if (cluster.ForcePipelinePool)
+                activeTradeoff = OptionTradeoffCatalog.ForClusterAutoFlag("forcePipelinePool", true);
+            else if (!cluster.AutoRoleAssignment)
+                activeTradeoff = OptionTradeoffCatalog.ForClusterAutoFlag("autoRoles", false);
+            else if (!cluster.AutoHaldaPlacement)
+                activeTradeoff = OptionTradeoffCatalog.ForClusterAutoFlag("autoHalda", false);
+            else if (!cluster.AutoBinaryRelay)
+                activeTradeoff = OptionTradeoffCatalog.ForClusterAutoFlag("autoBinaryRelay", false);
+            else if (!cluster.AutoSpeculativeNetcode)
+                activeTradeoff = OptionTradeoffCatalog.ForClusterAutoFlag("autoNetcode", false);
+            AutoEngineTradeoffBanner.Content = activeTradeoff;
+        }
+
+        UpdateClusterContextUi(cfg);
     }
 
     public void StopTimers()
@@ -342,7 +518,7 @@ public partial class ClusterSettingsPanel : UserControl
         {
             ClusterCoordIpBox.Text = last.Ip;
             ClusterCoordPinBox?.Focus();
-            SetFeedback($"Pre-filled last Main Server PC ({last.Ip}). Enter a 6-digit PIN from the Main Server and click [ CONNECT ].", isError: false);
+            SetFeedback($"Pre-filled last Main Server PC ({last.Ip}). Enter a 6-digit PIN from the Main Server and click Connect.", isError: false);
         }
     }
 
@@ -393,6 +569,18 @@ public partial class ClusterSettingsPanel : UserControl
             parsedLeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(ttlVal);
         }
 
+        var curTrain = curCluster.Training ?? ClusterTrainingConfigDto.Default;
+        bool nextContainerEngine = ContainerTrainingEngineBox != null
+            ? ContainerTrainingEngineBox.IsChecked != false
+            : curTrain.ContainerEngine;
+        string nextTrainerBackend = ReadSelectedTrainerBackend();
+        bool nextRequireCluster = ClusterRequireClusterBox != null
+            ? ClusterRequireClusterBox.IsChecked == true
+            : curTrain.RequireCluster;
+        bool? nextAllowDegraded = ClusterRequireClusterBox != null
+            ? (!nextRequireCluster)
+            : curTrain.AllowDegradedSolo;
+
         var nextCluster = curCluster with
         {
             NodeMode = _nodeMode,
@@ -406,7 +594,14 @@ public partial class ClusterSettingsPanel : UserControl
             AutoBinaryRelay = AutoBinaryRelayBox.IsChecked != false,
             ForcePipelinePool = ForcePipelinePoolBox?.IsChecked == true,
             ModelCacheCapGb = parsedCacheCapGb,
-            LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(parsedLeaseTtlSec)
+            LeaseTtlSec = ClusterConfigDto.ClampLeaseTtlSec(parsedLeaseTtlSec),
+            Training = curTrain with
+            {
+                ContainerEngine = nextContainerEngine,
+                TrainerBackend = nextTrainerBackend,
+                RequireCluster = nextRequireCluster,
+                AllowDegradedSolo = nextAllowDegraded
+            }
         };
 
         var (saved, changed) = _configStore.SaveConfig(cur with { Cluster = nextCluster }, projectCompatFiles: true);
@@ -712,7 +907,8 @@ public partial class ClusterSettingsPanel : UserControl
             LeaseTtlSec = primary.LeaseTtlSec ?? secondary.LeaseTtlSec,
             LastStalenessTau = primary.LastStalenessTau ?? secondary.LastStalenessTau,
             DeltaCompressionRatio = primary.DeltaCompressionRatio ?? secondary.DeltaCompressionRatio,
-            AutoReroutedReason = !string.IsNullOrWhiteSpace(primary.AutoReroutedReason) ? primary.AutoReroutedReason : secondary.AutoReroutedReason
+            AutoReroutedReason = !string.IsNullOrWhiteSpace(primary.AutoReroutedReason) ? primary.AutoReroutedReason : secondary.AutoReroutedReason,
+            DeviceBackend = !string.IsNullOrWhiteSpace(primary.DeviceBackend) ? primary.DeviceBackend : secondary.DeviceBackend
         };
     }
 
@@ -889,6 +1085,27 @@ public partial class ClusterSettingsPanel : UserControl
         }
         string daemonErr = !string.IsNullOrWhiteSpace(extraError) ? extraError! : (_daemonService?.LastError ?? "");
         var extraErrors = new List<string>();
+        if (!string.IsNullOrWhiteSpace(status?.ClusterError))
+            extraErrors.Add(status!.ClusterError!.Trim());
+        if (!string.IsNullOrWhiteSpace(status?.Training?.ClusterError))
+            extraErrors.Add(status!.Training!.ClusterError!.Trim());
+        else if (!string.IsNullOrWhiteSpace(status?.Training?.LastError))
+            extraErrors.Add(status!.Training!.LastError!.Trim());
+        if (!string.IsNullOrWhiteSpace(status?.Training?.DegradedSoloReason))
+            extraErrors.Add($"Degraded Solo: {status!.Training!.DegradedSoloReason!.Trim()}");
+        else if (!string.IsNullOrWhiteSpace(status?.DegradedSoloReason))
+            extraErrors.Add($"Degraded Solo: {status!.DegradedSoloReason!.Trim()}");
+        if (status?.Training?.Devices is { Count: > 0 })
+        {
+            foreach (var d in status.Training.Devices)
+            {
+                if (d != null && (!string.IsNullOrWhiteSpace(d.Error) || !d.Healthy))
+                {
+                    string h = !string.IsNullOrWhiteSpace(d.Hostname) ? d.Hostname.Trim() : d.NodeId.Trim();
+                    extraErrors.Add($"{h}: {(string.IsNullOrWhiteSpace(d.Error) ? "unhealthy" : d.Error!.Trim())}");
+                }
+            }
+        }
         if (status?.ClusterErrors is { Count: > 0 })
             extraErrors.AddRange(status.ClusterErrors);
         if (!string.IsNullOrWhiteSpace(status?.LocalWorkerError))
@@ -1001,9 +1218,9 @@ public partial class ClusterSettingsPanel : UserControl
             var card = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(8, 5, 8, 5),
-                Margin = new Thickness(0, 0, 0, 4)
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 0, 0, 5)
             };
             card.SetResourceReference(Border.BackgroundProperty, isTransitional ? "TintWarningBg" : "SurfaceWindow");
             card.SetResourceReference(Border.BorderBrushProperty, borderTone);
@@ -1035,7 +1252,8 @@ public partial class ClusterSettingsPanel : UserControl
                         node.AsyncReplica,
                         node.LastStalenessTau,
                         node.LeaseTtlSec,
-                        node.DeltaCompressionRatio));
+                        node.DeltaCompressionRatio,
+                        node.DeviceBackend));
             card.ToolTip = isFatalErr
                 ? $"{node.MachineName} · {node.GpuName}\nERROR: {conciseMsg}"
                 : (isTransitional
@@ -1126,123 +1344,116 @@ public partial class ClusterSettingsPanel : UserControl
         TextBlock tagline,
         bool selected)
     {
+        badge.Visibility = Visibility.Collapsed;
         if (selected)
         {
-            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceControl");
+            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceControlHover");
             cardBtn.SetResourceReference(Control.BorderBrushProperty, "BorderActive");
-            cardBtn.BorderThickness = new Thickness(2);
-            cardBtn.Padding = new Thickness(9, 7, 9, 7);
-            badge.SetResourceReference(Border.BackgroundProperty, "TerminalInvertBg");
-            badge.SetResourceReference(Border.BorderBrushProperty, "BorderActive");
-            badgeText.Text = "[ SELECTED ]";
-            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TerminalInvertFg");
+            cardBtn.BorderThickness = new Thickness(1.5);
+            cardBtn.Padding = new Thickness(11.5, 9.5, 11.5, 9.5);
             title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
             tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         }
         else
         {
-            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceWindow");
-            cardBtn.SetResourceReference(Control.BorderBrushProperty, "BorderHairline");
+            cardBtn.SetResourceReference(Control.BackgroundProperty, "SurfaceControl");
+            cardBtn.SetResourceReference(Control.BorderBrushProperty, "GlassCardBorder");
             cardBtn.BorderThickness = new Thickness(1);
-            cardBtn.Padding = new Thickness(10, 8, 10, 8);
-            badge.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
-            badge.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
-            badgeText.Text = "[ SELECT ]";
-            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
+            cardBtn.Padding = new Thickness(12, 10, 12, 10);
             title.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
             tagline.SetResourceReference(TextBlock.ForegroundProperty, "TextTertiary");
         }
     }
 
-    private void UpdateRoleAndLinkToggleVisuals(ClusterConfigDto cluster)
+    private void UpdateRoleAndLinkToggleVisuals(OfloConfig cfg, ClusterConfigDto cluster)
     {
-        bool isServer = cluster.EffectiveIsServer();
-        if (ClusterRoleServerBtn != null && ClusterRoleHostBtn != null)
+        var mode = NetworkClusterViewState.ResolveMachineMode(cfg);
+        bool isStandalone = mode == BasicMachineMode.ThisPcOnly;
+        bool isServer = mode == BasicMachineMode.MainServer;
+        bool isHost = mode == BasicMachineMode.ClientOrHost;
+        bool isMultiNode = cfg.Role == OfloRole.Cluster && cluster.Enabled;
+
+        if (ModeStandaloneBtn != null && ClusterRoleServerBtn != null && ClusterRoleHostBtn != null)
         {
+            StyleChoiceCard(ModeStandaloneBtn, ModeStandaloneBadge, ModeStandaloneBadgeText, ModeStandaloneTitle, ModeStandaloneTagline, isStandalone);
             StyleChoiceCard(ClusterRoleServerBtn, ClusterRoleServerBadge, ClusterRoleServerBadgeText, ClusterRoleServerTitle, ClusterRoleServerTagline, isServer);
-            StyleChoiceCard(ClusterRoleHostBtn, ClusterRoleHostBadge, ClusterRoleHostBadgeText, ClusterRoleHostTitle, ClusterRoleHostTagline, !isServer);
+            StyleChoiceCard(ClusterRoleHostBtn, ClusterRoleHostBadge, ClusterRoleHostBadgeText, ClusterRoleHostTitle, ClusterRoleHostTagline, isHost);
         }
 
-        if (ClusterContributeHostPanel != null)
-            ClusterContributeHostPanel.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
-        if (ClusterServerPrimaryNote != null)
-            ClusterServerPrimaryNote.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
-
-        if (ClusterRoleSummaryText != null)
+        if (MultiNodePoolToggle != null)
+            MultiNodePoolToggle.IsChecked = isMultiNode;
+        if (MultiNodePoolStatusBadge != null && MultiNodePoolStatusText != null)
         {
-            ClusterRoleSummaryText.Text = isServer
-                ? "MACHINE ROLE: SERVER (Main AI Server) — Always contributes primary GPU & RAM and dictates the unified model catalog for all paired Host PCs."
-                : (cluster.ContributeHostHardware
-                    ? "MACHINE ROLE: HOST (Contributing GPU & RAM)"
-                    : "MACHINE ROLE: HOST (Consume Only — GPU Excluded)");
+            MultiNodePoolStatusText.Text = isMultiNode ? "Multi-Node On" : "Single Server";
+            MultiNodePoolStatusBadge.Background = Brushes.Transparent;
+            MultiNodePoolStatusBadge.BorderBrush = Brushes.Transparent;
+            MultiNodePoolStatusText.SetResourceReference(TextBlock.ForegroundProperty, isMultiNode ? "SignalLocal" : "TextSecondary");
         }
 
+        bool contrib = cfg.Role == OfloRole.Cluster && cluster.ContributeHostHardware;
         if (ClusterContributeHostBox != null)
-        {
-            ClusterContributeHostBox.IsChecked = cluster.ContributeHostHardware;
-        }
+            ClusterContributeHostBox.IsChecked = contrib;
         if (ClusterContributeStatusBadge != null && ClusterContributeStatusText != null)
         {
-            bool contrib = cluster.ContributeHostHardware;
-            ClusterContributeStatusText.Text = contrib ? "POOL ON" : "EXCLUDED";
-            ClusterContributeStatusBadge.SetResourceReference(Border.BackgroundProperty, contrib ? "TintLocalBg" : "TintWarningBg");
-            ClusterContributeStatusBadge.SetResourceReference(Border.BorderBrushProperty, contrib ? "SignalLocal" : "SignalWarning");
-            ClusterContributeStatusText.SetResourceReference(TextBlock.ForegroundProperty, contrib ? "SignalLocal" : "SignalWarning");
+            ClusterContributeStatusText.Text = contrib ? "Pool On" : "Client Only";
+            ClusterContributeStatusBadge.Background = Brushes.Transparent;
+            ClusterContributeStatusBadge.BorderBrush = Brushes.Transparent;
+            ClusterContributeStatusText.SetResourceReference(TextBlock.ForegroundProperty, contrib ? "SignalLocal" : "TextSecondary");
         }
         if (ClusterContributeHintText != null)
         {
-            ClusterContributeHintText.Text = cluster.ContributeHostHardware
-                ? "ON — Pools THIS PC's GPU & RAM alongside the Main Server PC + contributing PCs with combined VRAM. Changes take effect immediately."
-                : "OFF — Dashboard, Local Inference, and pool show ONLY the Main Server PC + dedicated cluster-only PCs (OfloNode). Your local Host PC GPU & RAM are strictly excluded.";
+            ClusterContributeHintText.Text = contrib
+                ? "Pools this PC's GPU and RAM alongside the Main Server and other contributing peers."
+                : "Connects as a lightweight Client using the Main Server's GPUs with zero local GPU load.";
         }
 
-        bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
-        bool isWifi = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
-        bool isLan = !isEth && !isWifi;
-        if (ClusterLinkLanBtn != null && ClusterLinkEthBtn != null)
+        if (ClusterRoleSummaryText != null)
         {
-            StyleChoiceCard(ClusterLinkLanBtn, ClusterLinkLanBadge, ClusterLinkLanBadgeText, ClusterLinkLanTitle, ClusterLinkLanTagline, isLan);
-            StyleChoiceCard(ClusterLinkEthBtn, ClusterLinkEthBadge, ClusterLinkEthBadgeText, ClusterLinkEthTitle, ClusterLinkEthTagline, isEth);
+            ClusterRoleSummaryText.Text = mode switch
+            {
+                BasicMachineMode.ThisPcOnly => "This PC runs standalone with local GPU acceleration and zero network listeners.",
+                BasicMachineMode.MainServer => isMultiNode
+                    ? "Main Server with Multi-Node Pool active. Dictates the unified model catalog and coordinates pooled GPUs."
+                    : "Main Server hosting unified models over your private LAN. Enable Multi-Node GPU Pool to combine hardware across PCs.",
+                _ => contrib
+                    ? "Workstation Host contributing local GPU and RAM to the paired Main Server's cluster pool."
+                    : "Client PC syncing unified models and live metrics from your paired Main Server."
+            };
         }
+
+        string linkKey = NetworkClusterViewState.ResolveBasicLinkModeKey(cfg);
+        if (ClusterLinkAutoBtn != null)
+            StyleChoiceCard(ClusterLinkAutoBtn, ClusterLinkAutoBadge, ClusterLinkAutoBadgeText, ClusterLinkAutoTitle, ClusterLinkAutoTagline, linkKey == "auto");
+        if (ClusterLinkEthBtn != null)
+            StyleChoiceCard(ClusterLinkEthBtn, ClusterLinkEthBadge, ClusterLinkEthBadgeText, ClusterLinkEthTitle, ClusterLinkEthTagline, linkKey == "ethernet");
+        if (ClusterLinkLanBtn != null)
+            StyleChoiceCard(ClusterLinkLanBtn, ClusterLinkLanBadge, ClusterLinkLanBadgeText, ClusterLinkLanTitle, ClusterLinkLanTagline, linkKey == "mixed");
         if (ClusterLinkWifiBtn != null)
-        {
-            StyleChoiceCard(ClusterLinkWifiBtn, ClusterLinkWifiBadge, ClusterLinkWifiBadgeText, ClusterLinkWifiTitle, ClusterLinkWifiTagline, isWifi);
-        }
+            StyleChoiceCard(ClusterLinkWifiBtn, ClusterLinkWifiBadge, ClusterLinkWifiBadgeText, ClusterLinkWifiTitle, ClusterLinkWifiTagline, linkKey == "wifi");
     }
 
     private void RefreshClusterPairCard(OfloConfig cfg, ClusterConfigDto cluster)
     {
-        bool isServer = cluster.EffectiveIsServer();
-        bool isEth = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Ethernet;
-        bool isWifi = cluster.NetworkLinkMode == ClusterNetworkLinkMode.Wifi;
+        var machineMode = NetworkClusterViewState.ResolveMachineMode(cfg);
+        bool isServer = machineMode == BasicMachineMode.MainServer;
+        string linkKey = NetworkClusterViewState.ResolveBasicLinkModeKey(cfg);
+        bool isEth = linkKey == "ethernet";
+        bool isWifi = linkKey == "wifi";
 
         if (ClusterPairHeaderText != null)
-            ClusterPairHeaderText.Text = isEth
-                ? "[ 3. CONNECT & PAIR — ETHERNET ]"
-                : (isWifi ? "[ 3. CONNECT & PAIR — WI-FI ]" : "[ 3. CONNECT & PAIR — LAN ]");
+            ClusterPairHeaderText.Text = "Connect & Pair";
         if (ClusterPairSubtitleText != null)
-            ClusterPairSubtitleText.Text = isEth
-                ? "Direct Ethernet-to-Ethernet cable (169.254.0.0/16) or wired Ethernet switch pairing. Keeps Wi-Fi free for internet."
-                : (isWifi
-                    ? "Wireless private RFC1918 Wi-Fi LAN pairing with 25s jitter-tolerant lease, lossless zstd deltas & bounded-async training."
-                    : "Private RFC1918 LAN pairing across wired Ethernet & Wi-Fi (Hybrid wired 1F1B/DiLoCo + Wi-Fi async/offload).");
+            ClusterPairSubtitleText.Text = "Pair Main Server and Client or Host PCs over Ethernet or Wi-Fi — both work together automatically.";
         if (ClusterPairModeBadgeText != null)
-            ClusterPairModeBadgeText.Text = isEth ? "ETHERNET MODE" : (isWifi ? "WI-FI MODE" : "LAN MODE");
-
-        if (ClusterServerPairPanel != null)
-            ClusterServerPairPanel.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
-        if (ClusterHostPairPanel != null)
-            ClusterHostPairPanel.Visibility = isServer ? Visibility.Collapsed : Visibility.Visible;
+            ClusterPairModeBadgeText.Text = "Ethernet + Wi-Fi";
 
         if (ClusterLocalIpsLabel != null)
-            ClusterLocalIpsLabel.Text = isEth
-                ? "MAIN SERVER ETHERNET IPS"
-                : (isWifi ? "MAIN SERVER WI-FI IPS" : "MAIN SERVER LAN IPS");
+            ClusterLocalIpsLabel.Text = "Active Interfaces (Ethernet & Wi-Fi)";
 
         var discoveryIfaces = LanAddressPolicy.GetDiscoveryInterfaces(
-            ethernetOnly: isEth,
-            includeWiredLinkLocal: isEth || cluster.TransportMode.AllowsWiredLinkLocal(),
-            wifiOnly: isWifi);
+            ethernetOnly: false,
+            includeWiredLinkLocal: true,
+            wifiOnly: false);
 
         if (ClusterLocalIpsBox != null)
         {
@@ -1343,14 +1554,14 @@ public partial class ClusterSettingsPanel : UserControl
 
         if (ClusterScanBtn != null)
             ClusterScanBtn.Content = isEth
-                ? "[ SCAN ETHERNET FOR MAIN SERVER ]"
-                : (isWifi ? "[ SCAN WI-FI FOR MAIN SERVER ]" : "[ SCAN LAN FOR MAIN SERVER ]");
+                ? "Scan Ethernet for Main Server"
+                : (isWifi ? "Scan Wi-Fi for Main Server" : "Scan LAN for Main Server");
         if (ClusterScanHeaderText != null)
             ClusterScanHeaderText.Text = isEth
-                ? "DISCOVER MAIN SERVER PC OVER ETHERNET (DIRECT CABLE 169.254.X.X OR SWITCH · UDP :11437)"
+                ? "Discover Main Server over Ethernet (direct cable 169.254.x.x or switch · UDP 11437)"
                 : (isWifi
-                    ? "DISCOVER MAIN SERVER PC OVER WI-FI LAN (PRIVATE RFC1918 · UDP :11437)"
-                    : "DISCOVER MAIN SERVER PC ON LAN (UDP :11437)");
+                    ? "Discover Main Server over private Wi-Fi LAN (UDP 11437)"
+                    : "Discover Main Server on Private LAN (UDP 11437)");
         if (ClusterManualIpLabel != null)
             ClusterManualIpLabel.Text = isEth
                 ? "Main Server Ethernet IP (169.254.x.x or wired IP)"
@@ -1382,8 +1593,8 @@ public partial class ClusterSettingsPanel : UserControl
             {
                 bool hasPaired = (_pairingManager.GetPairedClients().Count) > 0;
                 ClusterPinCountdownText.Text = hasPaired
-                    ? "Previous PIN claimed (single-use). Click [ GENERATE 6-DIGIT PIN ] to pair another PC."
-                    : "Click [ GENERATE 6-DIGIT PIN ] to open a 5-minute single-use pairing window.";
+                    ? "Previous PIN claimed (single-use). Click Generate 6-Digit PIN to pair another PC."
+                    : "Click Generate 6-Digit PIN to open a 5-minute single-use pairing window.";
             }
         }
     }
@@ -1400,13 +1611,13 @@ public partial class ClusterSettingsPanel : UserControl
         {
             _activePinExpiresUtc = null;
             _pinTimer.Stop();
-            if (ClusterPinValueBox != null) ClusterPinValueBox.Text = "EXPIRED";
+            if (ClusterPinValueBox != null) ClusterPinValueBox.Text = "Expired";
             if (ClusterPinCountdownText != null)
-                ClusterPinCountdownText.Text = "PIN expired. Click [ GENERATE 6-DIGIT PIN ] to issue a new code.";
+                ClusterPinCountdownText.Text = "PIN expired. Click Generate 6-Digit PIN to issue a new code.";
             return;
         }
         if (ClusterPinCountdownText != null)
-            ClusterPinCountdownText.Text = $"EXPIRES IN {(int)rem.TotalMinutes:00}:{rem.Seconds:00} · SINGLE-USE · MAX 5 ATTEMPTS";
+            ClusterPinCountdownText.Text = $"Expires in {(int)rem.TotalMinutes:00}:{rem.Seconds:00} · Single-use · Max 5 attempts";
     }
 
     private void RefreshClusterPairedClientsList()
@@ -1418,7 +1629,7 @@ public partial class ClusterSettingsPanel : UserControl
         {
             var empty = new TextBlock
             {
-                Text = "No paired Cluster Host PCs recorded yet.",
+                Text = "No paired PCs recorded yet.",
                 FontSize = 11
             };
             empty.SetResourceReference(StyleProperty, "TypeCallout");
@@ -1433,10 +1644,10 @@ public partial class ClusterSettingsPanel : UserControl
 
             var unpairBtn = new Button
             {
-                Content = "[ UNPAIR ]",
-                Padding = new Thickness(7, 1, 7, 1),
-                MinHeight = 20,
-                FontSize = 9.5,
+                Content = "Unpair",
+                Padding = new Thickness(9, 2, 9, 2),
+                MinHeight = 22,
+                FontSize = 10.5,
                 Margin = new Thickness(8, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -1620,10 +1831,10 @@ public partial class ClusterSettingsPanel : UserControl
             RenderClusterDiscoveredServers(hosts);
             SetPairFeedback(
                 hosts.Count > 0
-                    ? $"Found {hosts.Count} Main Server PC(s) over {(isEth ? "Ethernet" : "LAN")}. Click one to fill its IP, enter the 6-digit PIN, and click [ CONNECT ]."
+                    ? $"Found {hosts.Count} Main Server PC(s) over {(isEth ? "Ethernet" : "LAN")}. Click one to fill its IP, enter the 6-digit PIN, and click Connect."
                     : (isEth
-                        ? "No Main Server PC responded over Ethernet. Verify Oflo is running on the Main Server PC (CLUSTER -> SERVER -> ETHERNET) and enter its Ethernet IP below."
-                        : "No Main Server PC responded on LAN. Enter your Main Server PC LAN IP manually below."),
+                        ? "No Main Server PC responded over Ethernet. Verify Oflo is running on the Main Server in Main Server mode and enter its Ethernet IP below."
+                        : "No Main Server PC responded on LAN. Enter your Main Server LAN IP manually below."),
                 isError: hosts.Count == 0);
         }
         catch (Exception ex)
@@ -1654,15 +1865,15 @@ public partial class ClusterSettingsPanel : UserControl
                 ClusterCoordIpBox.Text = h.LanIp;
                 ClusterCoordPinBox.Focus();
                 ClusterCoordPinBox.SelectAll();
-                SetFeedback($"Selected Main Server PC {h.HostName} ({h.LanIp}). Enter its 6-digit PIN and click [ CONNECT ].", isError: false);
+                SetFeedback($"Selected Main Server {h.HostName} ({h.LanIp}). Enter its 6-digit PIN and click Connect.", isError: false);
             };
 
             var card = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(8, 5, 8, 5),
-                Margin = new Thickness(0, 0, 0, 4),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 0, 0, 5),
                 Cursor = Cursors.Hand
             };
             card.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
@@ -1679,10 +1890,10 @@ public partial class ClusterSettingsPanel : UserControl
             var dock = new DockPanel();
             var selectBtn = new Button
             {
-                Content = "[ SELECT ]",
-                Padding = new Thickness(8, 2, 8, 2),
-                MinHeight = 22,
-                FontSize = 10,
+                Content = "Select",
+                Padding = new Thickness(10, 3, 10, 3),
+                MinHeight = 24,
+                FontSize = 11,
                 VerticalAlignment = VerticalAlignment.Center
             };
             selectBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
@@ -1819,7 +2030,7 @@ public partial class ClusterSettingsPanel : UserControl
                     persistToStore: true,
                     ct: CancellationToken.None,
                     allowEthernetDirectLinkLocal: allowDirect,
-                    preserveClusterRole: true);
+                    preserveClusterRole: cur.Role == OfloRole.Cluster);
                 if (!apiRes.Ok)
                 {
                     SetPairFeedback($"Connect failed ({normIp}:{targetPort}): {apiRes.Error}", isError: true);
@@ -1921,72 +2132,98 @@ public partial class ClusterSettingsPanel : UserControl
         });
     }
 
-    private void ClusterRoleBtn_Click(object sender, RoutedEventArgs e)
+    private void MachineModeBtn_Click(object sender, RoutedEventArgs e)
     {
         if (_suppressUiEvents || _configStore == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
-        _nodeMode = string.Equals(tag, "Host", StringComparison.OrdinalIgnoreCase)
-            ? ClusterMachineRole.Host
-            : ClusterMachineRole.Server;
-        _hasPendingLocalEdits = true;
-        var saved = PersistCurrentClusterInputs();
-        _hasPendingLocalEdits = false;
-        if (saved != null)
+        var targetMode = tag.Trim().ToLowerInvariant() switch
         {
-            _suppressUiEvents = true;
-            try
+            "standalone" => BasicMachineMode.ThisPcOnly,
+            "server" => BasicMachineMode.MainServer,
+            _ => BasicMachineMode.ClientOrHost
+        };
+
+        var cur = _configStore.Load();
+        var nextCfg = NetworkClusterViewState.ApplyMachineMode(cur, targetMode);
+        var (saved, _) = _configStore.SaveConfig(nextCfg, projectCompatFiles: true);
+        ApplySavedRoleChange(saved, targetMode switch
+        {
+            BasicMachineMode.ThisPcOnly => "Switched to This PC Only (Standalone).",
+            BasicMachineMode.MainServer => saved.Role == OfloRole.Cluster
+                ? "Switched to Main Server with Multi-Node GPU Pool active."
+                : "Switched to Main Server (hosts models and pairs over private LAN).",
+            _ => saved.Role == OfloRole.Cluster
+                ? "Switched to Workstation Host (contributes GPU & RAM to cluster pool)."
+                : "Switched to Client mode (uses paired Main Server's GPUs with zero local load)."
+        });
+    }
+
+    private void MultiNodePoolToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _configStore == null || MultiNodePoolToggle == null) return;
+        bool multiNode = MultiNodePoolToggle.IsChecked == true;
+        var cur = _configStore.Load();
+        var nextCfg = NetworkClusterViewState.ApplyMachineMode(cur, BasicMachineMode.MainServer, multiNodePoolOverride: multiNode);
+        if (multiNode && nextCfg.Cluster.Training.AllowDegradedSolo != true)
+        {
+            nextCfg = nextCfg with
             {
-                UpdateRoleAndLinkToggleVisuals(saved.Cluster);
-                UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
-                RefreshClusterPairCard(saved, saved.Cluster);
-            }
-            finally { _suppressUiEvents = false; }
-            PushHostContributionAndRefreshPoller(saved);
-            if (_daemonService != null)
-                _ = Task.Run(() => _daemonService.EnsureClusterActiveAsync(saved));
-            ConfigUpdated?.Invoke(saved);
-            SetFeedback(
-                _nodeMode == ClusterMachineRole.Server
-                    ? "Cluster role set to SERVER (Main AI Server — dictates unified models & coordinates pool)."
-                    : "Cluster role set to HOST (Workstation Host — syncs unified models & metrics from Main Server PC).",
-                isError: false);
+                Cluster = nextCfg.Cluster with
+                {
+                    Training = nextCfg.Cluster.Training with { RequireCluster = true }
+                }
+            };
         }
+        var (saved, _) = _configStore.SaveConfig(nextCfg, projectCompatFiles: true);
+        ApplySavedRoleChange(saved, multiNode
+            ? "Multi-Node GPU Pool enabled. Paired Cluster Host PCs and OfloNode peers can now contribute hardware."
+            : "Multi-Node GPU Pool turned off. Main Server continues serving paired LAN clients directly.");
     }
 
     private void ClusterContributeHost_Changed(object sender, RoutedEventArgs e)
     {
         if (_suppressUiEvents || _configStore == null || ClusterContributeHostBox == null) return;
-        _contributeHostHardware = ClusterContributeHostBox.IsChecked != false;
-        _hasPendingLocalEdits = true;
-        var saved = PersistCurrentClusterInputs();
-        _hasPendingLocalEdits = false;
-        if (saved != null)
+        bool contrib = ClusterContributeHostBox.IsChecked == true;
+        _contributeHostHardware = contrib;
+        var cur = _configStore.Load();
+        var nextCfg = NetworkClusterViewState.ApplyMachineMode(cur, BasicMachineMode.ClientOrHost, contributeHardwareOverride: contrib);
+        var (saved, _) = _configStore.SaveConfig(nextCfg, projectCompatFiles: true);
+        ApplySavedRoleChange(saved, contrib
+            ? "GPU and RAM contribution enabled. Pooling this PC with the paired Main Server."
+            : "GPU and RAM contribution turned off. Running as a lightweight Client PC.");
+    }
+
+    private void ApplySavedRoleChange(OfloConfig saved, string feedbackMessage)
+    {
+        _nodeMode = saved.Cluster.NodeMode;
+        _contributeHostHardware = saved.Cluster.ContributeHostHardware;
+        _suppressUiEvents = true;
+        try
         {
-            _suppressUiEvents = true;
-            try
-            {
-                UpdateRoleAndLinkToggleVisuals(saved.Cluster);
-                UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
-            }
-            finally { _suppressUiEvents = false; }
-            PushHostContributionAndRefreshPoller(saved);
-            ConfigUpdated?.Invoke(saved);
-            SetFeedback(
-                _contributeHostHardware
-                    ? "Host GPU & RAM contribution ON — pooling this PC with Main Server PC + contributing nodes immediately."
-                    : "Host GPU & RAM contribution OFF — showing ONLY Main Server PC + cluster-only PCs immediately.",
-                isError: false);
+            UpdateRoleAndLinkToggleVisuals(saved, saved.Cluster);
+            UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
+            ApplyViewState(saved);
+            UpdateTradeoffBanners(saved);
         }
+        finally { _suppressUiEvents = false; }
+        RefreshClusterPairCard(saved, saved.Cluster);
+        PushHostContributionAndRefreshPoller(saved);
+        if (_daemonService != null)
+        {
+            if (saved.Role == OfloRole.Cluster && saved.Cluster.Enabled)
+                _ = Task.Run(() => _daemonService.EnsureClusterActiveAsync(saved));
+            else
+                _ = Task.Run(() => _daemonService.PushLocalConfigAsync(saved));
+        }
+        ConfigUpdated?.Invoke(saved);
+        SetFeedback(feedbackMessage, isError: false);
+        _ = EnsureActiveAndPollStatusAsync();
     }
 
     private void ClusterNetworkLinkBtn_Click(object sender, RoutedEventArgs e)
     {
         if (_suppressUiEvents || _configStore == null || sender is not FrameworkElement fe || fe.Tag is not string tag) return;
-        var targetLink = string.Equals(tag, "Ethernet", StringComparison.OrdinalIgnoreCase)
-            ? ClusterNetworkLinkMode.Ethernet
-            : (string.Equals(tag, "Wifi", StringComparison.OrdinalIgnoreCase)
-                ? ClusterNetworkLinkMode.Wifi
-                : ClusterNetworkLinkMode.Lan);
-        var nextTransport = targetLink.ToTransportMode(ReadSelectedTransportMode());
+        string linkKey = tag.Trim().ToLowerInvariant();
+        var (nextTransport, targetLink) = NetworkClusterViewState.ProjectBasicLinkMode(linkKey, ReadSelectedTransportMode());
         _suppressUiEvents = true;
         try
         {
@@ -2005,12 +2242,111 @@ public partial class ClusterSettingsPanel : UserControl
             _suppressUiEvents = true;
             try
             {
-                UpdateRoleAndLinkToggleVisuals(saved.Cluster);
-                RefreshClusterPairCard(saved, saved.Cluster);
+                UpdateRoleAndLinkToggleVisuals(saved, saved.Cluster);
+                UpdateTradeoffBanners(saved);
             }
             finally { _suppressUiEvents = false; }
+            RefreshClusterPairCard(saved, saved.Cluster);
             ConfigUpdated?.Invoke(saved);
-            SetFeedback($"Cluster link mode set to {targetLink.ToDisplayLabel()}.", isError: false);
+            string label = linkKey switch
+            {
+                "ethernet" => "Ethernet",
+                "mixed" => "Mixed LAN",
+                "wifi" => "Wi-Fi",
+                _ => "Auto"
+            };
+            SetFeedback($"Network link mode set to {label}.", isError: false);
+        }
+    }
+
+    private async void ApplyClusterContext_Click(object sender, RoutedEventArgs e)
+    {
+        if (_configStore == null || ApplyClusterContextBtn == null) return;
+        ApplyClusterContextBtn.IsEnabled = false;
+        try
+        {
+            var cfg = _configStore.Load();
+            int nativeMax = cfg.ActiveModel?.NativeContextLength > 0 ? cfg.ActiveModel.NativeContextLength : 131072;
+            int? manualTokens = _selectedClusterContextMode == ContextWindowMode.Manual && _selectedClusterManualCtx.HasValue
+                ? VramSlotCalculator.ClampManualContext(_selectedClusterManualCtx.Value, nativeMax)
+                : null;
+            var slots = cfg.Slots ?? SlotConfig.DefaultAuto;
+
+            var targetMode = OfloConfigStore.ResolveEngineTargetMode(cfg);
+            if (targetMode == EngineTargetMode.ClientPaired)
+            {
+                OfloControlClient? owned = null;
+                try
+                {
+                    var client = _controlClient ?? (owned = new OfloControlClient(_configStore));
+                    var res = await client.ApplySlotsAsync(
+                        mode: slots.Mode,
+                        manualCount: slots.ManualCount,
+                        kvCacheType: slots.KvCacheType,
+                        restartEngine: true,
+                        ct: CancellationToken.None,
+                        contextMode: _selectedClusterContextMode,
+                        manualContextTokens: manualTokens);
+                    if (res.Ok)
+                    {
+                        var updated = _configStore.Load();
+                        UpdateClusterContextUi(updated);
+                        ConfigUpdated?.Invoke(updated);
+                        SetFeedback("Applied context window on Main Server and synced with Models.", isError: false);
+                    }
+                    else
+                    {
+                        SetFeedback($"Failed to apply context window on Main Server: {res.Error}", isError: true);
+                    }
+                }
+                finally { owned?.Dispose(); }
+                return;
+            }
+
+            if (_engineOrchestrator != null)
+            {
+                var applyRes = await _engineOrchestrator.ApplyModelAndSlotsAsync(
+                    modelTag: cfg.ActiveModel?.Tag,
+                    slotMode: slots.Mode,
+                    manualSlots: slots.ManualCount,
+                    kvCacheType: slots.KvCacheType,
+                    allowOllamaFallback: true,
+                    restartEngine: true,
+                    ct: CancellationToken.None,
+                    contextMode: _selectedClusterContextMode,
+                    manualContextTokens: manualTokens);
+                if (applyRes.Ok)
+                {
+                    var updated = _configStore.Load();
+                    UpdateClusterContextUi(updated);
+                    ConfigUpdated?.Invoke(updated);
+                    SetFeedback("Applied context window and synced with Models.", isError: false);
+                }
+                else
+                {
+                    SetFeedback($"Context window apply failed: {applyRes.Message}", isError: true);
+                }
+            }
+            else
+            {
+                var nextSlots = slots with
+                {
+                    ContextMode = _selectedClusterContextMode,
+                    ManualContextTokens = manualTokens
+                };
+                var (saved, _) = _configStore.SaveConfig(cfg with { Slots = nextSlots }, projectCompatFiles: true);
+                UpdateClusterContextUi(saved);
+                ConfigUpdated?.Invoke(saved);
+                SetFeedback("Saved context window preference (synced with Models).", isError: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            SetFeedback($"Context window apply failed: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            ApplyClusterContextBtn.IsEnabled = true;
         }
     }
 
@@ -2177,11 +2513,40 @@ public partial class ClusterSettingsPanel : UserControl
     {
         if (_configStore == null) return;
         var cfg = _configStore.Load();
-        if (_daemonService != null && (cfg.Role == OfloRole.Cluster || cfg.Cluster?.Enabled == true))
+        bool clusterActive = cfg.Role == OfloRole.Cluster && cfg.Cluster?.Enabled == true;
+        if (!clusterActive)
+        {
+            RenderNonClusterStatus(cfg);
+            return;
+        }
+        if (_daemonService != null)
         {
             try { await _daemonService.EnsureClusterActiveAsync(cfg); } catch { }
         }
         await PollLiveClusterStatusAsync();
+    }
+
+    private void RenderNonClusterStatus(OfloConfig cfg)
+    {
+        if (ClusterStatusPillText == null || ClusterStatusDot == null || ClusterStatusPill == null) return;
+        ClusterStatusPill.Background = Brushes.Transparent;
+        ClusterStatusPill.BorderBrush = Brushes.Transparent;
+        switch (cfg.Role)
+        {
+            case OfloRole.Standalone:
+                ClusterStatusPillText.Text = "Standalone";
+                ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
+                break;
+            case OfloRole.Host:
+                ClusterStatusPillText.Text = "Server Ready";
+                ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "SignalLocal");
+                break;
+            case OfloRole.Client:
+                bool paired = cfg.LanHost != null && !string.IsNullOrWhiteSpace(cfg.LanHost.Ip);
+                ClusterStatusPillText.Text = paired ? "Paired Client" : "Unpaired";
+                ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, paired ? "SignalLocal" : "TextTertiary");
+                break;
+        }
     }
 
     private async Task PollLiveClusterStatusAsync()
@@ -2214,9 +2579,10 @@ public partial class ClusterSettingsPanel : UserControl
 
     private void RenderOfflineStatus(string detail)
     {
-        ClusterStatusPillText.Text = "STARTING...";
+        ClusterStatusPillText.Text = "Starting...";
+        ClusterStatusPill.Background = Brushes.Transparent;
+        ClusterStatusPill.BorderBrush = Brushes.Transparent;
         ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "AccentPrimary");
-        ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "AccentPrimary");
         RooflineBottleneckText.Text = string.IsNullOrWhiteSpace(detail)
             ? "Cluster daemon (:11438) starting automatically..."
             : $"Cluster daemon (:11438) reconnecting automatically ({detail}).";
@@ -2226,23 +2592,22 @@ public partial class ClusterSettingsPanel : UserControl
     public void RenderLiveStatus(ClusterStatusSnapshot status)
     {
         _lastStatus = status;
+        ClusterStatusPill.Background = Brushes.Transparent;
+        ClusterStatusPill.BorderBrush = Brushes.Transparent;
         if (status.Active)
         {
-            ClusterStatusPillText.Text = $"ACTIVE · EPOCH {status.ClusterEpoch}";
+            ClusterStatusPillText.Text = $"Active · Epoch {status.ClusterEpoch}";
             ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "SignalLocal");
-            ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
         }
         else if (status.DaemonOnline)
         {
-            ClusterStatusPillText.Text = "READY";
+            ClusterStatusPillText.Text = "Ready";
             ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "AccentPrimary");
-            ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "AccentPrimary");
         }
         else
         {
-            ClusterStatusPillText.Text = "STANDBY";
+            ClusterStatusPillText.Text = "Standby";
             ClusterStatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "TextTertiary");
-            ClusterStatusPill.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
         }
 
         string endpointsSummary = FormatBoundCoordinatorEndpoints(status.BoundCoordinatorEndpoints);
@@ -2280,6 +2645,7 @@ public partial class ClusterSettingsPanel : UserControl
         RenderPeers(status.Peers ?? new List<ClusterPeerDto>());
         RenderWorkerLeasesPanel(status);
         RenderContributingPoolSummary(status.ContributingNodes, status.Peers);
+        UpdateContainerEngineStatusPill(status, cfg.Cluster?.Training ?? ClusterTrainingConfigDto.Default);
         UpdateClusterErrorsBanner(status);
 
         var roof = status.ActivePlan?.Roofline;
@@ -2335,6 +2701,11 @@ public partial class ClusterSettingsPanel : UserControl
         string effLink = ResolvePeerEffectiveLinkClass(peer);
         string linkLabel = ClusterTelemetryFormatter.FormatLinkClassBadge(effLink);
         string linkBadge = !string.IsNullOrEmpty(linkLabel) ? $"[{linkLabel}]" : "[LAN]";
+        string hwLabel = HardwareBackendFormatter.FormatBadge(
+            peer.DeviceBackend,
+            null,
+            peer.Gpus is { Count: > 0 } ? peer.Gpus[0].Name : null);
+        string hwTag = !string.IsNullOrEmpty(hwLabel) ? $" [{hwLabel}]" : "";
         string coordTag = peer.IsEffectiveCoordinator
             ? " [SERVER]"
             : (peer.IsHostNode
@@ -2342,7 +2713,7 @@ public partial class ClusterSettingsPanel : UserControl
                 : " [OFLONODE]");
         string coupling = ClusterTelemetryFormatter.FormatSyncCouplingBadge(peer.SyncCoupling, peer.AsyncReplica, peer.LastStalenessTau);
         string couplingTag = !string.IsNullOrEmpty(coupling) ? $" [{coupling}]" : "";
-        return $"{linkBadge} {peer.HostName} ({peer.LanIp}){coordTag}{couplingTag}";
+        return $"{linkBadge}{hwTag} {peer.HostName} ({peer.LanIp}){coordTag}{couplingTag}";
     }
 
     public static string FormatPeerCardDetail(ClusterPeerDto peer)
@@ -2406,16 +2777,16 @@ public partial class ClusterSettingsPanel : UserControl
             var row = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(8, 6, 8, 6),
-                Margin = new Thickness(0, 0, 0, 5)
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 0, 0, 6)
             };
             row.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
             row.SetResourceReference(Border.BorderBrushProperty, peer.Healthy ? "BorderHairline" : "SignalDanger");
 
             var dock = new DockPanel();
 
-            // Custom inline 3-way pixel-terminal role selector: [ AUTO | BACKBONE | ELASTIC ]
+            // Smooth spring-animated 3-way peer role pill selector: Auto | Backbone | Elastic
             string activeRoleKey = (peer.Role ?? "auto").Trim().ToLowerInvariant() switch
             {
                 "backbone" => "backbone",
@@ -2423,85 +2794,44 @@ public partial class ClusterSettingsPanel : UserControl
                 _ => "auto"
             };
             var capturedPeer = peer;
-            var roleSelectorBorder = new Border
+            var roleKeys = new[] { "auto", "backbone", "helper" };
+            int initIdx = Array.IndexOf(roleKeys, activeRoleKey);
+            if (initIdx < 0) initIdx = 0;
+
+            var roleSegmented = new LocalAideMonitor.Controls.SegmentedControl
             {
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Padding = new Thickness(1),
+                MinWidth = 204,
                 IsEnabled = !peer.IsCoordinator,
                 Opacity = peer.IsCoordinator ? 0.55 : 1.0
             };
-            roleSelectorBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
-            roleSelectorBorder.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
-
-            var roleStack = new StackPanel { Orientation = Orientation.Horizontal };
-            var roleSpecs = new (string Key, string Label)[]
+            roleSegmented.SetItems("Auto", "Backbone", "Elastic");
+            roleSegmented.SelectIndex(initIdx, raiseEvent: false);
+            roleSegmented.SelectionChanged += async idx =>
             {
-                ("auto", "AUTO"),
-                ("backbone", "BACKBONE"),
-                ("helper", "ELASTIC")
-            };
-            var roleButtons = new List<(string Key, Button Btn)>();
-
-            void StyleRoleSegments(string selectedKey)
-            {
-                foreach (var (k, b) in roleButtons)
+                if (_suppressUiEvents || idx < 0 || idx >= roleKeys.Length)
+                    return;
+                string nextRoleKey = roleKeys[idx];
+                if (string.Equals(activeRoleKey, nextRoleKey, StringComparison.OrdinalIgnoreCase))
+                    return;
+                var decision = EvaluateWifiBackboneOverride(capturedPeer, nextRoleKey, PromptWifiBackboneConfirm);
+                if (!decision.Allowed)
                 {
-                    bool isSel = string.Equals(k, selectedKey, StringComparison.OrdinalIgnoreCase);
-                    b.SetResourceReference(Control.BackgroundProperty, isSel ? "TerminalInvertBg" : "SurfaceWindow");
-                    b.SetResourceReference(Control.ForegroundProperty, isSel ? "TerminalInvertFg" : "TextSecondary");
-                    b.FontWeight = isSel ? FontWeights.Bold : FontWeights.SemiBold;
+                    activeRoleKey = "helper";
+                    roleSegmented.SelectIndex(2, raiseEvent: false);
+                    SetFeedback(decision.AdvisoryMessage, isError: false);
+                    return;
                 }
-            }
-
-            foreach (var (roleKey, roleLabel) in roleSpecs)
-            {
-                string capturedRoleKey = roleKey;
-                var segBtn = new Button
+                activeRoleKey = nextRoleKey;
+                if (!string.IsNullOrWhiteSpace(decision.AdvisoryMessage))
                 {
-                    Content = roleLabel,
-                    Padding = new Thickness(7, 3, 7, 3),
-                    MinHeight = 22,
-                    MinWidth = 0,
-                    BorderThickness = new Thickness(0),
-                    FontSize = 9.5,
-                    Cursor = peer.IsCoordinator ? Cursors.Arrow : Cursors.Hand
-                };
-                segBtn.SetResourceReference(StyleProperty, "AppleSecondaryButton");
-                segBtn.BorderThickness = new Thickness(0);
-                segBtn.Padding = new Thickness(7, 3, 7, 3);
-                segBtn.MinHeight = 22;
-                segBtn.MinWidth = 0;
-                segBtn.FontSize = 9.5;
-                segBtn.Click += async (_, _) =>
-                {
-                    if (_suppressUiEvents || string.Equals(activeRoleKey, capturedRoleKey, StringComparison.OrdinalIgnoreCase))
-                        return;
-                    var decision = EvaluateWifiBackboneOverride(capturedPeer, capturedRoleKey, PromptWifiBackboneConfirm);
-                    if (!decision.Allowed)
-                    {
-                        activeRoleKey = "helper";
-                        StyleRoleSegments(activeRoleKey);
-                        SetFeedback(decision.AdvisoryMessage, isError: false);
-                        return;
-                    }
-                    activeRoleKey = capturedRoleKey;
-                    StyleRoleSegments(activeRoleKey);
-                    if (!string.IsNullOrWhiteSpace(decision.AdvisoryMessage))
-                    {
-                        WifiOverrideAdvisoryText.Text = decision.AdvisoryMessage;
-                        WifiOverrideAdvisoryBanner.Visibility = Visibility.Visible;
-                    }
-                    await ApplyPeerRoleOverrideAsync(capturedPeer, capturedRoleKey, decision.ManualWifiOverride);
-                };
-                roleButtons.Add((capturedRoleKey, segBtn));
-                roleStack.Children.Add(segBtn);
-            }
-            StyleRoleSegments(activeRoleKey);
-            roleSelectorBorder.Child = roleStack;
-            DockPanel.SetDock(roleSelectorBorder, Dock.Right);
-            dock.Children.Add(roleSelectorBorder);
+                    WifiOverrideAdvisoryText.Text = decision.AdvisoryMessage;
+                    WifiOverrideAdvisoryBanner.Visibility = Visibility.Visible;
+                }
+                await ApplyPeerRoleOverrideAsync(capturedPeer, nextRoleKey, decision.ManualWifiOverride);
+            };
+            DockPanel.SetDock(roleSegmented, Dock.Right);
+            dock.Children.Add(roleSegmented);
 
             var left = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
             bool isWifiPeer = peer.LinkClass == ClusterLinkClass.Wifi
@@ -2622,13 +2952,103 @@ public partial class ClusterSettingsPanel : UserControl
             _suppressUiEvents = true;
             try
             {
-                UpdateRoleAndLinkToggleVisuals(saved.Cluster);
-                RefreshClusterPairCard(saved, saved.Cluster);
+                UpdateRoleAndLinkToggleVisuals(saved, saved.Cluster);
+                UpdateTradeoffBanners(saved);
             }
             finally { _suppressUiEvents = false; }
+            RefreshClusterPairCard(saved, saved.Cluster);
             ConfigUpdated?.Invoke(saved);
         }
         SetFeedback($"Cluster transport mode set to {mode.ToDisplayLabel()}.", isError: false);
+    }
+
+    private void SelectTrainerBackendInCombo(string? backendKey)
+    {
+        if (ClusterTrainerBackendCombo == null) return;
+        string want = ClusterTrainerBackendCatalog.Normalize(backendKey);
+        for (int i = 0; i < ClusterTrainerBackendCombo.Items.Count; i++)
+        {
+            if (ClusterTrainerBackendCombo.Items[i] is ComboBoxItem item
+                && string.Equals(item.Tag?.ToString(), want, StringComparison.OrdinalIgnoreCase))
+            {
+                ClusterTrainerBackendCombo.SelectedIndex = i;
+                return;
+            }
+        }
+        if (ClusterTrainerBackendCombo.Items.Count > 0)
+            ClusterTrainerBackendCombo.SelectedIndex = 0;
+    }
+
+    private string ReadSelectedTrainerBackend()
+    {
+        if (ClusterTrainerBackendCombo?.SelectedItem is ComboBoxItem item && item.Tag is string tag)
+            return ClusterTrainerBackendCatalog.Normalize(tag);
+        return "native";
+    }
+
+    private void UpdateContainerEngineStatusPill(ClusterStatusSnapshot? status, ClusterTrainingConfigDto trainCfg)
+    {
+        if (ContainerEngineStatusBadge == null || ContainerEngineStatusText == null) return;
+        bool enabled = trainCfg.ContainerEngine;
+        string hw = HardwareBackendFormatter.FormatBadge(
+            status?.Training?.HardwareBackend ?? status?.LocalHardwareBackend);
+        string rt = HardwareBackendFormatter.FormatRuntimeMode(
+            status?.Training?.RuntimeMode ?? status?.RuntimeMode,
+            enabled);
+        string backendLabel = ClusterTrainerBackendCatalog.ToDisplayLabel(
+            status?.Training?.TrainerBackend ?? trainCfg.TrainerBackend);
+
+        if (!enabled)
+        {
+            ContainerEngineStatusText.Text = $"LEGACY NATIVE · {backendLabel.ToUpperInvariant()}";
+            ContainerEngineStatusBadge.SetResourceReference(Border.BackgroundProperty, "SurfaceCard");
+            ContainerEngineStatusBadge.SetResourceReference(Border.BorderBrushProperty, "BorderHairline");
+            ContainerEngineStatusText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            return;
+        }
+
+        var parts = new List<string>(3);
+        parts.Add(!string.IsNullOrEmpty(rt) ? rt.ToUpperInvariant() : "CONTAINER");
+        if (!string.IsNullOrEmpty(hw)) parts.Add(hw);
+        parts.Add(backendLabel.ToUpperInvariant());
+        ContainerEngineStatusText.Text = string.Join(" · ", parts);
+        ContainerEngineStatusBadge.SetResourceReference(Border.BackgroundProperty, "TintLocalBg");
+        ContainerEngineStatusBadge.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
+        ContainerEngineStatusText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+    }
+
+    private void ContainerTrainingControl_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || _configStore == null) return;
+        _hasPendingLocalEdits = true;
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            var train = saved.Cluster.Training ?? ClusterTrainingConfigDto.Default;
+            UpdateContainerEngineStatusPill(_lastStatus, train);
+            UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
+            ConfigUpdated?.Invoke(saved);
+            string engLabel = train.ContainerEngine ? "Container Engine ON" : "Container Engine OFF";
+            string strictLabel = train.RequireCluster ? "Strict Cluster ON" : "Allow Degraded Solo";
+            SetFeedback($"Cluster training updated: {engLabel} · {ClusterTrainerBackendCatalog.ToDisplayLabel(train.TrainerBackend)} · {strictLabel}.", isError: false);
+        }
+    }
+
+    private void ClusterTrainerBackendCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || _configStore == null || ClusterTrainerBackendCombo == null) return;
+        _hasPendingLocalEdits = true;
+        var saved = PersistCurrentClusterInputs();
+        _hasPendingLocalEdits = false;
+        if (saved != null)
+        {
+            var train = saved.Cluster.Training ?? ClusterTrainingConfigDto.Default;
+            UpdateContainerEngineStatusPill(_lastStatus, train);
+            UpdateClusterTrainingSummaryPill(saved, saved.Cluster);
+            ConfigUpdated?.Invoke(saved);
+            SetFeedback($"Trainer backend set to {ClusterTrainerBackendCatalog.ToDisplayLabel(train.TrainerBackend)}.", isError: false);
+        }
     }
 
     private void AutoToggle_Changed(object sender, RoutedEventArgs e)
@@ -2637,7 +3057,11 @@ public partial class ClusterSettingsPanel : UserControl
         _hasPendingLocalEdits = true;
         var saved = PersistCurrentClusterInputs();
         _hasPendingLocalEdits = false;
-        if (saved != null) ConfigUpdated?.Invoke(saved);
+        if (saved != null)
+        {
+            UpdateTradeoffBanners(saved);
+            ConfigUpdated?.Invoke(saved);
+        }
     }
 
     private void FastestDriveMode_Changed(object sender, RoutedEventArgs e)
@@ -2651,6 +3075,7 @@ public partial class ClusterSettingsPanel : UserControl
         if (saved != null)
         {
             RenderDrives(_knownDrives, saved.Cluster.FastestDrivePolicy, null, saved.ActiveModel?.SizeBytes ?? 0);
+            UpdateTradeoffBanners(saved);
             ConfigUpdated?.Invoke(saved);
         }
     }

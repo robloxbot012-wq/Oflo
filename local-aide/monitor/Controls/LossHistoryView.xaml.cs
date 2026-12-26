@@ -30,8 +30,8 @@ public partial class LossHistoryView : UserControl
     private double _yMax = 2.5;
     private int _xSpan = 1;
     private Line? _hoverLine;
-    private Rectangle? _hoverTrainDot;
-    private Rectangle? _hoverTestDot;
+    private Ellipse? _hoverTrainDot;
+    private Ellipse? _hoverTestDot;
 
     public event Action? PopOutRequested;
     public event Action? ResetCompleted;
@@ -133,6 +133,7 @@ public partial class LossHistoryView : UserControl
             _ => (Color.FromRgb(48, 54, 61), Color.FromRgb(48, 54, 61))
         };
         DiagnosisBadge.Background = new SolidColorBrush(badgeBg);
+        DiagnosisBadgeText.Foreground = Brushes.White;
         DiagnosisBanner.BorderBrush = new SolidColorBrush(borderCol);
 
         // KPI cards
@@ -229,25 +230,25 @@ public partial class LossHistoryView : UserControl
             Grid.SetColumn(nameTb, 0);
             rowGrid.Children.Add(nameTb);
 
-            var statusPill = new Border
+            var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            statusRow.Children.Add(new Ellipse
             {
-                Background = b.Promoted ? tintLocal : cardElev,
-                BorderBrush = b.Promoted ? localBrush : hairline,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(6, 1, 6, 1),
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = b.Promoted ? "Promoted" : "Run",
-                    FontSize = 10,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = b.Promoted ? localBrush : textSecondary
-                }
-            };
-            Grid.SetColumn(statusPill, 1);
-            rowGrid.Children.Add(statusPill);
+                Width = 6,
+                Height = 6,
+                Fill = b.Promoted ? localBrush : textSecondary,
+                Opacity = b.Promoted ? 1.0 : 0.55,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            statusRow.Children.Add(new TextBlock
+            {
+                Text = b.Promoted ? "Promoted" : "Run",
+                FontSize = 11,
+                FontWeight = b.Promoted ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = b.Promoted ? localBrush : textSecondary
+            });
+            Grid.SetColumn(statusRow, 1);
+            rowGrid.Children.Add(statusRow);
 
             var timeTb = new TextBlock
             {
@@ -324,7 +325,7 @@ public partial class LossHistoryView : UserControl
     {
         if (!IsLoaded || BigLossCanvas == null) return;
 
-        RenderOptions.SetEdgeMode(BigLossCanvas, EdgeMode.Aliased);
+        RenderOptions.SetEdgeMode(BigLossCanvas, EdgeMode.Unspecified);
         BigLossCanvas.Children.Clear();
         _hoverLine = null;
         _hoverTrainDot = null;
@@ -394,7 +395,8 @@ public partial class LossHistoryView : UserControl
                 X2 = PadL + _plotW,
                 Y2 = y,
                 Stroke = gridBrush,
-                StrokeThickness = 1
+                StrokeThickness = 1,
+                Opacity = i == 5 ? 0.65 : 0.30
             });
             var lbl = new TextBlock
             {
@@ -469,8 +471,8 @@ public partial class LossHistoryView : UserControl
                     Background = cardElev,
                     BorderBrush = strokeB,
                     BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(0),
-                    Padding = new Thickness(4, 1, 4, 1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(5, 1, 5, 1),
                     ToolTip = cm.Label,
                     Child = new TextBlock
                     {
@@ -529,8 +531,8 @@ public partial class LossHistoryView : UserControl
                 Background = b.Promoted ? tintLocal : cardElev,
                 BorderBrush = b.Promoted ? localBrush : hairline,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(5, 1, 5, 1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(6, 1, 6, 1),
                 ToolTip = fullTip,
                 Child = new TextBlock
                 {
@@ -619,52 +621,75 @@ public partial class LossHistoryView : UserControl
             BigLossCanvas.Children.Add(new Polyline
             {
                 Points = new PointCollection(pts),
-                Stroke = AlphaBrush(trainBrush, 95),
-                StrokeThickness = 1.25
+                Stroke = AlphaBrush(trainBrush, 80),
+                StrokeThickness = 1.2,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
             });
         }
 
-        // 6. Smoothed Training Loss curve
+        // 6. Smoothed Training Loss curve + soft vertical gradient area
         if (ShowSmoothCheck?.IsChecked == true && smoothTrain.Count >= 2)
         {
             var pts = new List<Point>(smoothTrain.Count);
             for (int i = 0; i < smoothTrain.Count; i++)
                 pts.Add(new Point(MapX(i), MapY(smoothTrain[i])));
 
+            var areaGrad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            areaGrad.GradientStops.Add(new GradientStop(Color.FromArgb(46, trainBrush.Color.R, trainBrush.Color.G, trainBrush.Color.B), 0.0));
+            areaGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, trainBrush.Color.R, trainBrush.Color.G, trainBrush.Color.B), 1.0));
+            BigLossCanvas.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = Views.LocalChartRenderer.BuildMonotoneBezierPath(pts, true, PadT + _plotH),
+                Fill = areaGrad
+            });
+
             BigLossCanvas.Children.Add(new System.Windows.Shapes.Path
             {
                 Data = BuildSmoothPath(pts),
                 Stroke = trainBrush,
-                StrokeThickness = 2.4
+                StrokeThickness = 2.4,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
             });
         }
 
-        // 7. Testing Loss curve + round markers
+        // 7. Testing Loss curve + circular markers (ordered monotonically by X to prevent backtrack zigzags)
         if (testPts.Count > 0)
         {
-            var tScreen = testPts.Select(tp => new Point(MapX(tp.GlobalIndex), MapY(tp.Loss))).ToList();
+            var tScreen = testPts
+                .OrderBy(tp => tp.GlobalIndex)
+                .GroupBy(tp => tp.GlobalIndex)
+                .Select(g => g.Last())
+                .Select(tp => new Point(MapX(tp.GlobalIndex), MapY(tp.Loss)))
+                .ToList();
             if (tScreen.Count >= 2)
             {
                 BigLossCanvas.Children.Add(new System.Windows.Shapes.Path
                 {
                     Data = BuildSmoothPath(tScreen),
                     Stroke = testBrush,
-                    StrokeThickness = 2.5
+                    StrokeThickness = 2.5,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round
                 });
             }
 
             foreach (var p in tScreen)
             {
-                var dot = new Rectangle
+                var dot = new Ellipse
                 {
-                    Width = 8,
-                    Height = 8,
+                    Width = 8.5,
+                    Height = 8.5,
                     Fill = testBrush,
                     Stroke = cardBg,
-                    StrokeThickness = 1.5
+                    StrokeThickness = 1.6
                 };
-                Canvas.SetLeft(dot, Math.Round(p.X - 4));
-                Canvas.SetTop(dot, Math.Round(p.Y - 4));
+                Canvas.SetLeft(dot, p.X - 4.25);
+                Canvas.SetTop(dot, p.Y - 4.25);
                 BigLossCanvas.Children.Add(dot);
             }
         }
@@ -698,16 +723,16 @@ public partial class LossHistoryView : UserControl
             StrokeDashArray = new DoubleCollection { 3, 3 },
             Visibility = Visibility.Collapsed
         };
-        _hoverTrainDot = new Rectangle
+        _hoverTrainDot = new Ellipse
         {
-            Width = 8,
-            Height = 8,
+            Width = 9,
+            Height = 9,
             Fill = trainBrush,
             Stroke = cardBg,
-            StrokeThickness = 1.5,
+            StrokeThickness = 1.6,
             Visibility = Visibility.Collapsed
         };
-        _hoverTestDot = new Rectangle
+        _hoverTestDot = new Ellipse
         {
             Width = 10,
             Height = 10,
@@ -734,19 +759,7 @@ public partial class LossHistoryView : UserControl
     }
 
     private static PathGeometry BuildSmoothPath(List<Point> pts)
-    {
-        var start = new Point(Math.Round(pts[0].X), Math.Round(pts[0].Y));
-        var fig = new PathFigure { StartPoint = start, IsClosed = false };
-        var segPts = new PointCollection(pts.Count);
-        for (int i = 1; i < pts.Count; i++)
-        {
-            segPts.Add(new Point(Math.Round(pts[i].X), Math.Round(pts[i].Y)));
-        }
-        fig.Segments.Add(new PolyLineSegment(segPts, true));
-        var geo = new PathGeometry();
-        geo.Figures.Add(fig);
-        return geo;
-    }
+        => Views.LocalChartRenderer.BuildMonotoneBezierPath(pts, false, 0);
 
     public string? ExportPngToFile(string? tag = null)
     {

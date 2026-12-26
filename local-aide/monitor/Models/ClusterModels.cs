@@ -34,10 +34,17 @@ public sealed class CamelCaseEnumConverter<T> : JsonConverter<T> where T : struc
             }
             if (typeof(T) == typeof(ClusterCapabilityLinkClass))
             {
-                if (compact.Equals("wiredethernet", StringComparison.OrdinalIgnoreCase))
+                if (compact.Equals("wiredethernet", StringComparison.OrdinalIgnoreCase)
+                    || compact.Equals("lanethernet", StringComparison.OrdinalIgnoreCase))
                     return (T)(object)ClusterCapabilityLinkClass.EthernetSwitch;
+                if (compact.Equals("directethernet", StringComparison.OrdinalIgnoreCase))
+                    return (T)(object)ClusterCapabilityLinkClass.EthernetDirect;
                 if (compact.Equals("wifi", StringComparison.OrdinalIgnoreCase))
                     return (T)(object)ClusterCapabilityLinkClass.LanWifi;
+            }
+            if (typeof(T) == typeof(ClusterParallelismMode))
+            {
+                return (T)(object)ClusterEnumExtensions.ParseParallelismMode(raw);
             }
         }
         else if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int num))
@@ -268,6 +275,15 @@ public sealed record ClusterTrainingTelemetrySnapshot
     private double? _monotonicSpeedupPct;
     private string? _autoReroutedReason;
     private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+    private bool? _containerEngine;
+    private string? _trainerBackend;
+    private string? _hardwareBackend;
+    private string? _runtimeMode;
+    private string? _activeLinkClass;
+    private double? _rttMs;
+    private double? _goodputMbps;
+    private string? _clusterError;
+    private string? _degradedSoloReason;
 
     [JsonPropertyName("clusterSamplesPerSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? ClusterSamplesPerSec { get => _clusterSamplesPerSec; init => _clusterSamplesPerSec = value; }
@@ -364,6 +380,51 @@ public sealed record ClusterTrainingTelemetrySnapshot
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
 
+    [JsonPropertyName("containerEngine"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerEngine { get => _containerEngine; init => _containerEngine = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("container_engine"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerEngineSnake { get => null; init { if (value.HasValue && !_containerEngine.HasValue) _containerEngine = value; } }
+
+    [JsonPropertyName("trainerBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TrainerBackend { get => _trainerBackend; init => _trainerBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("trainer_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TrainerBackendSnake { get => null; init { if (value != null && _trainerBackend == null) _trainerBackend = value; } }
+
+    [JsonPropertyName("hardwareBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackend { get => _hardwareBackend; init => _hardwareBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardware_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendSnake { get => null; init { if (value != null && _hardwareBackend == null) _hardwareBackend = value; } }
+
+    [JsonPropertyName("runtimeMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeMode { get => _runtimeMode; init => _runtimeMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("runtime_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeModeSnake { get => null; init { if (value != null && _runtimeMode == null) _runtimeMode = value; } }
+
+    [JsonPropertyName("activeLinkClass"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveLinkClass { get => _activeLinkClass; init => _activeLinkClass = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("active_link_class"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveLinkClassSnake { get => null; init { if (value != null && _activeLinkClass == null) _activeLinkClass = value; } }
+
+    [JsonPropertyName("rttMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RttMs { get => _rttMs; init => _rttMs = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("rtt_ms"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RttMsSnake { get => null; init { if (value.HasValue && !_rttMs.HasValue) _rttMs = value; } }
+
+    [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbps { get => _goodputMbps; init => _goodputMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsSnake { get => null; init { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+
+    [JsonPropertyName("clusterError"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ClusterError { get => _clusterError; init => _clusterError = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("cluster_error"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ClusterErrorSnake { get => null; init { if (value != null && _clusterError == null) _clusterError = value; } }
+
+    [JsonPropertyName("degradedSoloReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DegradedSoloReason { get => _degradedSoloReason; init => _degradedSoloReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("degraded_solo_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DegradedSoloReasonSnake { get => null; init { if (value != null && _degradedSoloReason == null) _degradedSoloReason = value; } }
+
     [JsonIgnore]
     public double? EffectiveMonotonicSpeedupPct
     {
@@ -398,6 +459,15 @@ public sealed record ClusterTrainingTelemetrySnapshot
         || !string.IsNullOrWhiteSpace(ParallelismMode)
         || !string.IsNullOrWhiteSpace(SyncCoupling)
         || !string.IsNullOrWhiteSpace(AutoReroutedReason)
+        || ContainerEngine.HasValue
+        || !string.IsNullOrWhiteSpace(TrainerBackend)
+        || !string.IsNullOrWhiteSpace(HardwareBackend)
+        || !string.IsNullOrWhiteSpace(RuntimeMode)
+        || !string.IsNullOrWhiteSpace(ActiveLinkClass)
+        || RttMs.HasValue
+        || GoodputMbps.HasValue
+        || !string.IsNullOrWhiteSpace(ClusterError)
+        || !string.IsNullOrWhiteSpace(DegradedSoloReason)
         || (BoundCoordinatorEndpoints is { Count: > 0 });
 }
 
@@ -502,6 +572,15 @@ public static class ClusterTrainingTelemetryStore
         double? currentStackSps = ReadDouble(el, "currentStackSps", "current_stack_sps");
         double? monotonicSpeedupPct = ReadDouble(el, "monotonicSpeedupPct", "monotonic_speedup_pct");
         string? autoReroutedReason = ReadString(el, "autoReroutedReason", "auto_rerouted_reason");
+        bool? containerEngine = ReadBool(el, "containerEngine", "container_engine");
+        string? trainerBackend = ReadString(el, "trainerBackend", "trainer_backend");
+        string? hardwareBackend = ReadString(el, "hardwareBackend", "hardware_backend");
+        string? runtimeMode = ReadString(el, "runtimeMode", "runtime_mode");
+        string? activeLinkClass = ReadString(el, "activeLinkClass", "active_link_class");
+        double? rttMs = ReadDouble(el, "rttMs", "rtt_ms");
+        double? goodputMbps = ReadDouble(el, "goodputMbps", "goodput_mbps");
+        string? clusterError = ReadString(el, "clusterError", "cluster_error");
+        string? degradedSoloReason = ReadString(el, "degradedSoloReason", "degraded_solo_reason");
 
         var nodes = new List<string>();
         foreach (string key in new[] { "participatingNodes", "participating_nodes" })
@@ -574,7 +653,16 @@ public static class ClusterTrainingTelemetryStore
             CurrentStackSps = currentStackSps,
             MonotonicSpeedupPct = monotonicSpeedupPct,
             AutoReroutedReason = autoReroutedReason,
-            BoundCoordinatorEndpoints = endpoints
+            BoundCoordinatorEndpoints = endpoints,
+            ContainerEngine = containerEngine,
+            TrainerBackend = trainerBackend,
+            HardwareBackend = hardwareBackend,
+            RuntimeMode = runtimeMode,
+            ActiveLinkClass = activeLinkClass,
+            RttMs = rttMs,
+            GoodputMbps = goodputMbps,
+            ClusterError = clusterError,
+            DegradedSoloReason = degradedSoloReason
         };
 
         return snapshot.HasAnyMetric || nodes.Count > 0 ? snapshot : null;
@@ -632,6 +720,7 @@ public sealed record ContributingGpuNodeDto
     private double? _monotonicSpeedupPct;
     private string? _autoReroutedReason;
     private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+    private string? _deviceBackend;
 
     [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
     [JsonPropertyName("machineName")] public string MachineName { get; init; } = "";
@@ -766,6 +855,17 @@ public sealed record ContributingGpuNodeDto
     public List<BoundEndpointDto>? BoundCoordinatorEndpoints { get => _boundCoordinatorEndpoints; init => _boundCoordinatorEndpoints = value; }
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
+
+    [JsonPropertyName("deviceBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackend { get => _deviceBackend; init => _deviceBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("device_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackendSnake { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardwareBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendAlias { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardware_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendSnakeAlias { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BackendAlias { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
 }
 
 [JsonConverter(typeof(SnakeCaseEnumConverter<ClusterInferencePoolMode>))]
@@ -865,6 +965,30 @@ public sealed record ClusterNodeCapabilityDto
     public string? WorkerError { get; init; }
     private double? _measuredGoodputMbps;
     private List<string>? _supportedDeltaFormats;
+    private string? _deviceBackend;
+    private bool? _containerRuntimeReady;
+    private string? _runtimeMode;
+
+    [JsonPropertyName("deviceBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackend { get => _deviceBackend; init => _deviceBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("device_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackendSnake { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardwareBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendAlias { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardware_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendSnakeAlias { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BackendAlias { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+
+    [JsonPropertyName("containerRuntimeReady"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerRuntimeReady { get => _containerRuntimeReady; init => _containerRuntimeReady = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("container_runtime_ready"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerRuntimeReadySnake { get => null; init { if (value.HasValue && !_containerRuntimeReady.HasValue) _containerRuntimeReady = value; } }
+
+    [JsonPropertyName("runtimeMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeMode { get => _runtimeMode; init => _runtimeMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("runtime_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeModeSnake { get => null; init { if (value != null && _runtimeMode == null) _runtimeMode = value; } }
 
     [JsonPropertyName("throughputMetric")] public double ThroughputMetric { get; init; }
     [JsonPropertyName("measuredGoodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -1019,6 +1143,18 @@ public sealed record ClusterLocalConfigPushDto
     [JsonPropertyName("coordinatorIp")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? CoordinatorIp { get; init; }
+    [JsonPropertyName("containerEngine")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerEngine { get; init; }
+    [JsonPropertyName("trainerBackend")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TrainerBackend { get; init; }
+    [JsonPropertyName("requireCluster")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? RequireCluster { get; init; }
+    [JsonPropertyName("parallelismMode")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParallelismMode { get; init; }
 }
 
 public static class ClusterTelemetryFormatter
@@ -1320,7 +1456,8 @@ public static class ClusterTelemetryFormatter
             CurrentStackSps = a.CurrentStackSps ?? b.CurrentStackSps,
             MonotonicSpeedupPct = a.MonotonicSpeedupPct ?? b.MonotonicSpeedupPct,
             AutoReroutedReason = !string.IsNullOrWhiteSpace(a.AutoReroutedReason) ? a.AutoReroutedReason : b.AutoReroutedReason,
-            BoundCoordinatorEndpoints = (a.BoundCoordinatorEndpoints is { Count: > 0 }) ? a.BoundCoordinatorEndpoints : b.BoundCoordinatorEndpoints
+            BoundCoordinatorEndpoints = (a.BoundCoordinatorEndpoints is { Count: > 0 }) ? a.BoundCoordinatorEndpoints : b.BoundCoordinatorEndpoints,
+            DeviceBackend = !string.IsNullOrWhiteSpace(a.DeviceBackend) ? a.DeviceBackend : b.DeviceBackend
         };
     }
 
@@ -1586,7 +1723,8 @@ public static class ClusterTelemetryFormatter
             LeaseTtlSec = lease.LeaseTtlSec > 0 ? lease.LeaseTtlSec : null,
             LastStalenessTau = lease.LastStalenessTau,
             DeltaCompressionRatio = lease.DeltaCompressionRatio is double dcr && double.IsFinite(dcr) && dcr > 0 ? dcr : null,
-            AutoReroutedReason = string.IsNullOrWhiteSpace(lease.AutoReroutedReason) ? null : lease.AutoReroutedReason.Trim()
+            AutoReroutedReason = string.IsNullOrWhiteSpace(lease.AutoReroutedReason) ? null : lease.AutoReroutedReason.Trim(),
+            DeviceBackend = HardwareBackendFormatter.NormalizeOrNull(cap.DeviceBackend, cap.GpuVendor, cap.GpuName)
         };
     }
 
@@ -1739,9 +1877,13 @@ public static class ClusterTelemetryFormatter
         bool? asyncReplica = null,
         int? lastStalenessTau = null,
         int? leaseTtlSec = null,
-        double? deltaCompressionRatio = null)
+        double? deltaCompressionRatio = null,
+        string? deviceBackend = null)
     {
-        var parts = new List<string>(9);
+        var parts = new List<string>(10);
+        string hwBadge = HardwareBackendFormatter.FormatBadge(deviceBackend);
+        if (!string.IsNullOrEmpty(hwBadge))
+            parts.Add(hwBadge);
         string normPhase = NormalizeWorkerPhaseKey(workerPhase);
         string phaseLabel = !string.IsNullOrWhiteSpace(normPhase) ? FormatWorkerPhase(normPhase) : "";
         if (!string.IsNullOrEmpty(phaseLabel))
@@ -1803,8 +1945,8 @@ public static class ClusterTelemetryFormatter
         string raw = (linkClass ?? "").Trim();
         string baseTag = raw.ToLowerInvariant() switch
         {
-            "ethernetdirect" or "ethernet_direct" => "ETH DIRECT",
-            "ethernetswitch" or "ethernet_switch" or "wiredethernet" => "ETH SWITCH",
+            "ethernetdirect" or "ethernet_direct" or "direct_ethernet" or "directethernet" => "ETH DIRECT",
+            "ethernetswitch" or "ethernet_switch" or "wiredethernet" or "lan_ethernet" or "lanethernet" => "ETH SWITCH",
             "lanwifi" or "lan_wifi" or "wifi" => "LAN WI-FI",
             "loopback" => "LOCAL",
             _ => ""
@@ -1864,9 +2006,15 @@ public static class ClusterTelemetryFormatter
     public static string FormatWorkerErrorBanner(
         IEnumerable<ContributingGpuNodeDto>? nodes,
         IEnumerable<string>? clusterErrors = null,
-        string? daemonLastError = null)
+        string? daemonLastError = null,
+        string? clusterError = null,
+        string? degradedSoloReason = null)
     {
         var issues = new List<string>();
+        if (!string.IsNullOrWhiteSpace(clusterError))
+            issues.Add(clusterError.Trim());
+        if (!string.IsNullOrWhiteSpace(degradedSoloReason))
+            issues.Add($"Degraded Solo: {degradedSoloReason.Trim()}");
         if (!string.IsNullOrWhiteSpace(daemonLastError))
             issues.Add($"Daemon: {daemonLastError.Trim()}");
 
@@ -1984,8 +2132,8 @@ public static class ClusterEnumExtensions
         string norm = (raw ?? "").Trim().Replace("_", "").Replace("-", "").ToLowerInvariant();
         return norm switch
         {
-            "dataparallel" or "dp" or "diloco" => ClusterParallelismMode.DataParallel,
-            "pipelinemodelparallel" or "pipeline" or "modelparallel" or "pp" or "1f1b" => ClusterParallelismMode.PipelineModelParallel,
+            "dataparallel" or "dp" or "diloco" or "weighteddiloco" => ClusterParallelismMode.DataParallel,
+            "pipelinemodelparallel" or "pipeline" or "modelparallel" or "pp" or "1f1b" or "pipeline1f1b" => ClusterParallelismMode.PipelineModelParallel,
             "hybrid" or "2d" => ClusterParallelismMode.Hybrid,
             _ => ClusterParallelismMode.Auto
         };
@@ -2195,6 +2343,9 @@ public sealed record ClusterPeerDto
     private double? _monotonicSpeedupPct;
     private string? _autoReroutedReason;
     private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+    private string? _deviceBackend;
+    private string? _runtimeMode;
+    private bool? _containerRuntimeReady;
 
     [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
     [JsonPropertyName("hostName")] public string HostName { get; init; } = "";
@@ -2316,6 +2467,25 @@ public sealed record ClusterPeerDto
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
 
+    [JsonPropertyName("deviceBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackend { get => _deviceBackend; init => _deviceBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("device_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackendSnake { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardwareBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendAlias { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardware_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendSnakeAlias { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+
+    [JsonPropertyName("runtimeMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeMode { get => _runtimeMode; init => _runtimeMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("runtime_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeModeSnake { get => null; init { if (value != null && _runtimeMode == null) _runtimeMode = value; } }
+
+    [JsonPropertyName("containerRuntimeReady"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerRuntimeReady { get => _containerRuntimeReady; init => _containerRuntimeReady = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("container_runtime_ready"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerRuntimeReadySnake { get => null; init { if (value.HasValue && !_containerRuntimeReady.HasValue) _containerRuntimeReady = value; } }
+
     [JsonIgnore]
     public long EffectiveVramTotalMb
     {
@@ -2426,15 +2596,33 @@ public sealed record ClusterPeerOverrideDto
 
 public sealed record ClusterTrainingConfigDto
 {
+    private string _trainerBackend = "native";
+
     [JsonPropertyName("enabled")] public bool Enabled { get; init; } = false;
     [JsonPropertyName("syncStrategy")] public ClusterTrainSyncStrategy SyncStrategy { get; init; } = ClusterTrainSyncStrategy.DiLoCo;
     [JsonPropertyName("parallelismMode")] public ClusterParallelismMode ParallelismMode { get; init; } = ClusterParallelismMode.Auto;
     [JsonPropertyName("requireCluster")] public bool RequireCluster { get; init; } = false;
     [JsonPropertyName("freshSession")] public bool FreshSession { get; init; } = false;
+    [JsonPropertyName("containerEngine")] public bool ContainerEngine { get; init; } = true;
+    [JsonPropertyName("trainerBackend")]
+    public string TrainerBackend
+    {
+        get => _trainerBackend;
+        init => _trainerBackend = ClusterTrainerBackendCatalog.Normalize(value);
+    }
+    [JsonPropertyName("allowDegradedSolo"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AllowDegradedSolo { get; init; }
     [JsonPropertyName("syncEverySteps")] public int SyncEverySteps { get; init; } = 8;
     [JsonPropertyName("outerLr")] public double OuterLr { get; init; } = 0.7;
     [JsonPropertyName("outerMomentum")] public double OuterMomentum { get; init; } = 0.9;
     [JsonPropertyName("includeContributingHost")] public bool IncludeContributingHost { get; init; } = true;
+
+    /// <summary>
+    /// Resolves effective fail-loud <c>requireCluster</c> behavior: defaults to <c>true</c>
+    /// whenever peers are paired unless the user explicitly opted into <see cref="AllowDegradedSolo"/>.
+    /// </summary>
+    public bool EffectiveRequireCluster(bool hasPairedPeers) =>
+        RequireCluster || (hasPairedPeers && AllowDegradedSolo != true);
 
     public static ClusterTrainingConfigDto Default { get; } = new();
 }
@@ -2598,6 +2786,11 @@ public sealed record ClusterStatusSnapshot
     private double? _monotonicSpeedupPct;
     private string? _autoReroutedReason;
     private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+    private bool? _containerEngineAvailable;
+    private string? _runtimeMode;
+    private string? _localHardwareBackend;
+    private string? _clusterError;
+    private string? _degradedSoloReason;
 
     [JsonPropertyName("active")] public bool Active { get; init; }
     [JsonPropertyName("daemonOnline")] public bool DaemonOnline { get; init; }
@@ -2716,6 +2909,31 @@ public sealed record ClusterStatusSnapshot
     public List<BoundEndpointDto>? BoundCoordinatorEndpoints { get => _boundCoordinatorEndpoints; init => _boundCoordinatorEndpoints = value; }
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
+
+    [JsonPropertyName("containerEngineAvailable"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerEngineAvailable { get => _containerEngineAvailable; init => _containerEngineAvailable = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("container_engine_available"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerEngineAvailableSnake { get => null; init { if (value.HasValue && !_containerEngineAvailable.HasValue) _containerEngineAvailable = value; } }
+
+    [JsonPropertyName("runtimeMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeMode { get => _runtimeMode; init => _runtimeMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("runtime_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeModeSnake { get => null; init { if (value != null && _runtimeMode == null) _runtimeMode = value; } }
+
+    [JsonPropertyName("localHardwareBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LocalHardwareBackend { get => _localHardwareBackend; init => _localHardwareBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("local_hardware_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LocalHardwareBackendSnake { get => null; init { if (value != null && _localHardwareBackend == null) _localHardwareBackend = value; } }
+
+    [JsonPropertyName("clusterError"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ClusterError { get => _clusterError; init => _clusterError = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("cluster_error"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ClusterErrorSnake { get => null; init { if (value != null && _clusterError == null) _clusterError = value; } }
+
+    [JsonPropertyName("degradedSoloReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DegradedSoloReason { get => _degradedSoloReason; init => _degradedSoloReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("degraded_solo_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DegradedSoloReasonSnake { get => null; init { if (value != null && _degradedSoloReason == null) _degradedSoloReason = value; } }
 }
 
 public sealed record ClusterRoleUpdateRequest(
@@ -2735,6 +2953,17 @@ public sealed record ClusterActionResponse
 
 public sealed record ClusterTrainParticipantDto
 {
+    private string? _deviceBackend;
+    private string? _activeLinkClass;
+    private double? _rttMs;
+    private double? _goodputMbps;
+    private double? _utilizationPct;
+    private long? _memUsedMb;
+    private long? _memTotalMb;
+    private double? _tempC;
+    private int? _stageIndex;
+    private string? _layerRange;
+
     [JsonPropertyName("nodeId")] public string NodeId { get; init; } = "";
     [JsonPropertyName("hostName")] public string HostName { get; init; } = "";
     [JsonPropertyName("lanIp")] public string LanIp { get; init; } = "";
@@ -2754,6 +2983,56 @@ public sealed record ClusterTrainParticipantDto
     public string? ExcludedReason { get; init; }
     [JsonPropertyName("lastCompletedRound")] public int LastCompletedRound { get; init; }
     [JsonPropertyName("status")] public string Status { get; init; } = "ready";
+
+    [JsonPropertyName("deviceBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackend { get => _deviceBackend; init => _deviceBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("device_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackendSnake { get => null; init { if (value != null && _deviceBackend == null) _deviceBackend = value; } }
+
+    [JsonPropertyName("activeLinkClass"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveLinkClass { get => _activeLinkClass; init => _activeLinkClass = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("active_link_class"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveLinkClassSnake { get => null; init { if (value != null && _activeLinkClass == null) _activeLinkClass = value; } }
+
+    [JsonPropertyName("rttMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RttMs { get => _rttMs; init => _rttMs = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("rtt_ms"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RttMsSnake { get => null; init { if (value.HasValue && !_rttMs.HasValue) _rttMs = value; } }
+
+    [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbps { get => _goodputMbps; init => _goodputMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsSnake { get => null; init { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+
+    [JsonPropertyName("utilizationPct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? UtilizationPct { get => _utilizationPct; init => _utilizationPct = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("utilization_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? UtilizationPctSnake { get => null; init { if (value.HasValue && !_utilizationPct.HasValue) _utilizationPct = value; } }
+
+    [JsonPropertyName("memUsedMb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MemUsedMb { get => _memUsedMb; init => _memUsedMb = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("mem_used_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MemUsedMbSnake { get => null; init { if (value.HasValue && !_memUsedMb.HasValue) _memUsedMb = value; } }
+
+    [JsonPropertyName("memTotalMb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MemTotalMb { get => _memTotalMb; init => _memTotalMb = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("mem_total_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MemTotalMbSnake { get => null; init { if (value.HasValue && !_memTotalMb.HasValue) _memTotalMb = value; } }
+
+    [JsonPropertyName("tempC"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? TempC { get => _tempC; init => _tempC = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("temp_c"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? TempCSnake { get => null; init { if (value.HasValue && !_tempC.HasValue) _tempC = value; } }
+
+    [JsonPropertyName("stageIndex"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? StageIndex { get => _stageIndex; init => _stageIndex = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("stage_index"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? StageIndexSnake { get => null; init { if (value.HasValue && !_stageIndex.HasValue) _stageIndex = value; } }
+
+    [JsonPropertyName("layerRange"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerRange { get => _layerRange; init => _layerRange = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("layer_range"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerRangeSnake { get => null; init { if (value != null && _layerRange == null) _layerRange = value; } }
 
     // Convenience non-serialized aliases for WPF bindings & tests
     [JsonIgnore] public double ShardWeight => Math.Round(ShardPercent / 100.0, 4);
@@ -2778,6 +3057,25 @@ public sealed record ClusterTrainingStatusSnapshot
     private double? _monotonicSpeedupPct;
     private string? _autoReroutedReason;
     private List<BoundEndpointDto>? _boundCoordinatorEndpoints;
+    private string? _runId;
+    private string? _state;
+    private bool? _containerEngine;
+    private string? _trainerBackend;
+    private string? _hardwareBackend;
+    private string? _runtimeMode;
+    private string? _activeLinkClass;
+    private double? _rttMs;
+    private double? _goodputMbps;
+    private string? _telemetryUrl;
+    private string? _clusterError;
+    private string? _degradedSoloReason;
+    private int? _step;
+    private int? _totalSteps;
+    private double? _loss;
+    private double? _evalLoss;
+    private double? _gradNorm;
+    private double? _tokensPerSec;
+    private List<ClusterTrainingDeviceTelemetryDto>? _devices;
 
     [JsonPropertyName("active")] public bool Active { get; init; }
     [JsonPropertyName("baseModel")] public string BaseModel { get; init; } = "";
@@ -2868,16 +3166,114 @@ public sealed record ClusterTrainingStatusSnapshot
     public List<BoundEndpointDto>? BoundCoordinatorEndpoints { get => _boundCoordinatorEndpoints; init => _boundCoordinatorEndpoints = value; }
     [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("bound_coordinator_endpoints"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<BoundEndpointDto>? BoundCoordinatorEndpointsSnake { get => null; init { if (value != null && _boundCoordinatorEndpoints == null) _boundCoordinatorEndpoints = value; } }
+
+    [JsonPropertyName("runId"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RunId { get => _runId; init => _runId = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("run_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RunIdSnake { get => null; init { if (value != null && _runId == null) _runId = value; } }
+
+    [JsonPropertyName("state"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? State { get => _state; init => _state = value; }
+
+    [JsonPropertyName("containerEngine"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerEngine { get => _containerEngine; init => _containerEngine = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("container_engine"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ContainerEngineSnake { get => null; init { if (value.HasValue && !_containerEngine.HasValue) _containerEngine = value; } }
+
+    [JsonPropertyName("trainerBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TrainerBackend { get => _trainerBackend; init => _trainerBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("trainer_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TrainerBackendSnake { get => null; init { if (value != null && _trainerBackend == null) _trainerBackend = value; } }
+
+    [JsonPropertyName("hardwareBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackend { get => _hardwareBackend; init => _hardwareBackend = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardware_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendSnake { get => null; init { if (value != null && _hardwareBackend == null) _hardwareBackend = value; } }
+
+    [JsonPropertyName("runtimeMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeMode { get => _runtimeMode; init => _runtimeMode = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("runtime_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RuntimeModeSnake { get => null; init { if (value != null && _runtimeMode == null) _runtimeMode = value; } }
+
+    [JsonPropertyName("activeLinkClass"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveLinkClass { get => _activeLinkClass; init => _activeLinkClass = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("active_link_class"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ActiveLinkClassSnake { get => null; init { if (value != null && _activeLinkClass == null) _activeLinkClass = value; } }
+
+    [JsonPropertyName("rttMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RttMs { get => _rttMs; init => _rttMs = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("rtt_ms"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RttMsSnake { get => null; init { if (value.HasValue && !_rttMs.HasValue) _rttMs = value; } }
+
+    [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbps { get => _goodputMbps; init => _goodputMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsSnake { get => null; init { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+
+    [JsonPropertyName("telemetryUrl"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TelemetryUrl { get => _telemetryUrl; init => _telemetryUrl = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("telemetry_url"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TelemetryUrlSnake { get => null; init { if (value != null && _telemetryUrl == null) _telemetryUrl = value; } }
+
+    [JsonPropertyName("clusterError"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ClusterError { get => _clusterError; init => _clusterError = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("cluster_error"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ClusterErrorSnake { get => null; init { if (value != null && _clusterError == null) _clusterError = value; } }
+
+    [JsonPropertyName("degradedSoloReason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DegradedSoloReason { get => _degradedSoloReason; init => _degradedSoloReason = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("degraded_solo_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DegradedSoloReasonSnake { get => null; init { if (value != null && _degradedSoloReason == null) _degradedSoloReason = value; } }
+
+    [JsonPropertyName("step"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Step { get => _step; init => _step = value; }
+
+    [JsonPropertyName("totalSteps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? TotalSteps { get => _totalSteps; init => _totalSteps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("total_steps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? TotalStepsSnake { get => null; init { if (value.HasValue && !_totalSteps.HasValue) _totalSteps = value; } }
+
+    [JsonPropertyName("loss"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? Loss { get => _loss; init => _loss = value; }
+
+    [JsonPropertyName("evalLoss"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? EvalLoss { get => _evalLoss; init => _evalLoss = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("eval_loss"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? EvalLossSnake { get => null; init { if (value.HasValue && !_evalLoss.HasValue) _evalLoss = value; } }
+
+    [JsonPropertyName("gradNorm"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GradNorm { get => _gradNorm; init => _gradNorm = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("grad_norm"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GradNormSnake { get => null; init { if (value.HasValue && !_gradNorm.HasValue) _gradNorm = value; } }
+
+    [JsonPropertyName("tokensPerSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? TokensPerSec { get => _tokensPerSec; init => _tokensPerSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("tokens_per_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? TokensPerSecSnake { get => null; init { if (value.HasValue && !_tokensPerSec.HasValue) _tokensPerSec = value; } }
+
+    [JsonPropertyName("devices"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ClusterTrainingDeviceTelemetryDto>? Devices { get => _devices; init => _devices = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("nodes"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<ClusterTrainingDeviceTelemetryDto>? NodesAlias { get => null; init { if (value is { Count: > 0 } && (_devices == null || _devices.Count == 0)) _devices = value; } }
 }
 
 public sealed record ClusterTrainingPlanRequest
 {
-    [JsonPropertyName("baseModel")] public string? BaseModel { get; init; }
-    [JsonPropertyName("method")] public string? Method { get; init; }
-    [JsonPropertyName("syncStrategy")] public ClusterTrainSyncStrategy? SyncStrategy { get; init; }
-    [JsonPropertyName("syncEverySteps")] public int? SyncEverySteps { get; init; }
-    [JsonPropertyName("totalRounds")] public int? TotalRounds { get; init; }
-    [JsonPropertyName("includeContributingHost")] public bool? IncludeContributingHost { get; init; }
+    [JsonPropertyName("baseModel"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? BaseModel { get; init; }
+    [JsonPropertyName("method"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Method { get; init; }
+    [JsonPropertyName("syncStrategy"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ClusterTrainSyncStrategy? SyncStrategy { get; init; }
+    [JsonPropertyName("parallelismMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ParallelismMode { get; init; }
+    [JsonPropertyName("containerEngine"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? ContainerEngine { get; init; }
+    [JsonPropertyName("trainerBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TrainerBackend { get; init; }
+    [JsonPropertyName("requireCluster"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? RequireCluster { get; init; }
+    [JsonPropertyName("freshSession"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? FreshSession { get; init; }
+    [JsonPropertyName("allowDegraded"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? AllowDegraded { get; init; }
+    [JsonPropertyName("syncEverySteps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? SyncEverySteps { get; init; }
+    [JsonPropertyName("totalRounds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? TotalRounds { get; init; }
+    [JsonPropertyName("includeContributingHost"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? IncludeContributingHost { get; init; }
+    [JsonPropertyName("datasetPath"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? DatasetPath { get; init; }
+    [JsonPropertyName("outputDir"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? OutputDir { get; init; }
+    [JsonPropertyName("rewardPlugin"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? RewardPlugin { get; init; }
 }
 
 public sealed record ClusterTrainingPlanResponse
@@ -2896,6 +3292,16 @@ public sealed record ClusterTrainingPlanResponse
     [JsonPropertyName("participants")] public List<ClusterTrainParticipantDto> Participants { get; init; } = new();
     [JsonPropertyName("excludedNodes")] public List<ClusterTrainParticipantDto> ExcludedNodes { get; init; } = new();
     [JsonPropertyName("advisories")] public List<string> Advisories { get; init; } = new();
+    [JsonPropertyName("containerEngine"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? ContainerEngine { get; init; }
+    [JsonPropertyName("trainerBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TrainerBackend { get; init; }
+    [JsonPropertyName("parallelismMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ParallelismMode { get; init; }
+    [JsonPropertyName("hardwareBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? HardwareBackend { get; init; }
+    [JsonPropertyName("runtimeMode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? RuntimeMode { get; init; }
+    [JsonPropertyName("activeLinkClass"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ActiveLinkClass { get; init; }
+    [JsonPropertyName("requireCluster"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? RequireCluster { get; init; }
+    [JsonPropertyName("controlPort"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? ControlPort { get; init; }
+    [JsonPropertyName("tensorPort"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? TensorPort { get; init; }
+    [JsonPropertyName("telemetryPort"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? TelemetryPort { get; init; }
 }
 
 public sealed record ClusterTrainingActionResponse
@@ -3154,5 +3560,316 @@ public static class ClusterTrainingParticipantPlanner
         if (vramMb >= 12_000) return 70.0;
         if (vramMb >= 8_000) return 40.0;
         return 20.0;
+    }
+}
+
+/// <summary>
+/// Tolerantly reads <c>layerRange</c>/<c>layer_range</c> whether emitted as a string
+/// (<c>"0-15"</c>) or a 2-element integer JSON array (<c>[0, 15]</c>).
+/// </summary>
+public sealed class FlexibleLayerRangeConverter : JsonConverter<string?>
+{
+    public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null)
+            return null;
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string s = (reader.GetString() ?? "").Trim();
+            return string.IsNullOrEmpty(s) ? null : s;
+        }
+        if (reader.TokenType == JsonTokenType.StartArray)
+        {
+            var nums = new List<int>(2);
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int iv))
+                    nums.Add(iv);
+            }
+            if (nums.Count >= 2)
+                return $"{nums[0]}-{nums[1]}";
+            if (nums.Count == 1)
+                return nums[0].ToString(CultureInfo.InvariantCulture);
+            return null;
+        }
+        using var _ = JsonDocument.ParseValue(ref reader);
+        return null;
+    }
+
+    public override void Write(Utf8JsonWriter writer, string? value, JsonSerializerOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            writer.WriteNullValue();
+        else
+            writer.WriteStringValue(value.Trim());
+    }
+}
+
+/// <summary>
+/// Canonical free open-source trainer backend catalog mirrored 1-to-1 with Rust
+/// <c>oflo-core</c> and Python <c>oflo_train.trainer_backends</c>.
+/// </summary>
+public static class ClusterTrainerBackendCatalog
+{
+    public sealed record TrainerBackendOption(string Key, string DisplayLabel, string Description);
+
+    public static IReadOnlyList<TrainerBackendOption> AllOptions { get; } = new[]
+    {
+        new TrainerBackendOption("native", "Native", "Oflo native PyTorch engine (Solo, 1F1B Pipeline, Weighted DiLoCo across SFT/DPO/GRPO)"),
+        new TrainerBackendOption("trl", "HF TRL", "HuggingFace TRL adapter (SFT/DPO/GRPO across Solo & Weighted DiLoCo)"),
+        new TrainerBackendOption("unsloth", "Unsloth", "Unsloth fast kernels on supported CUDA/ROCm GPUs (Solo & Weighted DiLoCo)"),
+        new TrainerBackendOption("llama_factory", "LLaMA-Factory", "LLaMA-Factory PEFT adapter exchange via Weighted DiLoCo"),
+        new TrainerBackendOption("axolotl", "Axolotl", "Axolotl PEFT adapter exchange via Weighted DiLoCo"),
+        new TrainerBackendOption("torchtune", "TorchTune", "PyTorch TorchTune PEFT adapter exchange via Weighted DiLoCo"),
+    };
+
+    public static string Normalize(string? raw)
+    {
+        string compact = (raw ?? "").Trim().ToLowerInvariant().Replace("-", "").Replace("_", "").Replace(" ", "");
+        return compact switch
+        {
+            "trl" or "hftrl" or "huggingfacetrl" => "trl",
+            "unsloth" => "unsloth",
+            "llamafactory" => "llama_factory",
+            "axolotl" => "axolotl",
+            "torchtune" => "torchtune",
+            _ => "native"
+        };
+    }
+
+    public static string ToDisplayLabel(string? raw) => Normalize(raw) switch
+    {
+        "trl" => "HF TRL",
+        "unsloth" => "Unsloth",
+        "llama_factory" => "LLaMA-Factory",
+        "axolotl" => "Axolotl",
+        "torchtune" => "TorchTune",
+        _ => "Native"
+    };
+}
+
+/// <summary>
+/// Normalizes and formats hardware compute backend labels (<c>CUDA</c>, <c>ROCm</c>,
+/// <c>XPU</c>, <c>MPS</c>, <c>CPU</c>) across Rust, Python, and C# telemetry.
+/// </summary>
+public static class HardwareBackendFormatter
+{
+    public static string? NormalizeOrNull(string? rawBackend, string? gpuVendor = null, string? gpuName = null)
+    {
+        string norm = (rawBackend ?? "").Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(norm))
+        {
+            if (norm.Contains("cuda") || norm.Contains("nvidia")) return "cuda";
+            if (norm.Contains("rocm") || norm.Contains("hip") || norm.Contains("amd")) return "rocm";
+            if (norm.Contains("xpu") || norm.Contains("intel") || norm.Contains("arc")) return "xpu";
+            if (norm.Contains("mps") || norm.Contains("metal") || norm.Contains("apple")) return "mps";
+            if (norm.Contains("cpu")) return "cpu";
+        }
+
+        string combined = $"{gpuVendor} {gpuName}".Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(combined)) return null;
+        if (combined.Contains("nvidia") || combined.Contains("rtx") || combined.Contains("gtx") || combined.Contains("tesla") || combined.Contains("quadro"))
+            return "cuda";
+        if (combined.Contains("amd") || combined.Contains("radeon") || combined.Contains("rocm") || combined.Contains("instinct"))
+            return "rocm";
+        if (combined.Contains("intel") && (combined.Contains("arc") || combined.Contains("xpu") || combined.Contains("flex") || combined.Contains("max")))
+            return "xpu";
+        if (combined.Contains("apple") || combined.Contains("m1") || combined.Contains("m2") || combined.Contains("m3") || combined.Contains("m4"))
+            return "mps";
+        return null;
+    }
+
+    public static string FormatBadge(string? rawBackend, string? gpuVendor = null, string? gpuName = null) =>
+        NormalizeOrNull(rawBackend, gpuVendor, gpuName) switch
+        {
+            "cuda" => "CUDA",
+            "rocm" => "ROCm",
+            "xpu" => "XPU",
+            "mps" => "MPS",
+            "cpu" => "CPU",
+            _ => ""
+        };
+
+    public static string FormatRuntimeMode(string? rawRuntimeMode, bool? containerEngine = null)
+    {
+        string norm = (rawRuntimeMode ?? "").Trim().ToLowerInvariant();
+        if (norm == "docker_host") return "Docker (Host Net)";
+        if (norm == "docker_nat") return "Docker (NAT)";
+        if (norm == "native") return "Native Fallback";
+        if (containerEngine == true) return "Container";
+        if (containerEngine == false) return "Legacy Native";
+        return "";
+    }
+}
+
+/// <summary>
+/// Real per-device hardware &amp; link telemetry emitted by the containerized training
+/// engine (<c>:29520</c> <c>nodes[]</c>) and bridged by Rust <c>oflo-core</c>
+/// (<c>devices[]</c> on <c>/oflo/cluster/train/status</c> and <c>training-status.json</c>).
+/// </summary>
+public sealed record ClusterTrainingDeviceTelemetryDto
+{
+    private string _nodeId = "";
+    private string _hostname = "";
+    private string _role = "worker";
+    private string _deviceBackend = "";
+    private string _deviceName = "";
+    private double _utilizationPct;
+    private long _memUsedMb;
+    private long _memTotalMb;
+    private double? _tempC;
+    private string _linkClass = "";
+    private double? _rttMs;
+    private double? _goodputMbps;
+    private int? _stageIndex;
+    private string? _layerRange;
+    private double? _tokensPerSec;
+    private bool _healthy = true;
+    private string? _error;
+
+    [JsonPropertyName("nodeId")]
+    public string NodeId { get => _nodeId; init => _nodeId = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? NodeIdSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_nodeId)) _nodeId = value; } }
+
+    [JsonPropertyName("hostname")]
+    public string Hostname { get => _hostname; init => _hostname = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("host_name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HostNameSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_hostname)) _hostname = value; } }
+
+    [JsonPropertyName("role")]
+    public string Role { get => _role; init => _role = string.IsNullOrWhiteSpace(value) ? "worker" : value.Trim(); }
+
+    [JsonPropertyName("deviceBackend")]
+    public string DeviceBackend { get => _deviceBackend; init => _deviceBackend = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("device_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceBackendSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_deviceBackend)) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BackendAlias { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_deviceBackend)) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardwareBackend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendAlias { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_deviceBackend)) _deviceBackend = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("hardware_backend"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HardwareBackendSnakeAlias { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_deviceBackend)) _deviceBackend = value; } }
+
+    [JsonPropertyName("deviceName")]
+    public string DeviceName { get => _deviceName; init => _deviceName = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("device_name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceNameSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_deviceName)) _deviceName = value; } }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("gpuName"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GpuNameAlias { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_deviceName)) _deviceName = value; } }
+
+    [JsonPropertyName("utilizationPct")]
+    public double UtilizationPct { get => _utilizationPct; init => _utilizationPct = double.IsFinite(value) ? value : 0; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("utilization_pct"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? UtilizationPctSnake { get => null; init { if (value.HasValue && double.IsFinite(value.Value) && _utilizationPct == 0) _utilizationPct = value.Value; } }
+
+    [JsonPropertyName("memUsedMb")]
+    public long MemUsedMb { get => _memUsedMb; init => _memUsedMb = Math.Max(0L, value); }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("mem_used_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MemUsedMbSnake { get => null; init { if (value.HasValue && _memUsedMb == 0) _memUsedMb = Math.Max(0L, value.Value); } }
+
+    [JsonPropertyName("memTotalMb")]
+    public long MemTotalMb { get => _memTotalMb; init => _memTotalMb = Math.Max(0L, value); }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("mem_total_mb"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? MemTotalMbSnake { get => null; init { if (value.HasValue && _memTotalMb == 0) _memTotalMb = Math.Max(0L, value.Value); } }
+
+    [JsonPropertyName("tempC"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? TempC { get => _tempC; init => _tempC = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("temp_c"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? TempCSnake { get => null; init { if (value.HasValue && !_tempC.HasValue) _tempC = value; } }
+
+    [JsonPropertyName("linkClass")]
+    public string LinkClass { get => _linkClass; init => _linkClass = value ?? ""; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("link_class"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LinkClassSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_linkClass)) _linkClass = value; } }
+
+    [JsonPropertyName("rttMs"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RttMs { get => _rttMs; init => _rttMs = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("rtt_ms"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? RttMsSnake { get => null; init { if (value.HasValue && !_rttMs.HasValue) _rttMs = value; } }
+
+    [JsonPropertyName("goodputMbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbps { get => _goodputMbps; init => _goodputMbps = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("goodput_mbps"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? GoodputMbpsSnake { get => null; init { if (value.HasValue && !_goodputMbps.HasValue) _goodputMbps = value; } }
+
+    [JsonPropertyName("stageIndex"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? StageIndex { get => _stageIndex; init => _stageIndex = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("stage_index"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? StageIndexSnake { get => null; init { if (value.HasValue && !_stageIndex.HasValue) _stageIndex = value; } }
+
+    [JsonPropertyName("layerRange"), JsonConverter(typeof(FlexibleLayerRangeConverter)), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerRange { get => _layerRange; init => _layerRange = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("layer_range"), JsonConverter(typeof(FlexibleLayerRangeConverter)), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerRangeSnake { get => null; init { if (!string.IsNullOrEmpty(value) && string.IsNullOrEmpty(_layerRange)) _layerRange = value; } }
+
+    [JsonPropertyName("tokensPerSec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? TokensPerSec { get => _tokensPerSec; init => _tokensPerSec = value; }
+    [EditorBrowsable(EditorBrowsableState.Never), JsonPropertyName("tokens_per_sec"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? TokensPerSecSnake { get => null; init { if (value.HasValue && !_tokensPerSec.HasValue) _tokensPerSec = value; } }
+
+    [JsonPropertyName("healthy")]
+    public bool Healthy { get => _healthy; init => _healthy = value; }
+
+    [JsonPropertyName("error"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Error { get => _error; init => _error = string.IsNullOrWhiteSpace(value) ? null : value.Trim(); }
+
+    public ContributingGpuNodeDto ToContributingGpuNodeDto(string? localMachineName = null, int? totalStages = null)
+    {
+        string host = !string.IsNullOrWhiteSpace(Hostname) ? Hostname.Trim() : NodeId.Trim();
+        string normRole = Role.Trim().ToLowerInvariant() switch
+        {
+            "coordinator" or "server" => "server",
+            "host" => "host",
+            _ => "node"
+        };
+        bool isLocal = !string.IsNullOrWhiteSpace(localMachineName)
+            && string.Equals(
+                ClusterTelemetryFormatter.StripNodeIdentityPrefix(host),
+                ClusterTelemetryFormatter.StripNodeIdentityPrefix(localMachineName),
+                StringComparison.OrdinalIgnoreCase);
+
+        int? layerStart = null;
+        int? layerEnd = null;
+        if (!string.IsNullOrWhiteSpace(LayerRange))
+        {
+            var parts = LayerRange.Split(new[] { '-', ':', ',' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2
+                && int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ls)
+                && int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int le))
+            {
+                layerStart = ls;
+                layerEnd = le;
+            }
+        }
+
+        string? errMsg = !string.IsNullOrWhiteSpace(Error)
+            ? Error
+            : (!Healthy ? "Container training device reported unhealthy status" : null);
+
+        return new ContributingGpuNodeDto
+        {
+            NodeId = string.IsNullOrWhiteSpace(NodeId) ? host : NodeId.Trim(),
+            MachineName = host,
+            Role = normRole,
+            GpuName = string.IsNullOrWhiteSpace(DeviceName) ? "Training Device" : DeviceName.Trim(),
+            VramTotalMb = Math.Max(0L, MemTotalMb),
+            VramUsedMb = Math.Clamp(MemUsedMb, 0L, Math.Max(0L, MemTotalMb)),
+            UtilPct = Math.Clamp((int)Math.Round(UtilizationPct), 0, 100),
+            Online = Healthy || string.IsNullOrWhiteSpace(errMsg),
+            IsLocalMachine = isLocal,
+            WorkerPhase = !string.IsNullOrWhiteSpace(errMsg) ? "error" : "training",
+            WorkerError = errMsg,
+            LinkClass = LinkClass,
+            LastRttMs = RttMs is double r && double.IsFinite(r) && r >= 0 ? r : null,
+            GoodputMbps = GoodputMbps is double g && double.IsFinite(g) && g > 0 ? g : null,
+            ThroughputMetric = TokensPerSec is double t && double.IsFinite(t) && t > 0 ? t : 0,
+            PipelineStageIndex = StageIndex,
+            PipelineTotalStages = StageIndex.HasValue ? totalStages : null,
+            LayerStart = layerStart,
+            LayerEnd = layerEnd,
+            LeaseState = "active",
+            DeviceBackend = HardwareBackendFormatter.NormalizeOrNull(DeviceBackend, null, DeviceName)
+        };
     }
 }

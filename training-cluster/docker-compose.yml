@@ -1,0 +1,166 @@
+# Offload (Oflo) Isolated Dual-Bridge NAT + LinkShaper Topology
+#
+# Network isolation invariant:
+#   - `coord` lives ONLY on `coord_net` (172.30.10.0/24) and publishes ONLY fixed ports
+#     29500 (control), 29510 (binary tensor plane), and 29520 (HTTP/SSE telemetry).
+#   - `worker` lives ONLY on `worker_net` (172.30.20.0/24) with ZERO published ports
+#     (outbound-only N=2 Worker). It has NO direct L3 route to `coord_net`.
+#   - `link-shaper` bridges ONLY the fixed TCP ports 29500 and 29510 across the two
+#     networks using pure-Python asyncio userspace shaping (DIRECT_ETHERNET, ROUTER_LAN,
+#     or WIFI presets + optional mid-run TCP RST fault injection) — zero CAP_NET_ADMIN.
+#
+# Usage:
+#   OFLO_CLUSTER_TOKEN=$(openssl rand -hex 32) docker compose up --build
+#   OFLO_LINK_PRESET=WIFI OFLO_BACKEND=cuda docker compose up --build
+
+networks:
+  coord_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24
+  worker_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.20.0/24
+
+volumes:
+  hf_cache:
+  coord_output:
+  worker_output:
+
+services:
+  coord:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.${OFLO_BACKEND:-cpu}
+      args:
+        OFLO_IMAGE_DIGEST: ${OFLO_IMAGE_DIGEST:-}
+        INSTALL_GGUF_CONVERTER: ${INSTALL_GGUF_CONVERTER:-0}
+    image: oflo-train:${OFLO_BACKEND:-cpu}
+    container_name: oflo-train-coord
+    hostname: oflo-coord
+    restart: "no"
+    networks:
+      coord_net:
+        ipv4_address: 172.30.10.10
+    ports:
+      - "${OFLO_CONTROL_PORT:-29500}:29500"
+      - "${OFLO_TENSOR_PORT:-29510}:29510"
+      - "${OFLO_TELEMETRY_PORT:-29520}:29520"
+    environment:
+      # Token passed strictly via environment (never raw CLI flag).
+      OFLO_CLUSTER_TOKEN: ${OFLO_CLUSTER_TOKEN:?Set OFLO_CLUSTER_TOKEN in .env or shell environment}
+      HF_HOME: /cache/huggingface
+      OFLO_TRAIN_STATE_DIR: /state
+      OFLO_TRAIN_OUTPUT_DIR: /output
+    volumes:
+      - hf_cache:/cache/huggingface
+      - coord_output:/output
+      - ${OFLO_DATA_DIR:-./tests/e2e}:/data:ro
+    command:
+      - up
+      - --model
+      - ${OFLO_MODEL:-hf-internal-testing/tiny-random-LlamaForCausalLM}
+      - --output-dir
+      - /output
+      - --workload
+      - ${OFLO_WORKLOAD:-sft}
+      - --trainer-backend
+      - ${OFLO_TRAINER_BACKEND:-native}
+      - --parallelism
+      - ${OFLO_PARALLELISM:-pipeline_1f1b}
+      - --expected-nodes
+      - "${OFLO_EXPECTED_NODES:-2}"
+      - --bind-host
+      - 0.0.0.0
+      - --advertise-ip
+      - ${OFLO_COORD_ADVERTISE_IP:-172.30.20.2}
+      - --control-port
+      - "29500"
+      - --tensor-port
+      - "29510"
+      - --telemetry-port
+      - "29520"
+      - --steps
+      - "${OFLO_STEPS:-10}"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:29520/health', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  link-shaper:
+    image: oflo-train:${OFLO_BACKEND:-cpu}
+    container_name: oflo-train-link-shaper
+    hostname: oflo-link-shaper
+    restart: "no"
+    depends_on:
+      coord:
+        condition: service_healthy
+    networks:
+      coord_net:
+        ipv4_address: 172.30.10.2
+      worker_net:
+        ipv4_address: 172.30.20.2
+    environment:
+      OFLO_LINK_PRESET: ${OFLO_LINK_PRESET:-ROUTER_LAN}
+      OFLO_RTT_MS: ${OFLO_RTT_MS:-}
+      OFLO_JITTER_MS: ${OFLO_JITTER_MS:-}
+      OFLO_RATE_MBPS: ${OFLO_RATE_MBPS:-}
+    volumes:
+      - ./tests/e2e/link_shaper.py:/opt/oflo-train/link_shaper.py:ro
+    # Runs pure-Python asyncio TCP proxy forwarding ONLY fixed ports 29500 and 29510.
+    entrypoint: ["/usr/bin/tini", "--", "python3", "/opt/oflo-train/link_shaper.py"]
+    command:
+      - --forward
+      - 0.0.0.0:29500=172.30.10.10:29500
+      - --forward
+      - 0.0.0.0:29510=172.30.10.10:29510
+      - --preset
+      - ${OFLO_LINK_PRESET:-ROUTER_LAN}
+      - --control-port
+      - "29599"
+
+  worker:
+    image: oflo-train:${OFLO_BACKEND:-cpu}
+    container_name: oflo-train-worker-1
+    hostname: oflo-worker-1
+    restart: "no"
+    depends_on:
+      coord:
+        condition: service_healthy
+      link-shaper:
+        condition: service_started
+    # Strictly isolated on worker_net with NO published ports (outbound-only N=2 Worker).
+    networks:
+      worker_net:
+        ipv4_address: 172.30.20.11
+    environment:
+      OFLO_CLUSTER_TOKEN: ${OFLO_CLUSTER_TOKEN:?Set OFLO_CLUSTER_TOKEN in .env or shell environment}
+      HF_HOME: /cache/huggingface
+      OFLO_TRAIN_STATE_DIR: /state
+      OFLO_TRAIN_OUTPUT_DIR: /output
+    volumes:
+      - hf_cache:/cache/huggingface
+      - worker_output:/output
+    command:
+      - join
+      - --coordinator
+      - 172.30.20.2:29500
+      - --node-id
+      - worker-1
+      - --advertise-ip
+      - 172.30.20.11
+      - --tensor-port
+      - "29510"
+      - --output-dir
+      - /output

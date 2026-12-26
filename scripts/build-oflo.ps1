@@ -27,11 +27,56 @@ $RequiredRustBins      = @(
 )
 $DistDir               = Join-Path $RepoRoot 'dist'
 $DistExe               = Join-Path $DistDir 'Oflo.exe'
+$DistTrainingCluster   = Join-Path $DistDir 'training-cluster'
 $StageDir              = Join-Path $RepoRoot 'dist-stage'
 $StageExe              = Join-Path $StageDir 'Oflo.exe'
+$StageTrainingCluster  = Join-Path $StageDir 'training-cluster'
+$TrainingClusterSrcDir = Join-Path $RepoRoot 'training-cluster'
 $StateDir              = Join-Path $env:USERPROFILE 'local-aide\state'
 $BuildRustScript       = Join-Path $PSScriptRoot 'build-rust.ps1'
 $RegisterStartupScript = Join-Path $PSScriptRoot 'register-startup.ps1'
+
+function Copy-CleanTrainingClusterBundle {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$TargetDir
+    )
+    if (-not (Test-Path -LiteralPath $SourceDir)) {
+        Write-Warning "training-cluster directory not found at $SourceDir; skipping container training staging."
+        return $false
+    }
+    if (Test-Path -LiteralPath $TargetDir) {
+        Remove-Item -LiteralPath $TargetDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+
+    $excludedDirNames = @('__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.venv', 'venv', '.git', 'dist', 'build', 'node_modules')
+    $srcFull = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
+    Get-ChildItem -LiteralPath $SourceDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        $itemFull = $_.FullName
+        if ($itemFull.Length -le $srcFull.Length) { return }
+        $rel = $itemFull.Substring($srcFull.Length + 1)
+        $segments = $rel -split '[\\/]'
+        foreach ($seg in $segments) {
+            if ($excludedDirNames -contains $seg) { return }
+            if ($seg -like '*.egg-info') { return }
+        }
+        $dstPath = Join-Path $TargetDir $rel
+        if ($_.PSIsContainer) {
+            if (-not (Test-Path -LiteralPath $dstPath)) {
+                New-Item -ItemType Directory -Path $dstPath -Force | Out-Null
+            }
+        } else {
+            if ($_.Extension -ieq '.pyc' -or $_.Extension -ieq '.pyo') { return }
+            $dstParent = Split-Path -Parent $dstPath
+            if ($dstParent -and -not (Test-Path -LiteralPath $dstParent)) {
+                New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+            }
+            Copy-Item -Force -LiteralPath $itemFull -Destination $dstPath
+        }
+    }
+    return $true
+}
 
 if (-not $SkipRustBuild) {
     Write-Host '[1/4] Building Rust native stack (jstack_graph_engine.dll, oflo-mcp.exe, jstack-fast.exe, jstack-router.exe, oflo-verifyd.exe, oflo-node.exe)...' -ForegroundColor Cyan
@@ -68,6 +113,10 @@ if ($LASTEXITCODE -ne 0) {
 }
 if (-not (Test-Path -LiteralPath $StageExe)) {
     throw "Expected single-file WPF Oflo.exe not found at $StageExe"
+}
+$stagedTrainingCluster = Copy-CleanTrainingClusterBundle -SourceDir $TrainingClusterSrcDir -TargetDir $StageTrainingCluster
+if ($stagedTrainingCluster) {
+    Write-Host "      Staged clean training-cluster\ bundle into $StageTrainingCluster." -ForegroundColor Green
 }
 
 Write-Host '[3/4] Running isolated standalone --self-test (Oflo.exe, rust/bin/oflo-mcp.exe, and rust/bin/oflo-node.exe)...' -ForegroundColor Cyan
@@ -106,7 +155,8 @@ try {
 
 if ($StageOnly) {
     $sizeMb = [Math]::Round((Get-Item -LiteralPath $StageExe).Length / 1MB, 2)
-    Write-Host "StageOnly complete: verified standalone $StageExe ($sizeMb MB), all 5 rust\bin binaries (oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-node), and Oflo.exe / oflo-mcp.exe / oflo-node.exe --self-test exit 0. Running tray process and dist/ untouched." -ForegroundColor Green
+    $tcNote = if ($stagedTrainingCluster) { ', training-cluster\ staged' } else { '' }
+    Write-Host "StageOnly complete: verified standalone $StageExe ($sizeMb MB)$tcNote, all 5 rust\bin binaries (oflo-mcp, jstack-fast, jstack-router, oflo-verifyd, oflo-node), and Oflo.exe / oflo-mcp.exe / oflo-node.exe --self-test exit 0. Running tray process and dist/ untouched." -ForegroundColor Green
     exit 0
 }
 
@@ -183,8 +233,15 @@ foreach ($targetExe in $deployTargets) {
                     Copy-Item -Force -LiteralPath $srcRb -Destination (Join-Path $candRustBin $rb) -ErrorAction SilentlyContinue
                 }
             }
+            if ($stagedTrainingCluster) {
+                [void](Copy-CleanTrainingClusterBundle -SourceDir $StageTrainingCluster -TargetDir (Join-Path $candRoot 'training-cluster'))
+            }
         }
     }
+}
+
+if ($stagedTrainingCluster) {
+    [void](Copy-CleanTrainingClusterBundle -SourceDir $StageTrainingCluster -TargetDir $DistTrainingCluster)
 }
 
 if (-not $SkipStartupRegistration) {

@@ -57,7 +57,7 @@ public partial class LocalInferenceView : UserControl
                    && string.Equals(contribNodes[0].Role, "server", StringComparison.OrdinalIgnoreCase)
                    && !contribNodes[0].IsLocalMachine
                     ? "SERVER GPU"
-                    : "HOST GPU");
+                    : "Host GPU");
         }
         SetText(KpiGpu, s.Gpu.Available ? $"{s.Gpu.UtilizationPct}%" : "—");
         SetText(KpiTemp, (s.Gpu.Available && s.Gpu.TempC > 0.1) ? $"{s.Gpu.TempC:0.0}°C" : "");
@@ -96,22 +96,22 @@ public partial class LocalInferenceView : UserControl
         switch (mode)
         {
             case ClusterGpuLayoutMode.ExpandedSideScroll:
-                TpsChartCol.Width = new GridLength(0.36, GridUnitType.Star);
-                GpuChartCol.Width = new GridLength(0.64, GridUnitType.Star);
-                ChartsRow.Height = new GridLength(0.56, GridUnitType.Star);
-                ChartsRow.MinHeight = 230;
+                TpsChartCol.Width = new GridLength(1.05, GridUnitType.Star);
+                GpuChartCol.Width = new GridLength(1.25, GridUnitType.Star);
+                ChartsRow.Height = GridLength.Auto;
+                ChartsRow.MinHeight = 320;
                 break;
             case ClusterGpuLayoutMode.Grid2To4:
-                TpsChartCol.Width = new GridLength(0.42, GridUnitType.Star);
-                GpuChartCol.Width = new GridLength(0.58, GridUnitType.Star);
-                ChartsRow.Height = new GridLength(0.48, GridUnitType.Star);
-                ChartsRow.MinHeight = 190;
+                TpsChartCol.Width = new GridLength(1.20, GridUnitType.Star);
+                GpuChartCol.Width = new GridLength(1.10, GridUnitType.Star);
+                ChartsRow.Height = GridLength.Auto;
+                ChartsRow.MinHeight = 320;
                 break;
             default:
-                TpsChartCol.Width = new GridLength(1, GridUnitType.Star);
-                GpuChartCol.Width = new GridLength(1, GridUnitType.Star);
-                ChartsRow.Height = new GridLength(0.44, GridUnitType.Star);
-                ChartsRow.MinHeight = 170;
+                TpsChartCol.Width = new GridLength(1.45, GridUnitType.Star);
+                GpuChartCol.Width = new GridLength(1.0, GridUnitType.Star);
+                ChartsRow.Height = GridLength.Auto;
+                ChartsRow.MinHeight = 310;
                 break;
         }
     }
@@ -209,9 +209,9 @@ public partial class LocalInferenceView : UserControl
                     var card = new Border
                     {
                         BorderThickness = new Thickness(1),
-                        CornerRadius = new CornerRadius(0),
-                        Padding = new Thickness(6, 2, 6, 2),
-                        Margin = new Thickness(0, 0, 6, 3)
+                        CornerRadius = new CornerRadius(8),
+                        Padding = new Thickness(8, 4, 8, 4),
+                        Margin = new Thickness(0, 0, 6, 4)
                     };
                     card.SetResourceReference(Border.BackgroundProperty, "SurfaceWindow");
                     card.SetResourceReference(Border.BorderBrushProperty, isErr ? "SignalDanger" : (n.IsLocalMachine ? "SignalLocal" : "BorderHairline"));
@@ -292,8 +292,8 @@ public partial class LocalInferenceView : UserControl
             bool degraded = !string.IsNullOrWhiteSpace(cluster.DegradedReason);
             ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, degraded ? "SignalDanger" : "SignalLocal");
             ClusterMeshHeadlineText.Text = degraded
-                ? $"[ LAN CLUSTER MESH · EPOCH {cluster.ClusterEpoch} · DEGRADED ]"
-                : $"[ LAN CLUSTER MESH · EPOCH {cluster.ClusterEpoch} · {cluster.Phase.ToString().ToUpperInvariant()} ]";
+                ? $"LAN Cluster Mesh · Epoch {cluster.ClusterEpoch} · Degraded"
+                : $"LAN Cluster Mesh · Epoch {cluster.ClusterEpoch} · {cluster.Phase}";
             ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, degraded ? "SignalDanger" : "SignalLocal");
             ClusterVerifyBadgeText.Text = string.IsNullOrWhiteSpace(cluster.VerifyBackend) ? "oflo-verifyd" : cluster.VerifyBackend;
             string contribSuffix = hasContrib ? $" • {FormatContributingNodesSummary(contribNodes, s.Gpu)}" : "";
@@ -316,10 +316,10 @@ public partial class LocalInferenceView : UserControl
         {
             ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, "SignalLocal");
             ClusterMeshHeadlineText.Text = contribNodes.Count > 1
-                ? $"[ CLUSTER CONTRIBUTING GPU POOL · {contribNodes.Count} GPUS POOLED ]"
+                ? $"Cluster Contributing GPU Pool · {contribNodes.Count} GPUs Pooled"
                 : (contribNodes[0].IsLocalMachine
-                    ? "[ CLUSTER GPU POOL · 1 ACTIVE GPU ]"
-                    : "[ CLUSTER SERVER GPU · SERVER + NODES ONLY ]");
+                    ? "Cluster GPU Pool · 1 Active GPU"
+                    : "Cluster Server GPU · Server + Nodes Only");
             ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
             long sumVramMb = contribNodes.Sum(n => Math.Max(0L, n.VramTotalMb));
             ClusterVerifyBadgeText.Text = sumVramMb > 0
@@ -333,7 +333,7 @@ public partial class LocalInferenceView : UserControl
 
         // Unpaired / offline Cluster Host waiting for Main Server PC (zero local PC GPU leak)
         ClusterTelemetryStrip.SetResourceReference(Border.BorderBrushProperty, "SignalWarning");
-        ClusterMeshHeadlineText.Text = "[ CLUSTER HOST · WAITING FOR MAIN SERVER PC ]";
+        ClusterMeshHeadlineText.Text = "Cluster Host · Waiting for Main Server";
         ClusterMeshHeadlineText.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");
         ClusterVerifyBadgeText.Text = "OFFLINE";
         SetText(ClusterMeshMetricsText, FormatContributingNodesSummary(contribNodes, s.Gpu));
@@ -412,9 +412,9 @@ public partial class LocalInferenceView : UserControl
                 Background = (Brush)FindResource("TintBlueBg"),
                 BorderBrush = accentBlue,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(10, 6, 10, 6),
-                Margin = new Thickness(0, 0, 0, 5)
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 6)
             };
             var tTop = new DockPanel();
             var tRight = LocalChartRenderer.CreateSelectableBox(
@@ -435,9 +435,9 @@ public partial class LocalInferenceView : UserControl
                 Background = (Brush)FindResource("SurfaceCardElevated"),
                 BorderBrush = (Brush)FindResource("BorderHairline"),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(10, 6, 10, 6),
-                Margin = new Thickness(0, 0, 0, 5)
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 6)
             };
             var top = new DockPanel();
             string capturedJobId = j.JobId ?? "";
@@ -512,12 +512,12 @@ public partial class LocalInferenceView : UserControl
             header.Children.Add(right);
             block.Children.Add(header);
 
-            var barBg = new Border { Background = (Brush)FindResource("SurfaceControl"), Height = 6, CornerRadius = new CornerRadius(0), Margin = new Thickness(0, 4, 0, 0) };
+            var barBg = new Border { Background = (Brush)FindResource("SurfaceControl"), Height = 6, CornerRadius = new CornerRadius(3), Margin = new Thickness(0, 4, 0, 0) };
             var barFill = new Border
             {
                 Background = (Brush)FindResource("AccentPrimary"),
                 Height = 6,
-                CornerRadius = new CornerRadius(0),
+                CornerRadius = new CornerRadius(3),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Width = Math.Max(8, 220.0 * m.Count / maxCount)
             };
@@ -578,8 +578,8 @@ public partial class LocalInferenceView : UserControl
             var badge = new Border
             {
                 Background = failed ? redBadgeBg : (ev.CacheHit ? warnBg : cardAlt),
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(6, 2, 6, 2),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(7, 2, 7, 2),
                 HorizontalAlignment = HorizontalAlignment.Left
             };
             badge.Child = new TextBlock
@@ -594,8 +594,8 @@ public partial class LocalInferenceView : UserControl
             var callerBadge = new Border
             {
                 Background = callerBg,
-                CornerRadius = new CornerRadius(0),
-                Padding = new Thickness(6, 2, 6, 2),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(7, 2, 7, 2),
                 Margin = new Thickness(4, 0, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 ToolTip = $"Requested by: {callerLabel}"
