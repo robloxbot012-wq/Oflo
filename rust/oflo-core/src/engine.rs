@@ -1013,6 +1013,259 @@ pub fn stop_llama_server_only_on_port(state_dir: &Path, engine_port: u16) -> Eng
     }
 }
 
+/// Locates the `oflo-verifyd` executable next to the running binary, in `local-aide/bin`,
+/// or in the repository `rust/bin` staging folder.
+pub fn resolve_oflo_verifyd_exe(state_dir: &Path, engine_dir: &Path) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "oflo-verifyd.exe"
+    } else {
+        "oflo-verifyd"
+    };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(bin_name));
+        }
+    }
+    if let Some(root) = state_dir.parent() {
+        candidates.push(root.join("bin").join(bin_name));
+    }
+    if let Some(root) = engine_dir.parent() {
+        candidates.push(root.join("bin").join(bin_name));
+    }
+    candidates.push(engine_dir.join(bin_name));
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(profile);
+        candidates.push(p.join("local-aide").join("bin").join(bin_name));
+        candidates.push(p.join("Offload").join("rust").join("bin").join(bin_name));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(windows)]
+fn find_listening_pids_matching_image_on_port(port: u16, image_substr: &str) -> Vec<u32> {
+    let mut cmd = Command::new("netstat");
+    cmd.args(["-ano", "-p", "TCP"]);
+    hide_window(&mut cmd);
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let port_suffix = format!(":{port}");
+    let needle = image_substr.to_ascii_lowercase();
+    let mut candidate_pids = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5
+            && cols[0].eq_ignore_ascii_case("TCP")
+            && cols[1].ends_with(&port_suffix)
+            && cols[3].eq_ignore_ascii_case("LISTENING")
+        {
+            if let Ok(pid) = cols[4].parse::<u32>() {
+                if pid > 0 && !candidate_pids.contains(&pid) {
+                    candidate_pids.push(pid);
+                }
+            }
+        }
+    }
+    let mut matched = Vec::new();
+    for pid in candidate_pids {
+        let mut tl = Command::new("tasklist");
+        tl.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
+        hide_window(&mut tl);
+        if let Ok(tl_out) = tl.output() {
+            let line = String::from_utf8_lossy(&tl_out.stdout).to_ascii_lowercase();
+            if line.contains(&needle) {
+                matched.push(pid);
+            }
+        }
+    }
+    matched
+}
+
+/// Stops any running `oflo-verifyd` sidecar (by PID file + port listener) to release GPU VRAM
+/// cleanly before switching back to `llama-server` or starting cluster training.
+pub fn stop_verifyd_if_running(state_dir: &Path, verifyd_port: u16) -> EngineStopResult {
+    let mut stopped = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen_pids = Vec::new();
+    let pid_path = state_dir.join("oflo-verifyd.pid");
+    if let Ok(raw) = fs::read_to_string(&pid_path) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid > 0 {
+                seen_pids.push(pid);
+                kill_single_llama_pid(pid, &mut stopped, &mut warnings);
+            }
+        }
+        let _ = fs::remove_file(&pid_path);
+    }
+    #[cfg(windows)]
+    {
+        for pid in find_listening_pids_matching_image_on_port(verifyd_port, "oflo-verifyd") {
+            if !seen_pids.contains(&pid) {
+                seen_pids.push(pid);
+                kill_single_llama_pid(pid, &mut stopped, &mut warnings);
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+        while std::time::Instant::now() < deadline {
+            if find_listening_pids_matching_image_on_port(verifyd_port, "oflo-verifyd").is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    EngineStopResult {
+        ok: true,
+        stopped_images: stopped,
+        warnings,
+    }
+}
+
+/// Swaps ServerPC from `llama-server` (`:11436`) to `oflo-verifyd` (`127.0.0.1:<verifyd_port>`)
+/// for full-vocabulary 1-pass batched speculative verification while keeping `jstack-router`
+/// alive on `:11434`. Automatically restores `llama-server` on any startup failure.
+pub async fn start_verifyd_for_speculative(
+    state_dir: &Path,
+    engine_dir: &Path,
+    verifyd_port: u16,
+    load_timeout: Duration,
+) -> Result<(), String> {
+    let config_path = resolve_reconfigure_engine_config_path(state_dir, engine_dir);
+    let raw_cfg = fs::read_to_string(&config_path)
+        .map_err(|e| format!("failed reading {}: {e}", config_path.display()))?;
+    let cfg_val: Value = serde_json::from_str(&raw_cfg)
+        .map_err(|e| format!("invalid {}: {e}", config_path.display()))?;
+    let model_path = resolve_reconfigure_model_path(engine_dir, &cfg_val)?;
+    let verifyd_exe = resolve_oflo_verifyd_exe(state_dir, engine_dir)
+        .ok_or_else(|| "oflo-verifyd binary not found in local-aide/bin or Offload/rust/bin".to_string())?;
+    let engine_port = cfg_val
+        .get("enginePort")
+        .and_then(Value::as_u64)
+        .map(|p| p as u16)
+        .unwrap_or(DEFAULT_ENGINE_PORT);
+    let router_port = cfg_val
+        .get("routerPort")
+        .and_then(Value::as_u64)
+        .map(|p| p as u16)
+        .unwrap_or(DEFAULT_ROUTER_PORT);
+    let ctx_size = cfg_val
+        .get("ctxSize")
+        .and_then(Value::as_u64)
+        .map(|c| (c as u32).clamp(4096, 32768))
+        .unwrap_or(32768);
+
+    // Ensure b13642 llama.dll / ggml-cuda.dll runtime is present in engine_dir.
+    let llama_lib_dir = resolve_llama_server_exe(engine_dir)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| engine_dir.to_path_buf());
+    if !llama_lib_dir.join(if cfg!(windows) { "llama.dll" } else { "libllama.so" }).is_file() {
+        return Err(format!("llama.dll missing under {}", llama_lib_dir.display()));
+    }
+
+    // Free ServerPC VRAM cleanly: stop llama-server (:11436) and any stale oflo-verifyd (:11441).
+    if !is_jstack_router_healthy(router_port).await {
+        stop_ollama_if_squatting_router_port();
+    }
+    let _ = stop_verifyd_if_running(state_dir, verifyd_port);
+    let _ = stop_llama_server_only_on_port(state_dir, engine_port);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
+    let log_path = state_dir.join("oflo-verifyd.log");
+    let log_start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let out_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("open {}: {e}", log_path.display()))?;
+    let err_file = out_file.try_clone().map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new(&verifyd_exe);
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &verifyd_port.to_string(),
+        "--llama-lib-dir",
+        &llama_lib_dir.to_string_lossy(),
+        "--model",
+        &model_path,
+        "--n-gpu-layers",
+        "999",
+        "--n-ctx",
+        &ctx_size.to_string(),
+        "--n-batch",
+        "512",
+        "--n-seq-max",
+        "2",
+    ])
+    .current_dir(&llama_lib_dir)
+    .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(out_file))
+    .stderr(Stdio::from(err_file));
+    hide_window(&mut cmd);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning {}: {e}", verifyd_exe.display()))?;
+    let pid = child.id();
+    let _ = fs::write(state_dir.join("oflo-verifyd.pid"), pid.to_string());
+
+    ensure_jstack_router_running_after_rpc_reload(state_dir, engine_dir, &config_path, router_port)
+        .await;
+
+    let health_url = format!("http://127.0.0.1:{verifyd_port}/health");
+    let wait_res = wait_for_health_or_exit(
+        &health_url,
+        Some(pid),
+        load_timeout.clamp(Duration::from_secs(20), Duration::from_secs(120)),
+    )
+    .await;
+
+    match wait_res {
+        Ok(true) => {
+            // Confirm `available: true` in JSON response.
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            let avail = client
+                .get(&health_url)
+                .send()
+                .await
+                .ok()
+                .filter(|r| r.status().is_success());
+            let ok_avail = match avail {
+                Some(r) => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("available").and_then(Value::as_bool))
+                    .unwrap_or(false),
+                None => false,
+            };
+            if ok_avail {
+                return Ok(());
+            }
+            let _ = stop_verifyd_if_running(state_dir, verifyd_port);
+            Err("oflo-verifyd responded healthy but available=false".to_string())
+        }
+        Ok(false) => {
+            let _ = stop_verifyd_if_running(state_dir, verifyd_port);
+            let tail = read_new_log_tail_since(&log_path, log_start_offset, 10);
+            Err(format!("oflo-verifyd (PID {pid}) timed out waiting for /health [log: {tail}]"))
+        }
+        Err(e) => {
+            let _ = stop_verifyd_if_running(state_dir, verifyd_port);
+            let tail = read_new_log_tail_since(&log_path, log_start_offset, 10);
+            Err(format!("oflo-verifyd exited during load: {e} [log: {tail}]"))
+        }
+    }
+}
+
 /// Physics-based RPC model load timeout clamped into `30s..=240s` so multi-GB remote layer
 /// streaming over 1GbE, 2.5GbE, or Wi-Fi is never killed mid-transfer.
 pub fn compute_rpc_load_timeout(remote_bytes: u64, link_bytes_per_sec: u64) -> Duration {
@@ -1914,6 +2167,7 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
                     // Release VRAM and :11434 if Ollama grabbed the port after an earlier solo fallback.
                     stop_ollama_if_squatting_router_port();
                 }
+                let _ = stop_verifyd_if_running(&sd, crate::cluster::models::DEFAULT_VERIFYD_PORT);
                 let _ = stop_llama_server_only_on_port(&sd, engine_port);
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let log_path = sd.join("llama-server-prod.log");

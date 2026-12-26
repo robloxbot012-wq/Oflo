@@ -4263,33 +4263,59 @@ public sealed class LanStatsServer : IDisposable
                 }
                 catch { }
 
-                // Check llama-server directly for loaded model + loading state.
-                // Never claim online when jstack-router is alive but llama-server (:11436) is dead.
+                // Check llama-server (:11436) OR oflo-verifyd (:11441) directly for loaded model + loading state.
+                // Never claim online when jstack-router is alive but both local GPU backends are dead.
                 if (!string.Equals(routerEngine, "ollama", StringComparison.OrdinalIgnoreCase))
                 {
                     bool engineAlive = false;
-                    try
+                    bool verifydActive = false;
+                    if (string.Equals(routerEngine, "oflo-netcode-cluster", StringComparison.OrdinalIgnoreCase))
                     {
-                        using var healthCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        healthCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
-                        using var healthResp = await _http.GetAsync("http://127.0.0.1:11436/health", healthCts.Token);
-                        int code = (int)healthResp.StatusCode;
-                        if (healthResp.IsSuccessStatusCode)
+                        verifydActive = await TryProbeVerifydHealthAsync(ct);
+                        if (verifydActive)
                         {
                             engineAlive = true;
                             loadingNow = false;
                         }
-                        else if (code == 503)
+                    }
+                    if (!engineAlive)
+                    {
+                        try
+                        {
+                            using var healthCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            healthCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                            using var healthResp = await _http.GetAsync("http://127.0.0.1:11436/health", healthCts.Token);
+                            int code = (int)healthResp.StatusCode;
+                            if (healthResp.IsSuccessStatusCode)
+                            {
+                                engineAlive = true;
+                                loadingNow = false;
+                            }
+                            else if (code == 503)
+                            {
+                                engineAlive = true;
+                                loadingNow = true;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (!engineAlive)
+                    {
+                        verifydActive = await TryProbeVerifydHealthAsync(ct);
+                        if (verifydActive)
                         {
                             engineAlive = true;
-                            loadingNow = true;
+                            loadingNow = false;
                         }
                     }
-                    catch { }
 
                     onlineNow = engineAlive;
                     if (engineAlive && !loadingNow)
-                        discoveredModels = await TryReadLlamaServerModelsAsync(ct);
+                    {
+                        discoveredModels = verifydActive
+                            ? BuildVerifydConfiguredModelList()
+                            : await TryReadLlamaServerModelsAsync(ct);
+                    }
                 }
             }
         }
@@ -4315,7 +4341,16 @@ public sealed class LanStatsServer : IDisposable
             catch { }
         }
 
-        // 3. Fallback: probe llama-server :11436/health directly (200 = ready, 503 = actively loading model)
+        // 3. Fallback: probe llama-server :11436/health OR oflo-verifyd :11441/health directly
+        if (!onlineNow)
+        {
+            if (await TryProbeVerifydHealthAsync(ct))
+            {
+                onlineNow = true;
+                loadingNow = false;
+                discoveredModels = BuildVerifydConfiguredModelList();
+            }
+        }
         if (!onlineNow)
         {
             try
@@ -4376,6 +4411,43 @@ public sealed class LanStatsServer : IDisposable
             _gpuMissStreak++;
             _latestGpu = (_lastValidGpu.Available && _gpuMissStreak <= 3) ? _lastValidGpu : queried;
         }
+    }
+
+    private async Task<bool> TryProbeVerifydHealthAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var vCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            vCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
+            using var resp = await _http.GetAsync("http://127.0.0.1:11441/health", vCts.Token);
+            if (!resp.IsSuccessStatusCode) return false;
+            var json = await resp.Content.ReadAsStringAsync(vCts.Token);
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.TryGetProperty("available", out var av)
+                && av.ValueKind == JsonValueKind.True;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private List<OllamaModelInfo> BuildVerifydConfiguredModelList()
+    {
+        string activeAlias = (OfloConfigStore?.Load()?.ActiveModel?.Tag ?? "").Trim();
+        if (string.IsNullOrEmpty(activeAlias) && _latestModels.Count > 0)
+            activeAlias = _latestModels[0].Name;
+        if (string.IsNullOrEmpty(activeAlias))
+            activeAlias = "local-speculative-model";
+        return new List<OllamaModelInfo>
+        {
+            new OllamaModelInfo
+            {
+                Name = activeAlias,
+                SizeVramMb = Math.Max(0L, _latestGpu.VramUsedMb),
+                ContextLength = 32768
+            }
+        };
     }
 
     private async Task<List<OllamaModelInfo>?> TryReadLlamaServerModelsAsync(CancellationToken ct)

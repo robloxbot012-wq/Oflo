@@ -294,6 +294,9 @@ pub trait OrchestratorRuntimeHooks: Send + Sync {
     fn assign_worker_units(&self, plan: &InferencePoolPlan);
     fn clear_inference_work_units(&self);
     fn workers_rpc_ready(&self, node_ids: &[String]) -> bool;
+    fn workers_draft_ready(&self, _node_ids: &[String]) -> bool {
+        true
+    }
     fn set_router_reconfiguring(
         &self,
         router_base_url: String,
@@ -314,6 +317,7 @@ pub trait OrchestratorRuntimeHooks: Send + Sync {
         router_base_url: String,
         draft: Option<DraftHelperAssignment>,
         cluster_epoch: u64,
+        auth_token: String,
     ) -> BoxFuture<'_, Result<(), String>>;
     fn reload_llama_server(
         &self,
@@ -321,27 +325,48 @@ pub trait OrchestratorRuntimeHooks: Send + Sync {
         engine_dir: PathBuf,
         opts: RpcPoolReconfigureOptions,
     ) -> BoxFuture<'_, Result<RpcPoolReconfigureOutcome, String>>;
+    fn start_verifyd_speculative(
+        &self,
+        _state_dir: PathBuf,
+        _engine_dir: PathBuf,
+        _verifyd_port: u16,
+        _load_timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn stop_verifyd_speculative(
+        &self,
+        _state_dir: PathBuf,
+        _verifyd_port: u16,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn verify_verifyd_healthy(&self, _verifyd_port: u16) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
     fn verify_engine_props_healthy(&self) -> BoxFuture<'_, Result<(), String>>;
 }
 
 /// Live HTTP + process implementation of `OrchestratorRuntimeHooks` used by `ClusterSupervisorState`.
-pub struct LiveOrchestratorHooks<FCollect, FTrain, FAssign, FClear, FReady> {
+pub struct LiveOrchestratorHooks<FCollect, FTrain, FAssign, FClear, FReady, FDraftReady> {
     pub collect_fn: FCollect,
     pub training_fn: FTrain,
     pub assign_fn: FAssign,
     pub clear_fn: FClear,
     pub rpc_ready_fn: FReady,
+    pub draft_ready_fn: FDraftReady,
     pub http: reqwest::Client,
 }
 
-impl<FCollect, FTrain, FAssign, FClear, FReady> OrchestratorRuntimeHooks
-    for LiveOrchestratorHooks<FCollect, FTrain, FAssign, FClear, FReady>
+impl<FCollect, FTrain, FAssign, FClear, FReady, FDraftReady> OrchestratorRuntimeHooks
+    for LiveOrchestratorHooks<FCollect, FTrain, FAssign, FClear, FReady, FDraftReady>
 where
     FCollect: Fn() -> ReconcileInput + Send + Sync,
     FTrain: Fn() -> bool + Send + Sync,
     FAssign: Fn(&InferencePoolPlan) + Send + Sync,
     FClear: Fn() + Send + Sync,
     FReady: Fn(&[String]) -> bool + Send + Sync,
+    FDraftReady: Fn(&[String]) -> bool + Send + Sync,
 {
     fn collect_input(&self) -> ReconcileInput {
         (self.collect_fn)()
@@ -361,6 +386,10 @@ where
 
     fn workers_rpc_ready(&self, node_ids: &[String]) -> bool {
         (self.rpc_ready_fn)(node_ids)
+    }
+
+    fn workers_draft_ready(&self, node_ids: &[String]) -> bool {
+        (self.draft_ready_fn)(node_ids)
     }
 
     fn set_router_reconfiguring(
@@ -468,6 +497,7 @@ where
         router_base_url: String,
         draft: Option<DraftHelperAssignment>,
         cluster_epoch: u64,
+        auth_token: String,
     ) -> BoxFuture<'_, Result<(), String>> {
         let client = self.http.clone();
         Box::pin(async move {
@@ -477,14 +507,22 @@ where
             }
             let url = format!("{base}/router/cluster/config");
             let body = if let Some(d) = draft {
+                let (ip, port) = parse_helper_ip_port(&d.helper_url)
+                    .unwrap_or_else(|| ("127.0.0.1".to_string(), crate::cluster::models::DEFAULT_HELPER_DRAFT_PORT));
+                let verifyd_port = crate::cluster::models::DEFAULT_VERIFYD_PORT;
                 json!({
                     "active": true,
-                    "clusterEpoch": cluster_epoch,
-                    "stockLlamaPort": 11436,
+                    "clusterEpoch": cluster_epoch.max(1),
+                    "verifydUrl": format!("http://127.0.0.1:{verifyd_port}"),
+                    "activeBackboneNodes": 1,
+                    "initialK": 5,
+                    "maxK": 10,
                     "helpers": [{
-                        "nodeId": d.node_id,
-                        "url": d.helper_url,
-                        "linkClass": if d.link_class.is_wired() { "wiredEthernet" } else { "wifi" }
+                        "helperId": d.node_id,
+                        "ip": ip,
+                        "port": port,
+                        "linkClass": if d.link_class.is_wired() { "wiredEthernet" } else { "wifi" },
+                        "apiKey": auth_token
                     }]
                 })
             } else {
@@ -516,6 +554,59 @@ where
     ) -> BoxFuture<'_, Result<RpcPoolReconfigureOutcome, String>> {
         Box::pin(async move {
             reconfigure_rpc_pool_atomic_with_options(&state_dir, &engine_dir, &opts).await
+        })
+    }
+
+    fn start_verifyd_speculative(
+        &self,
+        state_dir: PathBuf,
+        engine_dir: PathBuf,
+        verifyd_port: u16,
+        load_timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            crate::engine::start_verifyd_for_speculative(
+                &state_dir,
+                &engine_dir,
+                verifyd_port,
+                load_timeout,
+            )
+            .await
+        })
+    }
+
+    fn stop_verifyd_speculative(
+        &self,
+        state_dir: PathBuf,
+        verifyd_port: u16,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let _ = crate::engine::stop_verifyd_if_running(&state_dir, verifyd_port);
+            Ok(())
+        })
+    }
+
+    fn verify_verifyd_healthy(&self, verifyd_port: u16) -> BoxFuture<'_, Result<(), String>> {
+        let client = self.http.clone();
+        Box::pin(async move {
+            let url = format!("http://127.0.0.1:{verifyd_port}/health");
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("GET {url} failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("GET {url} returned HTTP {}", resp.status()));
+            }
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("GET {url} invalid JSON: {e}"))?;
+            if val.get("available").and_then(|v| v.as_bool()).unwrap_or(false) {
+                Ok(())
+            } else {
+                Err("oflo-verifyd reported available=false".to_string())
+            }
         })
     }
 
@@ -741,11 +832,34 @@ impl InferenceOrchestratorActor {
     async fn reconcile(&mut self, reason: TransitionReason) {
         if self.hooks.is_training_active() {
             if !matches!(self.state, OrchestratorState::TrainingPaused { .. }) {
+                let prev_was_spec = self
+                    .state
+                    .active_topology()
+                    .is_some_and(|t| t.draft_assignment.is_some());
                 let hint = self
                     .state
                     .active_topology()
                     .map(|t| t.applied_fingerprint.clone())
                     .filter(|s| !s.is_empty());
+                if prev_was_spec {
+                    let inp = self.hooks.collect_input();
+                    let _ = self
+                        .hooks
+                        .push_router_bridge_config(
+                            inp.router_base_url.clone(),
+                            None,
+                            inp.cluster_epoch,
+                            inp.auth_token.clone(),
+                        )
+                        .await;
+                    let _ = self
+                        .hooks
+                        .stop_verifyd_speculative(
+                            inp.state_dir.clone(),
+                            crate::cluster::models::DEFAULT_VERIFYD_PORT,
+                        )
+                        .await;
+                }
                 self.hooks.clear_inference_work_units();
                 self.state = OrchestratorState::TrainingPaused {
                     resume_hint_fingerprint: hint,
@@ -802,12 +916,17 @@ impl InferenceOrchestratorActor {
             .cloned()
             .unwrap_or_default();
 
-        // Self-healing liveness probe: detect a dead llama-server (e.g. after AutoUpdate restart
-        // or GPU crash) even when topology fingerprint is unchanged or rpc_endpoints is empty!
-        let engine_healthy = self.hooks.verify_engine_props_healthy().await.is_ok();
+        // Self-healing liveness probe: detect a dead llama-server OR oflo-verifyd (e.g. after
+        // AutoUpdate restart or GPU crash) even when topology fingerprint is unchanged!
+        let verifyd_port = crate::cluster::models::DEFAULT_VERIFYD_PORT;
+        let engine_healthy = if previous.draft_assignment.is_some() {
+            self.hooks.verify_verifyd_healthy(verifyd_port).await.is_ok()
+        } else {
+            self.hooks.verify_engine_props_healthy().await.is_ok()
+        };
 
         // Idempotency check: identical topology fingerprint never triggers redundant reloads
-        // as long as the inference engine itself is alive.
+        // as long as the active inference engine itself is alive.
         if engine_healthy
             && !previous.applied_fingerprint.is_empty()
             && previous.applied_fingerprint == plan.desired_topology_fingerprint
@@ -823,24 +942,161 @@ impl InferenceOrchestratorActor {
         let stale_disk_rpc = previous.applied_fingerprint.is_empty()
             && plan.rpc_endpoints.is_empty()
             && engine_config_has_stale_rpc(&input.state_dir, &input.engine_dir);
-        let need_restart =
-            requires_llama_server_restart(&previous, &plan) || stale_disk_rpc || !engine_healthy;
+        let entering_speculative = plan.draft_assignment.is_some()
+            && (previous.draft_assignment.is_none() || !engine_healthy);
+        let leaving_speculative =
+            previous.draft_assignment.is_some() && plan.draft_assignment.is_none();
+        let need_restart = requires_llama_server_restart(&previous, &plan)
+            || stale_disk_rpc
+            || (!engine_healthy && plan.draft_assignment.is_none());
 
-        // Zero-restart fast path for Solo <-> ParallelSlots <-> SpeculativeDraft transitions.
+        // Fast path for Solo <-> ParallelSlots <-> SpeculativeDraft transitions.
         if !need_restart {
-            self.hooks.assign_worker_units(&plan);
-            let _ = self
-                .hooks
-                .push_router_backends(input.router_base_url.clone(), plan.router_payload.clone())
-                .await;
-            let _ = self
-                .hooks
-                .push_router_bridge_config(
-                    input.router_base_url.clone(),
-                    plan.draft_assignment.clone(),
-                    input.cluster_epoch,
-                )
-                .await;
+            if entering_speculative {
+                // Swap ServerPC llama-server (:11436) -> oflo-verifyd (:11441) cleanly while
+                // keeping jstack-router (:11434) alive with hold-queue buffering!
+                let hold_timeout_ms = 45_000_u64;
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), true, hold_timeout_ms)
+                    .await;
+                let drain_deadline = Instant::now() + self.drain_grace;
+                while Instant::now() < drain_deadline {
+                    match self
+                        .hooks
+                        .query_router_active_slots(input.router_base_url.clone())
+                        .await
+                    {
+                        Ok((0, _)) | Err(_) => break,
+                        Ok(_) => tokio::time::sleep(Duration::from_millis(DRAIN_POLL_INTERVAL_MS)).await,
+                    }
+                }
+                self.hooks.assign_worker_units(&plan);
+                let draft_node_ids: Vec<String> = plan
+                    .assignments
+                    .iter()
+                    .filter(|a| matches!(a.work_unit, WorkUnitSpec::DraftHelper { .. }))
+                    .map(|a| a.node_id.clone())
+                    .collect();
+                if !draft_node_ids.is_empty() {
+                    let ready_deadline = Instant::now() + self.worker_ready_timeout;
+                    while Instant::now() < ready_deadline {
+                        if self.hooks.workers_draft_ready(&draft_node_ids) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                }
+                let start_res = self
+                    .hooks
+                    .start_verifyd_speculative(
+                        input.state_dir.clone(),
+                        input.engine_dir.clone(),
+                        verifyd_port,
+                        Duration::from_secs(60),
+                    )
+                    .await;
+                if let Err(err) = start_res {
+                    // Self-heal: demote SpeculativeDraft cleanly and ensure llama-server stays up!
+                    self.last_error = Some(format!("oflo-verifyd startup failed (demoting to standard mode): {err}"));
+                    self.draft_demoted = true;
+                    let _ = self
+                        .hooks
+                        .push_router_bridge_config(
+                            input.router_base_url.clone(),
+                            None,
+                            input.cluster_epoch,
+                            input.auth_token.clone(),
+                        )
+                        .await;
+                    let _ = self
+                        .hooks
+                        .reload_llama_server(
+                            input.state_dir.clone(),
+                            input.engine_dir.clone(),
+                            RpcPoolReconfigureOptions {
+                                device_order: vec!["CUDA0".to_string()],
+                                rpc_endpoints: Vec::new(),
+                                tensor_split: None,
+                                load_timeout: Duration::from_secs(60),
+                                hold_timeout_ms,
+                                router_reconfiguring_url: Some(input.router_base_url.clone()),
+                            },
+                        )
+                        .await;
+                    let _ = self
+                        .hooks
+                        .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                        .await;
+                    self.publish_snapshot();
+                    return;
+                }
+                let _ = self
+                    .hooks
+                    .push_router_backends(input.router_base_url.clone(), plan.router_payload.clone())
+                    .await;
+                let _ = self
+                    .hooks
+                    .push_router_bridge_config(
+                        input.router_base_url.clone(),
+                        plan.draft_assignment.clone(),
+                        input.cluster_epoch,
+                        input.auth_token.clone(),
+                    )
+                    .await;
+                let _ = self
+                    .hooks
+                    .set_router_reconfiguring(input.router_base_url.clone(), false, hold_timeout_ms)
+                    .await;
+            } else {
+                if leaving_speculative {
+                    let _ = self
+                        .hooks
+                        .push_router_bridge_config(
+                            input.router_base_url.clone(),
+                            None,
+                            input.cluster_epoch,
+                            input.auth_token.clone(),
+                        )
+                        .await;
+                    let _ = self
+                        .hooks
+                        .stop_verifyd_speculative(input.state_dir.clone(), verifyd_port)
+                        .await;
+                    // Restore llama-server (:11436) only if it is not already listening.
+                    if self.hooks.verify_engine_props_healthy().await.is_err() {
+                        let _ = self
+                            .hooks
+                            .reload_llama_server(
+                                input.state_dir.clone(),
+                                input.engine_dir.clone(),
+                                RpcPoolReconfigureOptions {
+                                    device_order: plan.device_order.clone(),
+                                    rpc_endpoints: plan.rpc_endpoints.clone(),
+                                    tensor_split: None,
+                                    load_timeout: Duration::from_secs(60),
+                                    hold_timeout_ms: 45_000,
+                                    router_reconfiguring_url: Some(input.router_base_url.clone()),
+                                },
+                            )
+                            .await;
+                    }
+                }
+                self.hooks.assign_worker_units(&plan);
+                let _ = self
+                    .hooks
+                    .push_router_backends(input.router_base_url.clone(), plan.router_payload.clone())
+                    .await;
+                let _ = self
+                    .hooks
+                    .push_router_bridge_config(
+                        input.router_base_url.clone(),
+                        plan.draft_assignment.clone(),
+                        input.cluster_epoch,
+                        input.auth_token.clone(),
+                    )
+                    .await;
+            }
             let next_topo = ActiveTopology {
                 pool_mode: plan.pool_mode,
                 applied_fingerprint: plan.desired_topology_fingerprint.clone(),
@@ -987,6 +1243,7 @@ impl InferenceOrchestratorActor {
                         input.router_base_url.clone(),
                         plan.draft_assignment.clone(),
                         input.cluster_epoch,
+                        input.auth_token.clone(),
                     )
                     .await;
                 let _ = self
@@ -1039,6 +1296,22 @@ impl InferenceOrchestratorActor {
         }
         self.publish_snapshot();
     }
+}
+
+fn parse_helper_ip_port(raw_url: &str) -> Option<(String, u16)> {
+    let trimmed = raw_url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let authority = trimmed.split('/').next()?.trim();
+    if let Some((host, port_s)) = authority.rsplit_once(':') {
+        let port = port_s.parse::<u16>().ok()?;
+        let clean_host = host.trim_matches(|c| c == '[' || c == ']').to_string();
+        if !clean_host.is_empty() {
+            return Some((clean_host, port));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1117,6 +1390,7 @@ mod tests {
             _url: String,
             draft: Option<DraftHelperAssignment>,
             _epoch: u64,
+            _auth_token: String,
         ) -> BoxFuture<'_, Result<(), String>> {
             self.bridge_active_log.lock().unwrap().push(draft.is_some());
             Box::pin(async { Ok(()) })
@@ -1302,5 +1576,18 @@ mod tests {
 
         handle.shutdown();
         let _ = join.await;
+    }
+
+    #[test]
+    fn parse_helper_ip_port_extracts_ipv4_and_port() {
+        assert_eq!(
+            parse_helper_ip_port("http://192.168.137.2:11440"),
+            Some(("192.168.137.2".to_string(), 11440))
+        );
+        assert_eq!(
+            parse_helper_ip_port("http://192.168.1.28:11440/"),
+            Some(("192.168.1.28".to_string(), 11440))
+        );
+        assert_eq!(parse_helper_ip_port("invalid"), None);
     }
 }

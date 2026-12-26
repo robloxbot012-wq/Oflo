@@ -416,6 +416,39 @@ pub struct TokenizeResponse {
     pub tokenizer_sha256: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetokenizeRequest {
+    pub tokens: Vec<i32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetokenizeResponse {
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageInput {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatChatRequest {
+    pub messages: Vec<ChatMessageInput>,
+    #[serde(default = "default_true", alias = "add_generation_prompt")]
+    pub add_generation_prompt: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatChatResponse {
+    pub prompt: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -531,6 +564,9 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/health", get(handle_health))
         .route("/v1/capabilities", get(handle_capabilities))
         .route("/v1/tokenize", post(handle_tokenize))
+        .route("/detokenize", post(handle_detokenize))
+        .route("/v1/detokenize", post(handle_detokenize))
+        .route("/v1/format-chat", post(handle_format_chat))
         .route("/v1/prefill", post(handle_prefill))
         .route("/v1/spec-verify", post(handle_spec_verify))
         .route("/v1/kv-rollback", post(handle_kv_rollback))
@@ -901,6 +937,10 @@ async fn handle_spec_verify(
                 .clone()
                 .unwrap_or_else(|| session.slot_history(req.slot_id));
 
+            // Snapshot KV + recurrent SSM state into GPU shadow slot before batched decode
+            // so hybrid DeltaNet/Mamba models roll back losslessly on any rejected draft token.
+            let has_shadow = session.snapshot_slot_to_shadow(req.slot_id);
+
             // 1-pass batched llama_decode over [anchor_token, d_1..d_k].
             let batch_logits = match session.decode_batch_logits(
                 req.slot_id,
@@ -909,7 +949,12 @@ async fn handle_spec_verify(
                 true,
             ) {
                 Ok(v) => v,
-                Err(err) => return ffi_err_response(err),
+                Err(err) => {
+                    if has_shadow {
+                        session.clear_shadow_slot(req.slot_id);
+                    }
+                    return ffi_err_response(err);
+                }
             };
 
             let outcome = match verify_speculative_batch(
@@ -927,16 +972,31 @@ async fn handle_spec_verify(
                 Ok(o) => o,
                 Err(msg) => {
                     // Roll back the speculative batch cleanly before reporting client error.
-                    let _ = session.kv_rollback(req.slot_id, req.kv_pos);
+                    let _ = session.rollback_speculative_batch(
+                        req.slot_id,
+                        req.kv_pos,
+                        req.kv_pos,
+                        &[],
+                        has_shadow,
+                    );
                     return error_response(StatusCode::BAD_REQUEST, "invalid_spec_verify", msg);
                 }
             };
 
-            // O(1) KV rollback whenever rejected or truncated early.
+            // O(1) KV rollback on pure Transformers OR GPU shadow restore + accepted replay on hybrid SSM.
             if outcome.rolled_back > 0 {
-                if let Err(err) = session.kv_rollback(req.slot_id, outcome.new_kv_len) {
+                let accepted_prefix = &batch_tokens[..=outcome.accepted_len];
+                if let Err(err) = session.rollback_speculative_batch(
+                    req.slot_id,
+                    req.kv_pos,
+                    outcome.new_kv_len,
+                    accepted_prefix,
+                    has_shadow,
+                ) {
                     return ffi_err_response(err);
                 }
+            } else if has_shadow {
+                session.clear_shadow_slot(req.slot_id);
             }
 
             if let Some(mut custom_hist) = req.history_tokens {
@@ -1034,6 +1094,52 @@ async fn handle_spec_verify(
                 }),
             )
                 .into_response()
+        }
+        VerifyBackend::Unavailable(info) => unavailable_response(info),
+    }
+}
+
+async fn handle_detokenize(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<DetokenizeRequest>,
+) -> Response {
+    let guard = state.backend.lock().await;
+    match &*guard {
+        VerifyBackend::Llama(session) => {
+            let content = session.detokenize_tokens(&req.tokens);
+            (StatusCode::OK, Json(DetokenizeResponse { content })).into_response()
+        }
+        VerifyBackend::Sim(sim) => {
+            let mut content = String::new();
+            for &tok in &req.tokens {
+                if let Some(p) = sim.token_to_piece(tok) {
+                    content.push_str(&p);
+                }
+            }
+            (StatusCode::OK, Json(DetokenizeResponse { content })).into_response()
+        }
+        VerifyBackend::Unavailable(info) => unavailable_response(info),
+    }
+}
+
+async fn handle_format_chat(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<FormatChatRequest>,
+) -> Response {
+    let pairs: Vec<(String, String)> = req
+        .messages
+        .into_iter()
+        .map(|m| (m.role, m.content))
+        .collect();
+    let guard = state.backend.lock().await;
+    match &*guard {
+        VerifyBackend::Llama(session) => {
+            let prompt = session.format_chat(&pairs, req.add_generation_prompt);
+            (StatusCode::OK, Json(FormatChatResponse { prompt })).into_response()
+        }
+        VerifyBackend::Sim(_) => {
+            let prompt = crate::ffi::format_chatml_fallback(&pairs, req.add_generation_prompt);
+            (StatusCode::OK, Json(FormatChatResponse { prompt })).into_response()
         }
         VerifyBackend::Unavailable(info) => unavailable_response(info),
     }

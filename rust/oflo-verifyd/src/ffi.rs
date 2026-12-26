@@ -563,12 +563,36 @@ type FnGetLogitsIth = unsafe extern "C" fn(ctx: *mut LlamaContext, i: i32) -> *m
 type FnGetMemory = unsafe extern "C" fn(ctx: *const LlamaContext) -> LlamaMemory;
 type FnMemorySeqRm =
     unsafe extern "C" fn(mem: LlamaMemory, seq_id: LlamaSeqId, p0: LlamaPos, p1: LlamaPos) -> bool;
+type FnMemorySeqCp = unsafe extern "C" fn(
+    mem: LlamaMemory,
+    seq_id_src: LlamaSeqId,
+    seq_id_dst: LlamaSeqId,
+    p0: LlamaPos,
+    p1: LlamaPos,
+);
 type FnKvCacheSeqRm = unsafe extern "C" fn(
     ctx: *mut LlamaContext,
     seq_id: LlamaSeqId,
     p0: LlamaPos,
     p1: LlamaPos,
 ) -> bool;
+
+#[repr(C)]
+struct LlamaChatMessage {
+    role: *const c_char,
+    content: *const c_char,
+}
+
+type FnModelChatTemplate =
+    unsafe extern "C" fn(model: *const LlamaModel, name: *const c_char) -> *const c_char;
+type FnChatApplyTemplate = unsafe extern "C" fn(
+    tmpl: *const c_char,
+    chat: *const LlamaChatMessage,
+    n_msg: usize,
+    add_ass: bool,
+    buf: *mut c_char,
+    length: i32,
+) -> i32;
 
 type FnModelGetVocab = unsafe extern "C" fn(model: *const LlamaModel) -> *const LlamaVocab;
 type FnVocabNTokens = unsafe extern "C" fn(vocab: *const LlamaVocab) -> i32;
@@ -624,6 +648,7 @@ enum KvSeqRmApi {
     Memory {
         get_memory: FnGetMemory,
         seq_rm: FnMemorySeqRm,
+        seq_cp: Option<FnMemorySeqCp>,
     },
     LegacyKvCache {
         seq_rm: FnKvCacheSeqRm,
@@ -662,6 +687,8 @@ struct LlamaSymbols {
     get_logits_ith: FnGetLogitsIth,
     kv_seq_rm: KvSeqRmApi,
     vocab: VocabApi,
+    model_chat_template: Option<FnModelChatTemplate>,
+    chat_apply_template: Option<FnChatApplyTemplate>,
     print_system_info: Option<FnPrintSystemInfo>,
     rpc_add_server: Option<FnGgmlBackendRpcAddServer>,
 }
@@ -949,13 +976,17 @@ impl LlamaLibrary {
         if n_ctx > 0 {
             cparams.n_ctx = n_ctx;
         }
-        if n_batch > 0 {
+        let eff_batch = if n_batch > 0 {
             cparams.n_batch = n_batch;
             cparams.n_ubatch = n_batch;
-        }
-        if n_seq_max > 0 {
-            cparams.n_seq_max = n_seq_max;
-        }
+            n_batch as usize
+        } else {
+            cparams.n_batch.max(512) as usize
+        };
+        let logical_slots = n_seq_max.max(1) as usize;
+        // Double physical sequences so every logical slot owns a GPU-side shadow sequence
+        // for zero-copy hybrid SSM/DeltaNet rollback via llama_memory_seq_cp.
+        cparams.n_seq_max = (logical_slots * 2) as u32;
 
         // SAFETY: `model` is valid and non-null.
         let ctx = unsafe { (self.symbols.init_from_model)(model, cparams) };
@@ -1021,6 +1052,8 @@ impl LlamaLibrary {
             vocab: vocab_ptr,
             vocab_size,
             eos_token,
+            logical_slots,
+            n_batch: eff_batch,
             tokenizer_sha256,
             slot_kv_lens: HashMap::new(),
             slot_histories: HashMap::new(),
@@ -1083,12 +1116,20 @@ unsafe fn resolve_llama_symbols(
     let decode = llama_lib.get_symbol::<FnDecode>("llama_decode")?;
     let get_logits_ith = llama_lib.get_symbol::<FnGetLogitsIth>("llama_get_logits_ith")?;
 
-    // Resolve modern llama_memory_seq_rm with automatic fallback to legacy llama_kv_cache_seq_rm.
+    // Resolve modern llama_memory_seq_rm (+ optional llama_memory_seq_cp for hybrid SSM rollback)
+    // with automatic fallback to legacy llama_kv_cache_seq_rm.
     let kv_seq_rm = match (
         llama_lib.get_optional_symbol::<FnGetMemory>("llama_get_memory"),
         llama_lib.get_optional_symbol::<FnMemorySeqRm>("llama_memory_seq_rm"),
     ) {
-        (Some(get_memory), Some(seq_rm)) => KvSeqRmApi::Memory { get_memory, seq_rm },
+        (Some(get_memory), Some(seq_rm)) => {
+            let seq_cp = llama_lib.get_optional_symbol::<FnMemorySeqCp>("llama_memory_seq_cp");
+            KvSeqRmApi::Memory {
+                get_memory,
+                seq_rm,
+                seq_cp,
+            }
+        }
         _ => {
             let seq_rm = llama_lib.get_symbol::<FnKvCacheSeqRm>("llama_kv_cache_seq_rm")?;
             KvSeqRmApi::LegacyKvCache { seq_rm }
@@ -1129,6 +1170,10 @@ unsafe fn resolve_llama_symbols(
         }
     };
 
+    let model_chat_template =
+        llama_lib.get_optional_symbol::<FnModelChatTemplate>("llama_model_chat_template");
+    let chat_apply_template =
+        llama_lib.get_optional_symbol::<FnChatApplyTemplate>("llama_chat_apply_template");
     let print_system_info =
         llama_lib.get_optional_symbol::<FnPrintSystemInfo>("llama_print_system_info");
 
@@ -1156,6 +1201,8 @@ unsafe fn resolve_llama_symbols(
         get_logits_ith,
         kv_seq_rm,
         vocab,
+        model_chat_template,
+        chat_apply_template,
         print_system_info,
         rpc_add_server,
     })
@@ -1169,6 +1216,8 @@ pub struct LlamaSession {
     vocab: *const LlamaVocab,
     vocab_size: usize,
     eos_token: i32,
+    logical_slots: usize,
+    n_batch: usize,
     tokenizer_sha256: String,
     slot_kv_lens: HashMap<u32, usize>,
     slot_histories: HashMap<u32, Vec<i32>>,
@@ -1339,6 +1388,89 @@ impl LlamaSession {
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
+    pub fn detokenize_tokens(&self, tokens: &[i32]) -> String {
+        let mut out = String::new();
+        for &tok in tokens {
+            if let Some(piece) = self.token_to_piece(tok) {
+                out.push_str(&piece);
+            }
+        }
+        out
+    }
+
+    pub fn format_chat(&self, messages: &[(String, String)], add_generation_prompt: bool) -> String {
+        if let (Some(get_tmpl), Some(apply_tmpl)) = (
+            self.lib.symbols.model_chat_template,
+            self.lib.symbols.chat_apply_template,
+        ) {
+            // SAFETY: `self.model` is live and valid.
+            let tmpl_ptr = unsafe { get_tmpl(self.model, ptr::null()) };
+            if !tmpl_ptr.is_null() {
+                let c_roles: Vec<CString> = messages
+                    .iter()
+                    .map(|(r, _)| CString::new(r.as_str()).unwrap_or_else(|_| CString::new("user").unwrap()))
+                    .collect();
+                let c_contents: Vec<CString> = messages
+                    .iter()
+                    .map(|(_, c)| CString::new(c.replace('\0', "")).unwrap_or_default())
+                    .collect();
+                let c_msgs: Vec<LlamaChatMessage> = c_roles
+                    .iter()
+                    .zip(c_contents.iter())
+                    .map(|(r, c)| LlamaChatMessage {
+                        role: r.as_ptr(),
+                        content: c.as_ptr(),
+                    })
+                    .collect();
+                let mut buf = vec![0u8; 4096];
+                let needed = unsafe {
+                    apply_tmpl(
+                        tmpl_ptr,
+                        c_msgs.as_ptr(),
+                        c_msgs.len(),
+                        add_generation_prompt,
+                        buf.as_mut_ptr() as *mut c_char,
+                        buf.len() as i32,
+                    )
+                };
+                if needed > 0 {
+                    let needed_usize = needed as usize;
+                    if needed_usize >= buf.len() {
+                        buf.resize(needed_usize + 1, 0);
+                        let n2 = unsafe {
+                            apply_tmpl(
+                                tmpl_ptr,
+                                c_msgs.as_ptr(),
+                                c_msgs.len(),
+                                add_generation_prompt,
+                                buf.as_mut_ptr() as *mut c_char,
+                                buf.len() as i32,
+                            )
+                        };
+                        if n2 > 0 {
+                            buf.truncate(n2 as usize);
+                            return String::from_utf8_lossy(&buf).into_owned();
+                        }
+                    } else {
+                        buf.truncate(needed_usize);
+                        return String::from_utf8_lossy(&buf).into_owned();
+                    }
+                }
+            }
+        }
+        format_chatml_fallback(messages, add_generation_prompt)
+    }
+
+    #[inline]
+    fn phys_seq_id(&self, slot_id: u32) -> i32 {
+        (slot_id as usize % self.logical_slots.max(1)) as i32
+    }
+
+    #[inline]
+    fn shadow_seq_id(&self, slot_id: u32) -> i32 {
+        self.phys_seq_id(slot_id) + (self.logical_slots.max(1) as i32)
+    }
+
     pub fn kv_len(&self, slot_id: u32) -> usize {
         self.slot_kv_lens.get(&slot_id).copied().unwrap_or(0)
     }
@@ -1363,8 +1495,8 @@ impl LlamaSession {
 
     /// Runs a single batched `llama_decode` pass over `tokens` starting at `kv_pos`.
     /// When `all_logits` is true, requests and extracts full-vocabulary logits for
-    /// EVERY token in `tokens` (`batch.logits[0..n] = 1`); otherwise only for the
-    /// last token (`n - 1`).
+    /// EVERY token in `tokens` (`batch.logits[0..n] = 1`); otherwise chunks prompts
+    /// exceeding `n_batch` cleanly and extracts logits only for the final token.
     pub fn decode_batch_logits(
         &mut self,
         slot_id: u32,
@@ -1377,11 +1509,53 @@ impl LlamaSession {
                 "decode_batch_logits requires at least 1 token".to_string(),
             ));
         }
+        let seq_id_i32 = self.phys_seq_id(slot_id);
+        let chunk_limit = self.n_batch.max(1);
+
+        if !all_logits && tokens.len() > chunk_limit {
+            let mut offset = 0usize;
+            while offset < tokens.len() {
+                let end = (offset + chunk_limit).min(tokens.len());
+                let is_last = end == tokens.len();
+                let slice = &tokens[offset..end];
+                if is_last {
+                    return self.decode_single_chunk_logits(
+                        slot_id,
+                        seq_id_i32,
+                        kv_pos + offset,
+                        slice,
+                        false,
+                        true,
+                    );
+                } else {
+                    let _ = self.decode_single_chunk_logits(
+                        slot_id,
+                        seq_id_i32,
+                        kv_pos + offset,
+                        slice,
+                        false,
+                        false,
+                    )?;
+                }
+                offset = end;
+            }
+        }
+
+        self.decode_single_chunk_logits(slot_id, seq_id_i32, kv_pos, tokens, all_logits, true)
+    }
+
+    fn decode_single_chunk_logits(
+        &mut self,
+        slot_id: u32,
+        seq_id_i32: i32,
+        kv_pos: usize,
+        tokens: &[i32],
+        all_logits: bool,
+        want_last_logit: bool,
+    ) -> Result<Vec<Vec<f32>>, FfiError> {
         let n = tokens.len();
         let n_i32 = i32::try_from(n)
             .map_err(|_| FfiError::InvalidArgument("batch exceeds i32::MAX".to_string()))?;
-        let seq_id_i32 = i32::try_from(slot_id)
-            .map_err(|_| FfiError::InvalidArgument("slot_id exceeds i32::MAX".to_string()))?;
 
         let mut token_buf: Vec<LlamaToken> = tokens.to_vec();
         let mut pos_buf: Vec<LlamaPos> = (0..n)
@@ -1396,10 +1570,12 @@ impl LlamaSession {
             .collect();
         let mut logits_flags: Vec<i8> = if all_logits {
             vec![1; n]
-        } else {
+        } else if want_last_logit {
             let mut flags = vec![0; n];
             flags[n - 1] = 1;
             flags
+        } else {
+            vec![0; n]
         };
 
         let batch = LlamaBatch {
@@ -1423,6 +1599,10 @@ impl LlamaSession {
         }
         self.decode_calls += 1;
         self.slot_kv_lens.insert(slot_id, kv_pos + n);
+
+        if !all_logits && !want_last_logit {
+            return Ok(Vec::new());
+        }
 
         let indices: Vec<i32> = if all_logits {
             (0..n_i32).collect()
@@ -1449,6 +1629,133 @@ impl LlamaSession {
         Ok(out)
     }
 
+    /// Snapshots `slot_id`'s KV + recurrent SSM state into its dedicated GPU shadow sequence
+    /// before a speculative batch so hybrid recurrent architectures (Qwen3.5/Qwen4/Mamba)
+    /// can roll back cleanly without touching host RAM.
+    pub fn snapshot_slot_to_shadow(&self, slot_id: u32) -> bool {
+        let phys = self.phys_seq_id(slot_id);
+        let shadow = self.shadow_seq_id(slot_id);
+        unsafe {
+            if let KvSeqRmApi::Memory {
+                get_memory,
+                seq_rm,
+                seq_cp: Some(seq_cp),
+            } = self.lib.symbols.kv_seq_rm
+            {
+                let mem = get_memory(self.ctx);
+                if mem.is_null() {
+                    return false;
+                }
+                let _ = seq_rm(mem, shadow, -1, -1);
+                seq_cp(mem, phys, shadow, -1, -1);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Releases the GPU shadow sequence after a speculative batch completes.
+    pub fn clear_shadow_slot(&self, slot_id: u32) {
+        let shadow = self.shadow_seq_id(slot_id);
+        unsafe {
+            if let KvSeqRmApi::Memory {
+                get_memory, seq_rm, ..
+            } = self.lib.symbols.kv_seq_rm
+            {
+                let mem = get_memory(self.ctx);
+                if !mem.is_null() {
+                    let _ = seq_rm(mem, shadow, -1, -1);
+                }
+            }
+        }
+    }
+
+    /// Rolls back a speculative batch cleanly on BOTH pure attention transformers (O(1) seq_rm)
+    /// and hybrid recurrent SSM/DeltaNet models (GPU shadow restore + accepted-prefix replay).
+    pub fn rollback_speculative_batch(
+        &mut self,
+        slot_id: u32,
+        pre_batch_kv_pos: usize,
+        keep_len: usize,
+        accepted_prefix: &[i32],
+        has_shadow: bool,
+    ) -> Result<usize, FfiError> {
+        // 1. Fast path: O(1) partial KV truncation (succeeds immediately on all pure Transformers).
+        if let Ok(prev) = self.kv_rollback(slot_id, keep_len) {
+            if has_shadow {
+                self.clear_shadow_slot(slot_id);
+            }
+            return Ok(prev);
+        }
+
+        // 2. Hybrid SSM / Gated DeltaNet fallback: restore GPU shadow state to pre_batch_kv_pos
+        //    and replay ONLY the accepted prefix tokens without computing lm_head logits.
+        if !has_shadow {
+            return Err(FfiError::RuntimeCallFailed {
+                call: self.lib.metadata.kv_rollback_api,
+                code: -1,
+                detail: format!(
+                    "KV rollback failed for slot {slot_id} to keep_len {keep_len} and shadow snapshot unavailable"
+                ),
+            });
+        }
+        let prev = self.kv_len(slot_id);
+        let phys = self.phys_seq_id(slot_id);
+        let shadow = self.shadow_seq_id(slot_id);
+        let restored = unsafe {
+            if let KvSeqRmApi::Memory {
+                get_memory,
+                seq_rm,
+                seq_cp: Some(seq_cp),
+            } = self.lib.symbols.kv_seq_rm
+            {
+                let mem = get_memory(self.ctx);
+                if mem.is_null() {
+                    false
+                } else {
+                    let cleared = seq_rm(mem, phys, -1, -1);
+                    if cleared {
+                        seq_cp(mem, shadow, phys, -1, -1);
+                    }
+                    let _ = seq_rm(mem, shadow, -1, -1);
+                    cleared
+                }
+            } else {
+                false
+            }
+        };
+        if !restored {
+            return Err(FfiError::RuntimeCallFailed {
+                call: "llama_memory_seq_cp",
+                code: -1,
+                detail: format!("hybrid shadow restore failed for slot {slot_id} at kv_pos {pre_batch_kv_pos}"),
+            });
+        }
+
+        self.slot_kv_lens.insert(slot_id, pre_batch_kv_pos);
+        if !accepted_prefix.is_empty() {
+            let _ = self.decode_single_chunk_logits(
+                slot_id,
+                phys,
+                pre_batch_kv_pos,
+                accepted_prefix,
+                false,
+                false,
+            )?;
+        }
+        if keep_len < prev {
+            self.rollbacks_executed += 1;
+        }
+        if keep_len == 0 {
+            self.slot_histories.remove(&slot_id);
+        } else if let Some(hist) = self.slot_histories.get_mut(&slot_id) {
+            if hist.len() > keep_len + 1 {
+                hist.truncate(keep_len + 1);
+            }
+        }
+        Ok(prev)
+    }
+
     /// Executes O(1) KV cache truncation for `slot_id` removing positions `[keep_len, inf)`.
     pub fn kv_rollback(&mut self, slot_id: u32, keep_len: usize) -> Result<usize, FfiError> {
         let prev = self.kv_len(slot_id);
@@ -1457,15 +1764,20 @@ impl LlamaSession {
                 "cannot roll back slot {slot_id} from kv_len {prev} to larger keep_len {keep_len}"
             )));
         }
-        let seq_id_i32 = i32::try_from(slot_id)
-            .map_err(|_| FfiError::InvalidArgument("slot_id exceeds i32::MAX".to_string()))?;
-        let p0 = i32::try_from(keep_len)
-            .map_err(|_| FfiError::InvalidArgument("keep_len exceeds i32::MAX".to_string()))?;
+        let seq_id_i32 = self.phys_seq_id(slot_id);
+        let p0 = if keep_len == 0 {
+            -1
+        } else {
+            i32::try_from(keep_len)
+                .map_err(|_| FfiError::InvalidArgument("keep_len exceeds i32::MAX".to_string()))?
+        };
 
-        // SAFETY: `self.ctx` is live; `p1 = -1` deletes `[p0, inf)`.
+        // SAFETY: `self.ctx` is live; `p1 = -1` deletes `[p0, inf)` (or all when `p0 = -1`).
         let ok = unsafe {
             match self.lib.symbols.kv_seq_rm {
-                KvSeqRmApi::Memory { get_memory, seq_rm } => {
+                KvSeqRmApi::Memory {
+                    get_memory, seq_rm, ..
+                } => {
                     let mem = get_memory(self.ctx);
                     if mem.is_null() {
                         false
@@ -1519,6 +1831,24 @@ impl Drop for LlamaSession {
 // ============================================================================
 // Discovery, SHA-256 & llama_build_rev metadata validation
 // ============================================================================
+
+pub fn format_chatml_fallback(
+    messages: &[(String, String)],
+    add_generation_prompt: bool,
+) -> String {
+    let mut out = String::new();
+    for (role, content) in messages {
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(content);
+        out.push_str("<|im_end|>\n");
+    }
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+    }
+    out
+}
 
 pub fn discover_llama_candidates(config: &LlamaLoadConfig) -> Vec<PathBuf> {
     let lib_name = expected_llama_library_name();

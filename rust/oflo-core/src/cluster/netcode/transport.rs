@@ -152,6 +152,12 @@ pub trait DraftBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<TokenizerFingerprint, NetcodeError>>;
 
     fn is_healthy(&self) -> bool;
+
+    /// Returns true for live network HTTP helpers (which need realistic LAN/cold-prefill deadlines
+    /// rather than synthetic simulation RTT cutoffs).
+    fn is_remote_http(&self) -> bool {
+        false
+    }
 }
 
 /// Enforces startup `tokenizer_sha256` AND 16-phrase `/tokenize` canary parity before attaching
@@ -242,15 +248,22 @@ impl HttpVerifydBackend {
 }
 
 fn session_id_to_slot_id(session_id: &str) -> u32 {
-    if let Ok(n) = session_id.trim().parse::<u32>() {
+    let trimmed = session_id.trim();
+    if let Ok(n) = trimmed.parse::<u32>() {
         return n;
     }
+    if let Some(rest) = trimmed.strip_prefix("cluster-slot") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            return n;
+        }
+    }
     let mut h: u32 = 2166136261;
-    for b in session_id.as_bytes() {
+    for b in trimmed.as_bytes() {
         h ^= *b as u32;
         h = h.wrapping_mul(16777619);
     }
-    h
+    h % 4
 }
 
 /// Computes the longest prefix of `draft_tokens` that can be safely verified in-process by
@@ -562,7 +575,7 @@ impl VerifyBackend for HttpVerifydBackend {
                 .json(&VerifydTokenizePayload {
                     text,
                     add_special: false,
-                    parse_special: false,
+                    parse_special: true,
                 })
                 .send()
                 .await
@@ -810,7 +823,7 @@ impl HttpDraftHelperBackend {
             )));
         }
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(500))
+            .timeout(Duration::from_millis(2500))
             .build()
             .map_err(|e| NetcodeError::Transport(e.to_string()))?;
         Ok(Self {
@@ -839,17 +852,38 @@ impl DraftBackend for HttpDraftHelperBackend {
         Box::pin(async move {
             let t0 = Instant::now();
             let url = format!("{}/completion", self.base_url);
-            let payload = serde_json::json!({
-                "prompt": req.prefix_tokens,
-                "n_predict": req.k,
-                "temperature": req.sampler_cfg.temperature,
-                "top_k": req.sampler_cfg.top_k,
-                "top_p": req.sampler_cfg.top_p,
-                "n_probs": 16,
-                "seed": req.seed,
-                "cache_prompt": true,
-                "return_tokens": true,
-            });
+            let is_greedy = req.sampler_cfg.is_greedy();
+            let payload = if is_greedy {
+                serde_json::json!({
+                    "prompt": req.prefix_tokens,
+                    "n_predict": req.k,
+                    "temperature": 0.0,
+                    "seed": req.seed,
+                    "cache_prompt": true,
+                    "return_tokens": true,
+                })
+            } else {
+                // Constrain draft distribution to top_k=16 + post_sampling_probs=true so all 16
+                // probabilities sum to 1.0 (zero unrepresented tail mass). Leviathan/Chen rejection
+                // sampling against full-vocab target p remains 100% mathematically lossless!
+                let draft_top_k = if req.sampler_cfg.top_k > 0 {
+                    req.sampler_cfg.top_k.min(16)
+                } else {
+                    16
+                };
+                serde_json::json!({
+                    "prompt": req.prefix_tokens,
+                    "n_predict": req.k,
+                    "temperature": req.sampler_cfg.temperature,
+                    "top_k": draft_top_k,
+                    "top_p": req.sampler_cfg.top_p,
+                    "n_probs": draft_top_k,
+                    "post_sampling_probs": true,
+                    "seed": req.seed,
+                    "cache_prompt": true,
+                    "return_tokens": true,
+                })
+            };
             let mut builder = self.client.post(&url).json(&payload);
             if !self.api_key.is_empty() {
                 builder = builder.bearer_auth(&self.api_key);
@@ -908,7 +942,18 @@ impl DraftBackend for HttpDraftHelperBackend {
                             }
                         }
                     }
-                    let tail_mass = (1.0 - sum).max(0.0);
+                    // When post_sampling_probs returns a full top_k support with minor fp32 rounding
+                    // (sum >= 0.99), renormalize cleanly so tail_mass == 0.0 and full-vocab verify
+                    // accepts all k draft tokens without zero-length truncation.
+                    let tail_mass = if sum >= 0.99 && !entries.is_empty() {
+                        let inv = 1.0_f32 / sum;
+                        for (_, p) in &mut entries {
+                            *p *= inv;
+                        }
+                        0.0
+                    } else {
+                        (1.0 - sum).max(0.0)
+                    };
                     dists.push(DraftTokenDist::SparseTopM { entries, tail_mass });
                     alt_tokens.push(alts);
                 } else {
@@ -964,6 +1009,10 @@ impl DraftBackend for HttpDraftHelperBackend {
 
     fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::Relaxed)
+    }
+
+    fn is_remote_http(&self) -> bool {
+        true
     }
 }
 

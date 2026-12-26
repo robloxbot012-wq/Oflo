@@ -187,7 +187,17 @@ impl NetcodeCoordinator {
             };
             k_history.push(target_k);
             telemetry.current_k = target_k;
-            let timeout_ms = adaptive_helper_timeout_ms(controller.ema_verify_ms());
+            let base_timeout_ms = adaptive_helper_timeout_ms(controller.ema_verify_ms());
+            let has_remote_http = healthy_helpers.iter().any(|h| h.is_remote_http());
+            let timeout_ms = if has_remote_http {
+                if step_counter == 1 {
+                    base_timeout_ms.max(1500)
+                } else {
+                    base_timeout_ms.max(180)
+                }
+            } else {
+                base_timeout_ms
+            };
             telemetry.helper_timeout_ms = timeout_ms;
 
             let prefix_hash = PrefixCommitmentHash::compute(&committed_tokens);

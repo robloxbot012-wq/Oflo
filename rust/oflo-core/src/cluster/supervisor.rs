@@ -3158,12 +3158,24 @@ impl ClusterSupervisorState {
                     }
                 }
             },
-            rpc_ready_fn: move |node_ids: &[String]| {
+            rpc_ready_fn: {
+                let st_rpc = Arc::clone(&st_ready);
+                move |node_ids: &[String]| {
+                    let leases = st_rpc.lease_registry.active_leases(Utc::now());
+                    node_ids.iter().all(|nid| {
+                        leases.iter().any(|l| {
+                            l.node_id == *nid
+                                && l.capability.worker_phase == WorkerPhase::RpcServing
+                        })
+                    })
+                }
+            },
+            draft_ready_fn: move |node_ids: &[String]| {
                 let leases = st_ready.lease_registry.active_leases(Utc::now());
                 node_ids.iter().all(|nid| {
                     leases.iter().any(|l| {
                         l.node_id == *nid
-                            && l.capability.worker_phase == WorkerPhase::RpcServing
+                            && l.capability.worker_phase == WorkerPhase::SlotServing
                     })
                 })
             },

@@ -2009,14 +2009,14 @@ impl WorkerAgent {
     }
 
     /// Scans local model cache & draft directory for small (< 6 GB) GGUF draft models
-    /// (e.g., `dflash-2`, `*-0.5b*`, `*-1.5b*`, `*draft*`) to advertise for speculative decoding.
+    /// (any non-mmproj GGUF in `drafts/`, or small `*-0.5b/0.6b/0.8b/1b/1.5b/1.7b/2b/3b/4b/draft*` in `models/`).
     fn discover_local_draft_models(&self) -> Vec<crate::cluster::models::DraftModelDescriptor> {
         let mut out = Vec::new();
         let search_roots = [
-            self.workspace_root.join("drafts"),
-            self.workspace_root.join("models"),
+            (self.workspace_root.join("drafts"), true),
+            (self.workspace_root.join("models"), false),
         ];
-        for root in search_roots {
+        for (root, is_dedicated_drafts_dir) in search_roots {
             let Ok(entries) = fs::read_dir(&root) else {
                 continue;
             };
@@ -2031,18 +2031,24 @@ impl WorkerAgent {
                     .unwrap_or("")
                     .to_string();
                 let lower = fname.to_ascii_lowercase();
-                if !lower.ends_with(".gguf") {
+                if !lower.ends_with(".gguf") || lower.contains("mmproj") {
                     continue;
                 }
-                let is_draft_name = lower.contains("draft")
-                    || lower.contains("dflash")
-                    || lower.contains("0.5b")
-                    || lower.contains("1.5b")
-                    || lower.contains("1b")
-                    || lower.contains("2b")
-                    || lower.contains("3b");
-                if !is_draft_name {
-                    continue;
+                if !is_dedicated_drafts_dir {
+                    let is_draft_name = lower.contains("draft")
+                        || lower.contains("dflash")
+                        || lower.contains("0.5b")
+                        || lower.contains("0.6b")
+                        || lower.contains("0.8b")
+                        || lower.contains("1.5b")
+                        || lower.contains("1.7b")
+                        || lower.contains("1b")
+                        || lower.contains("2b")
+                        || lower.contains("3b")
+                        || lower.contains("4b");
+                    if !is_draft_name {
+                        continue;
+                    }
                 }
                 let Ok(meta) = fs::metadata(&p) else {
                     continue;
@@ -2053,8 +2059,20 @@ impl WorkerAgent {
                 }
                 let family = if lower.contains("dflash") || lower.contains("glimmer") {
                     "muse".to_string()
+                } else if lower.contains("qwen4") || lower.contains("qwen3.5") || lower.contains("qwen35") {
+                    "qwen3.5".to_string()
                 } else if lower.contains("qwen") {
                     "qwen".to_string()
+                } else if lower.contains("mixtral") || lower.contains("mistral") {
+                    "mistral".to_string()
+                } else if lower.contains("deepseek") {
+                    "deepseek".to_string()
+                } else if lower.contains("gemma") {
+                    "gemma".to_string()
+                } else if lower.contains("glm") {
+                    "glm".to_string()
+                } else if lower.contains("gpt-oss") || lower.contains("gptoss") {
+                    "gpt-oss".to_string()
                 } else if lower.contains("llama") {
                     "llama".to_string()
                 } else {
@@ -2113,11 +2131,15 @@ impl WorkerAgent {
             "--parallel".to_string(),
             "1".to_string(),
             "--ctx-size".to_string(),
-            "8192".to_string(),
+            "32768".to_string(),
             "--n-gpu-layers".to_string(),
-            "99".to_string(),
+            "999".to_string(),
             "--flash-attn".to_string(),
             "on".to_string(),
+            "--cache-type-k".to_string(),
+            "q8_0".to_string(),
+            "--cache-type-v".to_string(),
+            "q8_0".to_string(),
         ];
         let mut cmd = Command::new(&llama_exe);
         cmd.args(&llama_args).env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
@@ -2127,7 +2149,7 @@ impl WorkerAgent {
             }
         }
         let _ = self.configure_child_io_and_window(&mut cmd, WORKER_SLOT_LOG_FILE, &llama_exe, &llama_args);
-        let child = match ZeroZombieChildGuard::spawn(cmd) {
+        let mut child = match ZeroZombieChildGuard::spawn(cmd) {
             Ok(c) => c,
             Err(e) => {
                 self.set_phase(
@@ -2137,14 +2159,64 @@ impl WorkerAgent {
                 return false;
             }
         };
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if !child.is_alive() {
+            let tail = read_log_tail(&self.workspace_root.join("logs").join(WORKER_SLOT_LOG_FILE), 8);
+            self.set_phase(
+                WorkerPhase::Error,
+                Some(format!("Draft llama-server exited immediately: {tail}")),
+            );
+            return false;
+        }
+        // Wait briefly for draft llama-server /health so coordinator doesn't fire into an unloaded port.
+        let health_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(800))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let health_url = format!("http://127.0.0.1:{local_draft_port}/health");
+        let load_deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < load_deadline {
+            if !child.is_alive() {
+                let tail = read_log_tail(&self.workspace_root.join("logs").join(WORKER_SLOT_LOG_FILE), 8);
+                self.set_phase(
+                    WorkerPhase::Error,
+                    Some(format!("Draft llama-server exited during load: {tail}")),
+                );
+                return false;
+            }
+            if let Ok(resp) = health_client.get(&health_url).send().await {
+                if resp.status().is_success() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), draft_port);
         let backend_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_draft_port);
         let bind_link_class = Self::resolve_active_link_class(cfg);
+        let mut allowed_coords = vec![coord_ip];
+        let coord_url_host = cfg
+            .coordinator_url
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or("")
+            .trim_matches(|c| c == '[' || c == ']');
+        if let Ok(cfg_ip) = coord_url_host.parse::<IpAddr>() {
+            if !allowed_coords.contains(&cfg_ip) {
+                allowed_coords.push(cfg_ip);
+            }
+        }
         let sg = match start_slot_guard(SlotGuardConfig {
             bind_addr,
             backend_addr,
             coordinator_ip: coord_ip,
-            coordinator_ips: vec![coord_ip],
+            coordinator_ips: allowed_coords,
             auth_token: cfg.auth_token.clone(),
             coordinator_link_class: bind_link_class,
             lease_ttl: ttl,

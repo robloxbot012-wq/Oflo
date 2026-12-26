@@ -126,6 +126,7 @@ struct ActiveClusterRuntime {
     engram_hook: Arc<dyn EngramPrefetchHook>,
     token_decoder: TokenDecoderFn,
     fallback_upstream_url: Option<String>,
+    verifyd_base_url: Option<String>,
     detokenize_base_url: Option<String>,
     coordinator_cfg: NetcodeCoordinatorConfig,
     active_backbone_nodes: usize,
@@ -199,6 +200,7 @@ impl ClusterRouterBridge {
             engram_hook,
             token_decoder,
             fallback_upstream_url,
+            verifyd_base_url: None,
             detokenize_base_url,
             coordinator_cfg,
             active_backbone_nodes: active_backbone_nodes.max(1),
@@ -305,8 +307,15 @@ impl ClusterRouterBridge {
             None => cfg.stock_llama_port.map(|p| format!("http://127.0.0.1:{p}")),
         };
 
-        let detokenize_base_url = resolved_fallback
+        let verifyd_base_url = cfg
+            .verifyd_url
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
+        let detokenize_base_url = verifyd_base_url
             .clone()
+            .or_else(|| resolved_fallback.clone())
             .or_else(|| cfg.stock_llama_port.map(|p| format!("http://127.0.0.1:{p}")));
 
         let rt = Arc::new(ActiveClusterRuntime {
@@ -316,6 +325,7 @@ impl ClusterRouterBridge {
             engram_hook,
             token_decoder: default_token_decoder(),
             fallback_upstream_url: resolved_fallback,
+            verifyd_base_url,
             detokenize_base_url,
             coordinator_cfg,
             active_backbone_nodes: backbone_nodes,
@@ -500,7 +510,8 @@ impl ClusterRouterBridge {
             return backbone_degraded_response(kind, "cluster runtime not initialized");
         };
 
-        let prompt_text = extract_prompt_text(body);
+        let prompt_text =
+            format_prompt_for_request(http_client, rt.verifyd_base_url.as_deref(), body).await;
         let mut sampler_cfg = parse_sampler_config(body);
         let requested_max = extract_max_tokens(body)
             .unwrap_or(rt.coordinator_cfg.max_new_tokens)
@@ -1286,6 +1297,57 @@ pub fn backbone_degraded_response(kind: ClusterEndpointKind, detail: &str) -> Re
         .unwrap()
 }
 
+async fn format_prompt_for_request(
+    client: &reqwest::Client,
+    verifyd_base: Option<&str>,
+    body: &Value,
+) -> String {
+    if let (Some(base), Some(msgs)) = (verifyd_base, body.get("messages").and_then(Value::as_array))
+    {
+        let mut wire_msgs = Vec::with_capacity(msgs.len());
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            wire_msgs.push(json!({ "role": role, "content": content }));
+        }
+        let url = format!("{base}/v1/format-chat");
+        if let Ok(resp) = client
+            .post(&url)
+            .timeout(Duration::from_millis(800))
+            .json(&json!({
+                "messages": wire_msgs,
+                "addGenerationPrompt": true
+            }))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(prompt) = val.get("prompt").and_then(Value::as_str) {
+                        if !prompt.is_empty() {
+                            return prompt.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        // Standard ChatML fallback when live verifyd is configured.
+        let mut out = String::new();
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            out.push_str("<|im_start|>");
+            out.push_str(role);
+            out.push('\n');
+            out.push_str(content);
+            out.push_str("<|im_end|>\n");
+        }
+        out.push_str("<|im_start|>assistant\n");
+        return out;
+    }
+    extract_prompt_text(body)
+}
+
 fn extract_prompt_text(body: &Value) -> String {
     if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
         let mut out = String::new();
@@ -1494,6 +1556,12 @@ fn format_stream_done(
 ) -> String {
     match kind {
         ClusterEndpointKind::OpenAiChat => {
+            let total_ms = (total_ns as f64) / 1_000_000.0;
+            let pred_tps = if total_ms > 0.0 {
+                (completion_tokens as f64) / (total_ms / 1000.0)
+            } else {
+                0.0
+            };
             let final_evt = json!({
                 "id": completion_id,
                 "object": "chat.completion.chunk",
@@ -1508,6 +1576,12 @@ fn format_stream_done(
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens
+                },
+                "timings": {
+                    "prompt_n": prompt_tokens,
+                    "predicted_n": completion_tokens,
+                    "predicted_ms": total_ms,
+                    "predicted_per_second": pred_tps
                 }
             });
             format!(
@@ -1583,22 +1657,36 @@ fn format_non_stream_json(
     total_ns: u64,
 ) -> Value {
     match kind {
-        ClusterEndpointKind::OpenAiChat => json!({
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": { "role": "assistant", "content": full_text },
-                "finish_reason": finish_reason
-            }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens
-            }
-        }),
+        ClusterEndpointKind::OpenAiChat => {
+            let total_ms = (total_ns as f64) / 1_000_000.0;
+            let pred_tps = if total_ms > 0.0 {
+                (completion_tokens as f64) / (total_ms / 1000.0)
+            } else {
+                0.0
+            };
+            json!({
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": full_text },
+                    "finish_reason": finish_reason
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens
+                },
+                "timings": {
+                    "prompt_n": prompt_tokens,
+                    "predicted_n": completion_tokens,
+                    "predicted_ms": total_ms,
+                    "predicted_per_second": pred_tps
+                }
+            })
+        }
         ClusterEndpointKind::OpenAiCompletions => json!({
             "id": completion_id,
             "object": "text_completion",
