@@ -61,7 +61,7 @@
         <Setter Property="CaretBrush" Value="{DynamicResource TextPrimary}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="12.5"/>
         <Setter Property="Padding" Value="10,7"/>
         <Setter Property="MinHeight" Value="32"/>
@@ -147,7 +147,7 @@
         <Setter Property="Padding" Value="13,6"/>
         <Setter Property="MinHeight" Value="31"/>
         <Setter Property="MinWidth" Value="31"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -191,7 +191,7 @@
         <Setter Property="Padding" Value="15,6"/>
         <Setter Property="MinHeight" Value="31"/>
         <Setter Property="MinWidth" Value="31"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -233,7 +233,7 @@
         <Setter Property="HorizontalContentAlignment" Value="Left"/>
         <Setter Property="Padding" Value="10,7"/>
         <Setter Property="MinHeight" Value="36"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -270,7 +270,7 @@
         <Setter Property="CaretBrush" Value="Transparent"/>
         <Setter Property="SelectionBrush" Value="{DynamicResource BorderActive}"/>
         <Setter Property="SelectionOpacity" Value="0.30"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
         <Setter Property="TextOptions.TextFormattingMode" Value="Ideal"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
@@ -287,7 +287,7 @@
     <!-- Apple HIG Liquid Glass Capsule Toggle Switch (Applied to CheckBox for primary switches) -->
     <Style x:Key="AppleToggleSwitchStyle" TargetType="CheckBox">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="12.5"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
@@ -385,13 +385,13 @@
                             <StackPanel Grid.Column="1">
                                 <TextBlock x:Name="BannerHeadline"
                                            Text="{Binding Headline}"
-                                           FontFamily="{StaticResource UiFontFamily}"
+                                           FontFamily="{DynamicResource UiFontFamily}"
                                            FontSize="12"
                                            FontWeight="SemiBold"
                                            Foreground="{DynamicResource SignalWarning}"
                                            TextOptions.TextFormattingMode="Ideal"/>
                                 <TextBlock Text="{Binding DisadvantageNote}"
-                                           FontFamily="{StaticResource UiFontFamily}"
+                                           FontFamily="{DynamicResource UiFontFamily}"
                                            FontSize="11.5"
                                            Foreground="{DynamicResource TextPrimary}"
                                            TextWrapping="Wrap"
@@ -447,7 +447,7 @@
     <!-- Rounded Liquid Glass CheckBox (Global Default) -->
     <Style x:Key="TerminalCheckBoxStyle" TargetType="CheckBox">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -535,7 +535,7 @@
     <Style x:Key="TerminalComboBoxItemStyle" TargetType="ComboBoxItem">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="Padding" Value="10,7"/>
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
@@ -594,7 +594,7 @@
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource BorderHairline}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="MinHeight" Value="32"/>
         <Setter Property="Padding" Value="10,6"/>

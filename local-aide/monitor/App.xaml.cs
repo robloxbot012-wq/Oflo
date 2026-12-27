@@ -29,6 +29,7 @@ public partial class App : System.Windows.Application
 
     private Mutex? _mutex;
     private EventWaitHandle? _showEvent;
+    private EventWaitHandle? _showAckEvent;
     private RegisteredWaitHandle? _showWaitHandle;
     private Forms.NotifyIcon? _trayIcon;
     private Drawing.Icon? _iconGreen;
@@ -108,6 +109,7 @@ public partial class App : System.Windows.Application
         _isHeadlessMode = !string.IsNullOrWhiteSpace(captureDir) || isSelfTest || isVerifyUpdate || isPushServerUpdate;
 
         RegisterGlobalCrashGuards(bootStateDir);
+        FontBootstrap.InstallAndApply(this);
 
         if (!string.IsNullOrWhiteSpace(captureDir))
         {
@@ -142,16 +144,56 @@ public partial class App : System.Windows.Application
 
         _mutex = new Mutex(true, "OfloSingleton", out bool createdNew);
         _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "OfloShowEvent");
+        _showAckEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "OfloShowAckEvent");
         if (!createdNew)
         {
             if (!startMinimized)
             {
-                try { _showEvent.Set(); } catch { }
+                bool acked = false;
+                try
+                {
+                    _showAckEvent.Reset();
+                    _showEvent.Set();
+                    acked = _showAckEvent.WaitOne(2500);
+                }
+                catch { }
+
+                if (!acked)
+                {
+                    // Existing instance failed to respond on its UI thread — recover cleanly so the user can always open Oflo.
+                    int selfPid = Environment.ProcessId;
+                    foreach (var proc in Process.GetProcessesByName("Oflo"))
+                    {
+                        try
+                        {
+                            if (proc.Id != selfPid && !proc.HasExited)
+                            {
+                                proc.Kill(entireProcessTree: false);
+                                proc.WaitForExit(1500);
+                            }
+                        }
+                        catch { }
+                        finally { proc.Dispose(); }
+                    }
+
+                    _mutex.Dispose();
+                    _mutex = new Mutex(true, "OfloSingleton", out createdNew);
+                    if (!createdNew)
+                    {
+                        try { createdNew = _mutex.WaitOne(1500); }
+                        catch (AbandonedMutexException) { createdNew = true; }
+                    }
+                }
             }
-            _showEvent.Dispose();
-            _mutex.Dispose();
-            Shutdown(0);
-            return;
+
+            if (!createdNew)
+            {
+                _showAckEvent.Dispose();
+                _showEvent.Dispose();
+                _mutex.Dispose();
+                Shutdown(0);
+                return;
+            }
         }
 
         _showWaitHandle = ThreadPool.RegisterWaitForSingleObject(
@@ -2126,6 +2168,7 @@ public partial class App : System.Windows.Application
 
     public void OpenDashboard()
     {
+        try { _showAckEvent?.Set(); } catch { }
         if (_mainWindow == null) return;
         if (!_mainWindow.IsVisible)
             _mainWindow.Show();
@@ -2176,6 +2219,7 @@ public partial class App : System.Windows.Application
         ThemeManager.Instance.Dispose();
         _showWaitHandle?.Unregister(null);
         _showEvent?.Dispose();
+        _showAckEvent?.Dispose();
         try { _mutex?.ReleaseMutex(); } catch { }
         _mutex?.Dispose();
         try { Shutdown(0); } catch { }
