@@ -10,7 +10,10 @@ from typing import Any, Dict, List, Optional
 
 
 def _training_dir() -> str:
-    return os.environ.get("LOCAL_AIDE_TRAINING_DIR") or r"A:\qwen4-lora"
+    return (
+        os.environ.get("LOCAL_AIDE_TRAINING_DIR")
+        or os.path.join(os.path.expanduser("~"), "local-aide", "training-staging")
+    )
 
 
 LOG_DIR = os.path.join(_training_dir(), "logs")

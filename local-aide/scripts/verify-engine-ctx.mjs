@@ -24,7 +24,7 @@ function getArg(flag, fallback = "") {
 const hasFlag = (f) => args.includes(f);
 
 const BASE_URL = getArg("--url", process.env.LOCAL_AIDE_URL || "http://127.0.0.1:11434").replace(/\/+$/, "");
-const MODEL = getArg("--model", process.env.LOCAL_AIDE_MODEL || "qwen4-35b-a3b:iq4xs");
+const MODEL = getArg("--model", process.env.LOCAL_AIDE_MODEL || "auto");
 const PROTOCOL = getArg("--protocol", "openai").toLowerCase(); // "openai" | "ollama"
 const TARGET_TOKENS = Math.max(1024, Number(getArg("--tokens", "80000")) || 80000);
 const IDLE_CHECK_SEC = hasFlag("--skip-idle") ? 0 : Math.max(0, Number(getArg("--idle-check-sec", "180")));

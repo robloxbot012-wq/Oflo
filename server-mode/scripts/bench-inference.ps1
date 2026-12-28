@@ -7,7 +7,7 @@
 [CmdletBinding()]
 param(
     [string]$Endpoint = 'http://127.0.0.1:11434',
-    [string]$Model = 'qwen4-35b-a3b:iq4xs',
+    [string]$Model = 'auto',
     [string]$Label = 'ps-bench',
     [int]$Warmup = 2,
     [int]$Trials = 5,

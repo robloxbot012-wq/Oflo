@@ -43,7 +43,7 @@ export function resolveStateDir() {
 
 export const STATE_DIR = resolveStateDir();
 
-export const DEFAULT_MODEL = "qwen4-35b-a3b:iq4xs";
+export const DEFAULT_MODEL = process.env.LOCAL_AIDE_MODEL || "auto";
 export const DEFAULT_OLLAMA_PORT = 11434;
 export const DEFAULT_MONITOR_PORT = 11435;
 // Prefer configured LAN hosts first; 127.0.0.1 is checked last AND gated by GET /router/health identity check
