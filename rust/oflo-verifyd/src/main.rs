@@ -37,6 +37,11 @@ struct CliArgs {
     n_batch: u32,
     n_seq_max: u32,
     rpc_endpoints: Vec<String>,
+    device_order: Vec<String>,
+    split_mode: Option<String>,
+    tensor_split: Vec<f32>,
+    load_mode: String,
+    tensor_overrides: Vec<String>,
     serve_unavailable: bool,
     check_only: bool,
     show_help: bool,
@@ -60,6 +65,11 @@ impl Default for CliArgs {
             n_batch: 512,
             n_seq_max: 4,
             rpc_endpoints: Vec::new(),
+            device_order: Vec::new(),
+            split_mode: None,
+            tensor_split: Vec::new(),
+            load_mode: "auto".to_string(),
+            tensor_overrides: Vec::new(),
             serve_unavailable: false,
             check_only: false,
             show_help: false,
@@ -151,6 +161,33 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                 for ep in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     cfg.rpc_endpoints.push(ep.to_string());
                 }
+            }
+            "--device" | "-dev" => {
+                let raw = it.next().ok_or("--device requires comma-separated device names")?;
+                for dev in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    cfg.device_order.push(dev.to_string());
+                }
+            }
+            "--split-mode" | "-sm" => {
+                let raw = it.next().ok_or("--split-mode requires none|layer|row")?;
+                cfg.split_mode = Some(raw);
+            }
+            "--tensor-split" | "-ts" => {
+                let raw = it.next().ok_or("--tensor-split requires comma-separated floats")?;
+                cfg.tensor_split.clear();
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let val = part
+                        .parse::<f32>()
+                        .map_err(|e| format!("invalid --tensor-split value '{part}': {e}"))?;
+                    cfg.tensor_split.push(val);
+                }
+            }
+            "--load-mode" => {
+                cfg.load_mode = it.next().ok_or("--load-mode requires auto|none|mmap|mmap+mlock|dio")?;
+            }
+            "-ot" | "--override-tensor" => {
+                let raw = it.next().ok_or("-ot requires pattern=device")?;
+                cfg.tensor_overrides.push(raw);
             }
             unknown => {
                 return Err(format!("unknown argument '{unknown}' (use --help for usage)"));
@@ -307,13 +344,21 @@ async fn main() -> ExitCode {
         };
     };
 
-    let session = match lib.load_model_session(
+    let strata_opts = crate::ffi::VerifydStrataOptions {
+        device_order: args.device_order.clone(),
+        split_mode: args.split_mode.clone(),
+        tensor_split: args.tensor_split.clone(),
+        load_mode: args.load_mode.clone(),
+        tensor_overrides: args.tensor_overrides.clone(),
+    };
+    let session = match lib.load_model_session_with_strata(
         model_path,
         args.n_gpu_layers,
         args.n_ctx,
         args.n_batch,
         args.n_seq_max,
         &args.rpc_endpoints,
+        &strata_opts,
     ) {
         Ok(s) => s,
         Err(err) => {
@@ -387,5 +432,28 @@ mod tests {
         .expect("valid --llama-dir alias");
         assert_eq!(alias.llama_lib_dir, Some(PathBuf::from("C:\\temp\\llama")));
         assert!(alias.check_only);
+
+        let strata = parse_args([
+            "oflo-verifyd".to_string(),
+            "--rpc".to_string(),
+            "169.254.10.2:50052".to_string(),
+            "--device".to_string(),
+            "CUDA0,RPC0".to_string(),
+            "--split-mode".to_string(),
+            "layer".to_string(),
+            "--tensor-split".to_string(),
+            "0.875,0.125".to_string(),
+            "--load-mode".to_string(),
+            "mmap".to_string(),
+            "-ot".to_string(),
+            ".*engram.*=CPU".to_string(),
+        ])
+        .expect("valid Strata verifyd args");
+        assert_eq!(strata.rpc_endpoints, vec!["169.254.10.2:50052"]);
+        assert_eq!(strata.device_order, vec!["CUDA0", "RPC0"]);
+        assert_eq!(strata.split_mode.as_deref(), Some("layer"));
+        assert_eq!(strata.tensor_split, vec![0.875, 0.125]);
+        assert_eq!(strata.load_mode, "mmap");
+        assert_eq!(strata.tensor_overrides, vec![".*engram.*=CPU"]);
     }
 }

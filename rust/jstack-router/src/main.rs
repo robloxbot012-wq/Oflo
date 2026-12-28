@@ -87,7 +87,13 @@ struct EngineConfig {
     cluster: Option<ClusterRuntimeConfig>,
 }
 
-fn default_model_tag() -> String { "qwen4-35b-a3b:iq4xs".to_string() }
+fn default_model_tag() -> String {
+    env::var("LOCAL_AIDE_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string())
+}
 fn default_model_family() -> String { "gguf".to_string() }
 fn default_model_param_size() -> String { "unknown".to_string() }
 fn default_model_quant() -> String { "GGUF".to_string() }
@@ -138,6 +144,22 @@ struct ParsedMtpCounters {
     accepted_tokens: u64,
     draft_steps: u64,
     pos0_accepted: u64,
+    tokens_predicted_total: u64,
+    tokens_predicted_seconds_total: f64,
+    prompt_tokens_total: u64,
+    prompt_seconds_total: f64,
+    moe_cache_hits_total: u64,
+    moe_cache_misses_total: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StrataMetricsPrev {
+    tokens_predicted: u64,
+    tokens_predicted_secs: f64,
+    prompt_tokens: u64,
+    prompt_secs: f64,
+    moe_cache_hits: u64,
+    moe_cache_misses: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -157,7 +179,10 @@ fn parse_prometheus_mtp_metrics(raw: &str) -> ParsedMtpCounters {
         let Some(metric) = parts.next() else { continue };
         let Some(val_str) = parts.next() else { continue };
         let Ok(val_f) = val_str.parse::<f64>() else { continue };
-        let val = val_f.max(0.0).round() as u64;
+        if !val_f.is_finite() || val_f < 0.0 {
+            continue;
+        }
+        let val = val_f.round() as u64;
         if metric == "llamacpp:spec_decode_num_draft_tokens_total" {
             out.draft_tokens = val;
         } else if metric == "llamacpp:spec_decode_num_accepted_tokens_total" {
@@ -168,6 +193,18 @@ fn parse_prometheus_mtp_metrics(raw: &str) -> ParsedMtpCounters {
             && metric.contains("position=\"0\"")
         {
             out.pos0_accepted = val;
+        } else if metric == "llamacpp:tokens_predicted_total" {
+            out.tokens_predicted_total = val;
+        } else if metric == "llamacpp:tokens_predicted_seconds_total" {
+            out.tokens_predicted_seconds_total = val_f;
+        } else if metric == "llamacpp:prompt_tokens_total" {
+            out.prompt_tokens_total = val;
+        } else if metric == "llamacpp:prompt_seconds_total" {
+            out.prompt_seconds_total = val_f;
+        } else if metric == "llamacpp:moe_cache_hits_total" {
+            out.moe_cache_hits_total = val;
+        } else if metric == "llamacpp:moe_cache_misses_total" {
+            out.moe_cache_misses_total = val;
         }
     }
     out
@@ -545,6 +582,8 @@ struct AppState {
     routing_cache: Mutex<RoutingModeCache>,
     active_model_cache: Mutex<Option<ActiveModelCache>>,
     mtp_cache: Mutex<Option<MtpTelemetryCache>>,
+    strata_metrics_prev: Mutex<StrataMetricsPrev>,
+    strata_cal_tx: Option<tokio::sync::mpsc::Sender<oflo_core::strata::StrataTelemetrySample>>,
     response_cache: Arc<ResponseCache>,
     cluster_bridge: Arc<ClusterRouterBridge>,
 }
@@ -1333,7 +1372,7 @@ fn build_upstream_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .read_timeout(Duration::from_secs(90))
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(32)
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -1674,19 +1713,6 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
             }),
         );
     }
-    if let Some(cfg) = state.load_live_oflo_config() {
-        state.multi_node_pool.set_army_config(cfg.army);
-    }
-    let busy_slots = total_slots.saturating_sub(free_slots);
-    let est_kv_pct = if total_slots > 0 {
-        (busy_slots as f32 / total_slots as f32) * 100.0
-    } else {
-        0.0
-    };
-    state
-        .multi_node_pool
-        .update_primary_telemetry(est_kv_pct, None, None);
-    let pool_stats = state.multi_node_pool.stats();
     match fetch_engine_json(&state, "/health", 2500).await {
         Ok(h) => {
             let ok = h.get("status").and_then(|v| v.as_str()) == Some("ok");
@@ -1705,11 +1731,7 @@ async fn handle_router_health(State(state): State<Arc<AppState>>) -> Response {
                     "digest": meta.digest,
                     "version": info.version,
                     "freeSlots": free_slots,
-                    "totalSlots": pool_stats.total_healthy_slots.max(total_slots),
-                    "effectiveMaxParallelAgents": pool_stats.effective_max_parallel_agents,
-                    "fastTierHealthySlots": pool_stats.fast_tier_healthy_slots,
-                    "heavyTierHealthySlots": pool_stats.heavy_tier_healthy_slots,
-                    "anyBackpressure": pool_stats.any_backpressure,
+                    "totalSlots": total_slots,
                     "slotCtxCap": state.slot_ctx_cap,
                     "locked": lock.locked,
                     "lockReason": lock.reason,
@@ -1785,6 +1807,12 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
     let mut accepted_tokens: u64 = 0;
     let mut draft_steps: u64 = 0;
     let mut pos0_accepted: u64 = 0;
+    let mut pred_tokens_total: u64 = 0;
+    let mut pred_seconds_total: f64 = 0.0;
+    let mut prompt_tokens_total: u64 = 0;
+    let mut prompt_seconds_total: f64 = 0.0;
+    let mut moe_cache_hits_total: u64 = 0;
+    let mut moe_cache_misses_total: u64 = 0;
     let mut backends_with_mtp: usize = 0;
     for (_, parsed_opt) in results {
         if let Some(c) = parsed_opt {
@@ -1795,8 +1823,95 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
             accepted_tokens = accepted_tokens.saturating_add(c.accepted_tokens);
             draft_steps = draft_steps.saturating_add(c.draft_steps);
             pos0_accepted = pos0_accepted.saturating_add(c.pos0_accepted);
+            pred_tokens_total = pred_tokens_total.saturating_add(c.tokens_predicted_total);
+            pred_seconds_total += c.tokens_predicted_seconds_total;
+            prompt_tokens_total = prompt_tokens_total.saturating_add(c.prompt_tokens_total);
+            prompt_seconds_total += c.prompt_seconds_total;
+            moe_cache_hits_total = moe_cache_hits_total.saturating_add(c.moe_cache_hits_total);
+            moe_cache_misses_total = moe_cache_misses_total.saturating_add(c.moe_cache_misses_total);
         }
     }
+    let (delta_decode_tps, delta_prompt_tps, moe_hit_rate) = {
+        let mut prev = state.strata_metrics_prev.lock().unwrap_or_else(|e| e.into_inner());
+        let d_pred_toks = pred_tokens_total.saturating_sub(prev.tokens_predicted);
+        let d_pred_secs = (pred_seconds_total - prev.tokens_predicted_secs).max(0.0);
+        let d_prompt_toks = prompt_tokens_total.saturating_sub(prev.prompt_tokens);
+        let d_prompt_secs = (prompt_seconds_total - prev.prompt_secs).max(0.0);
+        let d_hits = moe_cache_hits_total.saturating_sub(prev.moe_cache_hits);
+        let d_misses = moe_cache_misses_total.saturating_sub(prev.moe_cache_misses);
+
+        let dec_tps = if d_pred_toks >= 16 && d_pred_secs > 0.01 {
+            (d_pred_toks as f64) / d_pred_secs
+        } else if pred_tokens_total > 0 && pred_seconds_total > 0.01 {
+            (pred_tokens_total as f64) / pred_seconds_total
+        } else {
+            0.0
+        };
+        let prm_tps = if d_prompt_toks >= 16 && d_prompt_secs > 0.005 {
+            (d_prompt_toks as f64) / d_prompt_secs
+        } else if prompt_tokens_total > 0 && prompt_seconds_total > 0.005 {
+            (prompt_tokens_total as f64) / prompt_seconds_total
+        } else {
+            0.0
+        };
+        let hit_rate = if d_hits + d_misses > 0 {
+            (d_hits as f64) / ((d_hits + d_misses) as f64)
+        } else if moe_cache_hits_total + moe_cache_misses_total > 0 {
+            (moe_cache_hits_total as f64)
+                / ((moe_cache_hits_total + moe_cache_misses_total) as f64)
+        } else {
+            -1.0
+        };
+
+        if d_pred_toks >= 16 && d_pred_secs > 0.01 {
+            if let Some(ref tx) = state.strata_cal_tx {
+                let meta = state.effective_model_meta();
+                let model_key = if !meta.digest.is_empty() {
+                    meta.digest.as_str()
+                } else {
+                    meta.tag.as_str()
+                };
+                let topo_key = format!("backends={}:slots={}", total_backends, state.max_slots);
+                let sample = oflo_core::strata::StrataTelemetrySample {
+                    model_fingerprint_hash: oflo_core::strata::calibration::fnv1a_hash_str(model_key),
+                    topology_fingerprint_hash: oflo_core::strata::calibration::fnv1a_hash_str(&topo_key),
+                    predicted_tokens: d_pred_toks.min(u32::MAX as u64) as u32,
+                    decode_tok_per_sec: (d_pred_toks as f64) / d_pred_secs,
+                    prompt_tok_per_sec: if d_prompt_toks >= 16 && d_prompt_secs > 0.005 {
+                        (d_prompt_toks as f64) / d_prompt_secs
+                    } else {
+                        0.0
+                    },
+                    cpu_share_used: 0.52,
+                    moe_cache_hit_rate: hit_rate,
+                    http_status: 200,
+                    timed_out: false,
+                };
+                let _ = tx.try_send(sample);
+            }
+            prev.tokens_predicted = pred_tokens_total;
+            prev.tokens_predicted_secs = pred_seconds_total;
+            prev.prompt_tokens = prompt_tokens_total;
+            prev.prompt_secs = prompt_seconds_total;
+            prev.moe_cache_hits = moe_cache_hits_total;
+            prev.moe_cache_misses = moe_cache_misses_total;
+        } else if pred_tokens_total < prev.tokens_predicted {
+            // Engine restarted: reset delta baseline cleanly.
+            *prev = StrataMetricsPrev {
+                tokens_predicted: pred_tokens_total,
+                tokens_predicted_secs: pred_seconds_total,
+                prompt_tokens: prompt_tokens_total,
+                prompt_secs: prompt_seconds_total,
+                moe_cache_hits: moe_cache_hits_total,
+                moe_cache_misses: moe_cache_misses_total,
+            };
+        }
+        (
+            (dec_tps * 100.0).round() / 100.0,
+            (prm_tps * 100.0).round() / 100.0,
+            if hit_rate >= 0.0 { Some((hit_rate * 1000.0).round() / 1000.0) } else { None },
+        )
+    };
     let configured_spec = state.cfg.spec_type.trim().to_string();
     let spec_type = if !configured_spec.is_empty() && configured_spec != "none" {
         configured_spec
@@ -1836,6 +1951,9 @@ async fn scrape_pool_mtp_telemetry(state: &AppState) -> Value {
         "pos0AcceptPct": pos0_accept_pct,
         "backendsWithMtp": backends_with_mtp,
         "totalBackends": total_backends,
+        "strataDecodeTps": delta_decode_tps,
+        "strataPromptTps": delta_prompt_tps,
+        "strataMoeCacheHitRate": moe_hit_rate,
     });
     let mut cache = state.mtp_cache.lock().unwrap_or_else(|e| e.into_inner());
     *cache = Some(MtpTelemetryCache {
@@ -2016,9 +2134,6 @@ async fn handle_internal_cluster_pool_stats(
             StatusCode::FORBIDDEN,
             json!({ "ok": false, "error": "loopback_only" }),
         );
-    }
-    if let Some(cfg) = state.load_live_oflo_config() {
-        state.multi_node_pool.set_army_config(cfg.army);
     }
     let mut stats = state.multi_node_pool.stats();
     let (_, _, sched_slots) = state.scheduler.snapshot();
@@ -2216,14 +2331,12 @@ async fn handle_ollama_common_inner(
     }
 
     let t0 = Instant::now();
-    let requested_tier = extract_requested_model_tier(&headers);
     let dispatch_res = state
         .multi_node_pool
-        .dispatch_upstream_tiered(
+        .dispatch_upstream(
             &state.client,
             lane,
             prefix_hash.as_deref(),
-            requested_tier,
             "/v1/chat/completions",
             want_stream,
             |slot_id| build_llama_payload_from_ollama(&body, slot_id, &state),
@@ -2232,16 +2345,7 @@ async fn handle_ollama_common_inner(
 
     let up = match dispatch_res {
         Ok(u) => u,
-        Err(e) => {
-            let mut resp = engine_unavailable_ollama_with_code(e.code(), &e.detail());
-            if matches!(e, PoolDispatchError::BackpressureShed) {
-                resp.headers_mut().insert(
-                    header::HeaderName::from_static("x-oflo-backpressure"),
-                    header::HeaderValue::from_static("shed"),
-                );
-            }
-            return resp;
-        }
+        Err(e) => return engine_unavailable_ollama_with_code(e.code(), &e.detail()),
     };
 
     match up {
@@ -2558,19 +2662,6 @@ async fn handle_ollama_common_inner(
     }
 }
 
-fn extract_requested_model_tier(headers: &HeaderMap) -> oflo_core::ModelTier {
-    if let Some(raw) = headers.get("x-oflo-tier").and_then(|v| v.to_str().ok()) {
-        let parsed = oflo_core::ModelTier::parse_loose(raw);
-        if parsed != oflo_core::ModelTier::Auto {
-            return parsed;
-        }
-    }
-    if let Some(task_tier) = headers.get("x-oflo-task-tier").and_then(|v| v.to_str().ok()) {
-        return oflo_core::ModelTier::from_task_tier(task_tier);
-    }
-    oflo_core::ModelTier::Auto
-}
-
 fn forward_openai_pool_response(
     state: &Arc<AppState>,
     dispatch_res: Result<PoolUpstreamResponse, PoolDispatchError>,
@@ -2578,16 +2669,7 @@ fn forward_openai_pool_response(
 ) -> Response {
     let up = match dispatch_res {
         Ok(u) => u,
-        Err(e) => {
-            let mut resp = engine_unavailable_openai_with_code(e.code(), &e.detail());
-            if matches!(e, PoolDispatchError::BackpressureShed) {
-                resp.headers_mut().insert(
-                    header::HeaderName::from_static("x-oflo-backpressure"),
-                    header::HeaderValue::from_static("shed"),
-                );
-            }
-            return resp;
-        }
+        Err(e) => return engine_unavailable_openai_with_code(e.code(), &e.detail()),
     };
 
     match up {
@@ -2882,14 +2964,12 @@ async fn handle_openai_chat_inner(state: Arc<AppState>, headers: HeaderMap, raw_
     }
 
     let slot_ctx_cap = state.slot_ctx_cap;
-    let requested_tier = extract_requested_model_tier(&headers);
     let dispatch_res = state
         .multi_node_pool
-        .dispatch_upstream_tiered(
+        .dispatch_upstream(
             &state.client,
             lane,
             prefix_hash.as_deref(),
-            requested_tier,
             "/v1/chat/completions",
             want_stream,
             |slot_id| {
@@ -2999,14 +3079,12 @@ async fn handle_openai_completions_inner(
             .await;
     }
 
-    let requested_tier = extract_requested_model_tier(&headers);
     let dispatch_res = state
         .multi_node_pool
-        .dispatch_upstream_tiered(
+        .dispatch_upstream(
             &state.client,
             lane,
             prefix_hash.as_deref(),
-            requested_tier,
             "/v1/completions",
             want_stream,
             |slot_id| {
@@ -3170,6 +3248,20 @@ async fn main() {
         None => ClusterRouterBridge::inactive(),
     };
 
+    let (strata_cal_tx, mut strata_cal_rx) =
+        tokio::sync::mpsc::channel::<oflo_core::strata::StrataTelemetrySample>(32);
+    let cal_state_dir = oflo_store.state_dir().to_path_buf();
+    tokio::spawn(async move {
+        let mut store = oflo_core::strata::StrataCalibrationStore::load(&cal_state_dir);
+        let mut last_flush = Instant::now() - Duration::from_secs(10);
+        while let Some(sample) = strata_cal_rx.recv().await {
+            if store.record_sample(sample) && last_flush.elapsed() >= Duration::from_secs(5) {
+                let _ = store.save(&cal_state_dir);
+                last_flush = Instant::now();
+            }
+        }
+    });
+
     let state = Arc::new(AppState {
         cfg,
         config_dir,
@@ -3185,6 +3277,8 @@ async fn main() {
         routing_cache: Mutex::new(RoutingModeCache::default()),
         active_model_cache: Mutex::new(None),
         mtp_cache: Mutex::new(None),
+        strata_metrics_prev: Mutex::new(StrataMetricsPrev::default()),
+        strata_cal_tx: Some(strata_cal_tx),
         response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
         cluster_bridge,
     });
@@ -3192,15 +3286,26 @@ async fn main() {
     let app = build_router_app(state);
 
     let bind_addr = format!("{router_host}:{router_port}");
-    let listener = tokio::net::TcpListener::bind(&bind_addr)
-        .await
-        .unwrap_or_else(|e| panic!("jstack-router failed to bind {bind_addr}: {e}"));
+    let sock_addr: SocketAddr = match bind_addr.parse() {
+        Ok(addr) => addr,
+        Err(_) => tokio::net::lookup_host(&bind_addr)
+            .await
+            .unwrap_or_else(|e| panic!("jstack-router failed to resolve {bind_addr}: {e}"))
+            .next()
+            .unwrap_or_else(|| panic!("jstack-router resolved no addresses for {bind_addr}")),
+    };
+    let listener = oflo_core::bind_tuned_tcp_listener(sock_addr, Some(256 * 1024))
+        .unwrap_or_else(|e| panic!("jstack-router failed to bind {sock_addr}: {e}"));
     let actual_addr = listener.local_addr().unwrap();
     println!(
         "[jstack-router] listening on http://{actual_addr} -> http://{engine_host}:{engine_port} (slots={max_slots})"
     );
+    use axum::serve::ListenerExt;
+    let tuned = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     axum::serve(
-        listener,
+        tuned,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
@@ -3266,6 +3371,8 @@ mod tests {
             routing_cache: Mutex::new(RoutingModeCache::default()),
             active_model_cache: Mutex::new(None),
             mtp_cache: Mutex::new(None),
+            strata_metrics_prev: Mutex::new(StrataMetricsPrev::default()),
+            strata_cal_tx: None,
             response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
             cluster_bridge: ClusterRouterBridge::inactive(),
         })
@@ -3280,12 +3387,24 @@ llamacpp:spec_decode_num_accepted_tokens_total 163
 llamacpp:spec_decode_num_drafts_total 87
 llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"0\"} 82
 llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 55
+llamacpp:tokens_predicted_total 1288
+llamacpp:tokens_predicted_seconds_total 18.21
+llamacpp:prompt_tokens_total 4096
+llamacpp:prompt_seconds_total 8.10
+llamacpp:moe_cache_hits_total 912
+llamacpp:moe_cache_misses_total 288
 ";
         let c = parse_prometheus_mtp_metrics(sample);
         assert_eq!(c.draft_tokens, 260);
         assert_eq!(c.accepted_tokens, 163);
         assert_eq!(c.draft_steps, 87);
         assert_eq!(c.pos0_accepted, 82);
+        assert_eq!(c.tokens_predicted_total, 1288);
+        assert!((c.tokens_predicted_seconds_total - 18.21).abs() < 1e-6);
+        assert_eq!(c.prompt_tokens_total, 4096);
+        assert!((c.prompt_seconds_total - 8.10).abs() < 1e-6);
+        assert_eq!(c.moe_cache_hits_total, 912);
+        assert_eq!(c.moe_cache_misses_total, 288);
     }
 
     #[test]
@@ -3657,6 +3776,8 @@ llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\"} 55
             routing_cache: Mutex::new(RoutingModeCache::default()),
             active_model_cache: Mutex::new(None),
             mtp_cache: Mutex::new(None),
+            strata_metrics_prev: Mutex::new(StrataMetricsPrev::default()),
+            strata_cal_tx: None,
             response_cache: ResponseCache::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES),
             cluster_bridge,
         })

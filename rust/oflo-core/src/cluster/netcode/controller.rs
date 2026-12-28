@@ -1,4 +1,4 @@
-use crate::cluster::roofline::{
+use crate::strata::roofline::{
     expected_tokens_per_step, HELPER_TIMEOUT_MAX_MS, HELPER_TIMEOUT_MIN_MS,
     HELPER_TIMEOUT_VERIFY_FRACTION,
 };

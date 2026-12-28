@@ -901,7 +901,7 @@ async fn engine_plan_dry_run_atomic_backup_rollback_health_and_doctor() {
 fn auto_kv_cache_and_manual_context_window_parity_and_never_emit_auto() {
     use oflo_core::cluster::compute_planner::{plan_inference_pool_with_options, InferencePoolOptions};
     use oflo_core::cluster::models::ClusterNodeCapability;
-    use oflo_core::slots::{
+    use oflo_core::strata::{
         calculate_slots_with_context, clamp_manual_context, estimate_worker_kv_cache_mb,
     };
     use oflo_core::{ContextWindowMode, GgufHeaderInfo, SlotAllocationMode, VramFitStatus};

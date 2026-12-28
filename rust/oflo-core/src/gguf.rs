@@ -215,8 +215,13 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
     let mut attn_layers: FxHashSet<i32> = FxHashSet::default();
     let mut engram_tensor_names: Vec<String> = Vec::new();
     let mut engram_bytes: u64 = 0;
+    let mut ple_bytes: u64 = 0;
     let mut routed_expert_bytes: u64 = 0;
     let mut non_expert_bytes: u64 = 0;
+    let mut dense_ffn_bytes: u64 = 0;
+    let mut embd_and_output_bytes: u64 = 0;
+    let mut per_layer_map: FxHashMap<u32, crate::strata::LayerTensorBytes> = FxHashMap::default();
+    let mut pending_spans: Vec<(String, u64, u64, crate::strata::ExternalLookupKind)> = Vec::new();
 
     let mut cur_pos = reader.stream_position().ok()?;
     for _ in 0..tensor_count {
@@ -241,7 +246,7 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
             n_elem = n_elem.saturating_mul(d);
         }
         let ggml_type = read_u32(reader).ok()?;
-        let _offset = read_u64(reader).ok()?;
+        let rel_offset = read_u64(reader).ok()?;
         cur_pos = cur_pos.saturating_add(need_bytes);
         let tensor_bytes = ggml_tensor_nbytes(n_elem, ggml_type);
 
@@ -254,14 +259,49 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
             has_mtp = true;
         }
 
+        let layer_idx_opt = name_lower
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.find('.').and_then(|d| rest[..d].parse::<i32>().ok()));
+
         if name_lower.contains("engram") {
             engram_bytes = engram_bytes.saturating_add(tensor_bytes);
             if engram_tensor_names.len() < 256 {
                 engram_tensor_names.push(name.clone());
             }
+            if pending_spans.len() < 256 {
+                pending_spans.push((
+                    name.clone(),
+                    rel_offset,
+                    tensor_bytes,
+                    crate::strata::ExternalLookupKind::Engram,
+                ));
+            }
+        } else if name_lower.contains("per_layer_token_embd")
+            || name_lower.contains(".ple.")
+            || name_lower.starts_with("ple.")
+        {
+            ple_bytes = ple_bytes.saturating_add(tensor_bytes);
+            if pending_spans.len() < 256 {
+                pending_spans.push((
+                    name.clone(),
+                    rel_offset,
+                    tensor_bytes,
+                    crate::strata::ExternalLookupKind::PerLayerEmbedding,
+                ));
+            }
         } else if name_lower.contains("shexp") || name_lower.contains("shared_exp") {
             has_shared_expert_tensors = true;
             non_expert_bytes = non_expert_bytes.saturating_add(tensor_bytes);
+            if let Some(li) = layer_idx_opt.filter(|&i| i >= 0) {
+                let e = per_layer_map
+                    .entry(li as u32)
+                    .or_insert_with(|| crate::strata::LayerTensorBytes {
+                        layer_index: li as u32,
+                        ..Default::default()
+                    });
+                e.attention_and_shared_bytes =
+                    e.attention_and_shared_bytes.saturating_add(tensor_bytes);
+            }
         } else if name_lower.contains("_exps")
             || name_lower.contains(".experts.")
             || name_lower.contains("ffn_gate_exp")
@@ -269,24 +309,79 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
             || name_lower.contains("ffn_down_exp")
         {
             routed_expert_bytes = routed_expert_bytes.saturating_add(tensor_bytes);
+            if let Some(li) = layer_idx_opt.filter(|&i| i >= 0) {
+                let e = per_layer_map
+                    .entry(li as u32)
+                    .or_insert_with(|| crate::strata::LayerTensorBytes {
+                        layer_index: li as u32,
+                        ..Default::default()
+                    });
+                e.routed_expert_bytes = e.routed_expert_bytes.saturating_add(tensor_bytes);
+            }
         } else {
             non_expert_bytes = non_expert_bytes.saturating_add(tensor_bytes);
-        }
-
-        if let Some(rest) = name_lower.strip_prefix("blk.") {
-            if let Some(dot2) = rest.find('.') {
-                if let Ok(layer_idx) = rest[..dot2].parse::<i32>() {
-                    if name_lower.contains("ssm") || name_lower.contains("linear_attn") {
-                        linear_layers.insert(layer_idx);
-                    } else if name_lower.contains("attn_k")
-                        || name_lower.contains("self_attn.k_proj")
-                    {
-                        attn_layers.insert(layer_idx);
-                    }
+            if name_lower == "token_embd.weight"
+                || name_lower == "output.weight"
+                || name_lower.ends_with(".token_embd.weight")
+                || name_lower.ends_with(".output.weight")
+            {
+                embd_and_output_bytes = embd_and_output_bytes.saturating_add(tensor_bytes);
+            } else if let Some(li) = layer_idx_opt.filter(|&i| i >= 0) {
+                let is_dense_ffn = name_lower.contains("ffn_gate")
+                    || name_lower.contains("ffn_up")
+                    || name_lower.contains("ffn_down");
+                let e = per_layer_map
+                    .entry(li as u32)
+                    .or_insert_with(|| crate::strata::LayerTensorBytes {
+                        layer_index: li as u32,
+                        ..Default::default()
+                    });
+                if is_dense_ffn && !name_lower.contains("ffn_gate_inp") {
+                    dense_ffn_bytes = dense_ffn_bytes.saturating_add(tensor_bytes);
+                    e.dense_ffn_bytes = e.dense_ffn_bytes.saturating_add(tensor_bytes);
+                } else {
+                    e.attention_and_shared_bytes =
+                        e.attention_and_shared_bytes.saturating_add(tensor_bytes);
                 }
             }
         }
+
+        if let Some(layer_idx) = layer_idx_opt {
+            if name_lower.contains("ssm") || name_lower.contains("linear_attn") {
+                linear_layers.insert(layer_idx);
+                if layer_idx >= 0 {
+                    let e = per_layer_map
+                        .entry(layer_idx as u32)
+                        .or_insert_with(|| crate::strata::LayerTensorBytes {
+                            layer_index: layer_idx as u32,
+                            ..Default::default()
+                        });
+                    e.is_linear_or_ssm = true;
+                }
+            } else if name_lower.contains("attn_k") || name_lower.contains("self_attn.k_proj") {
+                attn_layers.insert(layer_idx);
+            }
+        }
     }
+
+    let alignment = get_int_kv(&int_kvs, "general.alignment", 32).max(1) as u64;
+    let end_of_header = reader.stream_position().unwrap_or(cur_pos);
+    let data_section_offset = ((end_of_header.saturating_add(alignment - 1)) / alignment) * alignment;
+    let lookup_spans: Vec<crate::strata::TensorFileSpan> = pending_spans
+        .into_iter()
+        .map(|(tname, rel_off, blen, kind)| {
+            crate::strata::TensorFileSpan::new(
+                0,
+                PathBuf::new(),
+                tname,
+                data_section_offset.saturating_add(rel_off),
+                blen,
+                kind,
+            )
+        })
+        .collect();
+    let mut per_layer: Vec<crate::strata::LayerTensorBytes> = per_layer_map.into_values().collect();
+    per_layer.sort_by_key(|l| l.layer_index);
 
     let prefix = if arch.is_empty() {
         "llama".to_string()
@@ -371,6 +466,31 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
     let quant = map_gguf_file_type(file_type).to_string();
     let param_b = estimate_param_billions(total_len as i64, &quant);
     let has_engram_tensors = !engram_tensor_names.is_empty() || engram_bytes > 0;
+    let has_ple_tensors = ple_bytes > 0;
+    let leading_dense_block_count = get_first_int_kv(
+        &int_kvs,
+        &[&format!("{prefix}.leading_dense_block_count")],
+        0,
+    ) as i32;
+    let kv_lora_rank = get_first_int_kv(
+        &int_kvs,
+        &[
+            &format!("{prefix}.attention.kv_lora_rank"),
+            &format!("{prefix}.attention.key_length_mla"),
+        ],
+        0,
+    ) as i32;
+    let rope_dim = get_first_int_kv(
+        &int_kvs,
+        &[&format!("{prefix}.rope.dimension_count")],
+        0,
+    ) as i32;
+    let has_sparse_attn = get_first_int_kv(
+        &int_kvs,
+        &[&format!("{prefix}.attention.sliding_window")],
+        0,
+    ) > 0
+        || kv_lora_rank > 0;
 
     Some((GgufHeaderInfo {
         gguf_version: version,
@@ -396,6 +516,16 @@ fn read_gguf_header_with_layers<R: Read + Seek>(
         has_mtp_tensors: has_mtp,
         has_chat_template,
         param_billions_est: param_b,
+        leading_dense_block_count: leading_dense_block_count.max(0),
+        kv_lora_rank: kv_lora_rank.max(0),
+        rope_dim: rope_dim.max(0),
+        has_sparse_attn,
+        has_ple_tensors,
+        ple_bytes,
+        dense_ffn_bytes,
+        embd_and_output_bytes,
+        per_layer,
+        lookup_spans,
     }, linear_layers, attn_layers))
 }
 
@@ -718,7 +848,9 @@ fn has_moe_tag_pattern(lower: &str) -> bool {
 }
 
 fn is_geometry_key(key_lower: &str) -> bool {
-    key_lower.ends_with(".block_count")
+    key_lower == "general.alignment"
+        || key_lower.ends_with(".block_count")
+        || key_lower.ends_with(".leading_dense_block_count")
         || key_lower.ends_with(".encoder.block_count")
         || key_lower.ends_with(".encoder_block_count")
         || key_lower.ends_with(".context_length")
@@ -727,6 +859,10 @@ fn is_geometry_key(key_lower: &str) -> bool {
         || key_lower.ends_with(".attention.head_count_kv")
         || key_lower.ends_with(".attention.key_length")
         || key_lower.ends_with(".attention.value_length")
+        || key_lower.ends_with(".attention.kv_lora_rank")
+        || key_lower.ends_with(".attention.key_length_mla")
+        || key_lower.ends_with(".attention.sliding_window")
+        || key_lower.ends_with(".rope.dimension_count")
         || key_lower.ends_with(".expert_count")
         || key_lower.ends_with(".expert_used_count")
         || key_lower.ends_with(".expert_shared_count")
@@ -1086,5 +1222,67 @@ mod tests {
         let total = buf.len() as u64;
         let hdr = read_gguf_header(&mut Cursor::new(buf), total).unwrap();
         assert!(hdr.has_mtp_tensors, "nextn_predict_layers > 0 must mark has_mtp_tensors=true");
+    }
+
+    #[test]
+    fn gguf_mla_leading_dense_lookup_spans_and_unseen_future_moe_arch() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&6u64.to_le_bytes());
+        buf.extend_from_slice(&10u64.to_le_bytes());
+
+        push_kv_str(&mut buf, "general.architecture", "future_moe_x");
+        push_kv_u32(&mut buf, "general.file_type", 19);
+        push_kv_u32(&mut buf, "future_moe_x.block_count", 32);
+        push_kv_u32(&mut buf, "future_moe_x.leading_dense_block_count", 2);
+        push_kv_u32(&mut buf, "future_moe_x.embedding_length", 4096);
+        push_kv_u32(&mut buf, "future_moe_x.attention.head_count", 32);
+        push_kv_u32(&mut buf, "future_moe_x.attention.kv_lora_rank", 512);
+        push_kv_u32(&mut buf, "future_moe_x.rope.dimension_count", 64);
+        push_kv_u32(&mut buf, "future_moe_x.expert_count", 128);
+        push_kv_u32(&mut buf, "future_moe_x.expert_used_count", 6);
+
+        push_tensor(&mut buf, "token_embd.weight", &[512, 128], 1);
+        push_tensor(&mut buf, "blk.0.ffn_gate.weight", &[256, 256], 1);
+        push_tensor(&mut buf, "blk.2.ffn_gate_exps.weight", &[128, 256], 16);
+        push_tensor(&mut buf, "blk.2.attn_k.weight", &[256, 128], 1);
+        push_tensor(&mut buf, "engram.table.0.weight", &[256, 2048], 16);
+        push_tensor(&mut buf, "ple.proj.0.weight", &[256, 512], 1);
+
+        let total = buf.len() as u64;
+        let hdr = read_gguf_header(&mut Cursor::new(buf), total).expect("valid future_moe_x GGUF");
+        assert_eq!(hdr.architecture, "future_moe_x");
+        assert_eq!(hdr.leading_dense_block_count, 2);
+        assert_eq!(hdr.kv_lora_rank, 512);
+        assert_eq!(hdr.rope_dim, 64);
+        assert!(hdr.has_sparse_attn);
+        assert!(hdr.has_engram_tensors);
+        assert!(hdr.has_ple_tensors);
+        assert_eq!(hdr.embd_and_output_bytes, 512 * 128 * 2);
+        assert_eq!(hdr.dense_ffn_bytes, 256 * 256 * 2);
+        assert_eq!(hdr.routed_expert_bytes, 128 * 66);
+        assert_eq!(hdr.engram_bytes, 2048 * 66);
+        assert_eq!(hdr.ple_bytes, 256 * 512 * 2);
+        assert_eq!(hdr.per_layer.len(), 2);
+        assert_eq!(hdr.per_layer[0].layer_index, 0);
+        assert_eq!(hdr.per_layer[0].dense_ffn_bytes, 256 * 256 * 2);
+        assert_eq!(hdr.per_layer[1].layer_index, 2);
+        assert_eq!(hdr.per_layer[1].routed_expert_bytes, 128 * 66);
+        assert_eq!(hdr.lookup_spans.len(), 2);
+        for span in &hdr.lookup_spans {
+            assert_eq!(span.aligned_map_offset % 65_536, 0);
+            assert!(span.aligned_map_offset <= span.file_offset);
+            assert_eq!(
+                span.aligned_map_offset + span.aligned_lead_bytes,
+                span.file_offset
+            );
+            assert!(span.byte_len > 0);
+        }
+
+        let geom = crate::strata::from_gguf_header_and_bytes("future-moe-x:iq2", "", &hdr, None);
+        assert_eq!(geom.kv_lora_rank, 512);
+        assert_eq!(geom.rope_dim, 64);
+        assert!(geom.kv_bytes_per_token("q8_0") < 25_000.0, "MLA KV must be compressed");
     }
 }

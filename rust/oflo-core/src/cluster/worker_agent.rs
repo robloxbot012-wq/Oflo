@@ -6,7 +6,7 @@ use crate::cluster::container_train::{
     InferenceDrainHooks, InferenceDrainResult, LiveContainerProcessLauncher,
     LiveInferenceDrainHooks, DEFAULT_TELEMETRY_PORT,
 };
-use crate::cluster::halda::rank_drives_fastest_first;
+use crate::strata::rank_drives_fastest_first;
 use crate::cluster::lease::resolve_lease_ttl_for_link;
 use crate::cluster::model_relay::{
     download_file_resumable, extract_ustar_archive, streaming_file_sha256, EngineBundleManifest,
@@ -1903,6 +1903,8 @@ impl WorkerAgent {
             .connect_timeout(Duration::from_millis(1500))
             .timeout(Duration::from_millis(2500))
             .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(2)
             .build()
@@ -1911,12 +1913,18 @@ impl WorkerAgent {
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))
             .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         // Streaming GGUF downloads (10-40GB) must not hit a 10s total request timeout.
         let download_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -2435,39 +2443,70 @@ impl WorkerAgent {
             return false;
         }
         let local_draft_port = draft_port.saturating_add(4);
-        let draft_has_mtp = crate::gguf::read_gguf_header_from_path(&model_path)
-            .map(|h| h.has_mtp_tensors)
-            .unwrap_or(false);
-        let concrete_kv = crate::slots::resolve_concrete_kv_fallback(Some(kv_cache_type), None);
-        let effective_ctx = ctx_size.unwrap_or(32768).max(4096);
-        let mut llama_args = vec![
-            "--host".to_string(),
-            "127.0.0.1".to_string(),
-            "--port".to_string(),
-            local_draft_port.to_string(),
-            "--model".to_string(),
-            model_path.to_string_lossy().to_string(),
-            "--parallel".to_string(),
-            "1".to_string(),
-            "--ctx-size".to_string(),
-            effective_ctx.to_string(),
-            "--n-gpu-layers".to_string(),
-            "999".to_string(),
-            "--flash-attn".to_string(),
-            "on".to_string(),
-            "--cache-type-k".to_string(),
-            concrete_kv.to_string(),
-            "--cache-type-v".to_string(),
-            concrete_kv.to_string(),
-        ];
-        if draft_has_mtp {
-            llama_args.push("--spec-type".to_string());
-            llama_args.push("draft-mtp".to_string());
-            llama_args.push("--spec-draft-n-max".to_string());
-            llama_args.push(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX.to_string());
-        }
+        let draft_geom = crate::strata::from_gguf_paths(
+            "draft-helper",
+            "",
+            std::slice::from_ref(&model_path),
+        )
+        .unwrap_or_default();
+        let draft_vram_mb = crate::cluster::profiler::probe_local_gpu_total_vram_mb().max(0) as u64;
+        let (draft_ram_tot, draft_ram_free) = crate::cluster::profiler::probe_total_and_free_ram_mb();
+        let draft_node = crate::strata::TopologyNode {
+            node_id: "draft-worker".to_string(),
+            host_name: "DRAFT".to_string(),
+            lan_ip: "127.0.0.1".to_string(),
+            is_local: true,
+            is_online: true,
+            gpus: if draft_vram_mb > 0 {
+                vec![crate::cluster::models::GpuDeviceSpec {
+                    index: 0,
+                    name: "Worker GPU".to_string(),
+                    vram_total_mb: draft_vram_mb,
+                    vram_free_mb: draft_vram_mb,
+                    mem_bw_gbps: 500.0,
+                    compute_tflops_fp16: 60.0,
+                    pcie_gen: 4,
+                    pcie_lanes: 16,
+                    bw_provenance: "estimated".to_string(),
+                }]
+            } else {
+                Vec::new()
+            },
+            total_ram_mb: draft_ram_tot.max(8192),
+            free_ram_mb: draft_ram_free.max(4096),
+            ..Default::default()
+        };
+        let draft_policy = crate::strata::StrataSolvePolicy {
+            strata_mode: crate::strata::StrataMode::Auto,
+            slot_mode: crate::models::SlotAllocationMode::Manual,
+            manual_slots: 1,
+            kv_cache_type: crate::strata::resolve_concrete_kv_fallback(Some(kv_cache_type), None)
+                .to_string(),
+            context_mode: crate::models::ContextWindowMode::Manual,
+            manual_context_tokens: Some(ctx_size.unwrap_or(32768).max(4096) as i32),
+            os_is_windows: cfg!(windows),
+            ..Default::default()
+        };
+        let draft_caps = crate::strata::probe_binary_caps(&llama_exe);
+        let draft_plan = crate::strata::solve_topology_plan(
+            &draft_geom,
+            &crate::strata::ClusterTopology::solo(draft_node),
+            &draft_policy,
+            &draft_caps,
+            None,
+        );
+        let llama_args = crate::strata::emit_llama_server_args(
+            &draft_plan,
+            "127.0.0.1",
+            local_draft_port,
+            &model_path.to_string_lossy(),
+            None,
+        );
         let mut cmd = Command::new(&llama_exe);
-        cmd.args(&llama_args).env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
+        cmd.args(&llama_args);
+        for (k, v) in crate::strata::emit_llama_server_env(&draft_plan) {
+            cmd.env(k, v);
+        }
         if let Some(parent) = llama_exe.parent() {
             if parent.is_dir() {
                 cmd.current_dir(parent);
@@ -2498,6 +2537,9 @@ impl WorkerAgent {
         // Wait briefly for draft llama-server /health so coordinator doesn't fire into an unloaded port.
         let health_client = reqwest::Client::builder()
             .timeout(Duration::from_millis(800))
+            .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let health_url = format!("http://127.0.0.1:{local_draft_port}/health");
@@ -2999,7 +3041,6 @@ impl WorkerAgent {
                 .await
             }
             WorkUnitSpec::SlotWorker {
-                model_tag,
                 model_digest,
                 slot_guard_port,
                 local_llama_port,
@@ -3008,12 +3049,10 @@ impl WorkerAgent {
                 gpu_layers,
                 coordinator_ip,
                 kv_cache_type,
-                engine_kind,
                 ..
             } => {
                 self.start_slot_worker_unit(
                     &cfg,
-                    model_tag,
                     model_digest,
                     *slot_guard_port,
                     *local_llama_port,
@@ -3022,7 +3061,6 @@ impl WorkerAgent {
                     *gpu_layers,
                     coordinator_ip,
                     kv_cache_type,
-                    *engine_kind,
                     ttl,
                 )
                 .await
@@ -3208,12 +3246,10 @@ impl WorkerAgent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn start_slot_worker_unit(
-        &self, cfg: &WorkerAgentConfig, _model_tag: &str, model_digest: &str, slot_guard_port: u16,
+        &self, cfg: &WorkerAgentConfig, model_digest: &str, slot_guard_port: u16,
         local_llama_port: u16, parallel_slots: u32, ctx_size: u32, gpu_layers: i32,
-        coordinator_ip: &str, kv_cache_type: &str, _engine_kind: crate::models::EngineKind,
-        ttl: Duration,
+        coordinator_ip: &str, kv_cache_type: &str, ttl: Duration,
     ) -> bool {
         let coord_ip: IpAddr = match coordinator_ip.parse() {
             Ok(ip) => ip,
@@ -3232,82 +3268,82 @@ impl WorkerAgent {
             self.set_phase(WorkerPhase::SyncingModel, Some(format!("Waiting for cached GGUF for digest '{model_digest}'")));
             return false;
         };
-        let has_mtp_tensors = crate::gguf::read_gguf_header_from_path(&model_path)
-            .map(|h| h.has_mtp_tensors)
-            .unwrap_or(false);
-        let spec_type = crate::gguf::resolve_optimal_spec_type(has_mtp_tensors);
+        let slot_geom = crate::strata::from_gguf_paths(
+            model_digest,
+            model_digest,
+            std::slice::from_ref(&model_path),
+        )
+        .unwrap_or_default();
+        let slot_vram_mb = crate::cluster::profiler::probe_local_gpu_total_vram_mb().max(0) as u64;
+        let (slot_ram_tot, slot_ram_free) = crate::cluster::profiler::probe_total_and_free_ram_mb();
+        let slot_drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
         let logical_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
+            .map(|n| n.get() as u32)
             .unwrap_or(8);
-        let decode_threads = (logical_cpus / 2).clamp(4, 16);
-        let batch_threads = logical_cpus.clamp(4, 32);
-        let mut llama_args = vec![
-            "--host".to_string(),
-            "127.0.0.1".to_string(),
-            "--port".to_string(),
-            local_llama_port.to_string(),
-            "--model".to_string(),
-            model_path.to_string_lossy().into_owned(),
-            "--no-webui".to_string(),
-            "--offline".to_string(),
-            "-np".to_string(),
-            parallel_slots.max(1).to_string(),
-            "-c".to_string(),
-            ctx_size.max(2048).to_string(),
-            "-b".to_string(),
-            "2048".to_string(),
-            "-ub".to_string(),
-            "1024".to_string(),
-            "-cb".to_string(),
-            "-kvu".to_string(),
-            "--context-shift".to_string(),
-            "--keep".to_string(),
-            "4".to_string(),
-            "--slot-prompt-similarity".to_string(),
-            "0.5".to_string(),
-            "--cache-reuse".to_string(),
-            "256".to_string(),
-            "-t".to_string(),
-            decode_threads.to_string(),
-            "-tb".to_string(),
-            batch_threads.to_string(),
-            "--prio".to_string(),
-            "2".to_string(),
-            "--prio-batch".to_string(),
-            "2".to_string(),
-            "--poll".to_string(),
-            "100".to_string(),
-            "--flash-attn".to_string(),
-            "on".to_string(),
-            "--cache-type-k".to_string(),
-            crate::slots::resolve_concrete_kv_fallback(Some(kv_cache_type), None).to_string(),
-            "--cache-type-v".to_string(),
-            crate::slots::resolve_concrete_kv_fallback(Some(kv_cache_type), None).to_string(),
-            "--spec-type".to_string(),
-            spec_type.to_string(),
-            "--slots".to_string(),
-            "--metrics".to_string(),
-        ];
-        if has_mtp_tensors {
-            llama_args.push("--spec-draft-n-max".to_string());
-            llama_args.push(crate::gguf::DEFAULT_MTP_DRAFT_N_MAX.to_string());
+        let slot_node = crate::strata::TopologyNode {
+            node_id: "slot-worker".to_string(),
+            host_name: "SLOT-WORKER".to_string(),
+            lan_ip: "127.0.0.1".to_string(),
+            is_local: true,
+            is_online: true,
+            gpus: if slot_vram_mb > 0 {
+                vec![crate::cluster::models::GpuDeviceSpec {
+                    index: 0,
+                    name: "Worker GPU".to_string(),
+                    vram_total_mb: slot_vram_mb,
+                    vram_free_mb: slot_vram_mb,
+                    mem_bw_gbps: 600.0,
+                    compute_tflops_fp16: 75.0,
+                    pcie_gen: 4,
+                    pcie_lanes: 16,
+                    bw_provenance: "estimated".to_string(),
+                }]
+            } else {
+                Vec::new()
+            },
+            total_ram_mb: slot_ram_tot.max(8192),
+            free_ram_mb: slot_ram_free.max(4096),
+            physical_cores: (logical_cpus / 2).max(4),
+            logical_cores: logical_cpus,
+            drives: slot_drives,
+            ..Default::default()
+        };
+        let slot_policy = crate::strata::StrataSolvePolicy {
+            strata_mode: crate::strata::StrataMode::Auto,
+            slot_mode: crate::models::SlotAllocationMode::Manual,
+            manual_slots: parallel_slots.clamp(1, 8) as i32,
+            kv_cache_type: crate::strata::resolve_concrete_kv_fallback(Some(kv_cache_type), None)
+                .to_string(),
+            context_mode: crate::models::ContextWindowMode::Manual,
+            manual_context_tokens: Some(ctx_size.max(2048) as i32),
+            os_is_windows: cfg!(windows),
+            ..Default::default()
+        };
+        let slot_caps = crate::strata::probe_binary_caps(&llama_exe);
+        let mut slot_plan = crate::strata::solve_topology_plan(
+            &slot_geom,
+            &crate::strata::ClusterTopology::solo(slot_node),
+            &slot_policy,
+            &slot_caps,
+            None,
+        );
+        if (0..99).contains(&gpu_layers)
+            && matches!(slot_plan.offload, crate::strata::StrataOffloadDirective::FullGpu)
+        {
+            slot_plan.n_gpu_layers = gpu_layers;
         }
-        if gpu_layers >= 99 {
-            llama_args.push("-ngl".to_string());
-            llama_args.push("999".to_string());
-            llama_args.push("--fit".to_string());
-            llama_args.push("off".to_string());
-        } else {
-            // Let llama.cpp's MoE-aware --fit on keep ALL attention + KV + maximum MoE layers
-            // on GPU while keeping 768 MiB headroom (instead of wasting 1536 MiB).
-            llama_args.push("--fit".to_string());
-            llama_args.push("on".to_string());
-            llama_args.push("--fit-target".to_string());
-            llama_args.push("768".to_string());
-        }
+        let llama_args = crate::strata::emit_llama_server_args(
+            &slot_plan,
+            "127.0.0.1",
+            local_llama_port,
+            &model_path.to_string_lossy(),
+            None,
+        );
         let mut cmd = Command::new(&llama_exe);
-        cmd.args(&llama_args)
-            .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0");
+        cmd.args(&llama_args);
+        for (k, v) in crate::strata::emit_llama_server_env(&slot_plan) {
+            cmd.env(k, v);
+        }
         if let Some(parent) = llama_exe.parent() {
             if !parent.as_os_str().is_empty() && parent.is_dir() {
                 cmd.current_dir(parent);

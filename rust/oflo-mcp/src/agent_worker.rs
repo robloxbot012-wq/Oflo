@@ -449,19 +449,11 @@ When ready to finish, output either a concise summary or JSON edits: \
     let mut final_text = String::new();
     let mut step = 1usize;
 
-    let agent_tier = state
-        .get("tier")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .map(|s| format!("local-agent|tier:{s}"))
-        .unwrap_or_else(|| "local-agent".to_string());
-
     for hop in 0..=MAX_INPROCESS_HOPS {
         step = hop + 1;
         let res = llm
             .run(LlmRequest {
-                mode: agent_tier.clone(),
+                mode: "local-agent".into(),
                 prompt: conversation.clone(),
                 system_prompt: sys_prompt.into(),
                 files: if hop == 0 {

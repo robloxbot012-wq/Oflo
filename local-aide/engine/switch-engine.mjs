@@ -587,6 +587,18 @@ function resolveCudaRuntimeEnv(cfg) {
 
 export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
   const modelPath = modelPathOverride || resolveModelBlobPath(cfg);
+  // Canonical path: consume Rust-solved Strata argv directly from engine-config.json.
+  if (Array.isArray(cfg.resolvedLlamaServerArgs) && cfg.resolvedLlamaServerArgs.length > 0) {
+    const out = cfg.resolvedLlamaServerArgs.map(String);
+    const replaceFlag = (flag, val) => {
+      const idx = out.indexOf(flag);
+      if (idx >= 0 && idx + 1 < out.length) out[idx + 1] = String(val);
+    };
+    if (host) replaceFlag("--host", host);
+    if (port) replaceFlag("--port", String(port));
+    if (modelPath) replaceFlag("--model", modelPath);
+    return out;
+  }
   const logVerbosity = Number.isFinite(Number(cfg.logVerbosity)) ? Number(cfg.logVerbosity) : 1;
   const a = [
     "--host", host,
@@ -594,9 +606,9 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
     "--model", modelPath,
     "--no-webui",
     "--offline",
-    "--load-mode", cfg.loadMode || "none",
+    "--load-mode", cfg.strataLoadMode || cfg.loadMode || "none",
     "--log-verbosity", String(logVerbosity),
-    "-ngl", "99",
+    "-ngl", "999",
     "-np", String(cfg.nParallel || 5),
     "-c", String(cfg.ctxTotal || 163840),
     "-b", String(cfg.batchSize || 2048),
@@ -610,6 +622,28 @@ export function buildLlamaServerArgs(cfg, host, port, modelPathOverride = "") {
     "--slots",
     "--metrics",
   ];
+  if (cfg.strataAllCpuMoe) {
+    a.push("-cmoe");
+  } else if (Number(cfg.strataNCpuMoe || 0) > 0) {
+    a.push("-ncmoe", String(Number(cfg.strataNCpuMoe)));
+  } else if (Number(cfg.strataNCpuFfn || 0) > 0) {
+    a.push("-ncffn", String(Number(cfg.strataNCpuFfn)));
+  }
+  if (Number(cfg.strataMoeCacheMib || 0) > 0) {
+    a.push("--moe-cache-mib", String(Number(cfg.strataMoeCacheMib)));
+    if (Number.isFinite(Number(cfg.strataMoeCacheCpuShare))) {
+      a.push("--moe-cache-cpu-share", String(Number(cfg.strataMoeCacheCpuShare)));
+    }
+    a.push("--fit", "off");
+  }
+  if (cfg.strataLazyMode && String(cfg.strataLazyMode) !== "auto") {
+    a.push("--lazy-mode", String(cfg.strataLazyMode));
+  }
+  if (Array.isArray(cfg.strataTensorOverrides)) {
+    for (const rule of cfg.strataTensorOverrides) {
+      if (rule && String(rule).trim()) a.push("-ot", String(rule).trim());
+    }
+  }
   if (cfg.contBatching !== false) a.push("-cb");
   if (cfg.kvUnified) {
     a.push("-kvu");
@@ -667,13 +701,8 @@ function getFreeVramMiB() {
   }
 }
 
-async function waitForVramFree(minFreeMiB = 18000, maxSec = 15) {
-  const deadline = Date.now() + maxSec * 1000;
-  while (Date.now() < deadline) {
-    const v = getFreeVramMiB();
-    if (!v || v.free >= minFreeMiB) return v;
-    await sleep(500);
-  }
+async function waitForVramSettle(maxMs = 500) {
+  await sleep(Math.min(500, Math.max(0, maxMs)));
   return getFreeVramMiB();
 }
 
@@ -713,8 +742,7 @@ async function startCanary(cfg, { allowRollback = true } = {}) {
   try {
     stopRouterAndLlama();
     stopOllama(cfg.modelTag);
-    await sleep(1000);
-    await waitForVramFree(18000, 15);
+    await waitForVramSettle(500);
     const { pid } = spawnDetached(cfg.engineExe, lsArgs, cuda.env, "llama-server-canary.log", cuda.cwd);
     spawnedPid = pid || 0;
     if (!(await waitForUrlOrProcessExit(`http://127.0.0.1:${port}/health`, spawnedPid, 90, "llama-server-canary.log"))) {
@@ -770,8 +798,7 @@ async function startLlamaProd(cfg, { allowRollback = true } = {}) {
   try {
     stopRouterAndLlama();
     stopOllama(cfg.modelTag);
-    await sleep(1000);
-    await waitForVramFree(18000, 15);
+    await waitForVramSettle(500);
     const lsProc = spawnDetached(cfg.engineExe, lsArgs, cuda.env, "llama-server-prod.log", cuda.cwd);
     lsPid = lsProc.pid || 0;
     if (!(await waitForUrlOrProcessExit(`http://127.0.0.1:${ePort}/health`, lsPid, 90, "llama-server-prod.log"))) {

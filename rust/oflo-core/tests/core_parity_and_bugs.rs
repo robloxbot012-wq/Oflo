@@ -20,7 +20,7 @@ use oflo_core::schedule::{
     is_within_window_naive, schedule_status_naive, ScheduleAction, ScheduleSupervisor,
 };
 use oflo_core::server_mode;
-use oflo_core::slots::calculate_slots;
+use oflo_core::strata::calculate_slots;
 use oflo_core::telemetry::TelemetryStore;
 use oflo_core::training_advisor::{
     self, detect_custom_jsonl_schema, TrainingAdvisorInput, TrainingPacksCatalog,

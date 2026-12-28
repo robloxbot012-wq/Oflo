@@ -3,9 +3,9 @@ mod cli;
 mod cluster_cli;
 mod llm_client;
 mod mcp;
+mod strata_cli;
 mod switch_engine;
 mod telemetry_emit;
-mod tier_plan_cli;
 mod tools;
 mod zero_llm;
 
@@ -20,9 +20,9 @@ fn print_usage() {
     eprintln!("oflo-mcp v{} — Native Rust MCP Server, Engine Manager & Harness CLI", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
     eprintln!("  oflo-mcp [mcp]                                  Start stdio JSON-RPC 2.0 MCP server (default)");
-    eprintln!("  oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--policy <auto|vram-only|vram-ram|vram-ram-nvme>] [--dry-run]");
-    eprintln!("  oflo-mcp tier-plan --model <tag|gguf|preset> [--vram-mb N] [--ram-mb N] [--gpu-count N] [--json]");
-    eprintln!("  oflo-mcp start-engine [--model <tag>] [--slots <auto|1..8>] [--dry-run]");
+    eprintln!("  oflo-mcp switch-engine --model <tag> [--slots <auto|1..8>] [--strata <auto|off>] [--dry-run]");
+    eprintln!("  oflo-mcp start-engine [--model <tag>] [--slots <auto|1..8>] [--strata <auto|off>] [--dry-run]");
+    eprintln!("  oflo-mcp strata <plan|bench|status> [--model <path|preset>] [--topology <server-solo|cluster-server24+host16|host-solo>] [--nvme <gen5|gen4|sata>] [--json]");
     eprintln!("  oflo-mcp stop-engine                            Gracefully stop llama-server + jstack-router");
     eprintln!("  oflo-mcp route [low|medium|aggressive] [--explain] [--classify <json>] [--repo <dir>]");
     eprintln!("  oflo-mcp graphify-roi [--dir <repo>] [--query <q>] [--file <rel>]");
@@ -103,8 +103,8 @@ fn main() {
                 0
             }
             "switch-engine" => switch_engine::run_cli(&args[1..]).await,
-            "tier-plan" => tier_plan_cli::run_cli(&args[1..]),
             "start-engine" => switch_engine::run_start_engine_cli(&args[1..]).await,
+            "strata" => strata_cli::run_strata_cli(&args[1..]).await,
             "agent-worker" => agent_worker::run_worker(&args[1..]).await,
             "cluster" => cluster_cli::run_cluster_cli(&args[1..]).await,
             "train" => run_train_cli(&args[1..]).await,

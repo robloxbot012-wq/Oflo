@@ -61,6 +61,8 @@ pub enum VramFitStatus {
     FitsVram,
     TightReducedCtx,
     CpuOffloadRisk,
+    StrataTiered,
+    ClusterPooled,
     #[default]
     UnknownHardware,
 }
@@ -204,41 +206,26 @@ pub struct GgufHeaderInfo {
     pub has_chat_template: bool,
     #[serde(default)]
     pub param_billions_est: f64,
-}
-
-/// Canonical managed inference engine identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EngineKind {
-    #[default]
-    LlamaServer,
-    Ollama,
-}
-
-impl<'de> serde::Deserialize<'de> for EngineKind {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Ok(Self::parse_loose(&raw))
-    }
-}
-
-impl EngineKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::LlamaServer => "llama-server",
-            Self::Ollama => "ollama",
-        }
-    }
-
-    pub fn parse_loose(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "ollama" => Self::Ollama,
-            _ => Self::LlamaServer,
-        }
-    }
+    #[serde(default)]
+    pub leading_dense_block_count: i32,
+    #[serde(default)]
+    pub kv_lora_rank: i32,
+    #[serde(default)]
+    pub rope_dim: i32,
+    #[serde(default)]
+    pub has_sparse_attn: bool,
+    #[serde(default)]
+    pub has_ple_tensors: bool,
+    #[serde(default)]
+    pub ple_bytes: u64,
+    #[serde(default)]
+    pub dense_ffn_bytes: u64,
+    #[serde(default)]
+    pub embd_and_output_bytes: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub per_layer: Vec<crate::strata::LayerTensorBytes>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub lookup_spans: Vec<crate::strata::TensorFileSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -270,16 +257,6 @@ pub struct ActiveModelSelection {
 
 fn default_engine_mode() -> String {
     "llama-server".to_string()
-}
-
-impl ActiveModelSelection {
-    pub fn engine_kind(&self) -> EngineKind {
-        EngineKind::parse_loose(&self.engine_mode)
-    }
-
-    pub fn set_engine_kind(&mut self, kind: EngineKind) {
-        self.engine_mode = kind.as_str().to_string();
-    }
 }
 
 impl Default for ActiveModelSelection {
@@ -333,11 +310,13 @@ pub struct SlotConfig {
     pub fit_status: VramFitStatus,
     #[serde(default)]
     pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strata_summary: Option<crate::strata::StrataPlanSummary>,
 }
 
 impl SlotConfig {
     pub fn effective_kv_cache_type(&self) -> &'static str {
-        crate::slots::resolve_concrete_kv_fallback(
+        crate::strata::resolve_concrete_kv_fallback(
             Some(self.resolved_kv_cache_type.as_str()),
             Some(self.kv_cache_type.as_str()),
         )
@@ -374,6 +353,7 @@ impl Default for SlotConfig {
             manual_context_tokens: None,
             fit_status: VramFitStatus::UnknownHardware,
             rationale: "Pending GPU VRAM probe".to_string(),
+            strata_summary: None,
         }
     }
 }
@@ -770,11 +750,9 @@ pub struct OfloConfig {
     #[serde(default)]
     pub routing: RoutingConfig,
     #[serde(default)]
+    pub strata_mode: crate::strata::StrataMode,
+    #[serde(default)]
     pub cluster: crate::cluster::models::ClusterConfig,
-    #[serde(default)]
-    pub army: crate::army::ArmyConfig,
-    #[serde(default)]
-    pub tiered_offload: crate::tiered_offload::TieredOffloadConfig,
     #[serde(default)]
     pub ollama_models_dir: String,
     #[serde(default)]
@@ -814,9 +792,8 @@ impl Default for OfloConfig {
             slots: SlotConfig::default(),
             training: TrainingSelectionConfig::default(),
             routing: RoutingConfig::default(),
+            strata_mode: crate::strata::StrataMode::default(),
             cluster: crate::cluster::models::ClusterConfig::default(),
-            army: crate::army::ArmyConfig::default(),
-            tiered_offload: crate::tiered_offload::TieredOffloadConfig::default(),
             ollama_models_dir: String::new(),
             training_dir: String::new(),
             updated_utc: Utc::now(),

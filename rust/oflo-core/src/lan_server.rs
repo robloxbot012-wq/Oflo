@@ -1,4 +1,5 @@
 use crate::cluster::models::ContributingGpuNode;
+use crate::cluster::profiler;
 use crate::cluster::supervisor::{build_cluster_router, ClusterSupervisorState};
 use crate::config::{write_atomic, OfloConfigStore};
 use crate::lan_pairing::{constant_time_eq, LanPairingManager, PairClaimOutcome};
@@ -14,7 +15,7 @@ use crate::models::{
 use crate::ollama::OllamaCatalogService;
 use crate::schedule::{ScheduleAction, ScheduleSupervisor};
 use crate::server_mode::ServerModeController;
-use crate::slots;
+use crate::strata;
 use crate::telemetry::TelemetryStore;
 use crate::training_advisor::{self, TrainingAdvisorInput, TrainingAdvisorModelInfo};
 use axum::extract::{ConnectInfo, Query, State};
@@ -380,7 +381,7 @@ impl LanServerState {
         if local_gpu.vram_total_mb > 0 {
             local_gpu.vram_total_mb as i64
         } else if fallback_probe {
-            slots::probe_local_gpu_total_vram_mb()
+            profiler::probe_local_gpu_total_vram_mb()
         } else {
             0
         }
@@ -503,6 +504,16 @@ pub fn build_lan_router(state: Arc<LanServerState>) -> Router {
         .route("/oflo/models/pull-status", get(handle_oflo_pull_status))
         .route("/oflo/model", post(handle_oflo_apply_model))
         .route("/oflo/slots", post(handle_oflo_apply_slots))
+        .route(
+            "/oflo/strata/plan",
+            get(handle_oflo_strata_plan_get).post(handle_oflo_strata_plan_post),
+        )
+        .route(
+            "/api/oflo/strata/plan",
+            get(handle_oflo_strata_plan_get).post(handle_oflo_strata_plan_post),
+        )
+        .route("/oflo/strata/mode", post(handle_oflo_strata_mode))
+        .route("/api/oflo/strata/mode", post(handle_oflo_strata_mode))
         .route("/oflo/training/advisor", get(handle_oflo_training_advisor))
         .route("/oflo/training/config", post(handle_oflo_training_config))
         .route("/server-mode/status", get(handle_server_mode_status))
@@ -536,7 +547,10 @@ pub async fn start_lan_server_on_ips(
     let mut addrs = Vec::new();
 
     for &ip in bind_ips {
-        match tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await {
+        match crate::cluster::slot_guard::bind_tuned_tcp_listener(
+            SocketAddr::new(ip, port),
+            Some(256 * 1024),
+        ) {
             Ok(l) => {
                 addrs.push(l.local_addr()?);
                 listeners.push(l);
@@ -549,11 +563,10 @@ pub async fn start_lan_server_on_ips(
     }
 
     if listeners.is_empty() {
-        let l = tokio::net::TcpListener::bind(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
-        ))
-        .await?;
+        let l = crate::cluster::slot_guard::bind_tuned_tcp_listener(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            Some(256 * 1024),
+        )?;
         addrs.push(l.local_addr()?);
         listeners.push(l);
     }
@@ -579,7 +592,11 @@ pub async fn start_lan_server_on_ips(
                 .into_make_service_with_connect_info::<SocketAddr>();
             let notify = Arc::clone(&shutdown_notify);
             serve_handles.push(tokio::spawn(async move {
-                let _ = axum::serve(listener, app)
+                use axum::serve::ListenerExt;
+                let tuned = listener.tap_io(|stream| {
+                    let _ = stream.set_nodelay(true);
+                });
+                let _ = axum::serve(tuned, app)
                     .with_graceful_shutdown(async move {
                         notify.notified().await;
                     })
@@ -1104,12 +1121,12 @@ async fn handle_oflo_apply_model(
     } else {
         None
     };
-    let computed_slots = slots::calculate_slots_with_context(
+    let computed_slots = strata::calculate_slots_with_context(
         found.size_bytes,
         found.gguf.as_ref(),
         vram_mb,
         0,
-        slots::probe_free_system_ram_mb(),
+        profiler::probe_free_system_ram_mb(),
         mode,
         manual,
         kv,
@@ -1182,12 +1199,12 @@ async fn handle_oflo_apply_slots(
     } else {
         None
     };
-    let computed = slots::calculate_slots_with_context(
+    let computed = strata::calculate_slots_with_context(
         prev.active_model.size_bytes,
         prev.active_model.gguf.as_ref(),
         vram_mb,
         0,
-        slots::probe_free_system_ram_mb(),
+        profiler::probe_free_system_ram_mb(),
         req.mode,
         manual,
         kv,
@@ -1204,6 +1221,243 @@ async fn handle_oflo_apply_slots(
             rolled_back: false,
             error_detail: None,
         })
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StrataPlanRequest {
+    #[serde(default)]
+    model_tag: Option<String>,
+    #[serde(default)]
+    size_bytes: Option<u64>,
+    #[serde(default)]
+    strata_mode: Option<String>,
+    #[serde(default)]
+    kv_cache_type: Option<String>,
+    #[serde(default)]
+    manual_slots: Option<i32>,
+    #[serde(default)]
+    manual_context_tokens: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StrataModeRequest {
+    mode: String,
+}
+
+fn build_live_strata_plan_response(st: &LanServerState, req: &StrataPlanRequest) -> Value {
+    let cfg = st.config_store.load();
+    let mode = req
+        .strata_mode
+        .as_deref()
+        .map(strata::StrataMode::parse_loose)
+        .unwrap_or(cfg.strata_mode);
+    let model_tag = req
+        .model_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.active_model.tag.trim())
+        .to_string();
+
+    let geom = if let Some(preset) = strata::preset_by_name(&model_tag) {
+        preset
+    } else if !cfg.active_model.gguf_paths.is_empty() && req.model_tag.is_none() {
+        let paths: Vec<PathBuf> = cfg
+            .active_model
+            .gguf_paths
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        strata::from_gguf_paths(&model_tag, &cfg.active_model.digest, &paths).unwrap_or_else(|| {
+            if let Some(ref hdr) = cfg.active_model.gguf {
+                strata::from_gguf_header_and_bytes(
+                    &model_tag,
+                    &cfg.active_model.digest,
+                    hdr,
+                    req.size_bytes.or_else(|| (cfg.active_model.size_bytes > 0).then_some(cfg.active_model.size_bytes as u64)),
+                )
+            } else {
+                strata::StrataModelGeometry {
+                    model_id: model_tag.clone(),
+                    total_model_bytes: req
+                        .size_bytes
+                        .unwrap_or_else(|| cfg.active_model.size_bytes.max(1024 * 1024 * 1024) as u64),
+                    ..Default::default()
+                }
+            }
+        })
+    } else if let Some(ref hdr) = cfg.active_model.gguf {
+        strata::from_gguf_header_and_bytes(
+            &model_tag,
+            &cfg.active_model.digest,
+            hdr,
+            req.size_bytes.or_else(|| (cfg.active_model.size_bytes > 0).then_some(cfg.active_model.size_bytes as u64)),
+        )
+    } else {
+        let tot = req
+            .size_bytes
+            .unwrap_or_else(|| cfg.active_model.size_bytes.max(1024 * 1024 * 1024) as u64);
+        strata::StrataModelGeometry {
+            model_id: model_tag.clone(),
+            total_layers: 32,
+            dense_ffn_layer_count: 32,
+            kv_layer_count: 32,
+            native_context_length: cfg.active_model.native_context_length.max(4096) as u32,
+            total_model_bytes: tot,
+            dense_ffn_bytes: (tot * 66) / 100,
+            dense_attn_shared_bytes: tot.saturating_sub((tot * 66) / 100),
+            ..Default::default()
+        }
+    };
+
+    let cluster_nodes = st.cluster_supervisor.collect_all_nodes();
+    let topo_nodes: Vec<strata::TopologyNode> = if !cluster_nodes.is_empty() {
+        cluster_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| strata::TopologyNode::from_hardware_profile(n, i == 0 || n.is_coordinator))
+            .collect()
+    } else {
+        let vram_mb = st.effective_vram_total_mb(&cfg, true).max(0) as u64;
+        let (ram_tot, ram_free) = profiler::probe_total_and_free_ram_mb();
+        let drives = profiler::probe_fixed_storage_drives(false);
+        vec![strata::TopologyNode {
+            node_id: "local".to_string(),
+            host_name: cfg.machine_name.clone(),
+            lan_ip: "127.0.0.1".to_string(),
+            role: if cfg.cluster.is_coordinator || cfg.cluster.node_mode.is_server() {
+                crate::cluster::models::ClusterMachineRole::Server
+            } else {
+                crate::cluster::models::ClusterMachineRole::Host
+            },
+            is_local: true,
+            is_online: true,
+            is_headless_server: cfg.cluster.is_coordinator || cfg.cluster.node_mode.is_server(),
+            contribute_hardware: true,
+            gpus: if vram_mb > 0 {
+                vec![crate::cluster::models::GpuDeviceSpec {
+                    index: 0,
+                    name: st
+                        .latest_gpu
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .name
+                        .clone(),
+                    vram_total_mb: vram_mb,
+                    vram_free_mb: vram_mb,
+                    mem_bw_gbps: strata::lookup_gpu_bandwidth_gbps(
+                        &st.latest_gpu.lock().unwrap_or_else(|e| e.into_inner()).name,
+                    ),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            },
+            total_ram_mb: ram_tot.max(16_384),
+            free_ram_mb: ram_free.max(8_192),
+            drives,
+            ..Default::default()
+        }]
+    };
+    let topology = strata::ClusterTopology {
+        cluster_epoch: st.cluster_supervisor.current_epoch(),
+        transport_mode: cfg.cluster.transport_mode,
+        drive_policy: cfg.cluster.fastest_drive_policy.clone(),
+        nodes: topo_nodes,
+    };
+    let policy = strata::StrataSolvePolicy {
+        strata_mode: mode,
+        slot_mode: cfg.slots.mode,
+        manual_slots: req.manual_slots.unwrap_or(cfg.slots.manual_count).clamp(1, 8),
+        kv_cache_type: req
+            .kv_cache_type
+            .clone()
+            .unwrap_or_else(|| cfg.slots.kv_cache_type.clone()),
+        context_mode: cfg.slots.context_mode,
+        manual_context_tokens: req.manual_context_tokens.or(cfg.slots.manual_context_tokens),
+        allow_wifi_backbone_override: cfg.cluster.allow_wifi_backbone_override,
+        os_is_windows: cfg!(windows),
+    };
+    let engine_dir = st.config_store.resolve_engine_dir();
+    let exe = strata::resolve_strata_or_standard_exe(&engine_dir);
+    let caps = strata::probe_binary_caps(&exe);
+    let cal_store = strata::StrataCalibrationStore::load(st.config_store.state_dir());
+    let model_hash = strata::calibration::fnv1a_hash_str(if !geom.model_digest.is_empty() {
+        &geom.model_digest
+    } else {
+        &geom.model_id
+    });
+    let cal_entry = cal_store
+        .entries
+        .values()
+        .find(|e| e.key.starts_with(&format!("{model_hash:016x}:")));
+    let plan = strata::solve_topology_plan(&geom, &topology, &policy, &caps, cal_entry);
+    let summary = plan.summary();
+    json!({
+        "ok": true,
+        "strataMode": mode.as_str(),
+        "summary": summary,
+        "forecast": plan.forecast,
+        "plan": plan,
+    })
+}
+
+async fn handle_oflo_strata_plan_get(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    Json(build_live_strata_plan_response(&st, &StrataPlanRequest::default())).into_response()
+}
+
+async fn handle_oflo_strata_plan_post(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    Json(req): Json<StrataPlanRequest>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    Json(build_live_strata_plan_response(&st, &req)).into_response()
+}
+
+async fn handle_oflo_strata_mode(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<LanServerState>>,
+    Json(req): Json<StrataModeRequest>,
+) -> Response {
+    let ip = remote_ip_from_conn(ConnectInfo(addr));
+    let expected = st.pairing.get_expected_host_token();
+    if let Err(resp) = check_strict_oflo_or_cluster_auth(&st, ip, &headers, expected.as_deref()) {
+        return resp;
+    }
+    let next_mode = strata::StrataMode::parse_loose(&req.mode);
+    let mut cfg = st.config_store.load();
+    cfg.strata_mode = next_mode;
+    match st.config_store.save(cfg, true) {
+        Ok(saved) => Json(json!({
+            "ok": true,
+            "strataMode": saved.config.strata_mode.as_str(),
+            "message": format!("Strata mode set to {}.", saved.config.strata_mode.as_str()),
+        }))
         .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

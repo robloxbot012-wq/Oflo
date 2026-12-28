@@ -1,4 +1,4 @@
-use crate::cluster::halda::select_coordinator_drive;
+use crate::strata::select_coordinator_drive;
 use crate::cluster::models::{
     DriveSelectionResult, FastestDrivePolicy, LinkClass, StorageDriveProfile,
 };
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -367,6 +367,9 @@ pub async fn download_and_verify_artifact(
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(600))
+        .tcp_nodelay(true)
+        .no_proxy()
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .user_agent("oflo-cluster/2.0")
         .build()
         .map_err(|e| e.to_string())?;
@@ -375,31 +378,50 @@ pub async fn download_and_verify_artifact(
     if let Some(tok) = bearer_token.filter(|s| !s.trim().is_empty()) {
         req = req.bearer_auth(tok);
     }
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format!("Failed fetching '{url}': {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("Download '{url}' returned HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading body from '{url}': {e}"))?;
 
-    let actual = hex::encode(Sha256::digest(&bytes));
+    let tmp = dest_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+    let stream_res: Result<String, String> = async {
+        let raw_file = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
+        let mut writer = tokio::io::BufWriter::with_capacity(
+            crate::cluster::model_relay::STREAM_CHUNK_BYTES,
+            raw_file,
+        );
+        let mut hasher = Sha256::new();
+        use tokio::io::AsyncWriteExt;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Failed reading body from '{url}': {e}"))?
+        {
+            hasher.update(&chunk);
+            writer.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        }
+        writer.flush().await.map_err(|e| e.to_string())?;
+        Ok(hex::encode(hasher.finalize()))
+    }
+    .await;
+    let actual = match stream_res {
+        Ok(digest) => digest,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+
     if actual != expected {
+        let _ = fs::remove_file(&tmp);
         return Err(format!(
             "Downloaded artifact from '{url}' failed SHA-256 check: expected {expected}, got {actual}"
         ));
     }
 
-    let tmp = dest_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-    {
-        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
-    }
     if dest_path.exists() {
         let _ = fs::remove_file(dest_path);
     }

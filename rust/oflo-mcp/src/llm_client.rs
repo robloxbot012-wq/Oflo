@@ -696,6 +696,7 @@ impl LocalLlmClient {
                 .pool_max_idle_per_host(8)
                 .tcp_keepalive(Duration::from_secs(30))
                 .tcp_nodelay(true)
+                .no_proxy()
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
@@ -1211,11 +1212,7 @@ impl LocalLlmClient {
         model: &str,
     ) -> Result<StreamChatResult, StreamChatError> {
         let url = format!("{}/api/chat", ep.ollama_base_url);
-        let (base_mode, explicit_tier) = match req.mode.split_once("|tier:") {
-            Some((m, t)) => (m, Some(t.trim())),
-            None => (req.mode.as_str(), None),
-        };
-        let task_tier = match base_mode.trim().to_ascii_lowercase().as_str() {
+        let task_tier = match req.mode.trim().to_ascii_lowercase().as_str() {
             "compact" | "git" => "easy",
             "swarm" | "test-fix" => "complex",
             _ => "routine",
@@ -1230,11 +1227,6 @@ impl LocalLlmClient {
             .header("X-Aide-Cache-Key", cache_key)
             .header("X-Oflo-Task-Tier", task_tier)
             .json(payload);
-        if let Some(t) = explicit_tier {
-            if !t.is_empty() {
-                rb = rb.header("X-Oflo-Tier", t);
-            }
-        }
         if let Some(ref tok) = ep.bearer_token {
             rb = rb.bearer_auth(tok);
         }
@@ -1257,15 +1249,10 @@ impl LocalLlmClient {
             .is_some_and(|s| s.eq_ignore_ascii_case("hit"));
 
         if !status.is_success() {
-            let bp_shed = resp
-                .headers()
-                .get("x-oflo-backpressure")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.eq_ignore_ascii_case("shed"));
             let err_body = resp.text().await.unwrap_or_default();
             let snippet: String = err_body.chars().take(240).collect();
             let msg = format!("HTTP {} {}", status.as_u16(), snippet);
-            if bp_shed || status.is_client_error() {
+            if status.is_client_error() {
                 return Err(StreamChatError::ClientError(msg));
             }
             return Err(StreamChatError::Retryable(msg));

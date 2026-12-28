@@ -30,9 +30,12 @@ use std::sync::Mutex;
 /// - **Bug 2 fix (`resolve_engine_target_mode`):** Explicitly returns `EngineTargetMode::ClientUnpaired`
 ///   when `role == Client && lan_host.is_none()`.
 /// - Client-safe remote merge (`merge_remote_host_config`) preserving Client-local settings.
+type SecretsCacheEntry = (Option<(std::time::SystemTime, u64)>, OfloSecrets);
+
 pub struct OfloConfigStore {
     gate: Mutex<()>,
     config_cache: CachedJsonFile<OfloConfig>,
+    secrets_cache: Mutex<Option<SecretsCacheEntry>>,
     state_dir: PathBuf,
     config_path: PathBuf,
     secrets_path: PathBuf,
@@ -47,6 +50,7 @@ impl OfloConfigStore {
         Self {
             gate: Mutex::new(()),
             config_cache: CachedJsonFile::new(&config_path),
+            secrets_cache: Mutex::new(None),
             state_dir,
             config_path,
             secrets_path,
@@ -229,14 +233,34 @@ impl OfloConfigStore {
         })
     }
 
+    fn secrets_file_sig(&self) -> Option<(std::time::SystemTime, u64)> {
+        let meta = fs::metadata(&self.secrets_path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
     pub fn load_secrets(&self) -> OfloSecrets {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        dpapi::load_secrets_file(&self.secrets_path)
+        let sig = self.secrets_file_sig();
+        if let Ok(cache) = self.secrets_cache.lock() {
+            if let Some((ref cached_sig, ref cached_sec)) = *cache {
+                if *cached_sig == sig {
+                    return cached_sec.clone();
+                }
+            }
+        }
+        let loaded = dpapi::load_secrets_file(&self.secrets_path);
+        if let Ok(mut cache) = self.secrets_cache.lock() {
+            *cache = Some((sig, loaded.clone()));
+        }
+        loaded
     }
 
     pub fn save_secrets(&self, secrets: &OfloSecrets) -> io::Result<()> {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         dpapi::save_secrets_file(&self.secrets_path, secrets)?;
+        if let Ok(mut cache) = self.secrets_cache.lock() {
+            *cache = Some((self.secrets_file_sig(), secrets.clone()));
+        }
         if !secrets.host_auth_token.trim().is_empty() {
             let gw_path = self.state_dir.join("gateway-token.txt");
             let _ = write_atomic(&gw_path, secrets.host_auth_token.trim());
@@ -248,6 +272,9 @@ impl OfloConfigStore {
         let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut sec = dpapi::load_secrets_file(&self.secrets_path);
         if sec.host_auth_token.trim().len() >= 32 {
+            if let Ok(mut cache) = self.secrets_cache.lock() {
+                *cache = Some((self.secrets_file_sig(), sec.clone()));
+            }
             return Ok(sec.host_auth_token.trim().to_string());
         }
         let gw_path = self.state_dir.join("gateway-token.txt");
@@ -256,6 +283,9 @@ impl OfloConfigStore {
             if existing.len() >= 32 {
                 sec.host_auth_token = existing.to_string();
                 dpapi::save_secrets_file(&self.secrets_path, &sec)?;
+                if let Ok(mut cache) = self.secrets_cache.lock() {
+                    *cache = Some((self.secrets_file_sig(), sec));
+                }
                 return Ok(existing.to_string());
             }
         }
@@ -274,6 +304,9 @@ impl OfloConfigStore {
         let mut sec = dpapi::load_secrets_file(&self.secrets_path);
         sec.host_auth_token = token.clone();
         dpapi::save_secrets_file(&self.secrets_path, &sec)?;
+        if let Ok(mut cache) = self.secrets_cache.lock() {
+            *cache = Some((self.secrets_file_sig(), sec));
+        }
         let gw_path = self.state_dir.join("gateway-token.txt");
         let _ = write_atomic(&gw_path, &token);
         Ok(token)
@@ -733,8 +766,6 @@ impl OfloConfigStore {
     fn sanitize(mut cfg: OfloConfig, prev: Option<&OfloConfig>) -> OfloConfig {
         cfg.slots.manual_count = cfg.slots.manual_count.clamp(1, 8);
         cfg.slots.resolved_count = cfg.slots.resolved_count.clamp(1, 8);
-        cfg.army = cfg.army.sanitized();
-        cfg.tiered_offload = cfg.tiered_offload.sanitized();
         cfg.routing.max_local_retries = cfg.routing.max_local_retries.clamp(1, 5);
         cfg.routing.safe_kv_percent = if cfg.routing.safe_kv_percent == 0 {
             80

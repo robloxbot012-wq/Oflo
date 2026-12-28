@@ -1,0 +1,262 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index adc56b8..1ec464d 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2909,6 +2909,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_cache_fit = true;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
++    add_opt(common_arg(
++        {"--strata-mailbox"},
++        "use page-locked zero-copy CUDA mailbox (~3 us) instead of cudaLaunchHostFunc for CPU/GPU MoE miss sync across all MoE architectures (Oflo Strata accelerated)",
++        [](common_params & /*params*/) {
++#if defined(_WIN32)
++            _putenv_s("LLAMA_STRATA_MAILBOX", "1");
++#else
++            setenv("LLAMA_STRATA_MAILBOX", "1", 1);
++#endif
++        }
++    ).set_env("LLAMA_STRATA_MAILBOX"));
+     add_opt(common_arg(
+         {"-ncffn", "--n-cpu-ffn"}, "N",
+         "keep the dense FFN weights of the first N layers in the CPU\n"
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 01d8bc7..bcc8e21 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -754,6 +754,109 @@ static __global__ void host_call_store(const host_call_args args, char * host_pt
+     __threadfence_system();
+ }
+ 
++static __global__ void host_call_store_mailbox(
++        const host_call_args args,
++        char * host_ptr,
++        int32_t * dst_ptr,
++        ggml_cuda_internal_async::strata_mailbox_slot * mb_dev,
++        const uint32_t seq) {
++    char    * GGML_CUDA_RESTRICT host = host_ptr;
++    int32_t * GGML_CUDA_RESTRICT dst  = dst_ptr;
++
++    __shared__ int count;
++    if (threadIdx.x == 0) {
++        count = 0;
++    }
++    __syncthreads();
++
++    const int32_t * cond = (const int32_t *) args.data[0];
++    int n = 0;
++    for (int64_t i = threadIdx.x; i < args.size[0]/4; i += blockDim.x) {
++        n += cond[i] >= 0;
++    }
++    if (n > 0) {
++        atomicAdd(&count, n);
++    }
++    __syncthreads();
++
++    if (count > 0) {
++        int64_t offset = CUDA_HOST_CALL_ARGS;
++        for (int a = 0; a < args.n; ++a) {
++            const char * s = args.data[a];
++            char       * d = host + offset;
++            if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) args.size[a]) & 15) == 0) {
++                for (int64_t i = threadIdx.x; i < args.size[a]/16; i += blockDim.x) {
++                    ((int4 *) d)[i] = ((const int4 *) s)[i];
++                }
++            } else if ((((uintptr_t) s | (uintptr_t) args.size[a]) & 3) == 0) {
++                for (int64_t i = threadIdx.x; i < args.size[a]/4; i += blockDim.x) {
++                    ((int32_t *) d)[i] = ((const int32_t *) s)[i];
++                }
++            } else {
++                for (int64_t i = threadIdx.x; i < args.size[a]; i += blockDim.x) {
++                    d[i] = s[i];
++                }
++            }
++            offset += (args.size[a] + 63) & ~(int64_t) 63;
++        }
++    }
++
++    if (threadIdx.x == 0) {
++        dst[0]            = count;
++        *(int32_t *) host = count;
++        __threadfence_system();
++        mb_dev->req_seq   = seq;
++        __threadfence_system();
++    }
++}
++
++static __global__ void strata_mailbox_wait(
++        ggml_cuda_internal_async::strata_mailbox_slot * mb_dev,
++        const uint32_t target_seq) {
++    if (threadIdx.x != 0) {
++        return;
++    }
++    // Bounded zero-copy spin-wait (~3 us latency) with watchdog cap so GPU never hangs on host abort.
++    const uint64_t max_spins = 100000000ULL;
++    for (uint64_t i = 0; i < max_spins; ++i) {
++        const uint32_t ack = mb_dev->ack_seq;
++        if ((int32_t)(ack - target_seq) >= 0) {
++            __threadfence_system();
++            return;
++        }
++#if __CUDA_ARCH__ >= 700
++        __nanosleep(256);
++#endif
++    }
++}
++
++static bool strata_mailbox_mode_enabled() {
++    static const bool enabled = []() {
++        const char * v = getenv("LLAMA_STRATA_MAILBOX");
++        return v != nullptr && atoi(v) != 0;
++    }();
++    return enabled;
++}
++
++static bool strata_mailbox_ensure_init(ggml_cuda_internal_async & as) {
++    if (as.strata_mailbox_host != nullptr) {
++        return true;
++    }
++    void * host_ptr = nullptr;
++    if (cudaHostAlloc(&host_ptr, sizeof(ggml_cuda_internal_async::strata_mailbox_slot), cudaHostAllocMapped) != cudaSuccess) {
++        return false;
++    }
++    memset(host_ptr, 0, sizeof(ggml_cuda_internal_async::strata_mailbox_slot));
++    void * dev_ptr = nullptr;
++    if (cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0) != cudaSuccess) {
++        cudaFreeHost(host_ptr);
++        return false;
++    }
++    as.strata_mailbox_host = static_cast<ggml_cuda_internal_async::strata_mailbox_slot *>(host_ptr);
++    as.strata_mailbox_dev  = static_cast<ggml_cuda_internal_async::strata_mailbox_slot *>(dev_ptr);
++    return true;
++}
++
+ static void host_call_run(ggml_cuda_internal_async::host_request * req) {
+     req->fn(req->user);
+     req->n_served.fetch_add(1);
+@@ -761,6 +864,28 @@ static void host_call_run(ggml_cuda_internal_async::host_request * req) {
+ 
+ // call the function of the host call that waits for it, if any
+ static void host_call_serve(ggml_cuda_internal_async & as) {
++    if (as.strata_mailbox_host != nullptr && !as.strata_mailbox_queue.empty()) {
++        const size_t q_idx = (size_t)(as.strata_mailbox_served - as.strata_mailbox_base);
++        if (q_idx < as.strata_mailbox_queue.size()) {
++            const uint32_t want_seq = as.strata_mailbox_served + 1;
++            const uint32_t cur_req  = as.strata_mailbox_host->req_seq;
++            std::atomic_thread_fence(std::memory_order_acquire);
++            if ((int32_t)(cur_req - want_seq) >= 0) {
++                ggml_cuda_internal_async::host_request * req = as.strata_mailbox_queue[q_idx];
++                as.strata_mailbox_served = want_seq;
++                if (req != nullptr) {
++                    host_call_run(req);
++                }
++                std::atomic_thread_fence(std::memory_order_release);
++                as.strata_mailbox_host->ack_seq = want_seq;
++                if (q_idx + 1 == as.strata_mailbox_queue.size()) {
++                    as.strata_mailbox_queue.clear();
++                    as.strata_mailbox_base = as.strata_mailbox_served;
++                }
++                return;
++            }
++        }
++    }
+     ggml_cuda_internal_async::host_request * req = as.pending.exchange(nullptr);
+     if (req != nullptr) {
+         host_call_run(req);
+@@ -871,6 +996,22 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+     as.calls.push_back(dst);
+     as.waits.emplace_back(req, n_served);
+ 
++    if (capture == cudaStreamCaptureStatusNone && strata_mailbox_mode_enabled() && strata_mailbox_ensure_init(as)) {
++        const uint32_t seq = ++as.strata_mailbox_next;
++        as.strata_mailbox_queue.push_back(req);
++        host_call_store_mailbox<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data, as.strata_mailbox_dev, seq);
++        CUDA_CHECK(cudaGetLastError());
++
++        if (as.event_call == nullptr) {
++            CUDA_CHECK(cudaEventCreateWithFlags(&as.event_call, cudaEventDisableTiming));
++        }
++        CUDA_CHECK(cudaEventRecord(as.event_call, side));
++
++        strata_mailbox_wait<<<1, 1, 0, side>>>(as.strata_mailbox_dev, seq);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++
+     // a plain launch: the kernel must not start before the function of the call before it has returned
+     host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data);
+     CUDA_CHECK(cudaGetLastError());
+@@ -976,6 +1117,11 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ 
+ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
++    if (strata_mailbox_host != nullptr) {
++        (void) cudaFreeHost(strata_mailbox_host);
++        strata_mailbox_host = nullptr;
++        strata_mailbox_dev  = nullptr;
++    }
+     if (event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(event));
+     }
+diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-ops.cuh
+index b706bec..342821b 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cuh
++++ b/ggml/src/ggml-cuda/internal-ops.cuh
+@@ -34,6 +34,19 @@ struct ggml_cuda_internal_async {
+     std::atomic<host_request *>                     pending{nullptr};
+     std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
+ 
++    // Oflo Strata zero-copy mapped page-locked CUDA mailbox (~3 us CPU/GPU MoE miss sync).
++    struct strata_mailbox_slot {
++        volatile uint32_t req_seq;
++        volatile uint32_t ack_seq;
++        uint32_t          pad[14];
++    };
++    strata_mailbox_slot *              strata_mailbox_host   = nullptr;
++    strata_mailbox_slot *              strata_mailbox_dev    = nullptr;
++    uint32_t                           strata_mailbox_next   = 0;
++    uint32_t                           strata_mailbox_served = 0;
++    uint32_t                           strata_mailbox_base   = 0;
++    std::vector<host_request *>        strata_mailbox_queue;
++
+     ~ggml_cuda_internal_async();
+ };
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 3522cd0..2e3b9aa 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -53,9 +53,23 @@ namespace {
+ // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
+ struct moe_cache_lru {
+     static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
+-    static constexpr float crf_half_life = 128.0f; // tokens
++    static constexpr float crf_half_life = 128.0f; // tokens (LFU-biased retention boosted when LLAMA_STRATA_MAILBOX=1)
+     static constexpr int   n_decay  = 8192; // the decay of a CRF is 0 for the device from this many tokens on
+ 
++    static float effective_half_life() {
++        static const float hl = []() {
++            if (const char * v = getenv("LLAMA_STRATA_CRF_HALF_LIFE"); v != nullptr && *v != '\0') {
++                const float parsed = std::strtof(v, nullptr);
++                if (parsed >= 32.0f && parsed <= 1024.0f) {
++                    return parsed;
++                }
++            }
++            const char * mb = getenv("LLAMA_STRATA_MAILBOX");
++            return (mb != nullptr && atoi(mb) != 0) ? 256.0f : crf_half_life;
++        }();
++        return hl;
++    }
++
+     int32_t n_expert = 0;
+     int32_t n_slots  = 0;
+     int32_t empty    = 0; // slot of the experts that are not cached
+@@ -161,7 +175,7 @@ struct moe_cache_lru {
+ 
+     // the decay of a CRF after d tokens
+     static float decay(int64_t d) {
+-        return std::exp2(-d/crf_half_life);
++        return std::exp2(-d/effective_half_life());
+     }
+ 
+     // an unused key gets 1 because crf[key] is 0 prior to first use

@@ -119,20 +119,19 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "local_agent",
-            "description": "Manage parallel local agents scaled dynamically to live healthy GPU/cluster slots (0 cloud tokens). Actions: start, status, wait (waitMode='any'|'all', <=120s), swarm.",
+            "description": "Manage up to 5 parallel local qwen4 agents (0 cloud tokens). Actions: start, status, wait (waitMode='any'|'all', <=120s), swarm.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["start", "status", "wait", "swarm"], "description": "Agent action." },
                     "tasks": {
                         "type": "array",
-                        "description": "start: parallel agent tasks (dynamically capped by live pooled slots). swarm: one-shot prompts.",
+                        "description": "start: up to 5 agent tasks. swarm: one-shot prompts.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string", "description": "Role name." },
                                 "prompt": { "type": "string", "description": "Task brief." },
-                                "tier": { "type": "string", "enum": ["auto", "fast", "heavy"], "description": "Optional routing tier (auto|fast|heavy)." },
                                 "owns": { "type": "array", "items": { "type": "string" }, "description": "Editable paths/globs." },
                                 "workspace": { "type": "string", "description": "Workspace root." },
                                 "readRoots": { "type": "array", "items": { "type": "string" }, "description": "Extra read-only roots." },
@@ -466,62 +465,13 @@ impl ToolDispatcher {
             .unwrap_or_else(|_| ".".into())
     }
 
-    fn query_live_army_capacity(&self) -> (usize, usize, usize, bool, bool) {
-        use std::io::{Read, Write};
-        use std::net::{SocketAddr, TcpStream};
-
-        let cfg = self.store.load();
-        let cap = cfg.army.sanitized().hard_upper_cap;
-        let fallback = (cfg.slots.resolved_count.max(1) as usize).clamp(1, cap);
-        let addr: SocketAddr = "127.0.0.1:11434".parse().unwrap();
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            let req = b"GET /internal/cluster/pool-stats HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nConnection: close\r\n\r\n";
-            if stream.write_all(req).is_ok() {
-                let mut buf = String::new();
-                if stream.read_to_string(&mut buf).is_ok() {
-                    if let Some((_, body)) = buf.split_once("\r\n\r\n") {
-                        if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
-                            let eff = v
-                                .get("effectiveMaxParallelAgents")
-                                .and_then(Value::as_u64)
-                                .map(|n| n as usize);
-                            let fast = v
-                                .get("fastTierHealthySlots")
-                                .and_then(Value::as_u64)
-                                .map(|n| n as usize)
-                                .unwrap_or(0);
-                            let heavy = v
-                                .get("heavyTierHealthySlots")
-                                .and_then(Value::as_u64)
-                                .map(|n| n as usize)
-                                .unwrap_or(0);
-                            let bp = v
-                                .get("anyBackpressure")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let all_shed = v
-                                .get("allShed")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            if let Some(n) = eff {
-                                return (n.clamp(0, cap), fast, heavy, bp, all_shed);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        (fallback, fallback, fallback, false, false)
-    }
-
     fn max_local_slots(&self) -> usize {
-        let (live, _, _, _, all_shed) = self.query_live_army_capacity();
-        if all_shed {
-            0
+        let cfg = self.store.load();
+        let n = cfg.slots.resolved_count.clamp(1, 8) as usize;
+        if n >= 1 {
+            n
         } else {
-            live.max(1)
+            5
         }
     }
 
@@ -2761,17 +2711,7 @@ impl ToolDispatcher {
                 op: "agent:start".into(),
             };
         }
-        let (max_slots_raw, fast_slots, heavy_slots, backpressure_active, all_shed) =
-            self.query_live_army_capacity();
-        if all_shed || (max_slots_raw == 0 && backpressure_active) {
-            self.record_local_failure("agent:start", args);
-            return ToolCallOutput {
-                is_error: true,
-                text: "Local GPU/cluster pool is shedding under KV/VRAM backpressure (0 slots available); retry shortly or escalate to cloud.".into(),
-                op: "agent:start".into(),
-            };
-        }
-        let max_slots = max_slots_raw.max(1);
+        let max_slots = self.max_local_slots();
         let Some(tasks_arr) = args.get("tasks").and_then(Value::as_array) else {
             return ToolCallOutput {
                 is_error: true,
@@ -2820,15 +2760,6 @@ impl ToolDispatcher {
             let verify_cmd = extract_str_arg(t, &["verifyCommand"]);
             let max_steps = num_usize(t.get("maxSteps"), 60).clamp(1, 100);
             let prompt = extract_str_arg(t, &["prompt"]);
-            let explicit_tier = oflo_core::ModelTier::parse_loose(&extract_str_arg(t, &["tier"]));
-            let resolved_tier = if explicit_tier == oflo_core::ModelTier::Auto {
-                match oflo_core::classify_swarm_brief(&name, "", &prompt) {
-                    oflo_core::SwarmTaskClass::HardCloudOnly => oflo_core::ModelTier::Heavy,
-                    _ => oflo_core::ModelTier::Auto,
-                }
-            } else {
-                explicit_tier
-            };
             let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
             let mut state_obj = json!({
@@ -2836,7 +2767,6 @@ impl ToolDispatcher {
                 "label": label,
                 "name": name,
                 "prompt": prompt,
-                "tier": resolved_tier.as_str(),
                 "owns": owns,
                 "workspace": ws,
                 "callerHarness": caller_harness,
@@ -2916,7 +2846,6 @@ impl ToolDispatcher {
         );
 
         let free_slots = max_slots.saturating_sub(launched.len());
-        let deferred_count = tasks_arr.len().saturating_sub(launched.len());
         let job_ids: Vec<Value> = launched
             .iter()
             .filter_map(|x| x.get("jobId").cloned())
@@ -2924,12 +2853,7 @@ impl ToolDispatcher {
         let payload = json!({
             "jobIds": job_ids,
             "maxSlots": max_slots,
-            "effectiveMaxParallelAgents": max_slots,
-            "fastTierHealthySlots": fast_slots,
-            "heavyTierHealthySlots": heavy_slots,
             "freeSlots": free_slots,
-            "deferredCount": deferred_count,
-            "backpressureActive": backpressure_active,
             "agents": launched,
         });
         ToolCallOutput {
@@ -2961,7 +2885,7 @@ impl ToolDispatcher {
                 })
                 .collect();
             entries.sort_by_key(|b| std::cmp::Reverse(b.1));
-            ids = entries.into_iter().take(max_slots.max(8)).map(|(id, _)| id).collect();
+            ids = entries.into_iter().take(8).map(|(id, _)| id).collect();
         }
         let statuses: Vec<Value> = ids
             .iter()
@@ -3096,10 +3020,9 @@ impl ToolDispatcher {
             };
         }
         let sys_prompt = extract_str_arg(args, &["systemPrompt"]);
-        let swarm_chunk_size = self.max_local_slots().max(1);
         let mut results = Vec::new();
         let mut had_llm_error = false;
-        for (chunk_idx, chunk) in tasks.chunks(swarm_chunk_size).enumerate() {
+        for (chunk_idx, chunk) in tasks.chunks(4).enumerate() {
             let mut futs = Vec::new();
             for (idx, tval) in chunk.iter().enumerate() {
                 let empty = Map::new();
@@ -3107,7 +3030,7 @@ impl ToolDispatcher {
                 let label = {
                     let n = extract_str_arg(t, &["name"]);
                     if n.is_empty() {
-                        format!("local-worker-{}", chunk_idx * swarm_chunk_size + idx + 1)
+                        format!("local-worker-{}", chunk_idx * 4 + idx + 1)
                     } else {
                         n
                     }

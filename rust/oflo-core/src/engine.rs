@@ -1,19 +1,15 @@
-use crate::army::ModelTier;
 use crate::config::{resolve_engine_target_mode, write_atomic, OfloConfigStore};
 use crate::gguf;
 use crate::lan_policy;
 use crate::lan_server::is_process_alive;
 use crate::models::{
-    ActiveModelSelection, EngineKind, EngineTargetMode, GgufHeaderInfo, ModelCapabilityFlags,
-    OfloConfig, OfloRole, RoutingMode, SlotAllocationMode, SlotConfig,
+    ActiveModelSelection, EngineTargetMode, GgufHeaderInfo, ModelCapabilityFlags, OfloConfig,
+    OfloRole, RoutingMode, SlotAllocationMode, SlotConfig,
 };
+use crate::cluster::profiler;
 use crate::ollama::OllamaCatalogService;
 use crate::resilience;
-use crate::slots;
-use crate::tiered_offload::{
-    ExpertProfileStore, HotLayerPriority, ResolvedMemoryTier, TieredOffloadInput,
-    TieredOffloadPlan, TieredOffloadPlanner, TieredOffloadPolicy,
-};
+use crate::strata;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -41,11 +37,7 @@ pub struct EnginePlanOptions {
     pub context_mode_override: Option<crate::models::ContextWindowMode>,
     pub manual_context_tokens_override: Option<i32>,
     pub slot_mode_override: Option<SlotAllocationMode>,
-    pub engine_kind_override: Option<EngineKind>,
-    pub tier_override: Option<ModelTier>,
-    pub tiered_policy_override: Option<TieredOffloadPolicy>,
-    pub hot_layer_priority_override: Option<HotLayerPriority>,
-    pub ram_mb_override: Option<u64>,
+    pub strata_mode_override: Option<crate::strata::StrataMode>,
     pub dry_run: bool,
 }
 
@@ -79,7 +71,7 @@ pub struct EngineRuntimePlan {
     pub engine_config: Value,
     pub wrote_config: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tiered_offload: Option<TieredOffloadPlan>,
+    pub strata_plan: Option<crate::strata::StrataTopologyPlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,8 +177,8 @@ pub fn build_engine_plan_with_options(
 
     let gpu_vram_mb = opts
         .vram_mb_override
-        .unwrap_or_else(slots::probe_local_gpu_total_vram_mb);
-    let free_ram_mb = slots::probe_free_system_ram_mb();
+        .unwrap_or_else(profiler::probe_local_gpu_total_vram_mb);
+    let free_ram_mb = profiler::probe_free_system_ram_mb();
     let engine_dir = opts
         .engine_dir_override
         .clone()
@@ -197,10 +189,6 @@ pub fn build_engine_plan_with_options(
         .unwrap_or_else(|| resolve_models_dir_from_config(config));
     let engine_config_path = engine_dir.join("engine-config.json");
     let engine_config_backup_path = backup_path_for(&engine_config_path);
-
-    let requested_engine_kind = opts
-        .engine_kind_override
-        .unwrap_or_else(|| config.active_model.engine_kind());
 
     let (
         resolved_tag,
@@ -311,7 +299,8 @@ pub fn build_engine_plan_with_options(
         None
     };
 
-    let slot_plan = slots::calculate_slots_with_context(
+    let strata_mode = opts.strata_mode_override.unwrap_or(config.strata_mode);
+    let legacy_slot_plan = strata::calculate_slots_with_context(
         size_bytes,
         gguf_header.as_ref(),
         gpu_vram_mb,
@@ -376,19 +365,127 @@ pub fn build_engine_plan_with_options(
         opts.repo_root_override.as_deref(),
     );
 
-    let engine_mode = match requested_engine_kind {
-        EngineKind::Ollama => "ollama".to_string(),
-        EngineKind::LlamaServer => {
-            if capabilities.can_stage_for_llama_server {
-                "llama-server".to_string()
-            } else {
-                "ollama".to_string()
-            }
-        }
+    let engine_mode = if capabilities.can_stage_for_llama_server {
+        "llama-server".to_string()
+    } else {
+        "ollama".to_string()
     };
-    if let Some(tier) = opts.tier_override {
-        eng_obj.insert("tier".into(), json!(tier.as_str()));
-    }
+
+    // Solve native generalized Strata 3-tier MoE / dense-FFN plan for any GGUF.
+    let strata_plan = if gpu_vram_mb > 0 && size_bytes > 0 {
+        let geom = crate::strata::from_gguf_paths(&resolved_tag, &digest, &gguf_paths)
+            .or_else(|| {
+                gguf_header.as_ref().map(|h| {
+                    crate::strata::from_gguf_header_and_bytes(
+                        &resolved_tag,
+                        &digest,
+                        h,
+                        Some(size_bytes.max(0) as u64),
+                    )
+                })
+            })
+            .unwrap_or_else(|| {
+                let mut g = crate::strata::StrataModelGeometry::default();
+                g.model_id = resolved_tag.clone();
+                g.model_digest = digest.clone();
+                g.total_layers = 32;
+                g.kv_layer_count = 32;
+                g.native_context_length = native_context_length.max(4096) as u32;
+                g.total_model_bytes = size_bytes.max(0) as u64;
+                g.dense_ffn_bytes = ((size_bytes.max(0) as f64) * 0.66).round() as u64;
+                g.dense_attn_shared_bytes = g.total_model_bytes.saturating_sub(g.dense_ffn_bytes);
+                g
+            });
+        let logical_cores = std::thread::available_parallelism()
+            .map(|p| p.get() as u32)
+            .unwrap_or(8);
+        let (ram_total_mb, ram_free_cur) = profiler::probe_total_and_free_ram_mb();
+        let ram_total = ram_total_mb.max(free_ram_mb.max(0) as u64).max(16_384);
+        let ram_free = if ram_free_cur > 0 {
+            ram_free_cur
+        } else {
+            free_ram_mb.max(0) as u64
+        };
+        let is_headless_server = config.role == OfloRole::Host
+            || config.cluster.is_coordinator
+            || config.cluster.node_mode.is_server();
+        let local_node = crate::strata::TopologyNode {
+            node_id: "local".to_string(),
+            host_name: config.machine_name.clone(),
+            lan_ip: "127.0.0.1".to_string(),
+            role: if is_headless_server {
+                crate::cluster::models::ClusterMachineRole::Server
+            } else {
+                crate::cluster::models::ClusterMachineRole::Host
+            },
+            is_local: true,
+            is_online: true,
+            is_headless_server,
+            contribute_hardware: true,
+            gpus: vec![crate::cluster::models::GpuDeviceSpec {
+                index: 0,
+                name: "Local GPU".to_string(),
+                vram_total_mb: gpu_vram_mb as u64,
+                vram_free_mb: gpu_vram_mb as u64,
+                mem_bw_gbps: 768.0,
+                ..Default::default()
+            }],
+            total_ram_mb: ram_total,
+            free_ram_mb: ram_free,
+            ram_peak_gbps: 76.0,
+            ram_gemv_gbps: 50.0,
+            pcie_eff_gbps: 46.0,
+            physical_cores: (logical_cores / 2).max(4),
+            logical_cores,
+            ..Default::default()
+        };
+        let topology = crate::strata::ClusterTopology::solo(local_node);
+        let policy = crate::strata::StrataSolvePolicy {
+            strata_mode,
+            slot_mode,
+            manual_slots: manual_count,
+            kv_cache_type: kv_type.to_string(),
+            context_mode,
+            manual_context_tokens,
+            allow_wifi_backbone_override: config.cluster.allow_wifi_backbone_override,
+            os_is_windows: cfg!(windows),
+        };
+        let caps = crate::strata::probe_binary_caps(&engine_exe);
+        let cal_store = crate::strata::StrataCalibrationStore::load(&state_dir_guess);
+        let model_hash = crate::strata::calibration::fnv1a_hash_str(if !digest.is_empty() {
+            &digest
+        } else {
+            &resolved_tag
+        });
+        let topo_hash = crate::strata::calibration::fnv1a_hash_str(&format!(
+            "{}:{}:{}",
+            gpu_vram_mb, ram_total, is_headless_server
+        ));
+        let cal_entry = cal_store.get(model_hash, topo_hash);
+        Some(crate::strata::solve_topology_plan(
+            &geom,
+            &topology,
+            &policy,
+            &caps,
+            cal_entry,
+        ))
+    } else {
+        None
+    };
+
+    let slot_plan = if let Some(ref sp) = strata_plan {
+        if strata_mode == crate::strata::StrataMode::Auto
+            && sp.fit_tier != crate::strata::StrataFitTier::VramOnly
+        {
+            sp.slot_plan.clone()
+        } else {
+            let mut merged = legacy_slot_plan;
+            merged.strata_summary = Some(sp.summary());
+            merged
+        }
+    } else {
+        legacy_slot_plan
+    };
 
     let prior_tag = eng_obj
         .get("modelTag")
@@ -451,190 +548,7 @@ pub fn build_engine_plan_with_options(
         json!(models_dir.join("blobs").to_string_lossy()),
     );
 
-    let mut slot_plan = slot_plan;
-    let mut tiered_offload: Option<TieredOffloadPlan> = None;
-    if engine_mode == "llama-server" && !gguf_paths.is_empty() {
-        let mut tier_cfg = config.tiered_offload.sanitized();
-        if let Some(p) = opts.tiered_policy_override {
-            tier_cfg.policy = p;
-        }
-        if let Some(ref prio) = opts.hot_layer_priority_override {
-            tier_cfg.hot_layer_priority = prio.clone();
-        }
-        let local_gpus = if let Some(ov_mb) = opts.vram_mb_override {
-            if ov_mb > 0 {
-                vec![crate::cluster::models::GpuDeviceSpec {
-                    index: 0,
-                    name: "CUDA0".to_string(),
-                    vram_total_mb: ov_mb as u64,
-                    vram_free_mb: ov_mb as u64,
-                    mem_bw_gbps: 600.0,
-                    compute_tflops_fp16: 60.0,
-                    pcie_gen: 4,
-                    pcie_lanes: 16,
-                    bw_provenance: "override".to_string(),
-                }]
-            } else {
-                Vec::new()
-            }
-        } else {
-            crate::slots::query_all_nvidia_gpus()
-        };
-        let (ram_total_mb, ram_free_mb) = if let Some(rm) = opts.ram_mb_override {
-            (rm, rm)
-        } else {
-            let (tot, free) = crate::slots::probe_total_and_free_ram_mb();
-            (tot.max(free), free.max(free_ram_mb.max(0) as u64))
-        };
-        let drives = crate::cluster::profiler::probe_fixed_storage_drives(false);
-        let profile_override = ExpertProfileStore::load_for_model(
-            &state_dir_guess,
-            tier_cfg.expert_profile_dir.as_deref(),
-            &resolved_tag,
-        );
-        let model_profile = crate::gguf::build_moe_model_profile_from_paths(
-            &resolved_tag,
-            &gguf_paths,
-        )
-        .unwrap_or_else(|| {
-            let layers = gguf_header
-                .as_ref()
-                .map(|g| g.block_count.max(1) as u32)
-                .unwrap_or(32);
-            let total_b = (size_bytes.max(0) as u64).max(1);
-            crate::cluster::models::MoEModelProfile {
-                model_id: resolved_tag.clone(),
-                architecture: family.clone(),
-                quantization: quant.clone(),
-                total_params_b: gguf_header
-                    .as_ref()
-                    .map(|g| g.param_billions_est)
-                    .unwrap_or(7.0),
-                active_params_b: gguf_header
-                    .as_ref()
-                    .map(|g| g.param_billions_est)
-                    .unwrap_or(7.0),
-                total_layers: layers,
-                kv_layer_count: gguf_header
-                    .as_ref()
-                    .map(|g| g.kv_layer_count.max(1) as u32)
-                    .unwrap_or(layers),
-                embedding_length: gguf_header
-                    .as_ref()
-                    .map(|g| g.embedding_length.max(2048) as u32)
-                    .unwrap_or(4096),
-                expert_count: gguf_header
-                    .as_ref()
-                    .map(|g| g.expert_count.max(0) as u32)
-                    .unwrap_or(0),
-                expert_used_count: gguf_header
-                    .as_ref()
-                    .map(|g| g.expert_used_count.max(0) as u32)
-                    .unwrap_or(0),
-                expert_shared_count: gguf_header
-                    .as_ref()
-                    .map(|g| g.expert_shared_count.max(0) as u32)
-                    .unwrap_or(0),
-                encoder_block_count: gguf_header
-                    .as_ref()
-                    .map(|g| g.encoder_block_count.max(0) as u32)
-                    .unwrap_or(0),
-                has_mtp_tensors: capabilities.supports_draft_mtp,
-                has_engram: gguf_header.as_ref().is_some_and(|g| g.has_engram_tensors),
-                engram_bytes: gguf_header.as_ref().map(|g| g.engram_bytes).unwrap_or(0),
-                engram_tensor_names: gguf_header
-                    .as_ref()
-                    .map(|g| g.engram_tensor_names.clone())
-                    .unwrap_or_default(),
-                total_model_bytes: total_b,
-                routed_expert_bytes: gguf_header
-                    .as_ref()
-                    .map(|g| g.routed_expert_bytes)
-                    .unwrap_or(0),
-                non_expert_bytes: gguf_header
-                    .as_ref()
-                    .map(|g| g.non_expert_bytes)
-                    .filter(|&b| b > 0)
-                    .unwrap_or(total_b),
-                backbone_bytes: total_b,
-                bytes_per_layer_routed: gguf_header
-                    .as_ref()
-                    .map(|g| g.routed_expert_bytes / layers as u64)
-                    .unwrap_or(0),
-                bytes_per_layer_non_expert: total_b / layers as u64,
-                activation_bytes_per_token: 8192,
-                engram_lookup_bytes_per_token: 32_768,
-            }
-        });
-        let logical_cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8);
-        let tier_input = TieredOffloadInput {
-            model: &model_profile,
-            gguf: gguf_header.as_ref(),
-            local_gpus: &local_gpus,
-            ram_total_mb,
-            ram_free_mb,
-            ram_bw_gbps: 80.0,
-            drives: &drives,
-            cluster_nodes: &[],
-            cluster_config: Some(&config.cluster),
-            logical_cores,
-            slot_mode,
-            manual_slots: slots_override.or(Some(manual_count)),
-            requested_kv: opts.kv_cache_type_override.as_deref(),
-            context_mode: opts
-                .context_mode_override
-                .unwrap_or(config.slots.context_mode),
-            manual_context_tokens: opts
-                .manual_context_tokens_override
-                .or(config.slots.manual_context_tokens),
-            config: &tier_cfg,
-            profile_override: profile_override.as_ref(),
-            tier_override: opts.tier_override,
-        };
-        if let Ok(tplan) = TieredOffloadPlanner::solve(&tier_input) {
-            eng_obj.insert("resolvedMemoryTier".into(), json!(tplan.resolved_tier.as_str()));
-            eng_obj.insert("tier".into(), json!(tplan.recommended_army_tier.as_str()));
-            eng_obj.insert("tieredOffload".into(), json!(&tplan));
-            if tplan.resolved_tier != ResolvedMemoryTier::LocalVram {
-                eng_obj.insert("nGpuLayers".into(), json!(tplan.n_gpu_layers));
-                eng_obj.insert("loadMode".into(), json!(tplan.load_mode.as_cli_str()));
-                eng_obj.insert("fitOff".into(), json!(tplan.disable_llama_fit));
-                eng_obj.insert("nParallel".into(), json!(tplan.recommended_slots));
-                eng_obj.insert("ctxTotal".into(), json!(tplan.recommended_ctx_total));
-                eng_obj.insert("kvUnifiedPerSlot".into(), json!(tplan.recommended_ctx_per_slot));
-                eng_obj.insert("kvType".into(), json!(tplan.recommended_kv_type));
-                eng_obj.insert("specType".into(), json!(tplan.recommended_spec_type));
-                if let Some(dmax) = tplan.spec_draft_n_max {
-                    eng_obj.insert("specDraftNMax".into(), json!(dmax));
-                }
-                eng_obj.insert("threads".into(), json!(tplan.decode_threads));
-                eng_obj.insert("threadsBatch".into(), json!(tplan.batch_threads));
-                if !tplan.tensor_overrides.is_empty() {
-                    eng_obj.insert("tensorOverrides".into(), json!(tplan.tensor_overrides));
-                } else {
-                    eng_obj.remove("tensorOverrides");
-                }
-                if !tplan.device_order.is_empty() {
-                    eng_obj.insert("deviceOrder".into(), json!(tplan.device_order));
-                }
-                if let Some(ref sm) = tplan.split_mode {
-                    eng_obj.insert("splitMode".into(), json!(sm));
-                }
-                if let Some(ref ts) = tplan.tensor_split {
-                    eng_obj.insert("tensorSplit".into(), json!(ts));
-                }
-                slot_plan.resolved_count = tplan.recommended_slots;
-                slot_plan.kv_per_slot_tokens = tplan.recommended_ctx_per_slot;
-                slot_plan.ctx_total_tokens = tplan.recommended_ctx_total;
-                slot_plan.kv_cache_type = tplan.recommended_kv_type.clone();
-            }
-            tiered_offload = Some(tplan);
-        }
-    }
-
-    let engine_config = Value::Object(eng_obj);
+    let mut engine_config = Value::Object(eng_obj);
     let primary_model_path = if gguf_paths.len() == 1 {
         gguf_paths[0].clone()
     } else {
@@ -644,6 +558,15 @@ pub fn build_engine_plan_with_options(
             .to_string_lossy()
             .into_owned()
     };
+    if let Some(ref sp) = strata_plan {
+        if strata_mode == crate::strata::StrataMode::Auto
+            && sp.fit_tier != crate::strata::StrataFitTier::VramOnly
+        {
+            crate::strata::apply_plan_to_engine_config(sp, &primary_model_path, &mut engine_config);
+        } else if let Some(obj) = engine_config.as_object_mut() {
+            obj.insert("strataSummary".into(), json!(sp.summary()));
+        }
+    }
     let llama_server_args =
         build_llama_server_args(&engine_config, &engine_host, engine_port, &primary_model_path);
 
@@ -680,7 +603,7 @@ pub fn build_engine_plan_with_options(
         llama_server_args,
         engine_config,
         wrote_config,
-        tiered_offload,
+        strata_plan,
     })
 }
 
@@ -712,11 +635,6 @@ pub fn build_llama_server_args(
 ) -> Vec<String> {
     let log_verbosity = cfg.get("logVerbosity").and_then(Value::as_i64).unwrap_or(1);
     let load_mode = cfg.get("loadMode").and_then(Value::as_str).unwrap_or("none");
-    let n_gpu_layers = cfg
-        .get("nGpuLayers")
-        .and_then(Value::as_i64)
-        .unwrap_or(999)
-        .clamp(0, 999);
     let n_parallel = cfg.get("nParallel").and_then(Value::as_i64).unwrap_or(4);
     let ctx_total = cfg
         .get("ctxTotal")
@@ -729,7 +647,7 @@ pub fn build_llama_server_args(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let raw_kv_type = cfg.get("kvType").and_then(Value::as_str).unwrap_or("q8_0");
-    let kv_type = slots::resolve_concrete_kv_fallback(Some(raw_kv_type), None);
+    let kv_type = strata::resolve_concrete_kv_fallback(Some(raw_kv_type), None);
     let slot_sim = cfg
         .get("slotPromptSimilarity")
         .and_then(Value::as_f64)
@@ -749,7 +667,7 @@ pub fn build_llama_server_args(
         "--log-verbosity".into(),
         log_verbosity.to_string(),
         "-ngl".into(),
-        n_gpu_layers.to_string(),
+        "999".into(),
         "-np".into(),
         n_parallel.to_string(),
         "-c".into(),
@@ -874,7 +792,6 @@ pub fn build_llama_server_args(
 
     // LAN Cluster pooling & speculative draft extensions (--rpc MUST precede --device so
     // llama.cpp registers RPC0..RPCn backends before validating --device names!)
-    let mut emitted_fit_off = false;
     if let Some(rpc_val) = cfg.get("rpcEndpoints") {
         let joined = match rpc_val {
             Value::String(s) => s.trim().to_string(),
@@ -894,12 +811,7 @@ pub fn build_llama_server_args(
             // physics-calculated --device / --tensor-split topology (avoids 160s repeated RPC retries).
             a.push("--fit".into());
             a.push("off".into());
-            emitted_fit_off = true;
         }
-    }
-    if !emitted_fit_off && cfg.get("fitOff").and_then(Value::as_bool).unwrap_or(false) {
-        a.push("--fit".into());
-        a.push("off".into());
     }
     if let Some(dev_val) = cfg.get("deviceOrder") {
         let joined = match dev_val {
@@ -970,6 +882,62 @@ pub fn build_llama_server_args(
     {
         a.push("--model-draft".into());
         a.push(draft_model.to_string());
+    }
+    // Strata 3-tier MoE / dense-FFN offload flags (verified against b13642+)
+    let mut strata_offload_active = false;
+    if let Some(lazy) = cfg
+        .get("lazyMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto")
+    {
+        if !(lazy == "on" && load_mode == "dio") {
+            a.push("--lazy-mode".into());
+            a.push(lazy.to_string());
+        }
+    }
+    if cfg.get("allCpuMoe").and_then(Value::as_bool).unwrap_or(false) {
+        a.push("-cmoe".into());
+        strata_offload_active = true;
+    } else if let Some(nc) = cfg.get("nCpuMoe").and_then(Value::as_u64).filter(|&n| n > 0) {
+        a.push("-ncmoe".into());
+        a.push(nc.to_string());
+        strata_offload_active = true;
+    } else if let Some(nf) = cfg.get("nCpuFfn").and_then(Value::as_u64).filter(|&n| n > 0) {
+        a.push("-ncffn".into());
+        a.push(nf.to_string());
+        strata_offload_active = true;
+    }
+    if let Some(per_dev) = cfg.get("moeCachePerDeviceMiB").and_then(Value::as_array) {
+        let joined: Vec<String> = per_dev
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|n| n.to_string())
+            .collect();
+        if !joined.is_empty() {
+            a.push("--moe-cache-mib".into());
+            a.push(joined.join(","));
+            strata_offload_active = true;
+        }
+    } else if let Some(mib) = cfg.get("moeCacheMiB").and_then(Value::as_u64).filter(|&n| n > 0) {
+        a.push("--moe-cache-mib".into());
+        a.push(mib.to_string());
+        strata_offload_active = true;
+    }
+    if let Some(share) = cfg
+        .get("moeCacheCpuShare")
+        .and_then(Value::as_f64)
+        .filter(|&f| f > 0.0 && f <= 1.0)
+    {
+        a.push("--moe-cache-cpu-share".into());
+        a.push(format!("{share:.2}"));
+    }
+    if cfg.get("strataMailbox").and_then(Value::as_bool).unwrap_or(false) {
+        a.push("--strata-mailbox".into());
+    }
+    if strata_offload_active && !a.iter().any(|x| x == "--fit") {
+        a.push("--fit".into());
+        a.push("off".into());
     }
     if let Some(api_key) = cfg
         .get("apiKey")
@@ -1480,25 +1448,62 @@ pub async fn start_verifyd_for_speculative(
         .map_err(|e| format!("open {}: {e}", log_path.display()))?;
     let err_file = out_file.try_clone().map_err(|e| e.to_string())?;
 
+    let mut verifyd_args = vec![
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        verifyd_port.to_string(),
+        "--llama-lib-dir".to_string(),
+        llama_lib_dir.to_string_lossy().into_owned(),
+        "--model".to_string(),
+        model_path.clone(),
+        "--n-gpu-layers".to_string(),
+        "999".to_string(),
+        "--n-ctx".to_string(),
+        ctx_size.to_string(),
+        "--n-batch".to_string(),
+        "512".to_string(),
+        "--n-seq-max".to_string(),
+        "2".to_string(),
+    ];
+    if let Some(lm) = cfg_val.get("strataLoadMode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        verifyd_args.push("--load-mode".to_string());
+        verifyd_args.push(lm.to_string());
+    }
+    if let Some(arr) = cfg_val.get("rpcEndpoints").and_then(Value::as_array) {
+        let eps: Vec<&str> = arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
+        if !eps.is_empty() {
+            verifyd_args.push("--rpc".to_string());
+            verifyd_args.push(eps.join(","));
+            if let Some(devs) = cfg_val.get("deviceOrder").and_then(Value::as_array) {
+                let ds: Vec<&str> = devs.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
+                if !ds.is_empty() {
+                    verifyd_args.push("--device".to_string());
+                    verifyd_args.push(ds.join(","));
+                }
+            }
+            if let Some(sm) = cfg_val.get("splitMode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                verifyd_args.push("--split-mode".to_string());
+                verifyd_args.push(sm.to_string());
+            }
+            if let Some(ts) = cfg_val.get("tensorSplit").and_then(Value::as_array) {
+                let parts: Vec<String> = ts.iter().filter_map(Value::as_f64).map(|v| format!("{v:.4}")).collect();
+                if !parts.is_empty() {
+                    verifyd_args.push("--tensor-split".to_string());
+                    verifyd_args.push(parts.join(","));
+                }
+            }
+        }
+    }
+    if let Some(ots) = cfg_val.get("strataTensorOverrides").and_then(Value::as_array) {
+        for ot in ots.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+            verifyd_args.push("-ot".to_string());
+            verifyd_args.push(ot.to_string());
+        }
+    }
+
     let mut cmd = Command::new(&verifyd_exe);
-    cmd.args([
-        "--host",
-        "127.0.0.1",
-        "--port",
-        &verifyd_port.to_string(),
-        "--llama-lib-dir",
-        &llama_lib_dir.to_string_lossy(),
-        "--model",
-        &model_path,
-        "--n-gpu-layers",
-        "999",
-        "--n-ctx",
-        &ctx_size.to_string(),
-        "--n-batch",
-        "512",
-        "--n-seq-max",
-        "2",
-    ])
+    cmd.args(&verifyd_args)
     .current_dir(&llama_lib_dir)
     .env("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")
     .stdin(Stdio::null())
@@ -1526,12 +1531,9 @@ pub async fn start_verifyd_for_speculative(
     match wait_res {
         Ok(true) => {
             // Confirm `available: true` in JSON response.
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
-            let avail = client
+            let avail = shared_health_http_client()
                 .get(&health_url)
+                .timeout(Duration::from_secs(2))
                 .send()
                 .await
                 .ok()
@@ -1719,12 +1721,14 @@ pub async fn start_engine_stack(
 ) -> Result<EngineStackStartResult, String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
     let staged_model_path = stage_model_shards_atomic(engine_dir, plan)?;
+
     if !plan.engine_exe.is_file() {
         return Err(format!(
             "llama-server executable not found at '{}'.",
             plan.engine_exe.display()
         ));
     }
+
     let engine_pid = spawn_llama_server_configured(
         state_dir,
         &plan.engine_exe,
@@ -1733,9 +1737,8 @@ pub async fn start_engine_stack(
         plan.engine_port,
         &staged_model_path,
     )?;
-    let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
-    let engine_label = "llama-server";
 
+    let engine_health_url = format!("http://127.0.0.1:{}/health", plan.engine_port);
     let engine_healthy =
         match wait_for_health_or_exit(&engine_health_url, Some(engine_pid), Duration::from_secs(90))
             .await
@@ -1744,7 +1747,7 @@ pub async fn start_engine_stack(
             Ok(false) => {
                 kill_pid_best_effort(engine_pid);
                 return Err(format!(
-                    "{engine_label} (PID {engine_pid}) failed health probe at {engine_health_url} within 90s."
+                    "llama-server (PID {engine_pid}) failed health probe at {engine_health_url} within 90s."
                 ));
             }
             Err(e) => {
@@ -1820,7 +1823,7 @@ pub async fn start_engine_stack(
         engine_healthy,
         router_healthy,
         message: format!(
-            "Started {engine_label} (PID {engine_pid}, :{}) + jstack-router (PID {router_pid}, :{}).",
+            "Started llama-server (PID {engine_pid}, :{}) + jstack-router (PID {router_pid}, :{}).",
             plan.engine_port, plan.router_port
         ),
     })
@@ -2482,16 +2485,10 @@ fn read_new_log_tail_since(log_path: &Path, start_offset: u64, max_lines: usize)
 }
 
 async fn is_jstack_router_healthy(router_port: u16) -> bool {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(900))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
     let url = format!("http://127.0.0.1:{router_port}/router/health");
-    client
+    shared_health_http_client()
         .get(&url)
+        .timeout(Duration::from_millis(900))
         .send()
         .await
         .is_ok_and(|r| r.status().is_success())
@@ -2583,12 +2580,9 @@ pub async fn reconfigure_rpc_pool_atomic_with_options(
             let url = router_url.clone();
             async move {
                 if let Some(u) = url {
-                    let client = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(2))
-                        .build()
-                        .unwrap_or_else(|_| reqwest::Client::new());
-                    let _ = client
+                    let _ = shared_health_http_client()
                         .post(&u)
+                        .timeout(Duration::from_secs(2))
                         .json(&json!({
                             "rpcReconfiguring": reconfiguring,
                             "holdTimeoutMs": hold_timeout_ms
@@ -3181,6 +3175,12 @@ pub fn run_doctor_with_options(
 // ============================================================================
 
 pub fn resolve_llama_server_exe(engine_dir: &Path) -> PathBuf {
+    if let Ok(env_strata) = env::var("OFLO_STRATA_LLAMA_SERVER_EXE") {
+        let p = PathBuf::from(env_strata.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
     if let Ok(env_exe) = env::var("OFLO_LLAMA_SERVER_EXE") {
         let p = PathBuf::from(env_exe.trim());
         if p.is_file() {
@@ -3193,6 +3193,7 @@ pub fn resolve_llama_server_exe(engine_dir: &Path) -> PathBuf {
         "llama-server"
     };
     let mut candidates = vec![
+        engine_dir.join("strata").join(exe_name),
         engine_dir.join(exe_name),
         engine_dir.join("bin").join(exe_name),
     ];

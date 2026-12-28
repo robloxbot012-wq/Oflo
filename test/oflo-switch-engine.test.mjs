@@ -110,6 +110,30 @@ describe("Oflo switch-engine staging & capability gating", () => {
       assert.ok(argsMtpAndMatchingLora.includes("--spec-type"), "MTP model should enable draft-mtp");
       assert.equal(argsMtpAndMatchingLora[argsMtpAndMatchingLora.indexOf("--spec-type") + 1], "draft-mtp");
       assert.ok(argsMtpAndMatchingLora.includes("--lora-scaled"), "Digest-matched LoRA should attach");
+
+      // Rust-solved Strata resolvedLlamaServerArgs pass-through preserves all Strata flags verbatim.
+      const resolved = buildLlamaServerArgs(
+        {
+          resolvedLlamaServerArgs: [
+            "--host", "127.0.0.1",
+            "--port", "11436",
+            "--model", "old.gguf",
+            "-ngl", "999",
+            "-cmoe",
+            "--moe-cache-mib", "18773",
+            "--moe-cache-cpu-share", "0.52",
+            "--load-mode", "dio",
+            "--fit", "off",
+          ],
+        },
+        "127.0.0.1",
+        11438,
+        modelFile
+      );
+      assert.ok(resolved.includes("-cmoe"));
+      assert.equal(resolved[resolved.indexOf("--moe-cache-mib") + 1], "18773");
+      assert.equal(resolved[resolved.indexOf("--port") + 1], "11438");
+      assert.equal(resolved[resolved.indexOf("--model") + 1], modelFile);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

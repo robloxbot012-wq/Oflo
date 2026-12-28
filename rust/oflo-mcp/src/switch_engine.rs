@@ -3,8 +3,8 @@ use oflo_core::engine::{
     switch_engine_atomic_with_recovery, EnginePlanOptions, EngineRuntimePlan,
 };
 use oflo_core::{
-    ActiveModelSelection, ContextWindowMode, EngineKind, HotLayerPriority, ModelTier,
-    OfloConfigStore, OllamaCatalogService, SlotAllocationMode, TieredOffloadPolicy,
+    ActiveModelSelection, ContextWindowMode, OfloConfigStore, OllamaCatalogService,
+    SlotAllocationMode,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -15,16 +15,12 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct SwitchEngineOptions {
     pub model_tag: String,
-    pub engine_kind: Option<EngineKind>,
-    pub tier: Option<ModelTier>,
-    pub tiered_policy: Option<TieredOffloadPolicy>,
-    pub hot_layer_priority: Option<HotLayerPriority>,
-    pub ram_mb_override: Option<u64>,
     pub slot_mode: Option<SlotAllocationMode>,
     pub manual_slots: Option<i32>,
     pub kv_cache_type: Option<String>,
     pub context_mode: Option<ContextWindowMode>,
     pub manual_context_tokens: Option<i32>,
+    pub strata_mode: Option<oflo_core::StrataMode>,
     pub dry_run: bool,
     pub engine_dir_override: Option<PathBuf>,
     pub models_dir_override: Option<PathBuf>,
@@ -37,16 +33,12 @@ pub fn parse_engine_args(
     usage: &str,
 ) -> Result<SwitchEngineOptions, String> {
     let mut model_tag = String::new();
-    let mut engine_kind: Option<EngineKind> = None;
-    let mut tier: Option<ModelTier> = None;
-    let mut tiered_policy: Option<TieredOffloadPolicy> = None;
-    let mut hot_layer_priority: Option<HotLayerPriority> = None;
-    let mut ram_mb_override: Option<u64> = None;
     let mut slot_mode: Option<SlotAllocationMode> = None;
     let mut manual_slots: Option<i32> = None;
     let mut kv_cache_type: Option<String> = None;
     let mut context_mode: Option<ContextWindowMode> = None;
     let mut manual_context_tokens: Option<i32> = None;
+    let mut strata_mode: Option<oflo_core::StrataMode> = None;
     let mut dry_run = false;
     let mut engine_dir_override = None;
     let mut models_dir_override = None;
@@ -56,36 +48,6 @@ pub fn parse_engine_args(
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "--engine" | "-e" => {
-                i += 1;
-                if i < args.len() {
-                    engine_kind = Some(EngineKind::parse_loose(&args[i]));
-                }
-            }
-            "--tier" => {
-                i += 1;
-                if i < args.len() {
-                    tier = Some(ModelTier::parse_loose(&args[i]));
-                }
-            }
-            "--policy" => {
-                i += 1;
-                if i < args.len() {
-                    tiered_policy = Some(TieredOffloadPolicy::parse_loose(&args[i]));
-                }
-            }
-            "--priority" => {
-                i += 1;
-                if i < args.len() {
-                    hot_layer_priority = Some(HotLayerPriority::parse_loose(&args[i]));
-                }
-            }
-            "--ram-mb" => {
-                i += 1;
-                if i < args.len() {
-                    ram_mb_override = args[i].trim().parse::<u64>().ok();
-                }
-            }
             "--model" | "-m" => {
                 i += 1;
                 if i < args.len() {
@@ -117,6 +79,17 @@ pub fn parse_engine_args(
             }
             "--dry-run" => {
                 dry_run = true;
+            }
+            "--strata" => {
+                i += 1;
+                if i < args.len() {
+                    strata_mode = Some(oflo_core::StrataMode::parse_loose(&args[i]));
+                }
+            }
+            other if other.starts_with("--strata=") => {
+                strata_mode = Some(oflo_core::StrataMode::parse_loose(
+                    &other["--strata=".len()..],
+                ));
             }
             "--engine-dir" => {
                 i += 1;
@@ -165,22 +138,6 @@ pub fn parse_engine_args(
                     models_dir_override = Some(PathBuf::from(v));
                 }
             }
-            other if other.starts_with("--engine=") => {
-                engine_kind = Some(EngineKind::parse_loose(&other["--engine=".len()..]));
-            }
-            other if other.starts_with("--tier=") => {
-                tier = Some(ModelTier::parse_loose(&other["--tier=".len()..]));
-            }
-            other if other.starts_with("--policy=") => {
-                tiered_policy = Some(TieredOffloadPolicy::parse_loose(&other["--policy=".len()..]));
-            }
-            other if other.starts_with("--priority=") => {
-                hot_layer_priority =
-                    Some(HotLayerPriority::parse_loose(&other["--priority=".len()..]));
-            }
-            other if other.starts_with("--ram-mb=") => {
-                ram_mb_override = other["--ram-mb=".len()..].trim().parse::<u64>().ok();
-            }
             other if other.starts_with("--vram-mb=") => {
                 vram_mb_override = other["--vram-mb=".len()..].trim().parse::<i64>().ok();
             }
@@ -198,16 +155,12 @@ pub fn parse_engine_args(
 
     Ok(SwitchEngineOptions {
         model_tag,
-        engine_kind,
-        tier,
-        tiered_policy,
-        hot_layer_priority,
-        ram_mb_override,
         slot_mode,
         manual_slots,
         kv_cache_type,
         context_mode,
         manual_context_tokens,
+        strata_mode,
         dry_run,
         engine_dir_override,
         models_dir_override,
@@ -281,11 +234,7 @@ fn to_engine_plan_options(store: &OfloConfigStore, opts: &SwitchEngineOptions) -
         context_mode_override: opts.context_mode,
         manual_context_tokens_override: opts.manual_context_tokens,
         slot_mode_override: opts.slot_mode,
-        engine_kind_override: opts.engine_kind,
-        tier_override: opts.tier,
-        tiered_policy_override: opts.tiered_policy,
-        hot_layer_priority_override: opts.hot_layer_priority.clone(),
-        ram_mb_override: opts.ram_mb_override,
+        strata_mode_override: opts.strata_mode,
         dry_run: opts.dry_run,
     }
 }
@@ -355,7 +304,6 @@ fn plan_to_dry_run_json(plan: &EngineRuntimePlan) -> Value {
         "engineExe": plan.engine_exe,
         "routerExe": plan.router_exe,
         "llamaServerArgs": plan.llama_server_args,
-        "tieredOffload": plan.tiered_offload,
     })
 }
 
@@ -390,14 +338,11 @@ pub async fn run_cli(args: &[String]) -> i32 {
     }
 
     let catalog = OllamaCatalogService::new(Arc::clone(&store));
-
     let has_extended_overrides = opts.models_dir_override.is_some()
         || opts.vram_mb_override.is_some()
         || opts.kv_cache_type.is_some()
         || opts.context_mode.is_some()
         || opts.manual_context_tokens.is_some()
-        || opts.engine_kind.is_some()
-        || opts.tier.is_some()
         || opts.slot_mode == Some(SlotAllocationMode::Auto);
 
     let outcome_res = if !has_extended_overrides {

@@ -42,8 +42,29 @@ public enum VramFitStatus
     FitsVram,
     TightReducedCtx,
     CpuOffloadRisk,
-    UnknownHardware
+    UnknownHardware,
+    StrataTiered,
+    ClusterPooled
 }
+
+public sealed record StrataPlanSummary(
+    [property: JsonPropertyName("fitTier")] string FitTier = "vramOnly",
+    [property: JsonPropertyName("badgeLabel")] string BadgeLabel = "VRAM",
+    [property: JsonPropertyName("primaryHostName")] string PrimaryHostName = "",
+    [property: JsonPropertyName("isServerPrimary")] bool IsServerPrimary = true,
+    [property: JsonPropertyName("predictedDecodeTps")] double PredictedDecodeTps = 0.0,
+    [property: JsonPropertyName("predictedMtpTps")] double PredictedMtpTps = 0.0,
+    [property: JsonPropertyName("predictedFloorTps")] double PredictedFloorTps = 0.0,
+    [property: JsonPropertyName("predictedPrefill2kTps")] double PredictedPrefill2kTps = 0.0,
+    [property: JsonPropertyName("predictedTtft2kMs")] double PredictedTtft2kMs = 0.0,
+    [property: JsonPropertyName("vramHitRate")] double VramHitRate = 1.0,
+    [property: JsonPropertyName("ramHitRate")] double RamHitRate = 0.0,
+    [property: JsonPropertyName("nvmeMissRate")] double NvmeMissRate = 0.0,
+    [property: JsonPropertyName("moeCacheMib")] ulong MoeCacheMib = 0,
+    [property: JsonPropertyName("remoteLayers")] uint RemoteLayers = 0,
+    [property: JsonPropertyName("bottleneckTier")] string BottleneckTier = "vram",
+    [property: JsonPropertyName("provenance")] string Provenance = "modeled"
+);
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum TrainingMethod
@@ -180,6 +201,7 @@ public sealed record OfloConfig
     [JsonPropertyName("lastKnownLanHost")] public LanHostBinding? LastKnownLanHost { get; init; }
     [JsonPropertyName("activeModel")] public ActiveModelSelection ActiveModel { get; init; } = ActiveModelSelection.Empty;
     [JsonPropertyName("slots")] public SlotConfig Slots { get; init; } = SlotConfig.DefaultAuto;
+    [JsonPropertyName("strataMode")] public string StrataMode { get; init; } = "auto";
     [JsonPropertyName("training")] public TrainingSelectionConfig Training { get; init; } = TrainingSelectionConfig.Default;
     [JsonPropertyName("routing")] public RoutingPolicyConfig Routing { get; set; } = new();
     [JsonPropertyName("ollamaModelsDir")] public string OllamaModelsDir { get; init; } = "";
@@ -188,37 +210,9 @@ public sealed record OfloConfig
     [JsonPropertyName("optedOutHarnesses")] public List<string> OptedOutHarnesses { get; init; } = new();
     [JsonPropertyName("serverMode")] public ServerModeConfig ServerMode { get; init; } = ServerModeConfig.Default;
     [JsonPropertyName("cluster")] public ClusterConfigDto Cluster { get; init; } = ClusterConfigDto.Default;
-    [JsonPropertyName("army")] public ArmyConfigDto Army { get; init; } = ArmyConfigDto.Default;
-    [JsonPropertyName("tieredOffload")] public TieredOffloadConfigDto TieredOffload { get; init; } = TieredOffloadConfigDto.Default;
     [JsonPropertyName("updatedUtc")] public DateTimeOffset UpdatedUtc { get; init; } = DateTimeOffset.UtcNow;
 
     public static OfloConfig Default { get; } = new();
-}
-
-public sealed record TieredOffloadConfigDto
-{
-    [JsonPropertyName("policy")] public string Policy { get; init; } = "auto";
-    [JsonPropertyName("vramReserveMb")] public ulong VramReserveMb { get; init; } = 1024;
-    [JsonPropertyName("safeRamFraction")] public double SafeRamFraction { get; init; } = 0.75;
-    [JsonPropertyName("ramBudgetMbOverride")] public ulong? RamBudgetMbOverride { get; init; }
-    [JsonPropertyName("adaptiveKv")] public bool AdaptiveKv { get; init; } = true;
-    [JsonPropertyName("autoSpeculative")] public bool AutoSpeculative { get; init; } = true;
-    [JsonPropertyName("enableMultiGpuCudaSplit")] public bool EnableMultiGpuCudaSplit { get; init; } = true;
-    [JsonPropertyName("enableClusterRpcEscalation")] public bool EnableClusterRpcEscalation { get; init; } = true;
-
-    public static TieredOffloadConfigDto Default { get; } = new();
-}
-
-public sealed record ArmyConfigDto
-{
-    [JsonPropertyName("dynamicScaling")] public bool DynamicScaling { get; init; } = true;
-    [JsonPropertyName("hardUpperCap")] public int HardUpperCap { get; init; } = 32;
-    [JsonPropertyName("kvSoftThrottlePct")] public float KvSoftThrottlePct { get; init; } = 80f;
-    [JsonPropertyName("kvShedPct")] public float KvShedPct { get; init; } = 92f;
-    [JsonPropertyName("vramHeadroomFloorMb")] public ulong VramHeadroomFloorMb { get; init; } = 1024;
-    [JsonPropertyName("defaultTier")] public string DefaultTier { get; init; } = "auto";
-
-    public static ArmyConfigDto Default { get; } = new();
 }
 
 public sealed record ServerModeConfig
@@ -366,12 +360,13 @@ public sealed record SlotConfig(
     [property: JsonPropertyName("rationale")] string Rationale,
     [property: JsonPropertyName("resolvedKvCacheType")] string ResolvedKvCacheType = "",
     [property: JsonPropertyName("contextMode")] ContextWindowMode ContextMode = ContextWindowMode.Auto,
-    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null
+    [property: JsonPropertyName("manualContextTokens")] int? ManualContextTokens = null,
+    [property: JsonPropertyName("strataSummary"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StrataPlanSummary? StrataSummary = null
 )
 {
     [JsonIgnore]
     public string EffectiveKvCacheType =>
-        Domain.VramSlotCalculator.ResolveConcreteKvFallback(ResolvedKvCacheType, KvCacheType);
+        Domain.StrataPlanClient.ResolveConcreteKvFallback(ResolvedKvCacheType, KvCacheType);
 
     public static SlotConfig DefaultAuto { get; } = new(
         SlotAllocationMode.Auto,

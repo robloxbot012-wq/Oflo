@@ -534,6 +534,21 @@
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="332"/>
                                     </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
+                                        <TextBlock Text="Strata 3-Tier Engine" Style="{DynamicResource TypeBody}" FontWeight="SemiBold"/>
+                                        <TextBlock x:Name="StrataModeHintText"
+                                                   Text="Auto streams oversized MoE/dense models across Server PC VRAM, RAM, NVMe, and wired RPC."
+                                                   Style="{DynamicResource TypeCaption}"
+                                                   Margin="0,1,0,0"/>
+                                    </StackPanel>
+                                    <controls:SegmentedControl x:Name="StrataModeSegmented" Grid.Column="1" HorizontalAlignment="Stretch"/>
+                                </Grid>
+
+                                <Grid Margin="0,12,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="332"/>
+                                    </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="Subagent Slot Sizing" Style="{DynamicResource TypeBody}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,14,0"/>
                                     <controls:SegmentedControl x:Name="SlotModeSegmented" Grid.Column="1" HorizontalAlignment="Stretch"/>
                                 </Grid>

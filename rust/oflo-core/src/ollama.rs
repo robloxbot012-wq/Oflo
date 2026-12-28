@@ -1,7 +1,8 @@
+use crate::cluster::profiler;
 use crate::config::OfloConfigStore;
 use crate::gguf;
 use crate::models::{ModelPullState, OllamaModelDescriptor, SlotAllocationMode};
-use crate::slots;
+use crate::strata;
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -188,7 +189,7 @@ impl OllamaCatalogService {
         let effective_vram = if gpu_total_vram_mb > 0 {
             gpu_total_vram_mb
         } else {
-            slots::probe_local_gpu_total_vram_mb()
+            profiler::probe_local_gpu_total_vram_mb()
         };
 
         let mut by_tag: std::collections::BTreeMap<String, OllamaModelDescriptor> =
@@ -251,7 +252,7 @@ impl OllamaCatalogService {
         let effective_vram = if gpu_total_vram_mb > 0 {
             gpu_total_vram_mb
         } else {
-            slots::probe_local_gpu_total_vram_mb()
+            profiler::probe_local_gpu_total_vram_mb()
         };
 
         let mut by_tag: std::collections::BTreeMap<String, OllamaModelDescriptor> =
@@ -1020,7 +1021,7 @@ async fn fetch_live_ollama_models(
             .map(|g| g.context_length)
             .or_else(|| show.as_ref().map(|s| s.context_length).filter(|c| *c > 0))
             .unwrap_or(32768);
-        let auto_slot = slots::calculate_slots(
+        let auto_slot = strata::calculate_slots(
             entry.size_bytes,
             gguf_info.as_ref(),
             gpu_total_vram_mb,
@@ -1092,7 +1093,7 @@ fn merge_descriptor(
     {
         existing.quant = live.quant.clone();
     }
-    existing.auto_slot_preview = slots::calculate_slots(
+    existing.auto_slot_preview = strata::calculate_slots(
         existing.size_bytes,
         existing.gguf.as_ref(),
         gpu_total_vram_mb,
@@ -1248,7 +1249,7 @@ pub fn parse_manifest_file(
     };
 
     let native_ctx = gguf_info.as_ref().map(|g| g.context_length).unwrap_or(32768);
-    let auto_slot = slots::calculate_slots(
+    let auto_slot = strata::calculate_slots(
         total_bytes,
         gguf_info.as_ref(),
         gpu_total_vram_mb,

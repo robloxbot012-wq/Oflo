@@ -139,7 +139,7 @@ pub async fn stream_file_response(
             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "ok": false, "error": e.to_string() }))).into_response();
         }
     }
-    const RESPONSE_CHUNK_BYTES: usize = 256 * 1024;
+    const RESPONSE_CHUNK_BYTES: usize = 1024 * 1024;
     let body_stream = stream::unfold((file, content_len), |(mut f, rem)| async move {
         if rem == 0 {
             return None;
@@ -926,20 +926,25 @@ pub async fn download_file_resumable<F: FnMut(u64, u64)>(
     expected_sha256: &str, expected_total_bytes: u64, mut on_progress: F,
 ) -> Result<u64, String> {
     if dest_path.is_file() {
-        let dest_for_hash = dest_path.to_path_buf();
-        let matches = tokio::task::spawn_blocking(move || streaming_file_sha256(&dest_for_hash))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .is_some_and(|(sha, len)| {
-                sha.eq_ignore_ascii_case(expected_sha256)
-                    && (expected_total_bytes == 0 || len == expected_total_bytes)
-            });
-        if matches {
-            let len = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(expected_total_bytes);
-            cleanup_stale_part_files(dest_path, None);
-            on_progress(len, expected_total_bytes);
-            return Ok(len);
+        let meta_len = fs::metadata(dest_path).map(|m| m.len()).ok();
+        let size_plausible = expected_total_bytes == 0
+            || meta_len.is_some_and(|l| l == expected_total_bytes);
+        if size_plausible {
+            let dest_for_hash = dest_path.to_path_buf();
+            let verified_len = tokio::task::spawn_blocking(move || streaming_file_sha256(&dest_for_hash))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|(sha, len)| {
+                    (sha.eq_ignore_ascii_case(expected_sha256)
+                        && (expected_total_bytes == 0 || len == expected_total_bytes))
+                        .then_some(len)
+                });
+            if let Some(len) = verified_len {
+                cleanup_stale_part_files(dest_path, None);
+                on_progress(len, expected_total_bytes);
+                return Ok(len);
+            }
         }
         // Stale or mismatched file on disk must be removed rather than kept or resumed.
         let _ = fs::remove_file(dest_path);

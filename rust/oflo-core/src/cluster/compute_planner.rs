@@ -1,6 +1,8 @@
 use crate::cluster::models::{
-    ClusterNodeCapability, DraftHelperAssignment, DraftModelDescriptor, InferencePoolMode,
-    InferenceRole, MoEModelProfile, NodeActivitySummary, ParallelismMode, PipelineInferenceStage,
+    ClusterConfig, ClusterMachineRole, ClusterNodeCapability, ClusterPeerOverride,
+    ClusterTrainParticipant, ClusterTrainSyncStrategy, ClusterTrainingPlan, DraftHelperAssignment,
+    DraftModelDescriptor, InferencePoolMode, InferenceRole, LinkClass, MoEModelProfile,
+    NodeActivitySummary, NodeHardwareProfile, ParallelismMode, PipelineInferenceStage,
     PipelineStagePlan, RoundTrainingRecipe, RouterBackendEntry, RouterBackendsPushPayload,
     SyncCoupling, TrainMethod, TrainingTier, WireLinkClass, WorkUnitSpec, WorkerPhase,
     DEFAULT_HELPER_DRAFT_PORT, DEFAULT_MAX_ASYNC_STALENESS, DEFAULT_RPC_BACKEND_PORT,
@@ -8,7 +10,9 @@ use crate::cluster::models::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 /// Default EMA smoothing factor for Round-1+ measured `samples/s` / `steps/s` shard re-weighting.
 pub const DEFAULT_THROUGHPUT_EMA_ALPHA: f64 = 0.35;
@@ -2755,6 +2759,8 @@ pub struct InferencePoolOptions {
     pub is_moe: bool,
     /// Concrete KV cache type (`"f16"`, `"q8_0"`, or `"q4_0"`) propagated to cluster workers and topology hash.
     pub kv_cache_type: Option<String>,
+    /// Optional parsed GGUF header driving zero-allowlist Strata placement and recurrent-SSM guards.
+    pub gguf_header: Option<crate::models::GgufHeaderInfo>,
 }
 
 /// Result of `plan_inference_pool` driving `WorkUnitSpec` dispatch, `llama-server` RPC flags,
@@ -2789,19 +2795,13 @@ pub struct InferencePoolPlan {
     pub desired_topology_fingerprint: String,
     pub assignments: Vec<PlannedInferenceNode>,
     pub router_payload: RouterBackendsPushPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strata_plan: Option<crate::strata::StrataTopologyPlan>,
     pub reason: String,
 }
 
-/// Roofline guard preventing automatic `SpeculativeDraft` selection on model architectures where
-/// cross-PC speculative verification is empirically slower than solo decode:
-/// - Hybrid recurrent SSM / Gated DeltaNet models (`qwen4`, `qwen3.5`, `jamba`, `mamba`, `rwkv`,
-///   `bamba`) where any rejected draft token requires a second forward pass to replay recurrent state.
-/// - Sparse MoE models (`>= 16` experts or active parameter ratio `<= 0.35`, e.g. `35b-a3b`,
-///   `30b-a3b`, `mixtral:8x7b`, `deepseek`, `glm-4.5-air`, `gpt-oss`, `llama4`) where batch-of-`k`
-///   verification activates 3-5x more unique experts than solo 1-token decode.
-///
-/// Dense pure-Transformer models remain auto-enabled, and an explicit non-empty `draft_model_hint`
-/// always allows manual opt-in.
+/// Geometry-driven Roofline guard preventing automatic `SpeculativeDraft` selection when batch-of-`k`
+/// verification degrades decode speed (recurrent SSM / DeltaNet replay or sparse MoE expert fanout).
 pub fn speculative_draft_beats_solo(model_tag: &str, opts: &InferencePoolOptions) -> bool {
     if opts
         .draft_model_hint
@@ -2810,19 +2810,36 @@ pub fn speculative_draft_beats_solo(model_tag: &str, opts: &InferencePoolOptions
     {
         return true;
     }
-    let lower = model_tag.to_ascii_lowercase();
-    let is_hybrid_recurrent = lower.contains("qwen4")
-        || lower.contains("qwen3.5")
-        || lower.contains("qwen35")
-        || lower.contains("jamba")
-        || lower.contains("mamba")
-        || lower.contains("rwkv")
-        || lower.contains("bamba")
-        || lower.contains("granite-hybrid");
-    if is_hybrid_recurrent {
-        return false;
+    if let Some(ref hdr) = opts.gguf_header {
+        let geom = crate::strata::from_gguf_header_and_bytes(model_tag, "", hdr, None);
+        if geom.has_recurrent_ssm {
+            return false;
+        }
+        if geom.is_moe() {
+            let active_ratio = if geom.total_params_b > 0.0 {
+                geom.active_params_b / geom.total_params_b
+            } else {
+                1.0
+            };
+            if geom.expert_count >= 16 || active_ratio <= 0.35 {
+                return false;
+            }
+        }
+        return true;
     }
     let arch = ModelArchitectureSpec::infer_from_tag_and_bytes(model_tag, "", 0);
+    let lower = model_tag.to_ascii_lowercase();
+    if lower.contains("qwen4")
+        || lower.contains("qwen3.5")
+        || lower.contains("qwen35")
+        || lower.contains("mamba")
+        || lower.contains("jamba")
+        || lower.contains("rwkv")
+        || lower.contains("bamba")
+        || lower.contains("hybrid")
+    {
+        return false;
+    }
     if opts.is_moe || arch.is_moe() {
         let active_ratio = if arch.param_count_b > 0.0 {
             arch.active_param_count_b / arch.param_count_b
@@ -3001,7 +3018,71 @@ pub fn plan_inference_pool_with_options(
     let fits_primary_solo = primary_usable >= needed_mb;
     let total_layers = opts.model_layers.unwrap_or(48).max(1);
     let effective_kv =
-        crate::slots::resolve_concrete_kv_fallback(opts.kv_cache_type.as_deref(), None);
+        crate::strata::resolve_concrete_kv_fallback(opts.kv_cache_type.as_deref(), None);
+
+    let strata_plan = {
+        let bytes_u64 = model_gguf_mb.saturating_mul(1024 * 1024);
+        let geom = if let Some(ref hdr) = opts.gguf_header {
+            crate::strata::from_gguf_header_and_bytes(model_tag, model_digest, hdr, Some(bytes_u64))
+        } else {
+            let total_bytes = bytes_u64.max(1024 * 1024 * 1024);
+            let (moe_layers, exp_cnt, exp_used, routed_b, dense_layers, dense_ffn_b, attn_b) =
+                if opts.is_moe {
+                    let r = (total_bytes * 85) / 100;
+                    (total_layers, 128, 8, r, 0, 0, total_bytes.saturating_sub(r))
+                } else {
+                    let f = (total_bytes * 66) / 100;
+                    (0, 0, 0, 0, total_layers, f, total_bytes.saturating_sub(f))
+                };
+            crate::strata::StrataModelGeometry {
+                model_id: model_tag.to_string(),
+                model_digest: model_digest.to_string(),
+                total_layers,
+                kv_layer_count: total_layers,
+                native_context_length: ctx_size.max(4096),
+                total_model_bytes: total_bytes,
+                moe_layer_count: moe_layers,
+                dense_ffn_layer_count: dense_layers,
+                expert_count: exp_cnt,
+                expert_used_count: exp_used,
+                routed_expert_bytes: routed_b,
+                dense_ffn_bytes: dense_ffn_b,
+                dense_attn_shared_bytes: attn_b,
+                ..Default::default()
+            }
+        };
+        let mut tnodes = Vec::with_capacity(1 + remote_workers.len());
+        tnodes.push(crate::strata::TopologyNode::from_capability(
+            primary_node,
+            true,
+            auth_token,
+        ));
+        for w in remote_workers {
+            tnodes.push(crate::strata::TopologyNode::from_capability(
+                w,
+                false,
+                auth_token,
+            ));
+        }
+        let topo = crate::strata::ClusterTopology {
+            cluster_epoch,
+            nodes: tnodes,
+            ..Default::default()
+        };
+        let sp = crate::strata::StrataSolvePolicy {
+            kv_cache_type: effective_kv.to_string(),
+            manual_slots: primary_max_slots.clamp(1, 8) as i32,
+            os_is_windows: cfg!(windows),
+            ..Default::default()
+        };
+        Some(crate::strata::solve_topology_plan(
+            &geom,
+            &topo,
+            &sp,
+            &crate::strata::StrataBinaryCaps::default(),
+            None,
+        ))
+    };
 
     let eligible_workers: Vec<&ClusterNodeCapability> = remote_workers
         .iter()
@@ -3017,12 +3098,6 @@ pub fn plan_inference_pool_with_options(
         weight: primary_weight,
         auth_token: String::new(),
         link_class: primary_node.link_class,
-        engine_kind: crate::models::EngineKind::LlamaServer,
-        model_id: model_tag.to_string(),
-        tier: crate::army::ModelTier::Auto,
-        mgpu_device_count: 1,
-        kv_occupancy_pct: 0.0,
-        vram_free_mb: Some(primary_node.vram_free_mb),
     };
 
     let build_standby_activity = |w: &ClusterNodeCapability, reason_text: String| -> NodeActivitySummary {
@@ -3123,6 +3198,7 @@ pub fn plan_inference_pool_with_options(
                 primary: primary_entry,
                 workers: Vec::new(),
             },
+            strata_plan,
             reason: "solo_no_eligible_remote_workers".to_string(),
         };
     }
@@ -3264,30 +3340,18 @@ pub fn plan_inference_pool_with_options(
                     (0.12 * link_mult).min(0.14)
                 };
                 let gpu_layers = if can_full_gpu { 99 } else { 32 };
-                let worker_slots = if can_full_gpu { slots } else { slots.clamp(1, 2) };
-                let worker_tier = if can_full_gpu {
-                    crate::army::ModelTier::Fast
-                } else {
-                    crate::army::ModelTier::Heavy
-                };
                 router_workers.push(RouterBackendEntry {
                     node_id: w.node_id.clone(),
                     base_url: format!("http://{}:{slot_port}", w.preferred_ip),
-                    max_slots: worker_slots,
+                    max_slots: slots,
                     weight,
                     auth_token: auth_token.to_string(),
                     link_class: w.link_class,
-                    engine_kind: crate::models::EngineKind::LlamaServer,
-                    model_id: model_tag.to_string(),
-                    tier: worker_tier,
-                    mgpu_device_count: 1,
-                    kv_occupancy_pct: 0.0,
-                    vram_free_mb: Some(w.vram_free_mb),
                 });
                 assignments.push(PlannedInferenceNode {
                     node_id: w.node_id.clone(),
                     role: InferenceRole::SlotWorker,
-                    max_slots: worker_slots,
+                    max_slots: slots,
                     weight,
                     gpu_layers,
                     work_unit: WorkUnitSpec::SlotWorker {
@@ -3295,13 +3359,11 @@ pub fn plan_inference_pool_with_options(
                         model_digest: model_digest.to_string(),
                         slot_guard_port: slot_port,
                         local_llama_port: 11436,
-                        parallel_slots: worker_slots,
+                        parallel_slots: slots,
                         ctx_size,
                         gpu_layers,
                         coordinator_ip: coordinator_ip.to_string(),
                         kv_cache_type: effective_kv.to_string(),
-                        engine_kind: crate::models::EngineKind::LlamaServer,
-                        tier: worker_tier,
                     },
                 });
                 let alloc = needed_mb_u64.min(w.vram_total_mb);
@@ -3456,30 +3518,18 @@ pub fn plan_inference_pool_with_options(
                 } else {
                     (0.12 * link_mult).min(0.14)
                 };
-                let worker_slots = if can_full_gpu { slots } else { slots.clamp(1, 2) };
-                let worker_tier = if can_full_gpu {
-                    crate::army::ModelTier::Fast
-                } else {
-                    crate::army::ModelTier::Heavy
-                };
                 router_workers.push(RouterBackendEntry {
                     node_id: w.node_id.clone(),
                     base_url: format!("http://{}:{slot_port}", w.preferred_ip),
-                    max_slots: worker_slots,
+                    max_slots: slots,
                     weight,
                     auth_token: auth_token.to_string(),
                     link_class: w.link_class,
-                    engine_kind: crate::models::EngineKind::LlamaServer,
-                    model_id: model_tag.to_string(),
-                    tier: worker_tier,
-                    mgpu_device_count: 1,
-                    kv_occupancy_pct: 0.0,
-                    vram_free_mb: Some(w.vram_free_mb),
                 });
                 assignments.push(PlannedInferenceNode {
                     node_id: w.node_id.clone(),
                     role: InferenceRole::SlotWorker,
-                    max_slots: worker_slots,
+                    max_slots: slots,
                     weight,
                     gpu_layers,
                     work_unit: WorkUnitSpec::SlotWorker {
@@ -3487,13 +3537,11 @@ pub fn plan_inference_pool_with_options(
                         model_digest: model_digest.to_string(),
                         slot_guard_port: slot_port,
                         local_llama_port: 11436,
-                        parallel_slots: worker_slots,
+                        parallel_slots: slots,
                         ctx_size,
                         gpu_layers,
                         coordinator_ip: coordinator_ip.to_string(),
                         kv_cache_type: effective_kv.to_string(),
-                        engine_kind: crate::models::EngineKind::LlamaServer,
-                        tier: worker_tier,
                     },
                 });
                 let alloc = if can_full_gpu {
@@ -3566,39 +3614,21 @@ pub fn plan_inference_pool_with_options(
 
     if !rpc_endpoints.is_empty() {
         split_mode = Some("layer".to_string());
-        let local_cuda_gpus = crate::slots::query_all_nvidia_gpus();
-        let local_cuda_count = local_cuda_gpus.len().max(1);
-        for idx in 0..local_cuda_count {
-            device_order.push(format!("CUDA{idx}"));
-        }
+        device_order.push("CUDA0".to_string());
         for idx in 0..rpc_endpoints.len() {
             device_order.push(format!("RPC{idx}"));
         }
 
         // Reserve fixed CUDA0 primary overhead (token embeddings, output head, cuBLAS workspace,
         // and compute scratch buffers) before computing layer-split ratios so CUDA0 never OOMs
-        // while secondary local CUDA GPUs or remote RPC GPUs sit with spare VRAM.
+        // while remote RPC GPUs sit with spare VRAM.
         const PRIMARY_CUDA0_FIXED_OVERHEAD_MB: u64 = 3_584;
         let primary_layer_budget = primary_usable_mb
             .saturating_sub(PRIMARY_CUDA0_FIXED_OVERHEAD_MB)
             .max(primary_usable_mb / 2)
             .max(1024);
-        let mut usable_list: Vec<u64> = Vec::with_capacity(local_cuda_count + rpc_workers.len());
-        if local_cuda_count == 1 {
-            usable_list.push(primary_layer_budget);
-        } else {
-            for (idx, g) in local_cuda_gpus.iter().enumerate() {
-                let u = if idx == 0 {
-                    g.vram_total_mb
-                        .saturating_sub(PRIMARY_CUDA0_FIXED_OVERHEAD_MB)
-                        .max(g.vram_total_mb / 2)
-                        .max(1024)
-                } else {
-                    g.vram_total_mb.saturating_sub(1024).max(1024)
-                };
-                usable_list.push(u);
-            }
-        }
+        let mut usable_list: Vec<u64> = Vec::with_capacity(1 + rpc_workers.len());
+        usable_list.push(primary_layer_budget);
         for w in &rpc_workers {
             usable_list.push(safe_usable_vram_mb(w).max(1024));
             if w.link_class.priority_rank() < slowest_rpc_link_class.priority_rank() {
@@ -3611,18 +3641,12 @@ pub fn plan_inference_pool_with_options(
             tensor_split.push(frac.max(0.05));
         }
 
-        // Map contiguous layer ranges [layer_start..layer_end) across primary CUDA GPUs + RPC stages
-        let local_usable_sum: u64 = usable_list[..local_cuda_count].iter().sum();
+        // Map contiguous layer ranges [layer_start..layer_end) across primary + RPC stages
         let total_stages = (1 + rpc_workers.len()) as u32;
         let mut cursor = 0u32;
         for stage_idx in 0..total_stages {
             let is_rpc = stage_idx > 0;
-            let stage_usable = if is_rpc {
-                usable_list[local_cuda_count + (stage_idx - 1) as usize]
-            } else {
-                local_usable_sum
-            };
-            let frac = stage_usable as f64 / total_usable;
+            let frac = usable_list[stage_idx as usize] as f64 / total_usable;
             let layer_count = if stage_idx + 1 == total_stages {
                 total_layers.saturating_sub(cursor)
             } else {
@@ -3647,23 +3671,13 @@ pub fn plan_inference_pool_with_options(
             } else {
                 primary_node
             };
-            let dev_label = if is_rpc {
-                device_order[local_cuda_count + (stage_idx - 1) as usize].clone()
-            } else if local_cuda_count == 1 {
-                device_order[0].clone()
-            } else {
-                device_order[..local_cuda_count].join(",")
-            };
+            let dev_label = device_order[stage_idx as usize].clone();
             let ep = if is_rpc {
                 Some(rpc_endpoints[(stage_idx - 1) as usize].clone())
             } else {
                 None
             };
-            let weight_val = if is_rpc {
-                tensor_split[local_cuda_count + (stage_idx - 1) as usize]
-            } else {
-                tensor_split[..local_cuda_count].iter().sum()
-            };
+            let weight_val = tensor_split[stage_idx as usize];
             per_node_layers.push(PipelineInferenceStage {
                 stage_index: stage_idx,
                 node_id: node_ref.node_id.clone(),
@@ -3897,7 +3911,242 @@ pub fn plan_inference_pool_with_options(
             primary: primary_entry,
             workers: router_workers,
         },
+        strata_plan,
         reason,
+    }
+}
+
+fn find_peer_override<'a>(
+    config: &'a ClusterConfig,
+    node: &NodeHardwareProfile,
+) -> Option<&'a ClusterPeerOverride> {
+    config.peer_overrides.iter().find(|ov| {
+        (!ov.node_id.is_empty() && ov.node_id.eq_ignore_ascii_case(&node.node_id))
+            || (!ov.lan_ip.is_empty() && ov.lan_ip == node.lan_ip)
+    })
+}
+
+fn is_host_hardware_excluded(node: &NodeHardwareProfile, config: &ClusterConfig) -> bool {
+    if node.effective_node_mode().is_server() {
+        return false;
+    }
+    if let Some(ov) = find_peer_override(config, node) {
+        if let Some(contrib) = ov.contribute_host_hardware {
+            return !contrib;
+        }
+    }
+    !node.contribute_host_hardware
+}
+
+/// Plans heterogeneous multi-PC training shards across online eligible GPUs (migrated from deleted `halda.rs`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_cluster_training_shards(
+    base_model: &str,
+    method: &str,
+    nodes: &[NodeHardwareProfile],
+    config: &ClusterConfig,
+    req_strategy: Option<ClusterTrainSyncStrategy>,
+    req_sync_every_steps: Option<u32>,
+    req_total_rounds: Option<u32>,
+    req_include_contributing_host: Option<bool>,
+) -> ClusterTrainingPlan {
+    let sync_strategy = req_strategy.unwrap_or(config.training.sync_strategy);
+    let sync_every_steps = req_sync_every_steps
+        .unwrap_or(config.training.sync_every_steps)
+        .clamp(1, 512);
+    let total_rounds = req_total_rounds.unwrap_or(10).clamp(1, 10_000);
+    let include_contributing_host =
+        req_include_contributing_host.unwrap_or(config.training.include_contributing_host);
+    let mut advisories = Vec::new();
+
+    let mut scored_included: Vec<(f64, ClusterTrainParticipant)> = Vec::new();
+    let mut excluded_nodes: Vec<ClusterTrainParticipant> = Vec::new();
+
+    for node in nodes {
+        let eff_mode = node.effective_node_mode();
+        let is_dedicated_node = !node.is_coordinator
+            && (node.node_id.to_ascii_lowercase().contains("node")
+                || node.host_name.to_ascii_lowercase().contains("node")
+                || node.node_id.to_ascii_lowercase().starts_with("backbone"));
+        let gpu_count = node.gpus.len() as u32;
+        let vram_total_mb = node.total_vram_mb();
+        let gpu_name = node
+            .gpus
+            .first()
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let est_fp16_tflops: f64 = node
+            .gpus
+            .iter()
+            .map(|g| {
+                if g.compute_tflops_fp16 > 0.0 {
+                    g.compute_tflops_fp16
+                } else {
+                    (g.vram_total_mb as f64 / 1024.0) * 3.5
+                }
+            })
+            .sum();
+
+        let device_backend = crate::cluster::container_train::classify_gpu_vendor_name(&gpu_name)
+            .as_str()
+            .to_string();
+        let make_participant = |included: bool, reason: Option<String>, status: &str| {
+            ClusterTrainParticipant {
+                node_id: node.node_id.clone(),
+                host_name: node.host_name.clone(),
+                lan_ip: node.lan_ip.clone(),
+                node_mode: eff_mode,
+                contribute_host_hardware: node.contribute_host_hardware,
+                is_dedicated_node,
+                link_class: node.link_class,
+                gpu_name: gpu_name.clone(),
+                gpu_count,
+                vram_total_mb,
+                est_fp16_tflops: (est_fp16_tflops * 10.0).round() / 10.0,
+                shard_percent: 0.0,
+                shard_index: 0,
+                included,
+                excluded_reason: reason,
+                last_completed_round: 0,
+                status: status.to_string(),
+                device_backend: Some(device_backend.clone()),
+                ..ClusterTrainParticipant::default()
+            }
+        };
+
+        if !node.online {
+            excluded_nodes.push(make_participant(
+                false,
+                Some("Node offline".to_string()),
+                "offline",
+            ));
+            continue;
+        }
+        if is_host_hardware_excluded(node, config) {
+            excluded_nodes.push(make_participant(
+                false,
+                Some("Host hardware contribution disabled".to_string()),
+                "excluded",
+            ));
+            continue;
+        }
+        if eff_mode == ClusterMachineRole::Host
+            && !is_dedicated_node
+            && !include_contributing_host
+        {
+            excluded_nodes.push(make_participant(
+                false,
+                Some("Excluded by cluster training includeContributingHost=false".to_string()),
+                "excluded",
+            ));
+            continue;
+        }
+        if let Some(ov) = find_peer_override(config, node) {
+            if ov
+                .preferred_role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("disabled") || r.eq_ignore_ascii_case("offline"))
+            {
+                excluded_nodes.push(make_participant(
+                    false,
+                    Some("Disabled by peer override".to_string()),
+                    "excluded",
+                ));
+                continue;
+            }
+        }
+        if gpu_count == 0 || vram_total_mb == 0 {
+            excluded_nodes.push(make_participant(
+                false,
+                Some("No training-capable GPU detected".to_string()),
+                "excluded",
+            ));
+            continue;
+        }
+
+        if sync_strategy == ClusterTrainSyncStrategy::SyncDdpGloo
+            && node.link_class == LinkClass::Wifi
+            && !node.is_coordinator
+        {
+            advisories.push(format!(
+                "Node '{}' ({}) is on Wi-Fi while SyncDdpGloo is selected; DiLoCo is recommended to avoid Wi-Fi step stalls.",
+                node.host_name, node.lan_ip
+            ));
+        }
+
+        let vram_gb = (vram_total_mb as f64) / 1024.0;
+        let bw_gbps = node.raw_gpu_bw_gbps().max(100.0);
+        let score = (est_fp16_tflops.max(1.0) * 0.6) + (vram_gb.max(1.0) * 2.5) + (bw_gbps * 0.05);
+        scored_included.push((score, make_participant(true, None, "ready")));
+    }
+
+    scored_included.sort_by(|(sa, pa), (sb, pb)| {
+        pb.node_mode
+            .is_server()
+            .cmp(&pa.node_mode.is_server())
+            .then_with(|| sb.partial_cmp(sa).unwrap_or(Ordering::Equal))
+            .then_with(|| pa.node_id.cmp(&pb.node_id))
+    });
+
+    let total_score: f64 = scored_included.iter().map(|(s, _)| *s).sum();
+    let mut participants: Vec<ClusterTrainParticipant> = Vec::with_capacity(scored_included.len());
+    let mut assigned_pct_sum = 0.0_f64;
+    let count = scored_included.len();
+
+    for (idx, (score, mut p)) in scored_included.into_iter().enumerate() {
+        p.shard_index = idx;
+        let pct = if idx + 1 == count {
+            ((100.0 - assigned_pct_sum) * 100.0).round() / 100.0
+        } else if total_score > 0.0 {
+            (((score / total_score) * 100.0) * 100.0).round() / 100.0
+        } else {
+            ((100.0 / (count as f64)) * 100.0).round() / 100.0
+        };
+        assigned_pct_sum += pct;
+        p.shard_percent = pct.max(0.0);
+        participants.push(p);
+    }
+
+    if participants.is_empty() {
+        advisories.push(
+            "No eligible GPU participants available for cluster training (verify Server/Host contribution toggle and GPU availability)."
+                .to_string(),
+        );
+    }
+
+    let active_gpu_count: u32 = participants.iter().map(|p| p.gpu_count).sum();
+    let combined_vram_mb: u64 = participants.iter().map(|p| p.vram_total_mb).sum();
+
+    let primary_hw_backend = participants
+        .first()
+        .and_then(|p| p.device_backend.clone())
+        .unwrap_or_else(|| "cpu".to_string());
+    ClusterTrainingPlan {
+        plan_id: Uuid::new_v4().to_string(),
+        base_model: base_model.trim().to_string(),
+        method: method.trim().to_ascii_lowercase(),
+        sync_strategy,
+        sync_every_steps,
+        total_rounds,
+        outer_lr: config.training.outer_lr,
+        outer_momentum: config.training.outer_momentum,
+        network_link_mode: config.network_link_mode,
+        active_gpu_count,
+        combined_vram_mb,
+        participants,
+        excluded_nodes,
+        advisories,
+        container_engine: config.training.container_engine,
+        trainer_backend: crate::cluster::container_train::normalize_trainer_backend(
+            &config.training.trainer_backend,
+        ),
+        parallelism_mode: crate::cluster::container_train::parallelism_mode_to_container_arg(
+            config.training.parallelism_mode,
+        )
+        .to_string(),
+        hardware_backend: primary_hw_backend,
+        require_cluster: config.training.require_cluster,
+        ..ClusterTrainingPlan::default()
     }
 }
 

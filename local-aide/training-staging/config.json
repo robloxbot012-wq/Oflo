@@ -14,7 +14,7 @@
     "%USERPROFILE%\\qwen4-fit\\Qwen4-35B-A3B-DMix-IQ4_XS-00002-of-00002.gguf"
   ],
   "base_model": "unsloth/Qwen4-35B-A3B-GGUF",
-  "base_model_digest": "sha256:d7d5e4c0ca0ca05b43aef05882c38dae712cedc29c5160f968a4408e7278da76",
+  "base_model_digest": "d7d5e4c0ca0ca05b43aef05882c38dae712cedc29c5160f968a4408e7278da76",
   "base_model_gguf_paths": [
     "C:\\Users\\Jaydon\\.ollama\\models\\blobs\\sha256-3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f"
   ],
@@ -27,7 +27,7 @@
   "clusterTraining": {
     "enabled": false,
     "contributeHostHardware": true,
-    "networkLinkMode": "lan",
+    "networkLinkMode": "ethernet",
     "syncStrategy": "diLoCo",
     "parallelismMode": "auto",
     "requireCluster": false,

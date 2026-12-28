@@ -1335,7 +1335,7 @@ public partial class App : System.Windows.Application
         {
             var s = specs[i];
             string digest = $"sha256:capture{i:0000}" + new string('a', 53);
-            var fit = Domain.VramSlotCalculator.Calculate(s.SizeBytes, null, vramMb, mode: SlotAllocationMode.Auto, manualCount: 4, kvCacheType: "q8_0");
+            var fit = Domain.StrataPlanClient.BuildPreviewSlotConfig(s.SizeBytes, null, vramMb, mode: SlotAllocationMode.Auto, manualCount: 4, kvCacheType: "q8_0");
             list.Add(new OllamaModelDescriptor(
                 s.Tag, digest, s.Family, s.Params, s.Quant, s.SizeBytes, s.Ctx,
                 Array.Empty<string>(), Array.Empty<string>(),

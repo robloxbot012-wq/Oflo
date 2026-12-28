@@ -1,4 +1,8 @@
-use oflo_core::cluster::halda::{plan_cluster_training_shards, solve_placement};
+use oflo_core::cluster::compute_planner::plan_cluster_training_shards;
+use oflo_core::strata::{
+    find_moe_preset as find_preset, lookup_gpu_bandwidth_gbps,
+    preset_deepseek_v4_1_flash_ud_iq2_xxs, solve_placement, RooflineParams,
+};
 use oflo_core::cluster::lease::resolve_lease_ttl_for_link;
 use oflo_core::cluster::models::{
     ClusterConfig, ClusterMachineRole, ClusterTrainSyncStrategy, ClusterTrainingPlanRequest,
@@ -14,9 +18,6 @@ use oflo_core::cluster::netcode::transport::{
 };
 use oflo_core::cluster::netcode::{NetcodeCoordinator, NetcodeCoordinatorConfig};
 use oflo_core::cluster::profiler::probe_local_node_hardware;
-use oflo_core::cluster::roofline::{
-    find_preset, lookup_gpu_bandwidth_gbps, preset_deepseek_v4_1_flash_ud_iq2_xxs, RooflineParams,
-};
 use oflo_core::cluster::staging::PINNED_LLAMA_BUILD_REV;
 use oflo_core::cluster::supervisor::{
     start_cluster_daemon, start_cluster_daemon_multi_bind, ClusterPlanRequest,

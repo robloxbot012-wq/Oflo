@@ -310,6 +310,7 @@ try {
     Copy-CleanServerModeBundle -SourceDir $StageServerModeDir -TargetDir $isoSmDir
 
     $daemonProc = Start-Process -FilePath $isoDaemonExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -PassThru -NoNewWindow
+    $null = $daemonProc.Handle
     if (-not $daemonProc.WaitForExit(45000)) {
         try { Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue } catch {}
         throw "Isolated oflo-node.exe --self-test timed out after 45s"
@@ -320,6 +321,7 @@ try {
     }
 
     $uiProc = Start-Process -FilePath $isoUiExe -ArgumentList '--self-test' -WorkingDirectory $isolatedDir -PassThru
+    $null = $uiProc.Handle
     if (-not $uiProc.WaitForExit(45000)) {
         try { Stop-Process -Id $uiProc.Id -Force -ErrorAction SilentlyContinue } catch {}
         throw "Isolated OfloNode.exe --self-test timed out after 45s"

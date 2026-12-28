@@ -218,7 +218,8 @@ fn build_netcode_http_client(timeout: Duration) -> Result<reqwest::Client, Netco
         .http1_only()
         .no_proxy()
         .tcp_keepalive(Some(Duration::from_secs(30)))
-        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
         .build()
         .map_err(|e| NetcodeError::Transport(e.to_string()))
 }

@@ -816,6 +816,22 @@ pub fn spawn_lease_reaper(registry: Arc<ClusterLeaseRegistry>) -> tokio::task::J
     })
 }
 
+fn shared_wake_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(2))
+            .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 /// Best-effort async preemption hint (`POST /oflo/cluster/worker/wake`) to a worker's `:11438` endpoint.
 /// Uses a 2s client timeout so LAN peers wake within `<200ms` without spurious TCP connect timeouts.
 pub async fn send_worker_wake(
@@ -826,14 +842,7 @@ pub async fn send_worker_wake(
     reason: &str,
 ) -> bool {
     let url = format!("http://{worker_ip}:{worker_port}/oflo/cluster/worker/wake");
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let mut req = client.post(&url).json(&serde_json::json!({
+    let mut req = shared_wake_client().post(&url).json(&serde_json::json!({
         "clusterEpoch": cluster_epoch,
         "reason": reason,
     }));

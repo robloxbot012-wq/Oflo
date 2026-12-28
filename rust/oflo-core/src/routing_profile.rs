@@ -291,7 +291,8 @@ pub fn quant_fidelity_factor(quant: &str) -> f64 {
 pub fn vram_fit_factor(status: VramFitStatus) -> f64 {
     match status {
         VramFitStatus::FitsVram => 1.0,
-        VramFitStatus::TightReducedCtx => 0.94,
+        VramFitStatus::ClusterPooled => 0.98,
+        VramFitStatus::TightReducedCtx | VramFitStatus::StrataTiered => 0.94,
         VramFitStatus::UnknownHardware => 0.90,
         VramFitStatus::CpuOffloadRisk => 0.85,
     }

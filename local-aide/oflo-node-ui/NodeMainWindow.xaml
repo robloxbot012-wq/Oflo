@@ -126,8 +126,11 @@
                                  Background="{StaticResource PixelBlockEmpty}" Foreground="{StaticResource SignalBlue}"
                                  BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" Margin="0,0,0,10"/>
 
-                    <Border Background="{StaticResource SurfaceCardElevated}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" Padding="8,6">
+                    <Border Background="{StaticResource SurfaceCardElevated}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="1" Padding="8,6" Margin="0,0,0,6">
                         <TextBlock x:Name="ActiveLeaseText" Text="IDLE — AWAITING COORDINATOR LEASE" Style="{StaticResource TypeCaption}" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
+                    </Border>
+                    <Border Background="{StaticResource TintBlueBg}" BorderBrush="{StaticResource SignalBlue}" BorderThickness="1" Padding="8,4">
+                        <TextBlock x:Name="StrataStreamingBadgeText" Text="STRATA: SERVER-PC PRIMARY NVMe · RPC0 GPU STANDBY" Style="{StaticResource TypeCaption}" Foreground="{StaticResource SignalBlue}" FontWeight="SemiBold" TextWrapping="Wrap"/>
                     </Border>
                 </StackPanel>
             </Border>

@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(test)]
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
@@ -691,14 +692,32 @@ pub async fn serve_loopback(
     port: u16,
     state: Arc<ServerState>,
 ) -> Result<(), String> {
+    use axum::serve::ListenerExt;
     validate_loopback_bind(host)?;
     let addr = SocketAddr::new(host, port);
-    let listener = TcpListener::bind(addr)
-        .await
+    let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+    }
+    .map_err(|e| format!("failed to create socket for {addr}: {e}"))?;
+    let _ = socket.set_nodelay(true);
+    #[cfg(not(windows))]
+    {
+        let _ = socket.set_recv_buffer_size(256 * 1024);
+        let _ = socket.set_send_buffer_size(256 * 1024);
+    }
+    socket
+        .bind(addr)
         .map_err(|e| format!("failed to bind {addr}: {e}"))?;
+    let listener = socket
+        .listen(256)
+        .map_err(|e| format!("failed to listen on {addr}: {e}"))?;
+    let tuned = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let router = build_router(state);
     axum::serve(
-        listener,
+        tuned,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())

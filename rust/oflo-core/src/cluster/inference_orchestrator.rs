@@ -342,6 +342,14 @@ pub trait OrchestratorRuntimeHooks: Send + Sync {
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+    /// Deterministically releases all Strata VRAM/RAM/file-mapping buffers before scheduled training starts.
+    fn drain_local_strata_for_training(
+        &self,
+        _state_dir: PathBuf,
+        _engine_dir: PathBuf,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
     fn verify_verifyd_healthy(&self, _verifyd_port: u16) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -587,6 +595,21 @@ where
         })
     }
 
+    fn drain_local_strata_for_training(
+        &self,
+        state_dir: PathBuf,
+        _engine_dir: PathBuf,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let _ = crate::engine::stop_verifyd_if_running(
+                &state_dir,
+                crate::cluster::models::DEFAULT_VERIFYD_PORT,
+            );
+            let _ = crate::cluster::container_train::drain_local_inference_processes("local").await;
+            Ok(())
+        })
+    }
+
     fn verify_verifyd_healthy(&self, verifyd_port: u16) -> BoxFuture<'_, Result<(), String>> {
         let client = self.http.clone();
         Box::pin(async move {
@@ -786,8 +809,8 @@ impl InferenceOrchestratorActor {
             .active_topology()
             .map(|t| t.applied_fingerprint.clone())
             .filter(|s| !s.is_empty());
+        let inp = self.hooks.collect_input();
         if prev_was_spec {
-            let inp = self.hooks.collect_input();
             let _ = self
                 .hooks
                 .push_router_bridge_config(
@@ -805,6 +828,10 @@ impl InferenceOrchestratorActor {
                 )
                 .await;
         }
+        let _ = self
+            .hooks
+            .drain_local_strata_for_training(inp.state_dir.clone(), inp.engine_dir.clone())
+            .await;
         self.hooks.clear_inference_work_units();
         self.state = OrchestratorState::TrainingPaused {
             resume_hint_fingerprint: hint,

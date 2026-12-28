@@ -59,7 +59,7 @@ public static class OptionTradeoffCatalog
             return new("slots.contextWindow", "auto", true, TradeoffSeverity.None, "Recommended", null);
         }
 
-        int tokens = VramSlotCalculator.ClampManualContext(manualContextTokens.Value, Math.Max(4096, nativeMaxTokens));
+        int tokens = StrataPlanClient.ClampManualContext(manualContextTokens.Value, Math.Max(4096, nativeMaxTokens));
         string label = $"{tokens / 1024}K";
 
         if (fitStatus == VramFitStatus.CpuOffloadRisk)
@@ -97,7 +97,7 @@ public static class OptionTradeoffCatalog
         string? resolvedKv,
         VramFitStatus fitStatus = VramFitStatus.FitsVram)
     {
-        string normalized = VramSlotCalculator.NormalizeKvCacheMode(kvMode);
+        string normalized = StrataPlanClient.NormalizeKvCacheMode(kvMode);
         if (normalized == "auto")
         {
             return new("slots.kvCacheType", "auto", true, TradeoffSeverity.None, "Recommended", null);

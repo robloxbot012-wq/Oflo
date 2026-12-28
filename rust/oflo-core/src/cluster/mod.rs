@@ -1,13 +1,11 @@
 pub mod compute_planner;
 pub mod container_train;
-pub mod halda;
 pub mod inference_orchestrator;
 pub mod lease;
 pub mod model_relay;
 pub mod models;
 pub mod netcode;
 pub mod profiler;
-pub mod roofline;
 pub mod rpc_guard;
 pub mod slot_guard;
 pub mod staging;
@@ -18,10 +16,11 @@ pub mod worker_agent;
 pub use compute_planner::{
     classify_node_training_fit, default_lora_target_modules, estimate_sku_free_throughput_weight,
     estimate_training_memory_mb, is_local_coordinator_node, is_wired_core_eligible,
-    plan_inference_pool, plan_inference_pool_with_options, plan_training_round,
-    safe_usable_vram_mb, update_ema_steps_per_sec, InferencePoolOptions, InferencePoolPlan,
-    ModelArchitectureSpec, NodeTrainingFit, PlannedInferenceNode, PlannedRoundParticipant,
-    TrainingMemoryBudget, TrainingRoundPlan, WiredPipeline1F1B, DEFAULT_THROUGHPUT_EMA_ALPHA,
+    plan_cluster_training_shards, plan_inference_pool, plan_inference_pool_with_options,
+    plan_training_round, safe_usable_vram_mb, update_ema_steps_per_sec, InferencePoolOptions,
+    InferencePoolPlan, ModelArchitectureSpec, NodeTrainingFit, PlannedInferenceNode,
+    PlannedRoundParticipant, TrainingMemoryBudget, TrainingRoundPlan, WiredPipeline1F1B,
+    DEFAULT_THROUGHPUT_EMA_ALPHA,
 };
 pub use inference_orchestrator::{
     estimate_link_bytes_per_sec, requires_llama_server_restart, ActiveTopology,
@@ -57,9 +56,9 @@ pub use container_train::{
     DEFAULT_IMAGE_CPU, DEFAULT_IMAGE_CUDA, DEFAULT_IMAGE_ROCM, DEFAULT_IMAGE_XPU,
     DEFAULT_TELEMETRY_PORT, DEFAULT_TENSOR_PORT, VALID_TRAINER_BACKENDS, VALID_WORKLOADS,
 };
-pub use halda::{
-    plan_cluster_training_shards, rank_drives_fastest_first, rebalance_after_node_drop,
-    select_coordinator_drive, solve_placement,
+pub use crate::strata::{
+    rank_drives_fastest_first, rebalance_after_node_drop, select_coordinator_drive,
+    solve_placement,
 };
 pub use lease::{
     clamp_lease_ttl_sec, grace_reconnect_window_for_link, resolve_lease_ttl_for_link,
@@ -95,7 +94,9 @@ pub use models::{
     WIFI_GRACE_RECONNECT_WINDOW_SEC,
 };
 pub use netcode::controller::{adaptive_helper_timeout_ms, HelperCircuitBreaker, OnlineKController};
-pub use netcode::engram_prefetch::{EngramPrefetchHook, NoopEngramPrefetcher, OsEngramPrefetcher};
+pub use netcode::engram_prefetch::{
+    EngramPrefetchHook, NoopEngramPrefetcher, OsEngramPrefetcher, ReadOnlyFileSpanPrefetcher,
+};
 pub use netcode::prespec::{plan_saguaro_fanout, PreSpecCache, PreSpecTarget};
 pub use netcode::rejection::{
     compute_target_probs, greedy_argmax, verify_chunk_lossless, verify_single_stochastic_step,
@@ -112,15 +113,16 @@ pub use netcode::transport::{
 pub use netcode::{NetcodeCoordinator, NetcodeCoordinatorConfig, NetcodeGenerationResult};
 pub use profiler::{
     build_local_node_capability, estimate_sku_free_gpu_bw_gbps, micro_bench_ddr_read_gbps,
-    micro_bench_directory_io, probe_fixed_storage_drives, probe_gpus, probe_live_gpu_telemetry,
-    probe_local_node_hardware, probe_peer_link, probe_ram_profile,
-    resolve_gpu_memory_bandwidth_gbps, select_fastest_drive_for_model, summarize_rtt_samples,
-    GOODPUT_PROBE_BYTES,
+    micro_bench_directory_io, probe_fixed_storage_drives, probe_free_system_ram_mb, probe_gpus,
+    probe_live_gpu_telemetry, probe_local_gpu_total_vram_mb, probe_local_node_hardware,
+    probe_peer_link, probe_ram_profile, probe_total_and_free_ram_mb, query_all_nvidia_gpus,
+    query_nvidia_smi, resolve_gpu_memory_bandwidth_gbps, select_fastest_drive_for_model,
+    summarize_rtt_samples, GOODPUT_PROBE_BYTES,
 };
-pub use roofline::{
-    engram_exposed_latency_ms, estimate_roofline_for_stages, evaluate_stage,
-    expected_tokens_per_step, find_preset, lookup_gpu_bandwidth_gbps, preset_catalog,
-    saguaro_fanout_budget, u_eff, u_eff_ratio, u_uniform, RooflineParams,
+pub use crate::strata::{
+    engram_exposed_latency_ms, expected_tokens_per_step, find_moe_preset as find_preset,
+    lookup_gpu_bandwidth_gbps, preset_catalog_moe as preset_catalog, saguaro_fanout_budget, u_eff,
+    u_eff_ratio, u_uniform, RooflineParams,
 };
 pub use rpc_guard::{start_rpc_guard, RpcGuardConfig, RpcGuardHandle, RpcGuardStatsSnapshot};
 pub use slot_guard::{start_slot_guard, SlotGuardConfig, SlotGuardHandle, SlotGuardStatsSnapshot};

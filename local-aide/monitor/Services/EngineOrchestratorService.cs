@@ -164,8 +164,7 @@ public sealed class EngineOrchestratorService : IDisposable
         string modelTag,
         SlotConfig slots,
         string? engineDir = null,
-        string? modelsDir = null,
-        string? offloadPolicy = null)
+        string? modelsDir = null)
     {
         var args = new List<string>
         {
@@ -179,17 +178,10 @@ public sealed class EngineOrchestratorService : IDisposable
                     .ToString(CultureInfo.InvariantCulture)
         };
 
-        if (!string.IsNullOrWhiteSpace(offloadPolicy) &&
-            !string.Equals(offloadPolicy.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
-        {
-            args.Add("--policy");
-            args.Add(offloadPolicy.Trim().ToLowerInvariant());
-        }
-
         if (!string.IsNullOrWhiteSpace(slots.KvCacheType))
         {
             args.Add("--kv");
-            args.Add(VramSlotCalculator.NormalizeKvCacheMode(slots.KvCacheType));
+            args.Add(StrataPlanClient.NormalizeKvCacheMode(slots.KvCacheType));
         }
 
         if (slots.ContextMode == ContextWindowMode.Manual && slots.ManualContextTokens is > 0)
@@ -290,7 +282,7 @@ public sealed class EngineOrchestratorService : IDisposable
                 ? (manualContextTokens ?? prevConfig.Slots.ManualContextTokens ?? prevConfig.Slots.KvPerSlotTokens)
                 : null;
 
-            var computedSlots = VramSlotCalculator.Calculate(
+            var computedSlots = StrataPlanClient.BuildPreviewSlotConfig(
                 targetModel.SizeBytes,
                 gguf,
                 gpuVramMb,
@@ -300,7 +292,8 @@ public sealed class EngineOrchestratorService : IDisposable
                 manualCount: targetManual,
                 kvCacheType: targetKv,
                 contextMode: targetCtxMode,
-                manualContextTokens: targetManualCtx);
+                manualContextTokens: targetManualCtx,
+                strataMode: prevConfig.StrataMode);
 
             var nextConfig = prevConfig with
             {
@@ -510,12 +503,7 @@ public sealed class EngineOrchestratorService : IDisposable
         if (!string.IsNullOrWhiteSpace(rustMcpExe))
         {
             string modelsDir = _configStore.ResolveDefaultOllamaModelsDir(targetConfig);
-            string[] rustArgs = BuildRustSwitchEngineArgs(
-                targetConfig!.ActiveModel.Tag,
-                targetConfig.Slots,
-                engineDir,
-                modelsDir,
-                targetConfig.TieredOffload.Policy);
+            string[] rustArgs = BuildRustSwitchEngineArgs(targetConfig!.ActiveModel.Tag, targetConfig.Slots, engineDir, modelsDir);
             psi = new ProcessStartInfo
             {
                 FileName = rustMcpExe,

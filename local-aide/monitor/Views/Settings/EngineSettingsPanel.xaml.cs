@@ -53,6 +53,7 @@ public partial class EngineSettingsPanel : UserControl
     private SlotAllocationMode _selectedMode = SlotAllocationMode.Auto;
     private int _selectedManualSlots = 4;
     private string _selectedKvType = "auto";
+    private string _selectedStrataMode = "auto";
     private ContextWindowMode _selectedContextMode = ContextWindowMode.Auto;
     private int? _selectedManualContextTokens;
     private string _selectedRoutingMode = "medium";
@@ -67,9 +68,17 @@ public partial class EngineSettingsPanel : UserControl
     {
         InitializeComponent();
         ContextWindowSegmented.SetItems("Auto", "8K", "16K", "32K", "64K", "128K");
+        StrataModeSegmented.SetItems("Auto", "Off");
         SlotModeSegmented.SetItems("Auto", "Manual");
         ManualSlotsSegmented.SetItems("1", "2", "3", "4", "5", "6", "7", "8");
         KvTypeSegmented.SetItems("Auto", "Q8_0", "Q4_0", "F16");
+
+        StrataModeSegmented.SelectionChanged += idx =>
+        {
+            if (_suppressUiEvents) return;
+            _selectedStrataMode = idx == 1 ? "off" : "auto";
+            RecalculateVramPreview();
+        };
 
         ContextWindowSegmented.SelectionChanged += idx =>
         {
@@ -195,12 +204,14 @@ public partial class EngineSettingsPanel : UserControl
                 {
                     _selectedMode = cfg.Slots.Mode;
                     _selectedManualSlots = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
-                    _selectedKvType = VramSlotCalculator.NormalizeKvCacheMode(cfg.Slots.KvCacheType);
+                    _selectedKvType = StrataPlanClient.NormalizeKvCacheMode(cfg.Slots.KvCacheType);
+                    _selectedStrataMode = StrataPlanClient.NormalizeStrataMode(cfg.StrataMode);
                     _selectedContextMode = cfg.Slots.ContextMode;
                     _selectedManualContextTokens = cfg.Slots.ContextMode == ContextWindowMode.Manual
                         ? (cfg.Slots.ManualContextTokens ?? cfg.Slots.KvPerSlotTokens)
                         : null;
                     ContextWindowSegmented.SelectIndex(ResolveContextSegmentIndex(_selectedContextMode, _selectedManualContextTokens), raiseEvent: false);
+                    StrataModeSegmented.SelectIndex(_selectedStrataMode == "off" ? 1 : 0, raiseEvent: false);
                     SlotModeSegmented.SelectIndex(_selectedMode == SlotAllocationMode.Manual ? 1 : 0, raiseEvent: false);
                     ManualSlotsSegmented.SelectIndex(_selectedManualSlots - 1, raiseEvent: false);
                     int kvIdx = Array.FindIndex(KvOptions, k => k.Equals(_selectedKvType, StringComparison.OrdinalIgnoreCase));
@@ -418,13 +429,15 @@ public partial class EngineSettingsPanel : UserControl
         _suppressUiEvents = true;
         _selectedMode = cfg.Slots.Mode;
         _selectedManualSlots = Math.Clamp(cfg.Slots.ManualCount, 1, 8);
-        _selectedKvType = VramSlotCalculator.NormalizeKvCacheMode(cfg.Slots.KvCacheType);
+        _selectedKvType = StrataPlanClient.NormalizeKvCacheMode(cfg.Slots.KvCacheType);
+        _selectedStrataMode = StrataPlanClient.NormalizeStrataMode(cfg.StrataMode);
         _selectedContextMode = cfg.Slots.ContextMode;
         _selectedManualContextTokens = cfg.Slots.ContextMode == ContextWindowMode.Manual
             ? (cfg.Slots.ManualContextTokens ?? cfg.Slots.KvPerSlotTokens)
             : null;
 
         ContextWindowSegmented.SelectIndex(ResolveContextSegmentIndex(_selectedContextMode, _selectedManualContextTokens), raiseEvent: false);
+        StrataModeSegmented.SelectIndex(_selectedStrataMode == "off" ? 1 : 0, raiseEvent: false);
         SlotModeSegmented.SelectIndex(_selectedMode == SlotAllocationMode.Manual ? 1 : 0, raiseEvent: false);
         ManualSlotsSegmented.SelectIndex(_selectedManualSlots - 1, raiseEvent: false);
         int kvIdx = Array.FindIndex(KvOptions, k => k.Equals(_selectedKvType, StringComparison.OrdinalIgnoreCase));
@@ -628,9 +641,10 @@ public partial class EngineSettingsPanel : UserControl
         var selected = GetSelectedModel();
 
         int manualClamped = Math.Clamp(_selectedManualSlots, 1, 8);
-        string cleanKv = VramSlotCalculator.NormalizeKvCacheMode(_selectedKvType);
+        string cleanKv = StrataPlanClient.NormalizeKvCacheMode(_selectedKvType);
+        string cleanStrata = StrataPlanClient.NormalizeStrataMode(_selectedStrataMode);
         var nextSlots = selected != null && _gpuTotalVramMb > 0
-            ? VramSlotCalculator.Calculate(
+            ? StrataPlanClient.BuildPreviewSlotConfig(
                 selected.SizeBytes,
                 selected.Gguf,
                 _gpuTotalVramMb,
@@ -638,7 +652,8 @@ public partial class EngineSettingsPanel : UserControl
                 manualCount: manualClamped,
                 kvCacheType: cleanKv,
                 contextMode: _selectedContextMode,
-                manualContextTokens: _selectedManualContextTokens)
+                manualContextTokens: _selectedManualContextTokens,
+                strataMode: cleanStrata)
             : (current.Slots ?? SlotConfig.DefaultAuto) with
             {
                 Mode = _selectedMode,
@@ -651,7 +666,7 @@ public partial class EngineSettingsPanel : UserControl
 
         if (isRemote)
         {
-            var remoteCandidate = current with { Slots = nextSlots };
+            var remoteCandidate = current with { Slots = nextSlots, StrataMode = cleanStrata };
             if (OfloConfigCanonicalizer.HasSemanticChanges(current, remoteCandidate))
             {
                 var (saved, changed) = store.SaveConfig(remoteCandidate, projectCompatFiles: true);
@@ -693,7 +708,7 @@ public partial class EngineSettingsPanel : UserControl
             };
         }
 
-        var candidate = current with { ActiveModel = nextModel, Slots = nextSlots };
+        var candidate = current with { ActiveModel = nextModel, Slots = nextSlots, StrataMode = cleanStrata };
         if (OfloConfigCanonicalizer.HasSemanticChanges(current, candidate))
         {
             var (saved, changed) = store.SaveConfig(candidate, projectCompatFiles: true);
@@ -798,7 +813,7 @@ public partial class EngineSettingsPanel : UserControl
             : $"{nativeMax / 1024}K";
         SelectedModelMeta.Text = string.Join(" · ", capTags);
 
-        var computed = VramSlotCalculator.Calculate(
+        var computed = StrataPlanClient.BuildPreviewSlotConfig(
             selected.SizeBytes,
             selected.Gguf,
             _gpuTotalVramMb,
@@ -806,7 +821,8 @@ public partial class EngineSettingsPanel : UserControl
             manualCount: _selectedManualSlots,
             kvCacheType: _selectedKvType,
             contextMode: _selectedContextMode,
-            manualContextTokens: _selectedManualContextTokens);
+            manualContextTokens: _selectedManualContextTokens,
+            strataMode: _selectedStrataMode);
 
         ApplyFitBadgeStyle(SelectedModelFitBadge, SelectedModelFitText, computed.FitStatus);
 
@@ -814,6 +830,13 @@ public partial class EngineSettingsPanel : UserControl
         string kvDisplay = computed.KvCacheType.Equals("auto", StringComparison.OrdinalIgnoreCase)
             ? $"Auto ({computed.EffectiveKvCacheType.ToUpperInvariant()})"
             : computed.EffectiveKvCacheType.ToUpperInvariant();
+        string strataTag = _selectedStrataMode == "off"
+            ? "Strata Off"
+            : (computed.StrataSummary != null
+                ? (computed.StrataSummary.PredictedDecodeTps > 0
+                    ? $"{computed.StrataSummary.BadgeLabel} · ~{computed.StrataSummary.PredictedDecodeTps:0.1} t/s"
+                    : computed.StrataSummary.BadgeLabel)
+                : "Strata Auto");
         ContextNativeLimitText.Text = _selectedContextMode == ContextWindowMode.Manual && _selectedManualContextTokens.HasValue
             ? $"Clamped to {computed.KvPerSlotTokens / 1024}K (model max {nativeMax / 1024}K)"
             : $"Auto ({computed.KvPerSlotTokens / 1024}K · model max {nativeMax / 1024}K)";
@@ -821,7 +844,7 @@ public partial class EngineSettingsPanel : UserControl
             ? $"Auto resolved to {computed.EffectiveKvCacheType.ToUpperInvariant()} for current VRAM headroom."
             : $"Manual override locked to {computed.EffectiveKvCacheType.ToUpperInvariant()}.";
 
-        VramSummaryHeaderText.Text = $"{modeTag} · {computed.ResolvedCount} slots · {computed.KvPerSlotTokens / 1024}K ctx/slot · {kvDisplay}";
+        VramSummaryHeaderText.Text = $"{modeTag} · {computed.ResolvedCount} slots · {computed.KvPerSlotTokens / 1024}K ctx/slot · {kvDisplay} · {strataTag}";
         VramSummaryFitText.Text = FormatFitBadge(computed.FitStatus);
         VramSummaryFitText.SetResourceReference(TextBlock.ForegroundProperty, FitForegroundKey(computed.FitStatus));
         VramEquationText.Text = computed.Rationale;
@@ -1286,6 +1309,8 @@ public partial class EngineSettingsPanel : UserControl
     private static string FormatFitBadge(VramFitStatus status) => status switch
     {
         VramFitStatus.FitsVram => "Fits VRAM",
+        VramFitStatus.StrataTiered => "Strata Tiered",
+        VramFitStatus.ClusterPooled => "Cluster Strata",
         VramFitStatus.TightReducedCtx => "Tight · Reduced Ctx",
         VramFitStatus.CpuOffloadRisk => "CPU Offload Risk",
         _ => "GPU Unknown"
@@ -1294,6 +1319,8 @@ public partial class EngineSettingsPanel : UserControl
     private static string FitForegroundKey(VramFitStatus status) => status switch
     {
         VramFitStatus.FitsVram => "SignalLocal",
+        VramFitStatus.StrataTiered => "SignalBlue",
+        VramFitStatus.ClusterPooled => "SignalBlue",
         VramFitStatus.TightReducedCtx => "SignalWarning",
         VramFitStatus.CpuOffloadRisk => "SignalDanger",
         _ => "TextSecondary"
@@ -1309,6 +1336,10 @@ public partial class EngineSettingsPanel : UserControl
         {
             case VramFitStatus.FitsVram:
                 text.SetResourceReference(TextBlock.ForegroundProperty, "SignalLocal");
+                break;
+            case VramFitStatus.StrataTiered:
+            case VramFitStatus.ClusterPooled:
+                text.SetResourceReference(TextBlock.ForegroundProperty, "SignalBlue");
                 break;
             case VramFitStatus.TightReducedCtx:
                 text.SetResourceReference(TextBlock.ForegroundProperty, "SignalWarning");

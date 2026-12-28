@@ -440,7 +440,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             }
             else
             {
-                int clamped = VramSlotCalculator.ClampManualContext(_selectedClusterManualCtx.Value, nativeMax);
+                int clamped = StrataPlanClient.ClampManualContext(_selectedClusterManualCtx.Value, nativeMax);
                 ClusterContextSummaryText.Text = $"Manual ({clamped / 1024}K) · synced with Models";
             }
         }
@@ -2306,7 +2306,7 @@ public partial class NetworkClusterSettingsPanel : UserControl
             var cfg = _configStore.Load();
             int nativeMax = cfg.ActiveModel?.NativeContextLength > 0 ? cfg.ActiveModel.NativeContextLength : 131072;
             int? manualTokens = _selectedClusterContextMode == ContextWindowMode.Manual && _selectedClusterManualCtx.HasValue
-                ? VramSlotCalculator.ClampManualContext(_selectedClusterManualCtx.Value, nativeMax)
+                ? StrataPlanClient.ClampManualContext(_selectedClusterManualCtx.Value, nativeMax)
                 : null;
             var slots = cfg.Slots ?? SlotConfig.DefaultAuto;
 

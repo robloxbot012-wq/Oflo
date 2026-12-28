@@ -235,6 +235,29 @@ pub fn is_slot_peer_allowed_any(
     allowed_ip && lan_policy::is_trusted_cluster_lan_ip(remote_ip, coordinator_link_class)
 }
 
+pub fn bind_tuned_tcp_listener(
+    addr: SocketAddr,
+    socket_buf_bytes: Option<u32>,
+) -> io::Result<tokio::net::TcpListener> {
+    let sock = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    let _ = sock.set_reuseaddr(true);
+    let _ = sock.set_nodelay(true);
+    #[cfg(not(windows))]
+    if let Some(buf) = socket_buf_bytes {
+        let _ = sock.set_recv_buffer_size(buf);
+        let _ = sock.set_send_buffer_size(buf);
+    }
+    #[cfg(windows)]
+    let _ = socket_buf_bytes;
+    sock.bind(addr)?;
+    sock.listen(1024)
+}
+
 struct NoDelayTcpListener(tokio::net::TcpListener);
 
 #[derive(Clone, Copy, Debug)]
@@ -295,7 +318,7 @@ pub async fn start_slot_guard(cfg: SlotGuardConfig) -> io::Result<SlotGuardHandl
             ));
         }
     }
-    let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await?;
+    let listener = bind_tuned_tcp_listener(cfg.bind_addr, Some(256 * 1024))?;
     let local_addr = listener.local_addr()?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))

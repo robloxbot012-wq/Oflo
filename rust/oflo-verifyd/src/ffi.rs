@@ -45,6 +45,25 @@ pub struct LlamaMemoryI {
 pub type LlamaMemory = *mut LlamaMemoryI;
 pub type GgmlBackendDev = *mut c_void;
 pub type GgmlBackendReg = *mut c_void;
+pub type GgmlBackendBufferType = *mut c_void;
+
+/// Upstream `struct llama_model_tensor_buft_override` C-ABI layout (`pattern == NULL` terminates).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LlamaModelTensorBuftOverride {
+    pub pattern: *const c_char,
+    pub buft: GgmlBackendBufferType,
+}
+
+/// ABI-stable Strata placement options passed into `LlamaLibrary::load_model_session_with_strata`.
+#[derive(Debug, Clone, Default)]
+pub struct VerifydStrataOptions {
+    pub device_order: Vec<String>,
+    pub split_mode: Option<String>,
+    pub tensor_split: Vec<f32>,
+    pub load_mode: String,
+    pub tensor_overrides: Vec<String>,
+}
 
 /// Stable upstream `struct llama_batch` C-ABI layout.
 #[repr(C)]
@@ -660,6 +679,13 @@ type FnPrintSystemInfo = unsafe extern "C" fn() -> *const c_char;
 type FnGgmlBackendLoadAllFromPath = unsafe extern "C" fn(dir_path: *const c_char);
 type FnGgmlBackendLoad = unsafe extern "C" fn(path: *const c_char) -> GgmlBackendReg;
 type FnGgmlBackendRpcAddServer = unsafe extern "C" fn(endpoint: *const c_char) -> GgmlBackendDev;
+type FnGgmlBackendDevCount = unsafe extern "C" fn() -> usize;
+type FnGgmlBackendDevGet = unsafe extern "C" fn(index: usize) -> GgmlBackendDev;
+type FnGgmlBackendDevType = unsafe extern "C" fn(device: GgmlBackendDev) -> i32;
+type FnGgmlBackendDevByName = unsafe extern "C" fn(name: *const c_char) -> GgmlBackendDev;
+type FnGgmlBackendDevBufferType =
+    unsafe extern "C" fn(device: GgmlBackendDev) -> GgmlBackendBufferType;
+type FnGgmlBackendCpuBufferType = unsafe extern "C" fn() -> GgmlBackendBufferType;
 
 #[derive(Clone, Copy)]
 enum KvSeqRmApi {
@@ -709,6 +735,12 @@ struct LlamaSymbols {
     chat_apply_template: Option<FnChatApplyTemplate>,
     print_system_info: Option<FnPrintSystemInfo>,
     rpc_add_server: Option<FnGgmlBackendRpcAddServer>,
+    dev_count: Option<FnGgmlBackendDevCount>,
+    dev_get: Option<FnGgmlBackendDevGet>,
+    dev_type: Option<FnGgmlBackendDevType>,
+    dev_by_name: Option<FnGgmlBackendDevByName>,
+    dev_buffer_type: Option<FnGgmlBackendDevBufferType>,
+    cpu_buffer_type: Option<FnGgmlBackendCpuBufferType>,
 }
 
 /// Process-wide reference count coordinating `llama_backend_init` / `llama_backend_free`
@@ -939,6 +971,7 @@ impl LlamaLibrary {
         &self.metadata
     }
 
+    #[allow(dead_code)]
     pub fn load_model_session(
         self: &Arc<Self>,
         model_path: &Path,
@@ -947,6 +980,28 @@ impl LlamaLibrary {
         n_batch: u32,
         n_seq_max: u32,
         rpc_endpoints: &[String],
+    ) -> Result<LlamaSession, FfiError> {
+        self.load_model_session_with_strata(
+            model_path,
+            n_gpu_layers,
+            n_ctx,
+            n_batch,
+            n_seq_max,
+            rpc_endpoints,
+            &VerifydStrataOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_model_session_with_strata(
+        self: &Arc<Self>,
+        model_path: &Path,
+        n_gpu_layers: i32,
+        n_ctx: u32,
+        n_batch: u32,
+        n_seq_max: u32,
+        rpc_endpoints: &[String],
+        strata_opts: &VerifydStrataOptions,
     ) -> Result<LlamaSession, FfiError> {
         if !model_path.is_file() {
             return Err(FfiError::InvalidArgument(format!(
@@ -961,42 +1016,175 @@ impl LlamaLibrary {
         // delay-loads sibling runtime DLLs (e.g. cublasLt64_12.dll) without PATH mutations.
         let _dll_dir_guard = DllDirectoryGuard::enter(self.metadata.library_path.parent());
 
-        // SAFETY: Populates model params with upstream defaults.
+        // SAFETY: Populates model params with upstream defaults (zero unverified offsets).
         let mut mparams = unsafe { (self.symbols.model_default_params)() };
         mparams.n_gpu_layers = n_gpu_layers;
 
-        // Register ggml-rpc remote devices if requested and supported by plugin.
-        let mut rpc_devices: Vec<GgmlBackendDev> = Vec::new();
-        if !rpc_endpoints.is_empty() {
-            let add_server = self.symbols.rpc_add_server.ok_or_else(|| FfiError::RpcPluginError {
-                reason: "ggml_backend_rpc_add_server symbol not available in loaded plugins"
-                    .to_string(),
-                searched_paths: self
-                    .metadata
-                    .rpc_plugin_path
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect(),
-            })?;
-            for endpoint in rpc_endpoints {
-                let c_ep = CString::new(endpoint.as_str()).map_err(|_| {
-                    FfiError::InvalidArgument(format!("invalid RPC endpoint '{endpoint}'"))
-                })?;
-                // SAFETY: `c_ep` is NUL-terminated ASCII `ip:port`.
-                let dev = unsafe { add_server(c_ep.as_ptr()) };
-                if dev.is_null() {
-                    return Err(FfiError::RpcPluginError {
-                        reason: format!("ggml_backend_rpc_add_server failed for '{endpoint}'"),
-                        searched_paths: Vec::new(),
-                    });
-                }
-                rpc_devices.push(dev);
+        // Wire ABI-stable load_mode (`use_mmap` / `use_mlock`).
+        match strata_opts.load_mode.trim().to_ascii_lowercase().as_str() {
+            "none" | "dio" => {
+                mparams.use_mmap = false;
+                mparams.use_mlock = false;
             }
-            rpc_devices.push(ptr::null_mut());
-            mparams.devices = rpc_devices.as_mut_ptr();
+            "mmap+mlock" => {
+                mparams.use_mmap = true;
+                mparams.use_mlock = true;
+            }
+            "mmap" => {
+                mparams.use_mmap = true;
+                mparams.use_mlock = false;
+            }
+            _ => {}
         }
 
-        // SAFETY: `c_model_path` and `rpc_devices` outlive this call.
+        // Wire ABI-stable split_mode (`0 = none`, `1 = layer`, `2 = row`).
+        if let Some(ref sm) = strata_opts.split_mode {
+            mparams.split_mode = match sm.trim().to_ascii_lowercase().as_str() {
+                "none" => 0,
+                "row" => 2,
+                _ => 1,
+            };
+        }
+
+        let tensor_split_buf: Vec<f32> = strata_opts.tensor_split.clone();
+        if !tensor_split_buf.is_empty() {
+            mparams.tensor_split = tensor_split_buf.as_ptr();
+        }
+
+        // Register ggml-rpc remote devices AND always preserve local GPU (`CUDA0`) first
+        // so Coordinator VRAM is never omitted when `--rpc` is active.
+        let mut device_list: Vec<GgmlBackendDev> = Vec::new();
+        let mut named_rpc_devs: HashMap<String, GgmlBackendDev> = HashMap::new();
+        if !rpc_endpoints.is_empty() || !strata_opts.device_order.is_empty() {
+            let mut registered_rpc: Vec<GgmlBackendDev> = Vec::new();
+            if !rpc_endpoints.is_empty() {
+                let add_server = self.symbols.rpc_add_server.ok_or_else(|| {
+                    FfiError::RpcPluginError {
+                        reason: "ggml_backend_rpc_add_server symbol not available in loaded plugins"
+                            .to_string(),
+                        searched_paths: self
+                            .metadata
+                            .rpc_plugin_path
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect(),
+                    }
+                })?;
+                for (idx, endpoint) in rpc_endpoints.iter().enumerate() {
+                    let c_ep = CString::new(endpoint.as_str()).map_err(|_| {
+                        FfiError::InvalidArgument(format!("invalid RPC endpoint '{endpoint}'"))
+                    })?;
+                    // SAFETY: `c_ep` is NUL-terminated ASCII `ip:port`.
+                    let dev = unsafe { add_server(c_ep.as_ptr()) };
+                    if dev.is_null() {
+                        return Err(FfiError::RpcPluginError {
+                            reason: format!("ggml_backend_rpc_add_server failed for '{endpoint}'"),
+                            searched_paths: Vec::new(),
+                        });
+                    }
+                    named_rpc_devs.insert(format!("RPC{idx}"), dev);
+                    registered_rpc.push(dev);
+                }
+            }
+
+            if !strata_opts.device_order.is_empty() {
+                for name in &strata_opts.device_order {
+                    let key = name.trim().to_ascii_uppercase();
+                    if let Some(&rpc_dev) = named_rpc_devs.get(&key) {
+                        device_list.push(rpc_dev);
+                    } else if let Some(by_name) = self.symbols.dev_by_name {
+                        if let Ok(c_name) = CString::new(name.trim()) {
+                            let dev = unsafe { by_name(c_name.as_ptr()) };
+                            if !dev.is_null() {
+                                device_list.push(dev);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Guarantee local GPU device(s) appear before RPC devices when explicit lookup yielded none.
+            if device_list.is_empty() && !registered_rpc.is_empty() {
+                if let (Some(cnt_fn), Some(get_fn), Some(type_fn)) = (
+                    self.symbols.dev_count,
+                    self.symbols.dev_get,
+                    self.symbols.dev_type,
+                ) {
+                    let count = unsafe { cnt_fn() };
+                    for i in 0..count {
+                        let dev = unsafe { get_fn(i) };
+                        if !dev.is_null() {
+                            // GGML_BACKEND_DEVICE_TYPE_GPU == 1
+                            if unsafe { type_fn(dev) } == 1 && !registered_rpc.contains(&dev) {
+                                device_list.push(dev);
+                            }
+                        }
+                    }
+                }
+                device_list.extend_from_slice(&registered_rpc);
+            }
+
+            if !device_list.is_empty() {
+                device_list.push(ptr::null_mut());
+                mparams.devices = device_list.as_mut_ptr();
+            }
+        }
+
+        // Wire ABI-stable `-ot pattern=device` tensor buffer type overrides.
+        let mut override_patterns: Vec<CString> = Vec::new();
+        let mut override_entries: Vec<LlamaModelTensorBuftOverride> = Vec::new();
+        for rule in &strata_opts.tensor_overrides {
+            let Some((pat_raw, dev_raw)) = rule.split_once('=') else {
+                continue;
+            };
+            let pat = pat_raw.trim();
+            let dev_name = dev_raw.trim().to_ascii_uppercase();
+            if pat.is_empty() || dev_name.is_empty() {
+                continue;
+            }
+            let buft = if dev_name == "CPU" {
+                self.symbols.cpu_buffer_type.map(|f| unsafe { f() }).unwrap_or(ptr::null_mut())
+            } else if let Some(&rpc_dev) = named_rpc_devs.get(&dev_name) {
+                self.symbols
+                    .dev_buffer_type
+                    .map(|f| unsafe { f(rpc_dev) })
+                    .unwrap_or(ptr::null_mut())
+            } else if let (Some(by_name), Some(dev_bt)) =
+                (self.symbols.dev_by_name, self.symbols.dev_buffer_type)
+            {
+                CString::new(dev_raw.trim())
+                    .ok()
+                    .map(|c| {
+                        let d = unsafe { by_name(c.as_ptr()) };
+                        if d.is_null() {
+                            ptr::null_mut()
+                        } else {
+                            unsafe { dev_bt(d) }
+                        }
+                    })
+                    .unwrap_or(ptr::null_mut())
+            } else {
+                ptr::null_mut()
+            };
+            if !buft.is_null() {
+                if let Ok(c_pat) = CString::new(pat) {
+                    override_patterns.push(c_pat);
+                    override_entries.push(LlamaModelTensorBuftOverride {
+                        pattern: override_patterns.last().unwrap().as_ptr(),
+                        buft,
+                    });
+                }
+            }
+        }
+        if !override_entries.is_empty() {
+            override_entries.push(LlamaModelTensorBuftOverride {
+                pattern: ptr::null(),
+                buft: ptr::null_mut(),
+            });
+            mparams.tensor_buft_overrides = override_entries.as_ptr() as *const c_void;
+        }
+
+        // SAFETY: `c_model_path`, `device_list`, `tensor_split_buf`, `override_patterns`, and `override_entries` outlive this call.
         let model = unsafe { (self.symbols.model_load_from_file)(c_model_path.as_ptr(), mparams) };
         if model.is_null() {
             return Err(FfiError::RuntimeCallFailed {
@@ -1231,6 +1419,24 @@ unsafe fn resolve_llama_symbols(
             llama_lib.get_optional_symbol::<FnGgmlBackendRpcAddServer>("ggml_backend_rpc_add_server")
         });
 
+    let lookup_ggml = |name: &str| {
+        ggml_lib
+            .and_then(|g| g.raw_symbol(name))
+            .or_else(|| llama_lib.raw_symbol(name))
+    };
+    let dev_count = lookup_ggml("ggml_backend_dev_count")
+        .map(|p| std::mem::transmute::<*const c_void, FnGgmlBackendDevCount>(p));
+    let dev_get = lookup_ggml("ggml_backend_dev_get")
+        .map(|p| std::mem::transmute::<*const c_void, FnGgmlBackendDevGet>(p));
+    let dev_type = lookup_ggml("ggml_backend_dev_type")
+        .map(|p| std::mem::transmute::<*const c_void, FnGgmlBackendDevType>(p));
+    let dev_by_name = lookup_ggml("ggml_backend_dev_by_name")
+        .map(|p| std::mem::transmute::<*const c_void, FnGgmlBackendDevByName>(p));
+    let dev_buffer_type = lookup_ggml("ggml_backend_dev_buffer_type")
+        .map(|p| std::mem::transmute::<*const c_void, FnGgmlBackendDevBufferType>(p));
+    let cpu_buffer_type = lookup_ggml("ggml_backend_cpu_buffer_type")
+        .map(|p| std::mem::transmute::<*const c_void, FnGgmlBackendCpuBufferType>(p));
+
     Ok(LlamaSymbols {
         backend_init,
         backend_free,
@@ -1248,6 +1454,12 @@ unsafe fn resolve_llama_symbols(
         chat_apply_template,
         print_system_info,
         rpc_add_server,
+        dev_count,
+        dev_get,
+        dev_type,
+        dev_by_name,
+        dev_buffer_type,
+        cpu_buffer_type,
     })
 }
 

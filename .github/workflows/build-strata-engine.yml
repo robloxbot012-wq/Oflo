@@ -1,0 +1,62 @@
+name: Build Strata Accelerated Engine (Windows CUDA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_architectures:
+        description: "CUDA compute architectures (semicolon-separated)"
+        default: "86;89;100;120"
+        required: false
+  push:
+    paths:
+      - "engine-strata-patch/**"
+      - ".github/workflows/build-strata-engine.yml"
+
+jobs:
+  verify-patches:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone upstream llama.cpp b13642 and verify Strata patches apply cleanly
+        run: |
+          git clone --depth 1 --branch b13642 https://github.com/ggml-org/llama.cpp.git /tmp/llama-b13642
+          git -C /tmp/llama-b13642 apply --check "$GITHUB_WORKSPACE/engine-strata-patch/patches/0001-strata-per-device-moe-cache-and-metrics.patch"
+          git -C /tmp/llama-b13642 apply "$GITHUB_WORKSPACE/engine-strata-patch/patches/0001-strata-per-device-moe-cache-and-metrics.patch"
+          git -C /tmp/llama-b13642 apply --check "$GITHUB_WORKSPACE/engine-strata-patch/patches/0002-strata-cuda-mailbox-generic-moe.patch"
+          git -C /tmp/llama-b13642 apply "$GITHUB_WORKSPACE/engine-strata-patch/patches/0002-strata-cuda-mailbox-generic-moe.patch"
+
+  build-win-cuda:
+    needs: verify-patches
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup CUDA 12.4 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: "12.4.1"
+          sub-packages: '["nvcc", "cublas_dev", "cudart"]'
+      - name: Setup Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+      - name: Configure VS Dev Environment and Build Strata Engine
+        shell: pwsh
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+          powershell -NoProfile -ExecutionPolicy Bypass -File engine-strata-patch/scripts/build-strata-win-cuda.ps1 `
+            -OutDir "$env:GITHUB_WORKSPACE\strata-dist" `
+            -CudaArch "${{ inputs.cuda_architectures || '86;89;100;120' }}"
+      - name: Generate SHA-256 Checksums and Zip Drop-In
+        shell: pwsh
+        run: |
+          Get-ChildItem strata-dist -File | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Set-Content -Path strata-dist\SHA256SUMS.txt -Encoding ascii
+          Compress-Archive -Path strata-dist\* -DestinationPath strata-win-cuda12.zip -Force
+      - name: Upload Strata Engine Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oflo-strata-b13642-win-cuda12
+          path: strata-win-cuda12.zip

@@ -15,10 +15,6 @@
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use oflo_core::{
-    compute_effective_army_capacity, ArmyConfig, BackpressureGate, BackpressureState, EngineKind,
-    ModelTier, NodeCapabilitySnapshot, ResolvedMemoryTier,
-};
 use reqwest::header::{HeaderMap as ReqwestHeaderMap, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -58,11 +54,7 @@ fn default_link_class() -> String {
     "lan".to_string()
 }
 
-fn default_one_u32() -> u32 {
-    1
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendSpec {
     pub node_id: String,
@@ -74,18 +66,6 @@ pub struct BackendSpec {
     pub auth_token: Option<String>,
     #[serde(default = "default_link_class")]
     pub link_class: String,
-    #[serde(default)]
-    pub engine_kind: EngineKind,
-    #[serde(default)]
-    pub model_id: String,
-    #[serde(default)]
-    pub tier: ModelTier,
-    #[serde(default = "default_one_u32")]
-    pub mgpu_device_count: u32,
-    #[serde(default)]
-    pub kv_occupancy_pct: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vram_free_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,20 +101,6 @@ pub struct BackendStatsDto {
     pub link_class: String,
     #[serde(default)]
     pub pool_mode: PoolMode,
-    #[serde(default)]
-    pub engine_kind: EngineKind,
-    #[serde(default)]
-    pub model_id: String,
-    #[serde(default)]
-    pub tier: ModelTier,
-    #[serde(default = "default_one_u32")]
-    pub mgpu_device_count: u32,
-    #[serde(default)]
-    pub kv_occupancy_pct: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vram_free_mb: Option<u64>,
-    #[serde(default)]
-    pub backpressure: BackpressureState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,20 +115,6 @@ pub struct PoolStatsDto {
     pub bridge_active_slots: usize,
     #[serde(default)]
     pub measured_tok_per_sec: f64,
-    #[serde(default)]
-    pub total_healthy_slots: usize,
-    #[serde(default)]
-    pub fast_tier_healthy_slots: usize,
-    #[serde(default)]
-    pub heavy_tier_healthy_slots: usize,
-    #[serde(default)]
-    pub effective_max_parallel_agents: usize,
-    #[serde(default)]
-    pub army_upper_cap: usize,
-    #[serde(default)]
-    pub any_backpressure: bool,
-    #[serde(default)]
-    pub all_shed: bool,
     pub backends: Vec<BackendStatsDto>,
 }
 
@@ -189,14 +141,6 @@ struct BackendMeta {
     weight: f64,
     auth_token: Option<String>,
     link_class: String,
-    engine_kind: EngineKind,
-    model_id: String,
-    tier: ModelTier,
-    mgpu_device_count: u32,
-    kv_occupancy_pct: f32,
-    vram_free_mb: Option<u64>,
-    resolved_memory_tier: Option<ResolvedMemoryTier>,
-    backpressure: BackpressureState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,12 +323,6 @@ impl BackendRuntime {
             spec.link_class.trim().to_string()
         };
         let sanitized_weight = sanitize_weight(spec.weight);
-        let initial_bp = BackpressureGate::default().evaluate(
-            BackpressureState::Open,
-            max_slots,
-            spec.kv_occupancy_pct,
-            spec.vram_free_mb,
-        );
         Ok(Arc::new(Self {
             node_id,
             base_url,
@@ -394,14 +332,6 @@ impl BackendRuntime {
                 weight: sanitized_weight,
                 auth_token,
                 link_class,
-                engine_kind: spec.engine_kind,
-                model_id: spec.model_id.clone(),
-                tier: spec.tier,
-                mgpu_device_count: spec.mgpu_device_count.max(1),
-                kv_occupancy_pct: spec.kv_occupancy_pct.clamp(0.0, 100.0),
-                vram_free_mb: spec.vram_free_mb,
-                resolved_memory_tier: None,
-                backpressure: initial_bp,
             }),
             weight_bits: AtomicU64::new(sanitized_weight.to_bits()),
             slots: Mutex::new(slots),
@@ -418,20 +348,6 @@ impl BackendRuntime {
         let sanitized_weight = sanitize_weight(spec.weight);
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         meta.weight = sanitized_weight;
-        meta.engine_kind = spec.engine_kind;
-        if !spec.model_id.trim().is_empty() {
-            meta.model_id = spec.model_id.clone();
-        }
-        meta.tier = spec.tier;
-        meta.mgpu_device_count = spec.mgpu_device_count.max(1);
-        meta.kv_occupancy_pct = spec.kv_occupancy_pct.clamp(0.0, 100.0);
-        meta.vram_free_mb = spec.vram_free_mb;
-        meta.backpressure = BackpressureGate::default().evaluate(
-            meta.backpressure,
-            self.max_slots,
-            meta.kv_occupancy_pct,
-            meta.vram_free_mb,
-        );
         meta.auth_token = spec
             .auth_token
             .as_deref()
@@ -697,66 +613,7 @@ impl BackendRuntime {
         }
     }
 
-    fn current_tier(&self) -> ModelTier {
-        self.meta.lock().unwrap_or_else(|e| e.into_inner()).tier
-    }
-
-    fn current_backpressure(&self) -> BackpressureState {
-        self.current_backpressure_with_cfg(&ArmyConfig::default())
-    }
-
-    fn current_backpressure_with_cfg(&self, army_cfg: &ArmyConfig) -> BackpressureState {
-        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        let slot_pct = if self.max_slots > 0 {
-            (self.active_slots() as f32 / self.max_slots as f32) * 100.0
-        } else {
-            0.0
-        };
-        let eff_kv = meta.kv_occupancy_pct.max(slot_pct * 0.5);
-        meta.backpressure =
-            BackpressureGate::for_memory_tier(army_cfg, meta.resolved_memory_tier, None).evaluate(
-                meta.backpressure,
-                self.max_slots,
-                eff_kv,
-                meta.vram_free_mb,
-            );
-        meta.backpressure
-    }
-
-    fn update_telemetry(
-        &self,
-        kv_occupancy_pct: f32,
-        vram_free_mb: Option<u64>,
-        resolved_tier: Option<ResolvedMemoryTier>,
-        army_cfg: &ArmyConfig,
-    ) {
-        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        meta.kv_occupancy_pct = kv_occupancy_pct.clamp(0.0, 100.0);
-        if vram_free_mb.is_some() {
-            meta.vram_free_mb = vram_free_mb;
-        }
-        if resolved_tier.is_some() {
-            meta.resolved_memory_tier = resolved_tier;
-        }
-        meta.backpressure =
-            BackpressureGate::for_memory_tier(army_cfg, meta.resolved_memory_tier, None).evaluate(
-                meta.backpressure,
-                self.max_slots,
-                meta.kv_occupancy_pct,
-                meta.vram_free_mb,
-            );
-    }
-
-    fn effective_slot_limit(&self) -> usize {
-        match self.current_backpressure() {
-            BackpressureState::Open => self.max_slots,
-            BackpressureState::SoftThrottle { admit_limit } => admit_limit.min(self.max_slots),
-            BackpressureState::Shed => 0,
-        }
-    }
-
     fn stats(&self, pool_mode: PoolMode) -> BackendStatsDto {
-        let bp = self.current_backpressure();
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let active_slots = self.active_slots();
         let h = self.health.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -777,13 +634,6 @@ impl BackendRuntime {
             circuit_open,
             link_class: meta.link_class,
             pool_mode,
-            engine_kind: meta.engine_kind,
-            model_id: meta.model_id,
-            tier: meta.tier,
-            mgpu_device_count: meta.mgpu_device_count,
-            kv_occupancy_pct: meta.kv_occupancy_pct,
-            vram_free_mb: meta.vram_free_mb,
-            backpressure: bp,
         }
     }
 
@@ -899,14 +749,12 @@ struct PoolInner {
     primary: Arc<BackendRuntime>,
     workers: Vec<Arc<BackendRuntime>>,
     dispatch_counter: u64,
-    army_config: ArmyConfig,
 }
 
 #[derive(Debug, Clone)]
 pub enum PoolDispatchError {
     ReconfigHoldTimeout,
     ReconfigHoldQueueFull,
-    BackpressureShed,
     PrimaryUnavailable(String),
 }
 
@@ -919,9 +767,6 @@ impl PoolDispatchError {
             Self::ReconfigHoldQueueFull => {
                 "cluster RPC reconfiguration hold queue is full".to_string()
             }
-            Self::BackpressureShed => {
-                "all eligible local backends are shedding under KV/VRAM backpressure".to_string()
-            }
             Self::PrimaryUnavailable(msg) => msg.clone(),
         }
     }
@@ -930,7 +775,6 @@ impl PoolDispatchError {
         match self {
             Self::ReconfigHoldTimeout => "rpc_reconfiguring_timeout",
             Self::ReconfigHoldQueueFull => "rpc_reconfiguring_queue_full",
-            Self::BackpressureShed => "backpressure_shed",
             Self::PrimaryUnavailable(_) => "engine_restarting",
         }
     }
@@ -993,7 +837,6 @@ impl MultiNodeSlotPool {
             weight: 1.0,
             auth_token: None,
             link_class: "loopback".to_string(),
-            ..BackendSpec::default()
         };
         let primary = BackendRuntime::new(
             &primary_spec,
@@ -1011,7 +854,6 @@ impl MultiNodeSlotPool {
                 primary,
                 workers: Vec::new(),
                 dispatch_counter: 0,
-                army_config: ArmyConfig::default(),
             }),
             prefix_affinity,
             pool_notify,
@@ -1127,24 +969,6 @@ impl MultiNodeSlotPool {
         stats
     }
 
-    pub fn set_army_config(&self, cfg: ArmyConfig) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.army_config = cfg.sanitized();
-    }
-
-    pub fn update_primary_telemetry(
-        &self,
-        kv_occupancy_pct: f32,
-        vram_free_mb: Option<u64>,
-        resolved_tier: Option<ResolvedMemoryTier>,
-    ) {
-        let (primary, cfg) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (Arc::clone(&inner.primary), inner.army_config.clone())
-        };
-        primary.update_telemetry(kv_occupancy_pct, vram_free_mb, resolved_tier, &cfg);
-    }
-
     pub fn stats(&self) -> PoolStatsDto {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::build_stats(&inner)
@@ -1186,30 +1010,6 @@ impl MultiNodeSlotPool {
             .filter(|b| b.rolling_tok_per_sec > 0.0)
             .map(|b| b.rolling_tok_per_sec)
             .sum();
-        let cap_nodes: Vec<NodeCapabilitySnapshot> = backends
-            .iter()
-            .map(|b| NodeCapabilitySnapshot {
-                node_id: b.node_id.clone(),
-                base_url: b.base_url.clone(),
-                is_primary: b.is_primary,
-                engine_kind: b.engine_kind,
-                model_id: b.model_id.clone(),
-                tier: b.tier,
-                mgpu_device_count: b.mgpu_device_count,
-                max_slots: b.max_slots,
-                healthy_slots: if b.healthy && !b.circuit_open { b.max_slots } else { 0 },
-                active_slots: b.active_slots,
-                queued_requests: b.queued_requests,
-                kv_occupancy_pct: b.kv_occupancy_pct,
-                vram_free_mb: b.vram_free_mb,
-                backpressure: b.backpressure,
-                rolling_tok_per_sec: b.rolling_tok_per_sec,
-                healthy: b.healthy,
-                circuit_open: b.circuit_open,
-                link_class: b.link_class.clone(),
-            })
-            .collect();
-        let snap = compute_effective_army_capacity(inner.cluster_epoch, cap_nodes, &inner.army_config);
         PoolStatsDto {
             cluster_epoch: inner.cluster_epoch,
             pool_mode: inner.pool_mode,
@@ -1217,13 +1017,6 @@ impl MultiNodeSlotPool {
             total_active_slots,
             bridge_active_slots: 0,
             measured_tok_per_sec: (measured_tok_per_sec * 100.0).round() / 100.0,
-            total_healthy_slots: snap.total_healthy_slots,
-            fast_tier_healthy_slots: snap.fast_tier_healthy_slots,
-            heavy_tier_healthy_slots: snap.heavy_tier_healthy_slots,
-            effective_max_parallel_agents: snap.effective_max_parallel_agents,
-            army_upper_cap: snap.army_upper_cap,
-            any_backpressure: snap.any_backpressure,
-            all_shed: snap.all_shed,
             backends,
         }
     }
@@ -1273,59 +1066,16 @@ impl MultiNodeSlotPool {
         }
     }
 
-    fn try_acquire_once_tiered(
+    fn try_acquire_once(
         &self,
         lane: &str,
         prefix_hash: Option<&str>,
-        requested_tier: ModelTier,
-    ) -> Result<BackendSlotGuard, Result<Arc<BackendRuntime>, PoolDispatchError>> {
+    ) -> Result<BackendSlotGuard, Arc<BackendRuntime>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
 
-        let all_eligible: Vec<Arc<BackendRuntime>> = std::iter::once(&inner.primary)
-            .chain(inner.workers.iter())
-            .filter(|b| b.is_eligible(now, self.circuit_cooldown))
-            .cloned()
-            .collect();
-
-        // Filter non-shed backends; if any eligible backends exist and ALL are shedding, fail fast.
-        let non_shed: Vec<Arc<BackendRuntime>> = all_eligible
-            .iter()
-            .filter(|b| !b.current_backpressure().is_shed())
-            .cloned()
-            .collect();
-        if !all_eligible.is_empty() && non_shed.is_empty() {
-            return Err(Err(PoolDispatchError::BackpressureShed));
-        }
-
-        // Tier filter with graceful homogeneous fallback:
-        // prefer exact tier match -> Auto tier -> all non-shed eligible backends.
-        let tier_candidates: Vec<Arc<BackendRuntime>> = match requested_tier {
-            ModelTier::Auto => non_shed.clone(),
-            want => {
-                let exact: Vec<Arc<BackendRuntime>> = non_shed
-                    .iter()
-                    .filter(|b| b.current_tier() == want)
-                    .cloned()
-                    .collect();
-                if !exact.is_empty() {
-                    exact
-                } else {
-                    let auto_set: Vec<Arc<BackendRuntime>> = non_shed
-                        .iter()
-                        .filter(|b| b.current_tier() == ModelTier::Auto)
-                        .cloned()
-                        .collect();
-                    if !auto_set.is_empty() {
-                        auto_set
-                    } else {
-                        non_shed.clone()
-                    }
-                }
-            }
-        };
-
-        // 1. Sticky prefix affinity within the allowed tier candidates.
+        // 1. Sticky prefix affinity: if the backend previously serving this prefix is eligible
+        //    and has a free slot with the matching prefix hash, reuse that exact (backend, id_slot).
         if let Some(ph) = prefix_hash {
             let aff_node = self
                 .prefix_affinity
@@ -1333,11 +1083,11 @@ impl MultiNodeSlotPool {
                 .unwrap_or_else(|e| e.into_inner())
                 .get_and_touch(ph);
             if let Some(aff_node) = aff_node {
-                let matched = tier_candidates
-                    .iter()
+                let matched = std::iter::once(&inner.primary)
+                    .chain(inner.workers.iter())
                     .find(|b| {
                         b.node_id == aff_node
-                            && b.active_slots() < b.effective_slot_limit()
+                            && b.is_eligible(now, self.circuit_cooldown)
                             && b.has_free_prefix_slot(ph)
                     })
                     .cloned();
@@ -1354,56 +1104,41 @@ impl MultiNodeSlotPool {
             }
         }
 
-        // 2. Weighted least-loaded selection preferring Open over SoftThrottle.
-        struct CandidateScore<'a> {
-            pressured: bool,
-            load: f64,
-            weight: f64,
-            is_primary: bool,
-            seq: u64,
-            backend: &'a Arc<BackendRuntime>,
-        }
-        let mut best: Option<CandidateScore<'_>> = None;
-        for b in &tier_candidates {
-            let limit = b.effective_slot_limit();
-            let active = b.active_slots();
-            if active >= limit {
+        // 2. Single-pass weighted least-loaded selection across all eligible backends with free
+        //    capacity (zero temporary `candidates` Vec allocation).
+        let mut best: Option<(f64, f64, bool, u64, &Arc<BackendRuntime>)> = None;
+        for b in std::iter::once(&inner.primary).chain(inner.workers.iter()) {
+            if !b.is_eligible(now, self.circuit_cooldown) {
                 continue;
             }
-            let pressured = b.current_backpressure().is_pressured();
+            let active = b.active_slots();
+            if active >= b.max_slots {
+                continue;
+            }
             let w = b.weight().max(0.05);
-            let load = (active as f64) / (limit.max(1) as f64 * w);
+            let load = (active as f64) / (b.max_slots as f64 * w);
             let seq = b.dispatch_seq.load(Ordering::Relaxed);
             let is_better = match &best {
                 None => true,
-                Some(prev) => {
-                    if pressured != prev.pressured {
-                        !pressured
-                    } else if (load - prev.load).abs() > 1e-9 {
-                        load < prev.load
-                    } else if (w - prev.weight).abs() > 1e-9 {
-                        w > prev.weight
-                    } else if b.is_primary != prev.is_primary {
+                Some((best_load, best_w, best_primary, best_seq, _)) => {
+                    if (load - *best_load).abs() > 1e-9 {
+                        load < *best_load
+                    } else if (w - *best_w).abs() > 1e-9 {
+                        w > *best_w
+                    } else if b.is_primary != *best_primary {
                         b.is_primary
                     } else {
-                        seq < prev.seq
+                        seq < *best_seq
                     }
                 }
             };
             if is_better {
-                best = Some(CandidateScore {
-                    pressured,
-                    load,
-                    weight: w,
-                    is_primary: b.is_primary,
-                    seq,
-                    backend: b,
-                });
+                best = Some((load, w, b.is_primary, seq, b));
             }
         }
 
-        if let Some(chosen_cand) = best {
-            let chosen = Arc::clone(chosen_cand.backend);
+        if let Some((_, _, _, _, chosen_ref)) = best {
+            let chosen = Arc::clone(chosen_ref);
             if let Some(guard) =
                 chosen.try_acquire_slot(lane, prefix_hash, now, self.circuit_cooldown)
             {
@@ -1421,51 +1156,39 @@ impl MultiNodeSlotPool {
             }
         }
 
-        // 3. All tier candidates are currently full: pick least-loaded target to wait on.
-        let mut target: Arc<BackendRuntime> = tier_candidates
-            .first()
-            .cloned()
-            .unwrap_or_else(|| Arc::clone(&inner.primary));
+        // 3. All eligible backends are currently full: pick the least-loaded eligible target
+        //    to attribute `queued_requests` telemetry while waiting on `pool_notify`.
+        let mut target: &Arc<BackendRuntime> = &inner.primary;
         let mut target_score = f64::INFINITY;
-        for b in &tier_candidates {
+        for b in std::iter::once(&inner.primary).chain(inner.workers.iter()) {
+            if !b.is_eligible(now, self.circuit_cooldown) {
+                continue;
+            }
             let active = b.active_slots() + b.queued_requests.load(Ordering::Relaxed);
             let w = b.weight().max(0.05);
-            let score = (active as f64) / (b.effective_slot_limit().max(1) as f64 * w);
+            let score = (active as f64) / (b.max_slots as f64 * w);
             if score < target_score {
                 target_score = score;
-                target = Arc::clone(b);
+                target = b;
             }
         }
-        Err(Ok(target))
+        Err(Arc::clone(target))
     }
 
-    pub async fn acquire_tiered(
-        &self,
-        lane: &str,
-        prefix_hash: Option<&str>,
-        requested_tier: ModelTier,
-    ) -> Result<BackendSlotGuard, PoolDispatchError> {
+    pub async fn acquire(&self, lane: &str, prefix_hash: Option<&str>) -> BackendSlotGuard {
         loop {
             let notified = self.pool_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let target = match self.try_acquire_once_tiered(lane, prefix_hash, requested_tier) {
-                Ok(guard) => return Ok(guard),
-                Err(Ok(t)) => t,
-                Err(Err(err)) => return Err(err),
+            let target = match self.try_acquire_once(lane, prefix_hash) {
+                Ok(guard) => return guard,
+                Err(t) => t,
             };
 
             let _q_guard = QueuedCounterGuard::enter(target);
             let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
         }
-    }
-
-    #[allow(dead_code)]
-    pub async fn acquire(&self, lane: &str, prefix_hash: Option<&str>) -> BackendSlotGuard {
-        self.acquire_tiered(lane, prefix_hash, ModelTier::Auto)
-            .await
-            .expect("Auto acquire should not shed unless all backends shed")
     }
 
     pub async fn acquire_primary(
@@ -1492,7 +1215,6 @@ impl MultiNodeSlotPool {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn dispatch_upstream<F>(
         &self,
         client: &reqwest::Client,
@@ -1505,35 +1227,9 @@ impl MultiNodeSlotPool {
     where
         F: Fn(usize) -> Value,
     {
-        self.dispatch_upstream_tiered(
-            client,
-            lane,
-            prefix_hash,
-            ModelTier::Auto,
-            upstream_path,
-            want_stream,
-            build_payload,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn dispatch_upstream_tiered<F>(
-        &self,
-        client: &reqwest::Client,
-        lane: &str,
-        prefix_hash: Option<&str>,
-        requested_tier: ModelTier,
-        upstream_path: &str,
-        want_stream: bool,
-        build_payload: F,
-    ) -> Result<PoolUpstreamResponse, PoolDispatchError>
-    where
-        F: Fn(usize) -> Value,
-    {
         self.wait_if_reconfiguring().await?;
 
-        let guard = self.acquire_tiered(lane, prefix_hash, requested_tier).await?;
+        let guard = self.acquire(lane, prefix_hash).await;
         if !guard.is_primary() {
             match self
                 .try_remote_worker(
@@ -1928,7 +1624,6 @@ mod tests {
                     weight: 1.0,
                     auth_token: None,
                     link_class: "loopback".into(),
-                    ..BackendSpec::default()
                 },
                 workers: vec![BackendSpec {
                     node_id: "host-1".into(),
@@ -1937,7 +1632,6 @@ mod tests {
                     weight: 3.0,
                     auth_token: Some("host-secret".into()),
                     link_class: "ethernetDirect".into(),
-                    ..BackendSpec::default()
                 }],
             })
             .expect("worker join update succeeds");
@@ -2004,7 +1698,6 @@ mod tests {
                     weight: 1.0,
                     auth_token: None,
                     link_class: "loopback".into(),
-                    ..BackendSpec::default()
                 },
                 workers: vec![],
             })
@@ -2062,7 +1755,6 @@ mod tests {
                 weight: 1.0,
                 auth_token: None,
                 link_class: "loopback".into(),
-                ..BackendSpec::default()
             },
             workers: vec![BackendSpec {
                 node_id: "host-1".into(),
@@ -2071,7 +1763,6 @@ mod tests {
                 weight: 5.0,
                 auth_token: Some("stale-token".into()),
                 link_class: "ethernetDirect".into(),
-                ..BackendSpec::default()
             }],
         })
         .unwrap();
@@ -2118,7 +1809,6 @@ mod tests {
                 weight: 1.0,
                 auth_token: None,
                 link_class: "loopback".into(),
-                ..BackendSpec::default()
             },
             workers: vec![BackendSpec {
                 node_id: "host-1".into(),
@@ -2127,7 +1817,6 @@ mod tests {
                 weight: 5.0,
                 auth_token: Some("host-secret".into()),
                 link_class: "ethernetDirect".into(),
-                ..BackendSpec::default()
             }],
         })
         .unwrap();
@@ -2194,7 +1883,6 @@ mod tests {
                 weight: 1.34,
                 auth_token: None,
                 link_class: "lan".into(),
-                ..BackendSpec::default()
             },
             workers: vec![BackendSpec {
                 node_id: "host-960".into(),
@@ -2203,7 +1891,6 @@ mod tests {
                 weight: 1.92,
                 auth_token: Some("tok".into()),
                 link_class: "lan".into(),
-                ..BackendSpec::default()
             }],
         })
         .unwrap();
@@ -2237,7 +1924,6 @@ mod tests {
                 weight: 1.0,
                 auth_token: None,
                 link_class: "loopback".into(),
-                ..BackendSpec::default()
             },
             true,
             Arc::clone(&pool_notify),
@@ -2252,7 +1938,6 @@ mod tests {
                 weight: 5.0,
                 auth_token: None,
                 link_class: "lan".into(),
-                ..BackendSpec::default()
             },
             false,
             Arc::clone(&pool_notify),
@@ -2268,7 +1953,6 @@ mod tests {
                 primary,
                 workers: vec![Arc::clone(&worker)],
                 dispatch_counter: 0,
-                army_config: ArmyConfig::default(),
             }),
             prefix_affinity,
             pool_notify,
@@ -2358,106 +2042,5 @@ mod tests {
         table.prune_node("worker-a");
         assert!(table.entries.values().all(|e| e.node_id == "worker-b"));
         assert!(!table.entries.is_empty());
-    }
-
-    #[tokio::test]
-    async fn tiered_army_pool_aggregates_past_five_routes_by_tier_and_sheds_under_backpressure() {
-        let pool = MultiNodeSlotPool::new_solo("127.0.0.1", 11436, 4);
-        let stats = pool
-            .update_backends(ClusterBackendsUpdate {
-                cluster_epoch: 7,
-                pool_mode: PoolMode::ParallelSlots,
-                rpc_reconfiguring: false,
-                rpc_reconfig_hold_timeout_ms: None,
-                primary: BackendSpec {
-                    node_id: "heavy-primary".into(),
-                    base_url: "http://127.0.0.1:11436".into(),
-                    max_slots: 4,
-                    weight: 1.0,
-                    engine_kind: EngineKind::LlamaServer,
-                    model_id: "qwen3.8-flash-next".into(),
-                    tier: ModelTier::Heavy,
-                    mgpu_device_count: 2,
-                    kv_occupancy_pct: 20.0,
-                    vram_free_mb: Some(12000),
-                    ..BackendSpec::default()
-                },
-                workers: vec![BackendSpec {
-                    node_id: "fast-worker-1".into(),
-                    base_url: "http://192.168.1.50:11442".into(),
-                    max_slots: 6,
-                    weight: 1.0,
-                    engine_kind: EngineKind::LlamaServer,
-                    model_id: "qwen4-35b-a3b:iq4xs".into(),
-                    tier: ModelTier::Fast,
-                    mgpu_device_count: 1,
-                    kv_occupancy_pct: 15.0,
-                    vram_free_mb: Some(9000),
-                    ..BackendSpec::default()
-                }],
-            })
-            .expect("update_backends should succeed");
-
-        assert_eq!(stats.total_healthy_slots, 10);
-        assert_eq!(stats.heavy_tier_healthy_slots, 4);
-        assert_eq!(stats.fast_tier_healthy_slots, 6);
-        assert_eq!(stats.effective_max_parallel_agents, 10);
-        assert!(!stats.any_backpressure);
-
-        // Heavy request pins to heavy-primary; Fast request pins to fast-worker-1.
-        let g_heavy = pool
-            .acquire_tiered("interactive", Some("pref-h"), ModelTier::Heavy)
-            .await
-            .unwrap();
-        assert_eq!(g_heavy.node_id(), "heavy-primary");
-
-        let g_fast = pool
-            .acquire_tiered("interactive", Some("pref-f"), ModelTier::Fast)
-            .await
-            .unwrap();
-        assert_eq!(g_fast.node_id(), "fast-worker-1");
-        drop(g_heavy);
-        drop(g_fast);
-
-        // Push both backends above 92% KV -> BackpressureShed.
-        let shed_stats = pool
-            .update_backends(ClusterBackendsUpdate {
-                cluster_epoch: 8,
-                pool_mode: PoolMode::ParallelSlots,
-                rpc_reconfiguring: false,
-                rpc_reconfig_hold_timeout_ms: None,
-                primary: BackendSpec {
-                    node_id: "heavy-primary".into(),
-                    base_url: "http://127.0.0.1:11436".into(),
-                    max_slots: 4,
-                    weight: 1.0,
-                    engine_kind: EngineKind::LlamaServer,
-                    tier: ModelTier::Heavy,
-                    kv_occupancy_pct: 95.0,
-                    vram_free_mb: Some(400),
-                    ..BackendSpec::default()
-                },
-                workers: vec![BackendSpec {
-                    node_id: "fast-worker-1".into(),
-                    base_url: "http://192.168.1.50:11442".into(),
-                    max_slots: 6,
-                    weight: 1.0,
-                    engine_kind: EngineKind::LlamaServer,
-                    tier: ModelTier::Fast,
-                    kv_occupancy_pct: 96.0,
-                    vram_free_mb: Some(300),
-                    ..BackendSpec::default()
-                }],
-            })
-            .unwrap();
-        assert!(shed_stats.all_shed);
-        assert_eq!(shed_stats.effective_max_parallel_agents, 0);
-
-        let err = pool
-            .acquire_tiered("interactive", None, ModelTier::Heavy)
-            .await
-            .err()
-            .expect("must shed when all backends exceed 92% KV");
-        assert!(matches!(err, PoolDispatchError::BackpressureShed));
     }
 }

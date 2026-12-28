@@ -2080,8 +2080,6 @@ mod tests {
             gpu_layers: 99,
             coordinator_ip: "192.168.137.1".into(),
             kv_cache_type: "q8_0".into(),
-            engine_kind: crate::models::EngineKind::LlamaServer,
-            tier: crate::army::ModelTier::Auto,
         };
         let slot_json = serde_json::to_string(&slot).unwrap();
         assert!(slot_json.contains("\"kind\":\"slotWorker\""));
@@ -2143,12 +2141,6 @@ mod tests {
                 weight: 1.5,
                 auth_token: String::new(),
                 link_class: WireLinkClass::EthernetDirect,
-                engine_kind: crate::models::EngineKind::LlamaServer,
-                model_id: String::new(),
-                tier: crate::army::ModelTier::Auto,
-                mgpu_device_count: 1,
-                kv_occupancy_pct: 0.0,
-                vram_free_mb: None,
             },
             workers: vec![RouterBackendEntry {
                 node_id: "host-1".into(),
@@ -2157,12 +2149,6 @@ mod tests {
                 weight: 1.0,
                 auth_token: "tok".into(),
                 link_class: WireLinkClass::EthernetDirect,
-                engine_kind: crate::models::EngineKind::LlamaServer,
-                model_id: String::new(),
-                tier: crate::army::ModelTier::Auto,
-                mgpu_device_count: 1,
-                kv_occupancy_pct: 0.0,
-                vram_free_mb: None,
             }],
         };
         let rp_json = serde_json::to_string(&router_push).unwrap();
@@ -2562,10 +2548,6 @@ pub enum WorkUnitSpec {
         coordinator_ip: String,
         #[serde(default = "default_work_unit_kv_cache_type")]
         kv_cache_type: String,
-        #[serde(default)]
-        engine_kind: crate::models::EngineKind,
-        #[serde(default)]
-        tier: crate::army::ModelTier,
     },
     DraftHelper {
         target_model_digest: String,
@@ -2799,6 +2781,10 @@ pub struct ClusterNodeCapability {
     pub fastest_drive_path: String,
     #[serde(default)]
     pub free_disk_gb: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvme_seq_read_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvme_gen: Option<String>,
     #[serde(default)]
     pub link_class: WireLinkClass,
     #[serde(default)]
@@ -2870,6 +2856,8 @@ impl Default for ClusterNodeCapability {
             ram_free_mb: 0,
             fastest_drive_path: String::new(),
             free_disk_gb: 0.0,
+            nvme_seq_read_mbps: None,
+            nvme_gen: None,
             link_class: WireLinkClass::LanWifi,
             preferred_ip: String::new(),
             estimated_bandwidth_mbps: 100.0,
@@ -3089,22 +3077,6 @@ pub struct RouterBackendEntry {
     pub weight: f64,
     pub auth_token: String,
     pub link_class: WireLinkClass,
-    #[serde(default)]
-    pub engine_kind: crate::models::EngineKind,
-    #[serde(default)]
-    pub model_id: String,
-    #[serde(default)]
-    pub tier: crate::army::ModelTier,
-    #[serde(default = "default_one_u32")]
-    pub mgpu_device_count: u32,
-    #[serde(default)]
-    pub kv_occupancy_pct: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vram_free_mb: Option<u64>,
-}
-
-fn default_one_u32() -> u32 {
-    1
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

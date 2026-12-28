@@ -1,6 +1,6 @@
 use crate::cluster::compute_planner::{
-    plan_inference_pool_with_options, InferencePoolOptions, InferencePoolPlan,
-    ModelArchitectureSpec, TrainingRoundPlan,
+    plan_cluster_training_shards, plan_inference_pool_with_options, InferencePoolOptions,
+    InferencePoolPlan, ModelArchitectureSpec, TrainingRoundPlan,
 };
 use crate::cluster::container_train::{
     detect_local_hardware, discover_ranked_physical_nics, drain_local_inference_processes,
@@ -12,8 +12,9 @@ use crate::cluster::container_train::{
     ContainerTrainState, LiveInferenceDrainHooks, TerminalCleanupCallback, WorkerDrainTarget,
     WorkerRewakeCallback, DEFAULT_CONTROL_PORT, DEFAULT_TELEMETRY_PORT, DEFAULT_TENSOR_PORT,
 };
-use crate::cluster::halda::{
-    plan_cluster_training_shards, rebalance_after_node_drop, solve_placement,
+use crate::strata::{
+    find_moe_preset as find_preset, preset_qwen3_30b_a3b_iq4_xs, rebalance_after_node_drop,
+    solve_placement, RooflineParams,
 };
 use crate::cluster::inference_orchestrator::{
     InferenceOrchestratorActor, InferenceOrchestratorHandle, LiveOrchestratorHooks, ReconcileInput,
@@ -41,7 +42,6 @@ use crate::cluster::models::{
 use crate::cluster::profiler::{
     build_local_node_capability, probe_local_node_hardware, probe_ram_profile, GOODPUT_PROBE_BYTES,
 };
-use crate::cluster::roofline::{find_preset, preset_qwen3_30b_a3b_iq4_xs, RooflineParams};
 use crate::cluster::rpc_guard::RpcGuardHandle;
 use crate::cluster::staging::{
     discover_local_llama_engine_dirs, is_valid_sha256_hex, ArtifactRelayStore,
@@ -2230,9 +2230,23 @@ impl ClusterSupervisorState {
         if let Some(ov) = self.wired_link_local_nic_override {
             return ov;
         }
-        lan_policy::get_local_cluster_interfaces(ClusterTransportMode::EthernetDirect, None)
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> =
+            std::sync::OnceLock::new();
+        let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(guard) = lock.lock() {
+            if let Some((ts, cached)) = *guard {
+                if ts.elapsed() < Duration::from_secs(2) {
+                    return cached;
+                }
+            }
+        }
+        let val = lan_policy::get_local_cluster_interfaces(ClusterTransportMode::EthernetDirect, None)
             .iter()
-            .any(|c| c.is_link_local && c.iface.link_class == LinkClass::WiredEthernet)
+            .any(|c| c.is_link_local && c.iface.link_class == LinkClass::WiredEthernet);
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some((std::time::Instant::now(), val));
+        }
+        val
     }
 
     pub fn evaluate_training_lock(&self) -> TrainingLockState {
@@ -3786,7 +3800,7 @@ impl ClusterSupervisorState {
         let max_slots = cfg.slots.resolved_count.max(1) as u32;
         let ctx_size = cfg.slots.kv_per_slot_tokens.max(4096) as u32;
         let effective_kv = cfg.slots.effective_kv_cache_type();
-        let kv_cache_mb = crate::slots::estimate_worker_kv_cache_mb(
+        let kv_cache_mb = crate::strata::estimate_worker_kv_cache_mb(
             cfg.active_model.gguf.as_ref(),
             effective_kv,
             ctx_size,
@@ -3809,6 +3823,7 @@ impl ClusterSupervisorState {
             model_layers,
             is_moe,
             kv_cache_type: Some(effective_kv.to_string()),
+            gguf_header: cfg.active_model.gguf.clone(),
         };
         let plan = plan_inference_pool_with_options(
             self.lease_registry.current_epoch(),
@@ -3919,6 +3934,11 @@ impl ClusterSupervisorState {
         let st_ready = Arc::clone(self);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
+            .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let hooks = Arc::new(LiveOrchestratorHooks {
@@ -3976,7 +3996,7 @@ impl ClusterSupervisorState {
                 let primary_max_slots = cfg.slots.resolved_count.max(1) as u32;
                 let ctx_size = cfg.slots.kv_per_slot_tokens.max(4096) as u32;
                 let effective_kv = cfg.slots.effective_kv_cache_type();
-                let kv_cache_mb = crate::slots::estimate_worker_kv_cache_mb(
+                let kv_cache_mb = crate::strata::estimate_worker_kv_cache_mb(
                     cfg.active_model.gguf.as_ref(),
                     effective_kv,
                     ctx_size,
@@ -4008,6 +4028,7 @@ impl ClusterSupervisorState {
                         model_layers,
                         is_moe,
                         kv_cache_type: Some(effective_kv.to_string()),
+                        gguf_header: cfg.active_model.gguf.clone(),
                     },
                     training_active: st_collect.is_cluster_training_active(),
                     router_base_url,
@@ -4605,11 +4626,18 @@ fn guard_cluster_req_scoped(
     headers: &HeaderMap,
     scope: AuthScope,
 ) -> Result<(), Response> {
+    let norm_ip = lan_policy::normalize_ip(remote_ip);
+    if lan_policy::is_loopback(norm_ip) {
+        return Ok(());
+    }
     let cfg = state.config_store.load();
     let allow_ll = cfg.cluster.transport_mode.allows_wired_link_local();
-    let has_ll = state.has_physical_wired_link_local_nic();
+    let has_ll = if allow_ll && lan_policy::is_rfc3927_link_local(norm_ip) {
+        state.has_physical_wired_link_local_nic()
+    } else {
+        false
+    };
     if scope == AuthScope::WorkerWake {
-        let norm_ip = lan_policy::normalize_ip(remote_ip);
         let allowed_ip = lan_policy::is_trusted_lan_or_loopback(norm_ip)
             || (allow_ll
                 && has_ll
@@ -4620,9 +4648,6 @@ fn guard_cluster_req_scoped(
                 Json(json!({ "ok": false, "error": "forbidden_ip" })),
             )
                 .into_response());
-        }
-        if lan_policy::is_loopback(norm_ip) {
-            return Ok(());
         }
         let provided = headers
             .get(header::AUTHORIZATION)
@@ -5214,7 +5239,10 @@ async fn handle_cluster_throughput(
         .bytes
         .unwrap_or(GOODPUT_PROBE_BYTES)
         .clamp(4096, 8 * 1024 * 1024);
-    let payload = vec![0x5Au8; size];
+    static PROBE_BUF: std::sync::OnceLock<axum::body::Bytes> = std::sync::OnceLock::new();
+    let payload = PROBE_BUF
+        .get_or_init(|| axum::body::Bytes::from(vec![0x5Au8; 8 * 1024 * 1024]))
+        .slice(..size);
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -8557,7 +8585,10 @@ async fn handle_node_update_push(
         let raw_file = tokio::fs::File::create(&zip_path)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "disk_create_failed", e.to_string()))?;
-        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, raw_file);
+        let mut writer = tokio::io::BufWriter::with_capacity(
+            crate::cluster::model_relay::STREAM_CHUNK_BYTES,
+            raw_file,
+        );
         let mut stream = body.into_data_stream();
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res

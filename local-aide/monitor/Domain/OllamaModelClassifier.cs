@@ -214,7 +214,7 @@ public static class OllamaModelClassifier
                       || (gguf != null && !gguf.HasChatTemplate && !lowerTag.Contains("instruct") && !lowerTag.Contains("chat") && !lowerTag.Contains("coder"));
         bool isInstruct = !isBase;
         bool isMoe = (gguf?.ExpertCount ?? 0) > 1
-                     || Regex.IsMatch(lowerTag, @"\b(a\d+b|moe|mixtral|deepseek-v|qwen4-35b-a3b)\b");
+                     || Regex.IsMatch(lowerTag, @"\b(a\d+(?:\.\d+)?b|moe|\d+x\d+b)\b");
 
         if (!allShardsPresent || gguf == null)
         {

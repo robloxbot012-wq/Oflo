@@ -1,0 +1,338 @@
+//! Native generalized Strata 3-tier MoE engine (`VRAM + RAM + NVMe + Multi-PC LAN Cluster`).
+//!
+//! Single source of truth for zero-allowlist GGUF geometry, Server-PC-first $N \ge 1$ topology
+//! planning, Roofline throughput forecasting, canonical `llama-server` / `oflo-verifyd` CLI
+//! emission, and closed-loop `/metrics` calibration.
+
+pub mod args;
+pub mod binary_probe;
+pub mod calibration;
+pub mod envelope;
+pub mod geometry;
+pub mod roofline;
+pub mod solver;
+
+use crate::cluster::models::{
+    DriveSelectionResult, InferencePoolMode, NodeActivitySummary, PipelineInferenceStage,
+    RouterBackendsPushPayload, TensorOverrideRule,
+};
+use crate::models::{ContextWindowMode, SlotAllocationMode, SlotConfig, VramFitStatus};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub use args::{
+    apply_plan_to_engine_config, emit_llama_server_args, emit_llama_server_env, emit_verifyd_args,
+};
+pub use binary_probe::{
+    probe_binary_caps, resolve_strata_or_standard_exe, MoeCacheSplitBehavior, StrataBinaryCaps,
+};
+pub use calibration::{
+    StrataCalibrationEntry, StrataCalibrationStore, StrataTelemetrySample,
+    CALIBRATION_SCHEMA_VERSION,
+};
+pub use envelope::{
+    hardware_preset_cluster_server24_host16, hardware_preset_host_5080_solo,
+    hardware_preset_server_blackwell_solo, lookup_gpu_bandwidth_gbps, rank_drives_fastest_first,
+    safe_usable_ram_mb, safe_usable_vram_mb, select_coordinator_drive,
+    select_primary_coordinator_index, ClusterTopology, NvmeGen, TopologyNode,
+};
+pub use geometry::{
+    clamp_manual_context, estimate_worker_kv_cache_mb, find_moe_preset, from_gguf_header_and_bytes,
+    from_gguf_paths, kv_bytes_per_token, normalize_kv_cache_mode, preset_by_name,
+    preset_catalog_moe, preset_deepseek_v4_1_flash_ud_iq2_xxs, preset_qwen3_30b_a3b_iq4_xs,
+    resolve_concrete_kv_fallback, ExternalLookupKind, LayerTensorBytes, StrataModelGeometry,
+    TensorFileSpan,
+};
+pub use roofline::{
+    engram_exposed_latency_ms, estimate_prespec_hit_rate, expected_tokens_per_step,
+    forecast_strata_plan, optimal_cpu_share, saguaro_fanout_budget, u_eff, u_eff_ratio, u_uniform,
+    zipf_harmonic, RooflineParams, DEFAULT_ACCEPTANCE_ALPHA, DEFAULT_DRAFT_MS_PER_TOK,
+    DEFAULT_LOCALITY_ETA, DEFAULT_ZIPF_SKEW, HELPER_TIMEOUT_MAX_MS, HELPER_TIMEOUT_MIN_MS,
+    HELPER_TIMEOUT_VERIFY_FRACTION,
+};
+pub use solver::{
+    calculate_slots, calculate_slots_with_context, rebalance_after_node_drop,
+    rebalance_topology_after_node_drop, solve_placement, solve_topology_plan,
+};
+
+/// User-facing Strata engine toggle persisted in `OfloConfig` (default: `Auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum StrataMode {
+    /// Automatically engages VRAM / RAM / NVMe / Cluster tiering whenever needed.
+    #[default]
+    Auto,
+    /// Disables Strata MoE cache / FFN / NVMe streaming flags (standard VRAM/RPC only).
+    Off,
+}
+
+impl StrataMode {
+    pub fn parse_loose(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "false" | "0" | "none" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Closed-world execution tier making illegal placement combinations unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum StrataFitTier {
+    #[default]
+    VramOnly,
+    VramRamHybrid,
+    VramRamNvmeStream,
+    ClusterPooledVram,
+    ClusterHaldaStrata,
+}
+
+impl StrataFitTier {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::VramOnly => "VRAM",
+            Self::VramRamHybrid => "Strata VRAM+RAM",
+            Self::VramRamNvmeStream => "Strata NVMe",
+            Self::ClusterPooledVram => "Cluster VRAM",
+            Self::ClusterHaldaStrata => "Cluster Strata",
+        }
+    }
+
+    pub fn to_vram_fit_status(self) -> VramFitStatus {
+        match self {
+            Self::VramOnly => VramFitStatus::FitsVram,
+            Self::VramRamHybrid | Self::VramRamNvmeStream => VramFitStatus::StrataTiered,
+            Self::ClusterPooledVram | Self::ClusterHaldaStrata => VramFitStatus::ClusterPooled,
+        }
+    }
+}
+
+/// Verified `llama-server b13642` `--load-mode` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum StrataLoadMode {
+    #[default]
+    Auto,
+    None,
+    Mmap,
+    MmapMlock,
+    Dio,
+}
+
+impl StrataLoadMode {
+    pub fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Mmap => "mmap",
+            Self::MmapMlock => "mmap+mlock",
+            Self::Dio => "dio",
+        }
+    }
+}
+
+/// Verified `llama-server b13642` `--lazy-mode` values (`on` strictly requires `mmap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StrataLazyMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl StrataLazyMode {
+    pub fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Exact MoE or dense-FFN offload directive mapped 1-to-1 to `llama-server` flags.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StrataOffloadDirective {
+    /// All model weights live in GPU VRAM (single GPU or pooled RPC GPUs).
+    FullGpu,
+    /// MoE routed experts offloaded on Coordinator layers with dynamic GPU cache + parallel CPU miss share.
+    MoeTiered {
+        /// True emits `-cmoe`; false emits `-ncmoe n_cpu_moe_layers`.
+        all_cpu_moe: bool,
+        /// Number of leading layers whose routed experts stay on host CPU/RAM/NVMe (0..N_coord).
+        n_cpu_moe_layers: u32,
+        /// `--moe-cache-mib` total value passed to stock `b13642` (already guarded for RPC split).
+        moe_cache_mib: u64,
+        /// Per-device cache MiB list emitted when `engine/strata/` drop-in supports `PerDeviceList`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        per_device_cache_mib: Option<Vec<u64>>,
+        /// Effective hot-expert cache MiB resident on Coordinator GPU.
+        effective_coord_cache_mib: u64,
+        /// Roofline-solved fraction `[0.0, 1.0]` of RAM cache misses computed on CPU in parallel.
+        moe_cache_cpu_share: f32,
+        /// Emits `--strata-mailbox` when `engine/strata/` drop-in supports 3 us CUDA mailbox.
+        #[serde(default)]
+        use_cuda_mailbox: bool,
+    },
+    /// Oversized dense model fallback: keep attention + KV in VRAM, offload first N FFN blocks (`-ncffn`).
+    DenseFfnTiered { n_cpu_ffn_layers: u32 },
+}
+
+/// Solver inputs controlling user slot, KV, context, and Strata mode preferences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrataSolvePolicy {
+    pub strata_mode: StrataMode,
+    pub slot_mode: SlotAllocationMode,
+    pub manual_slots: i32,
+    pub kv_cache_type: String,
+    pub context_mode: ContextWindowMode,
+    pub manual_context_tokens: Option<i32>,
+    pub allow_wifi_backbone_override: bool,
+    pub os_is_windows: bool,
+}
+
+impl Default for StrataSolvePolicy {
+    fn default() -> Self {
+        Self {
+            strata_mode: StrataMode::Auto,
+            slot_mode: SlotAllocationMode::Auto,
+            manual_slots: 4,
+            kv_cache_type: "auto".to_string(),
+            context_mode: ContextWindowMode::Auto,
+            manual_context_tokens: None,
+            allow_wifi_backbone_override: false,
+            os_is_windows: cfg!(windows),
+        }
+    }
+}
+
+/// Closed-form Roofline benchmark forecast surfaced in CLI (`oflo-mcp strata plan`) and UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StrataForecast {
+    pub decode_tok_per_sec: f64,
+    pub decode_tok_per_sec_mtp: f64,
+    pub decode_tok_per_sec_uniform_floor: f64,
+    pub prefill_tok_per_sec_2k: f64,
+    pub ttft_2k_ms: f64,
+    pub expected_vram_hit_rate: f64,
+    pub expected_ram_hit_rate: f64,
+    pub expected_nvme_miss_rate: f64,
+    pub nvme_mb_per_tok: f64,
+    pub ram_mb_per_tok: f64,
+    pub pcie_mb_per_tok: f64,
+    pub bottleneck_tier: String,
+    pub zipf_exponent_used: f64,
+    pub provenance: String,
+}
+
+/// Compact UI/status summary persisted into `engine-config.json` and `/api/status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StrataPlanSummary {
+    pub mode: StrataMode,
+    pub fit_tier: StrataFitTier,
+    pub badge: String,
+    pub streaming_host: String,
+    pub is_server_primary: bool,
+    pub remote_gpu_layers: u32,
+    pub coord_moe_cache_mib: u64,
+    pub moe_cache_cpu_share: f32,
+    pub load_mode: StrataLoadMode,
+    pub lazy_mode: StrataLazyMode,
+    pub is_strata_accelerated_binary: bool,
+    pub predicted_decode_tps: f64,
+    pub predicted_mtp_tps: f64,
+    pub predicted_ttft_2k_ms: f64,
+    pub expected_vram_hit_rate: f64,
+    pub bottleneck_tier: String,
+    pub selected_drive_root: Option<String>,
+    pub provenance: String,
+}
+
+/// Single authoritative placement plan consumed across Standalone, LAN, Cluster, `oflo-verifyd`,
+/// `jstack-router`, `local-aide/engine/switch-engine.mjs`, and WPF UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrataTopologyPlan {
+    pub strata_mode: StrataMode,
+    pub fit_tier: StrataFitTier,
+    pub pool_mode: InferencePoolMode,
+    pub primary_node_id: String,
+    pub primary_host_name: String,
+    pub is_server_primary: bool,
+    pub offload: StrataOffloadDirective,
+    pub n_gpu_layers: i32,
+    pub load_mode: StrataLoadMode,
+    pub lazy_mode: StrataLazyMode,
+    pub kv_offload_dir: Option<PathBuf>,
+    pub batch_size: u32,
+    pub ubatch_size: u32,
+    pub decode_threads: u32,
+    pub batch_threads: u32,
+    pub spec_type: String,
+    pub spec_draft_n_max: Option<u32>,
+    pub slot_plan: SlotConfig,
+    pub vram_kv_budget_mb: u64,
+    pub coord_layers: u32,
+    pub remote_layers: u32,
+    pub embd_offloaded_to_rpc0: bool,
+    pub device_order: Vec<String>,
+    pub rpc_endpoints: Vec<String>,
+    pub split_mode: Option<String>,
+    pub tensor_split: Vec<f64>,
+    pub tensor_overrides: Vec<TensorOverrideRule>,
+    pub pipeline_stages: Vec<PipelineInferenceStage>,
+    pub node_activities: Vec<NodeActivitySummary>,
+    pub router_payload: RouterBackendsPushPayload,
+    pub selected_drive: DriveSelectionResult,
+    pub backend_binary: PathBuf,
+    pub is_strata_accelerated_binary: bool,
+    pub topology_fingerprint: String,
+    pub forecast: StrataForecast,
+    pub advisories: Vec<String>,
+    pub solve_time_us: u64,
+}
+
+impl StrataTopologyPlan {
+    pub fn summary(&self) -> StrataPlanSummary {
+        let (coord_moe_cache_mib, moe_cache_cpu_share) = match &self.offload {
+            StrataOffloadDirective::MoeTiered {
+                effective_coord_cache_mib,
+                moe_cache_cpu_share,
+                ..
+            } => (*effective_coord_cache_mib, *moe_cache_cpu_share),
+            _ => (0, 0.0),
+        };
+        StrataPlanSummary {
+            mode: self.strata_mode,
+            fit_tier: self.fit_tier,
+            badge: self.fit_tier.badge_label().to_string(),
+            streaming_host: self.primary_host_name.clone(),
+            is_server_primary: self.is_server_primary,
+            remote_gpu_layers: self.remote_layers,
+            coord_moe_cache_mib,
+            moe_cache_cpu_share,
+            load_mode: self.load_mode,
+            lazy_mode: self.lazy_mode,
+            is_strata_accelerated_binary: self.is_strata_accelerated_binary,
+            predicted_decode_tps: self.forecast.decode_tok_per_sec,
+            predicted_mtp_tps: self.forecast.decode_tok_per_sec_mtp,
+            predicted_ttft_2k_ms: self.forecast.ttft_2k_ms,
+            expected_vram_hit_rate: self.forecast.expected_vram_hit_rate,
+            bottleneck_tier: self.forecast.bottleneck_tier.clone(),
+            selected_drive_root: self.selected_drive.selected_drive_root.clone(),
+            provenance: self.forecast.provenance.clone(),
+        }
+    }
+}

@@ -18,7 +18,10 @@
 [CmdletBinding()]
 param(
     [string]$OutputDir = "",
-    [string]$Version = ""
+    [string]$Version = "",
+    [string]$OfloExePath = "",
+    [string]$OfloNodeExePath = "",
+    [string]$OfloNodeDaemonExePath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -106,13 +109,14 @@ function Write-Manifest {
 }
 
 # Verify built executables exist
-$ofloExe = Join-Path $RepoRoot "dist\Oflo.exe"
-$ofloNodeExe = Join-Path $RepoRoot "dist-node\OfloNode.exe"
+$ofloExe = if (-not [string]::IsNullOrWhiteSpace($OfloExePath)) { $OfloExePath } else { Join-Path $RepoRoot "dist\Oflo.exe" }
+$ofloNodeExe = if (-not [string]::IsNullOrWhiteSpace($OfloNodeExePath)) { $OfloNodeExePath } else { Join-Path $RepoRoot "dist-node\OfloNode.exe" }
+$ofloNodeDaemonExe = if (-not [string]::IsNullOrWhiteSpace($OfloNodeDaemonExePath)) { $OfloNodeDaemonExePath } else { Join-Path $RepoRoot "dist-node\oflo-node.exe" }
 if (-not (Test-Path -LiteralPath $ofloExe)) {
-    throw "dist\Oflo.exe not found. Run scripts\build-oflo.ps1 first."
+    throw "Oflo.exe not found at $ofloExe. Run scripts\build-oflo.ps1 first."
 }
 if (-not (Test-Path -LiteralPath $ofloNodeExe)) {
-    throw "dist-node\OfloNode.exe not found. Run scripts\build-oflo-node.ps1 first."
+    throw "OfloNode.exe not found at $ofloNodeExe. Run scripts\build-oflo-node.ps1 first."
 }
 
 $graphDll = @(
@@ -188,7 +192,7 @@ Write-Manifest -StageDir $stageOflo -ProductName "Oflo" -Ver $Version
 Write-Host "[package] Staging oflo-node-win-x64 (v$Version)..." -ForegroundColor Cyan
 
 [void](Copy-FileSafe $ofloNodeExe (Join-Path $stageNode "OfloNode.exe"))
-[void](Copy-FileSafe (Join-Path $RepoRoot "dist-node\oflo-node.exe") (Join-Path $stageNode "oflo-node.exe"))
+[void](Copy-FileSafe $ofloNodeDaemonExe (Join-Path $stageNode "oflo-node.exe"))
 [void](Copy-FileSafe (Join-Path $RepoRoot "rust\bin\oflo-verifyd.exe") (Join-Path $stageNode "oflo-verifyd.exe"))
 if ($appIcon) { [void](Copy-FileSafe $appIcon (Join-Path $stageNode "app.ico")) }
 

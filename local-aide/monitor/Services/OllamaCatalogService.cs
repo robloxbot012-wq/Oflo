@@ -479,7 +479,7 @@ public sealed class OllamaCatalogService
         double paramB = OllamaModelClassifier.ParseParamBillionsFromTag(entry.Tag, entry.SizeBytes, quant);
         string paramSize = FirstNonEmpty(show?.ParamSize, entry.ParamSize, paramB > 0 ? $"{paramB:0.#}B" : "unknown");
         int nativeCtx = gguf?.ContextLength ?? (show != null && show.ContextLength > 0 ? show.ContextLength : 32768);
-        var autoSlot = VramSlotCalculator.Calculate(
+        var autoSlot = StrataPlanClient.BuildPreviewSlotConfig(
             entry.SizeBytes, gguf, gpuTotalVramMb,
             mode: SlotAllocationMode.Auto,
             manualCount: 4,
@@ -515,7 +515,7 @@ public sealed class OllamaCatalogService
         string quant = IsGenericQuant(disk.Quant) && !IsGenericQuant(live.Quant) ? live.Quant : disk.Quant;
         int nativeCtx = disk.Gguf != null ? disk.NativeContextLength : (live.NativeContextLength > 0 ? live.NativeContextLength : disk.NativeContextLength);
         var caps = disk.Gguf != null ? disk.Capabilities : (live.Gguf != null ? live.Capabilities : disk.Capabilities);
-        var autoSlot = VramSlotCalculator.Calculate(
+        var autoSlot = StrataPlanClient.BuildPreviewSlotConfig(
             sizeBytes, gguf, gpuTotalVramMb,
             mode: SlotAllocationMode.Auto,
             manualCount: 4,
@@ -544,7 +544,7 @@ public sealed class OllamaCatalogService
         {
             caps = caps with { FallbackReason = "From catalog cache (Ollama offline)" };
         }
-        var autoSlot = cached.AutoSlotPreview ?? VramSlotCalculator.Calculate(
+        var autoSlot = cached.AutoSlotPreview ?? StrataPlanClient.BuildPreviewSlotConfig(
             cached.SizeBytes, cached.Gguf, gpuTotalVramMb,
             mode: SlotAllocationMode.Auto,
             manualCount: 4,
@@ -614,7 +614,7 @@ public sealed class OllamaCatalogService
                     IsBaseModel: false,
                     IsMoe: false,
                     FallbackReason: "Discovered via `ollama list` CLI fallback");
-                var autoSlot = VramSlotCalculator.Calculate(
+                var autoSlot = StrataPlanClient.BuildPreviewSlotConfig(
                     sizeBytes, null, gpuTotalVramMb,
                     mode: SlotAllocationMode.Auto,
                     manualCount: 4,
@@ -833,7 +833,7 @@ public sealed class OllamaCatalogService
             : (paramB > 0 ? $"{paramB:0.#}B" : "unknown");
         int nativeCtx = gguf?.ContextLength ?? 32768;
 
-        var autoSlot = VramSlotCalculator.Calculate(
+        var autoSlot = StrataPlanClient.BuildPreviewSlotConfig(
             totalBytes, gguf, gpuTotalVramMb,
             mode: SlotAllocationMode.Auto,
             manualCount: 4,

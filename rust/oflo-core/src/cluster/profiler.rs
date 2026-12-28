@@ -1,24 +1,203 @@
-use crate::cluster::halda::{rank_drives_fastest_first, select_coordinator_drive};
 use crate::cluster::models::{
     ClusterNodeCapability, ClusterTransportMode, DriveSelectionResult, FastestDrivePolicy,
     GpuDeviceSpec, LinkClass, NodeHardwareProfile, PeerLinkMetrics, StorageBusType,
     StorageDriveProfile, WireLinkClass, WorkerPhase,
 };
 use crate::lan_policy;
-use crate::slots;
+use crate::models::GpuInfo;
+use crate::strata::{
+    lookup_gpu_bandwidth_gbps, rank_drives_fastest_first, select_coordinator_drive,
+};
 use chrono::Utc;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// Default payload size for active LAN goodput probing (2 MiB).
 pub const GOODPUT_PROBE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Enumerates all local NVIDIA GPUs using `slots::query_all_nvidia_gpus`.
+/// Queries the primary NVIDIA GPU via `nvidia-smi`.
+pub fn query_nvidia_smi() -> GpuInfo {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(output) = cmd.output() else {
+        return GpuInfo::default();
+    };
+    if !output.status.success() {
+        return GpuInfo::default();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Some(line) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return GpuInfo::default();
+    };
+    let parts: Vec<&str> = line.split(',').collect();
+    if parts.len() < 5 {
+        return GpuInfo::default();
+    }
+    GpuInfo {
+        available: true,
+        name: parts[0].trim().to_string(),
+        utilization_pct: parts[1].trim().parse::<f64>().unwrap_or(0.0).round() as i32,
+        vram_used_mb: parts[2].trim().parse::<f64>().unwrap_or(0.0).round() as i32,
+        vram_total_mb: parts[3].trim().parse::<f64>().unwrap_or(0.0).round() as i32,
+        temp_c: (parts[4].trim().parse::<f64>().unwrap_or(0.0) * 10.0).round() / 10.0,
+    }
+}
+
+/// Enumerates all local NVIDIA GPUs via `nvidia-smi`.
+pub fn query_all_nvidia_gpus() -> Vec<GpuDeviceSpec> {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=index,name,memory.total,memory.free,pcie.link.gen.current,pcie.link.width.current",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut gpus = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let index = parts[0].trim().parse::<u32>().unwrap_or(gpus.len() as u32);
+        let name = parts[1].trim().to_string();
+        let vram_total_mb = parts[2]
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(0.0)
+            .max(0.0)
+            .round() as u64;
+        let vram_free_mb = parts[3]
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(0.0)
+            .max(0.0)
+            .round() as u64;
+        let pcie_gen = parts
+            .get(4)
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(4);
+        let pcie_lanes = parts
+            .get(5)
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(16);
+        let mem_bw_gbps = lookup_gpu_bandwidth_gbps(&name);
+        gpus.push(GpuDeviceSpec {
+            index,
+            name,
+            vram_total_mb,
+            vram_free_mb,
+            mem_bw_gbps,
+            compute_tflops_fp16: (mem_bw_gbps * 0.14).clamp(12.0, 400.0),
+            pcie_gen,
+            pcie_lanes,
+            bw_provenance: "catalog".to_string(),
+        });
+    }
+    gpus
+}
+
+pub fn probe_local_gpu_total_vram_mb() -> i64 {
+    let gpu = query_nvidia_smi();
+    if gpu.available && gpu.vram_total_mb > 0 {
+        gpu.vram_total_mb as i64
+    } else {
+        0
+    }
+}
+
+/// Probes `(total_ram_mb, free_ram_mb)` from OS memory counters.
+#[cfg(windows)]
+pub fn probe_total_and_free_ram_mb() -> (u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut stat = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut stat) };
+    if ok != 0 {
+        (
+            stat.ullTotalPhys / (1024 * 1024),
+            stat.ullAvailPhys / (1024 * 1024),
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_total_and_free_ram_mb() -> (u64, u64) {
+    let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total_kb: u64 = 0;
+    let mut avail_kb: u64 = 0;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    (total_kb / 1024, avail_kb / 1024)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn probe_total_and_free_ram_mb() -> (u64, u64) {
+    (0, 0)
+}
+
+pub fn probe_free_system_ram_mb() -> i64 {
+    probe_total_and_free_ram_mb().1 as i64
+}
+
+/// Enumerates all local NVIDIA GPUs.
 pub fn probe_gpus() -> Vec<GpuDeviceSpec> {
-    slots::query_all_nvidia_gpus()
+    query_all_nvidia_gpus()
 }
 
 /// Runs a lightweight sequential memory-read bandwidth micro-benchmark (default 32 MiB buffer)
@@ -58,7 +237,7 @@ pub fn micro_bench_ddr_read_gbps(buffer_mb: usize) -> f64 {
 
 /// Probes local RAM capacity `(total_mb, free_mb, raw_ddr_bw_gbps, provenance)`.
 pub fn probe_ram_profile(run_microbench: bool) -> (u64, u64, f64, String) {
-    let (total_mb, free_mb) = slots::probe_total_and_free_ram_mb();
+    let (total_mb, free_mb) = probe_total_and_free_ram_mb();
     if run_microbench {
         let gbps = micro_bench_ddr_read_gbps(32);
         (total_mb, free_mb, (gbps * 10.0).round() / 10.0, "measured".to_string())
@@ -67,13 +246,34 @@ pub fn probe_ram_profile(run_microbench: bool) -> (u64, u64, f64, String) {
     }
 }
 
-/// Runs a safe, self-cleaning sequential + random-4K read micro-probe inside `dir`,
-/// returning `(seq_read_mbps, rand4k_iops)`.
+#[repr(C, align(4096))]
+struct Aligned4kChunk([u8; 256 * 1024]);
+
+#[repr(C, align(4096))]
+struct Aligned4kPage([u8; 4096]);
+
+/// Runs a safe, self-cleaning unbuffered DirectIO sequential + random-4K read micro-probe inside
+/// `dir`, returning `(seq_read_mbps, rand4k_iops)`.
+/// Uses `FILE_FLAG_NO_BUFFERING` on Windows so results measure real NVMe media instead of DDR5
+/// page-cache memcpy, and lifts upper bounds to 32,000 MB/s + 4,000,000 IOPS for PCIe Gen 5+.
 pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64)> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+
+    type IoBenchCache = std::collections::HashMap<std::path::PathBuf, (SystemTime, (f64, f64))>;
+    static CACHE: OnceLock<Mutex<IoBenchCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, vals)) = guard.get(dir) {
+            if ts.elapsed().unwrap_or(Duration::MAX) < Duration::from_secs(24 * 3600) {
+                return Some(*vals);
+            }
+        }
+    }
+
     let bytes_len = probe_mb.clamp(2, 32) * 1024 * 1024;
     let file_path = dir.join(format!(".oflo-io-probe-{}.tmp", uuid::Uuid::new_v4().simple()));
 
-    // Ensure temp file is always removed even on early return.
     struct CleanupGuard(std::path::PathBuf);
     impl Drop for CleanupGuard {
         fn drop(&mut self) {
@@ -91,16 +291,31 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
             f.write_all(&chunk[..n]).ok()?;
             written += n;
         }
-        f.flush().ok()?;
+        f.sync_all().ok()?;
     }
 
-    // Sequential read pass
-    let mut f = File::open(&file_path).ok()?;
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut f = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x2000_0000)
+                .open(&file_path)
+                .or_else(|_| File::open(&file_path))
+                .ok()?
+        }
+        #[cfg(not(windows))]
+        {
+            File::open(&file_path).ok()?
+        }
+    };
+
+    let mut chunk_buf = Box::new(Aligned4kChunk([0u8; 256 * 1024]));
     let t_seq = Instant::now();
     let mut total_read = 0usize;
     loop {
-        let n = f.read(&mut buf).ok()?;
+        let n = f.read(&mut chunk_buf.0).ok()?;
         if n == 0 {
             break;
         }
@@ -109,8 +324,7 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
     let seq_secs = t_seq.elapsed().as_secs_f64().max(1e-5);
     let seq_read_mbps = ((total_read as f64) / (1024.0 * 1024.0)) / seq_secs;
 
-    // 4K random-offset read probe (64 reads)
-    let mut page = [0u8; 4096];
+    let mut page = Box::new(Aligned4kPage([0u8; 4096]));
     let pages = (bytes_len / 4096).max(1);
     let ops = 64usize;
     let t_rand = Instant::now();
@@ -118,15 +332,19 @@ pub fn micro_bench_directory_io(dir: &Path, probe_mb: usize) -> Option<(f64, f64
     for _ in 0..ops {
         idx = (idx.wrapping_mul(1103515245).wrapping_add(12345)) % pages;
         f.seek(SeekFrom::Start((idx * 4096) as u64)).ok()?;
-        let _ = f.read_exact(&mut page);
+        let _ = f.read_exact(&mut page.0);
     }
     let rand_secs = t_rand.elapsed().as_secs_f64().max(1e-5);
     let rand4k_iops = (ops as f64) / rand_secs;
 
-    Some((
-        (seq_read_mbps.clamp(50.0, 14_000.0) * 10.0).round() / 10.0,
-        (rand4k_iops.clamp(100.0, 2_000_000.0)).round(),
-    ))
+    let measured = (
+        (seq_read_mbps.clamp(50.0, 32_000.0) * 10.0).round() / 10.0,
+        (rand4k_iops.clamp(100.0, 4_000_000.0)).round(),
+    );
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(dir.to_path_buf(), (SystemTime::now(), measured));
+    }
+    Some(measured)
 }
 
 fn default_metrics_for_bus(bus: StorageBusType) -> (f64, f64) {
@@ -539,6 +757,9 @@ pub async fn probe_peer_link(
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(10))
+        .tcp_nodelay(true)
+        .no_proxy()
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -828,6 +1049,10 @@ pub fn build_local_node_capability(
     let free_disk_gb = fastest_drive
         .map(|d| ((d.free_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0)
         .unwrap_or(0.0);
+    let nvme_seq_read_mbps = fastest_drive
+        .map(|d| d.seq_read_mbps)
+        .filter(|&v| v > 0.0);
+    let nvme_gen = fastest_drive.map(|d| crate::strata::NvmeGen::from_drive(d).as_str().to_string());
 
     let mode_ifaces = lan_policy::get_local_cluster_interfaces(transport_mode, preferred_nic_name);
     let all_ifaces = if transport_mode == ClusterTransportMode::Auto {
@@ -873,6 +1098,8 @@ pub fn build_local_node_capability(
         ram_free_mb,
         fastest_drive_path,
         free_disk_gb,
+        nvme_seq_read_mbps,
+        nvme_gen,
         link_class,
         preferred_ip,
         estimated_bandwidth_mbps: est_bw_mbps,

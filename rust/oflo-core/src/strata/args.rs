@@ -1,0 +1,473 @@
+//! Canonical `llama-server` and `oflo-verifyd` CLI argument, environment, and `engine-config.json`
+//! emitters driven strictly from [`StrataTopologyPlan`].
+
+use crate::cluster::models::TensorOverrideRule;
+use crate::strata::{StrataLazyMode, StrataMode, StrataOffloadDirective, StrataTopologyPlan};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+
+/// Emits canonical `llama-server` command-line arguments from a solved [`StrataTopologyPlan`].
+///
+/// Enforces all empirical `b13642+` invariants:
+/// - `--rpc` is ALWAYS emitted BEFORE `--device` so `llama.cpp` registers `RPC0..N` first.
+/// - `--fit off` is emitted whenever Strata offload or RPC pooling is active.
+/// - `-cram 0` and `--no-cache-idle-slots` prevent host RAM bloat behind Strata's cache tiers.
+/// - `--kv-offload-dir` is never emitted on Windows.
+pub fn emit_llama_server_args(
+    plan: &StrataTopologyPlan,
+    host: &str,
+    port: u16,
+    model_path: &str,
+    base_cfg: Option<&Value>,
+) -> Vec<String> {
+    let log_verbosity = base_cfg
+        .and_then(|c| c.get("logVerbosity"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let flash_attn = base_cfg
+        .and_then(|c| c.get("flashAttn"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let slot_sim = base_cfg
+        .and_then(|c| c.get("slotPromptSimilarity"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.5);
+    let cont_batching = base_cfg
+        .and_then(|c| c.get("contBatching"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let kv_unified = base_cfg
+        .and_then(|c| c.get("kvUnified"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let prio = base_cfg
+        .and_then(|c| c.get("prio"))
+        .and_then(Value::as_i64)
+        .unwrap_or(2);
+    let prio_batch = base_cfg
+        .and_then(|c| c.get("prioBatch"))
+        .and_then(Value::as_i64)
+        .unwrap_or(prio);
+    let poll = base_cfg
+        .and_then(|c| c.get("poll"))
+        .and_then(Value::as_i64)
+        .unwrap_or(100);
+    let cache_reuse = base_cfg
+        .and_then(|c| c.get("cacheReuse"))
+        .and_then(Value::as_i64)
+        .unwrap_or(256);
+
+    let kv_type = plan.slot_plan.effective_kv_cache_type();
+    let n_parallel = plan.slot_plan.resolved_count.max(1);
+    let ctx_total = plan.slot_plan.ctx_total_tokens.max(4096);
+    let kv_per_slot = plan.slot_plan.kv_per_slot_tokens.max(4096);
+
+    let mut args = vec![
+        "--host".to_string(),
+        host.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--model".to_string(),
+        model_path.to_string(),
+        "--no-webui".to_string(),
+        "--offline".to_string(),
+        "--load-mode".to_string(),
+        plan.load_mode.as_cli_value().to_string(),
+    ];
+
+    if plan.strata_mode == StrataMode::Auto && plan.lazy_mode != StrataLazyMode::Auto {
+        args.push("--lazy-mode".to_string());
+        args.push(plan.lazy_mode.as_cli_value().to_string());
+    }
+
+    args.extend([
+        "--log-verbosity".to_string(),
+        log_verbosity.to_string(),
+        "-ngl".to_string(),
+        plan.n_gpu_layers.to_string(),
+        "-np".to_string(),
+        n_parallel.to_string(),
+        "-c".to_string(),
+        ctx_total.to_string(),
+        "-b".to_string(),
+        plan.batch_size.max(512).to_string(),
+        "-ub".to_string(),
+        plan.ubatch_size.max(256).to_string(),
+        "--flash-attn".to_string(),
+        if flash_attn {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        },
+        "--cache-type-k".to_string(),
+        kv_type.to_string(),
+        "--cache-type-v".to_string(),
+        if flash_attn {
+            kv_type.to_string()
+        } else {
+            "f16".to_string()
+        },
+        "--context-shift".to_string(),
+        "--keep".to_string(),
+        "4".to_string(),
+        "--slot-prompt-similarity".to_string(),
+        slot_sim.to_string(),
+        "--slots".to_string(),
+        "--metrics".to_string(),
+    ]);
+
+    if cont_batching {
+        args.push("-cb".to_string());
+    }
+    if kv_unified {
+        args.push("-kvu".to_string());
+        args.push("--kv-unified-per-slot".to_string());
+        args.push(kv_per_slot.to_string());
+    }
+    if plan.decode_threads > 0 {
+        args.push("-t".to_string());
+        args.push(plan.decode_threads.to_string());
+    }
+    if plan.batch_threads > 0 {
+        args.push("-tb".to_string());
+        args.push(plan.batch_threads.to_string());
+    }
+    args.push("--prio".to_string());
+    args.push(prio.to_string());
+    args.push("--prio-batch".to_string());
+    args.push(prio_batch.to_string());
+    if poll >= 0 {
+        args.push("--poll".to_string());
+        args.push(poll.to_string());
+    }
+    if cache_reuse > 0 {
+        args.push("--cache-reuse".to_string());
+        args.push(cache_reuse.to_string());
+    }
+
+    let cache_ram = base_cfg
+        .and_then(|c| c.get("cacheRamMiB"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let cache_idle = base_cfg
+        .and_then(|c| c.get("cacheIdleSlots"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    args.push("-cram".to_string());
+    args.push(cache_ram.to_string());
+    if !(cache_idle && cache_ram > 0) {
+        args.push("--no-cache-idle-slots".to_string());
+    }
+
+    // RPC registration MUST precede `--device`.
+    let has_rpc = !plan.rpc_endpoints.is_empty();
+    let has_strata_offload = plan.strata_mode == StrataMode::Auto
+        && !matches!(plan.offload, StrataOffloadDirective::FullGpu);
+
+    if has_rpc {
+        args.push("--rpc".to_string());
+        args.push(plan.rpc_endpoints.join(","));
+    }
+    if has_rpc || has_strata_offload {
+        args.push("--fit".to_string());
+        args.push("off".to_string());
+    }
+    if !plan.device_order.is_empty() && (has_rpc || plan.device_order.len() > 1) {
+        args.push("--device".to_string());
+        args.push(plan.device_order.join(","));
+    }
+    if let Some(ref split_mode) = plan.split_mode {
+        if !split_mode.trim().is_empty() {
+            args.push("--split-mode".to_string());
+            args.push(split_mode.clone());
+        }
+    }
+    if !plan.tensor_split.is_empty() {
+        let joined = plan
+            .tensor_split
+            .iter()
+            .map(|w| format!("{w:.4}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        args.push("--tensor-split".to_string());
+        args.push(joined);
+    }
+
+    // Strata MoE / dense-FFN offload flags (suppressed completely when StrataMode::Off).
+    if plan.strata_mode == StrataMode::Auto {
+        match &plan.offload {
+            StrataOffloadDirective::FullGpu => {}
+            StrataOffloadDirective::MoeTiered {
+                all_cpu_moe,
+                n_cpu_moe_layers,
+                moe_cache_mib,
+                per_device_cache_mib,
+                moe_cache_cpu_share,
+                use_cuda_mailbox,
+                ..
+            } => {
+                if *all_cpu_moe {
+                    args.push("-cmoe".to_string());
+                } else if *n_cpu_moe_layers > 0 {
+                    args.push("-ncmoe".to_string());
+                    args.push(n_cpu_moe_layers.to_string());
+                }
+                if let Some(per_dev) = per_device_cache_mib.as_ref().filter(|v| !v.is_empty()) {
+                    let joined = per_dev
+                        .iter()
+                        .map(|m| m.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    args.push("--moe-cache-mib".to_string());
+                    args.push(joined);
+                } else if *moe_cache_mib > 0 {
+                    args.push("--moe-cache-mib".to_string());
+                    args.push(moe_cache_mib.to_string());
+                }
+                args.push("--moe-cache-cpu-share".to_string());
+                args.push(format!("{moe_cache_cpu_share:.2}"));
+                if *use_cuda_mailbox {
+                    args.push("--strata-mailbox".to_string());
+                }
+            }
+            StrataOffloadDirective::DenseFfnTiered { n_cpu_ffn_layers } => {
+                if *n_cpu_ffn_layers > 0 {
+                    args.push("-ncffn".to_string());
+                    args.push(n_cpu_ffn_layers.to_string());
+                }
+            }
+        }
+    }
+
+    // Never emit `--kv-offload-dir` on Windows (Linux/macOS-only in llama.cpp b13642).
+    #[cfg(not(windows))]
+    if let Some(ref kv_dir) = plan.kv_offload_dir {
+        args.push("--kv-offload-dir".to_string());
+        args.push(kv_dir.to_string_lossy().into_owned());
+    }
+
+    for rule in &plan.tensor_overrides {
+        let cli = rule.to_cli_value();
+        if !cli.is_empty() {
+            args.push("-ot".to_string());
+            args.push(cli);
+        }
+    }
+
+    if !plan.spec_type.is_empty() && plan.spec_type != "none" {
+        args.push("--spec-type".to_string());
+        args.push(plan.spec_type.clone());
+        if let Some(n_max) = plan.spec_draft_n_max.filter(|&n| n > 0) {
+            args.push("--spec-draft-n-max".to_string());
+            args.push(n_max.to_string());
+        }
+    }
+
+    if let Some(lora) = base_cfg
+        .and_then(|c| c.get("loraPath"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+    {
+        let scale = base_cfg
+            .and_then(|c| c.get("loraScale"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        args.push("--lora-scaled".to_string());
+        args.push(format!("{lora}:{scale}"));
+    }
+
+    args
+}
+
+/// Emits required process environment variables for `llama-server` under Strata.
+/// Explicitly disables CUDA unified memory so WDDM never silently pages GPU tensors to host RAM.
+pub fn emit_llama_server_env(_plan: &StrataTopologyPlan) -> Vec<(&'static str, &'static str)> {
+    vec![("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "0")]
+}
+
+/// Emits ABI-safe `oflo-verifyd` CLI arguments preserving `[CUDA0, RPC0..N]` device ordering,
+/// `--rpc` before `--device`, split mode, tensor split, tensor overrides, and load mode.
+pub fn emit_verifyd_args(
+    plan: &StrataTopologyPlan,
+    model_path: &str,
+    llama_dir: &Path,
+    port: u16,
+) -> Vec<String> {
+    let mut args = vec![
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--llama-lib-dir".to_string(),
+        llama_dir.to_string_lossy().into_owned(),
+        "--model".to_string(),
+        model_path.to_string(),
+        "--n-gpu-layers".to_string(),
+        plan.n_gpu_layers.to_string(),
+        "--n-ctx".to_string(),
+        plan.slot_plan.ctx_total_tokens.max(4096).to_string(),
+        "--n-batch".to_string(),
+        plan.batch_size.max(512).to_string(),
+        "--load-mode".to_string(),
+        plan.load_mode.as_cli_value().to_string(),
+    ];
+
+    if !plan.rpc_endpoints.is_empty() {
+        args.push("--rpc".to_string());
+        args.push(plan.rpc_endpoints.join(","));
+    }
+    if !plan.device_order.is_empty() && !plan.rpc_endpoints.is_empty() {
+        args.push("--device".to_string());
+        args.push(plan.device_order.join(","));
+    }
+    if let Some(ref split_mode) = plan.split_mode {
+        if !split_mode.trim().is_empty() {
+            args.push("--split-mode".to_string());
+            args.push(split_mode.clone());
+        }
+    }
+    if !plan.tensor_split.is_empty() {
+        let joined = plan
+            .tensor_split
+            .iter()
+            .map(|w| format!("{w:.4}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        args.push("--tensor-split".to_string());
+        args.push(joined);
+    }
+    for rule in &plan.tensor_overrides {
+        let cli = rule.to_cli_value();
+        if !cli.is_empty() {
+            args.push("-ot".to_string());
+            args.push(cli);
+        }
+    }
+    args
+}
+
+/// Applies a solved [`StrataTopologyPlan`] onto `engine-config.json` so `engine.rs`,
+/// `jstack-router`, `switch-engine.mjs`, and desktop/node UIs all consume one canonical plan.
+pub fn apply_plan_to_engine_config(
+    plan: &StrataTopologyPlan,
+    model_path: &str,
+    cfg: &mut Value,
+) {
+    if !cfg.is_object() {
+        *cfg = Value::Object(Map::new());
+    }
+    let host = cfg
+        .get("engineHost")
+        .or_else(|| cfg.get("host"))
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let port = cfg
+        .get("enginePort")
+        .or_else(|| cfg.get("port"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(11436);
+
+    let resolved_args = emit_llama_server_args(plan, &host, port, model_path, Some(cfg));
+
+    let (moe_cache_mib, per_device_cache, moe_cpu_share, n_cpu_moe, all_cpu_moe, n_cpu_ffn, mailbox) =
+        match &plan.offload {
+            StrataOffloadDirective::FullGpu => (0u64, None, 0.0f32, 0u32, false, 0u32, false),
+            StrataOffloadDirective::MoeTiered {
+                all_cpu_moe,
+                n_cpu_moe_layers,
+                moe_cache_mib,
+                per_device_cache_mib,
+                moe_cache_cpu_share,
+                use_cuda_mailbox,
+                ..
+            } => (
+                *moe_cache_mib,
+                per_device_cache_mib.clone(),
+                *moe_cache_cpu_share,
+                if *all_cpu_moe { 0 } else { *n_cpu_moe_layers },
+                *all_cpu_moe,
+                0u32,
+                *use_cuda_mailbox,
+            ),
+            StrataOffloadDirective::DenseFfnTiered { n_cpu_ffn_layers } => {
+                (0u64, None, 0.0f32, 0u32, false, *n_cpu_ffn_layers, false)
+            }
+        };
+
+    let obj = cfg.as_object_mut().expect("ensured object above");
+    obj.insert("resolvedLlamaServerArgs".to_string(), json!(resolved_args));
+    obj.insert(
+        "strataSummary".to_string(),
+        serde_json::to_value(plan.summary()).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "loadMode".to_string(),
+        json!(plan.load_mode.as_cli_value()),
+    );
+    obj.insert(
+        "lazyMode".to_string(),
+        json!(plan.lazy_mode.as_cli_value()),
+    );
+    obj.insert("moeCacheMiB".to_string(), json!(moe_cache_mib));
+    if let Some(per_dev) = per_device_cache {
+        obj.insert("perDeviceMoeCacheMiB".to_string(), json!(per_dev));
+    } else {
+        obj.remove("perDeviceMoeCacheMiB");
+    }
+    obj.insert("moeCacheCpuShare".to_string(), json!(moe_cpu_share));
+    obj.insert("nCpuMoe".to_string(), json!(n_cpu_moe));
+    obj.insert("allCpuMoe".to_string(), json!(all_cpu_moe));
+    obj.insert("nCpuFfn".to_string(), json!(n_cpu_ffn));
+    obj.insert("useCudaMailbox".to_string(), json!(mailbox));
+    obj.insert("rpcEndpoints".to_string(), json!(plan.rpc_endpoints));
+    obj.insert("deviceOrder".to_string(), json!(plan.device_order));
+    match &plan.split_mode {
+        Some(sm) => {
+            obj.insert("splitMode".to_string(), json!(sm));
+        }
+        None => {
+            obj.remove("splitMode");
+        }
+    }
+    obj.insert("tensorSplit".to_string(), json!(plan.tensor_split));
+    let overrides: Vec<String> = plan
+        .tensor_overrides
+        .iter()
+        .map(TensorOverrideRule::to_cli_value)
+        .collect();
+    obj.insert("tensorOverrides".to_string(), json!(overrides));
+    obj.insert("nParallel".to_string(), json!(plan.slot_plan.resolved_count));
+    obj.insert(
+        "ctxTotal".to_string(),
+        json!(plan.slot_plan.ctx_total_tokens),
+    );
+    obj.insert(
+        "kvUnifiedPerSlot".to_string(),
+        json!(plan.slot_plan.kv_per_slot_tokens),
+    );
+    obj.insert(
+        "kvType".to_string(),
+        json!(plan.slot_plan.effective_kv_cache_type()),
+    );
+    obj.insert("batchSize".to_string(), json!(plan.batch_size));
+    obj.insert("ubatchSize".to_string(), json!(plan.ubatch_size));
+    obj.insert("threads".to_string(), json!(plan.decode_threads));
+    obj.insert("threadsBatch".to_string(), json!(plan.batch_threads));
+    obj.insert("specType".to_string(), json!(plan.spec_type));
+    match plan.spec_draft_n_max {
+        Some(n) => {
+            obj.insert("specDraftNMax".to_string(), json!(n));
+        }
+        None => {
+            obj.remove("specDraftNMax");
+        }
+    }
+    obj.insert("nGpuLayers".to_string(), json!(plan.n_gpu_layers));
+    obj.insert(
+        "topologyFingerprint".to_string(),
+        json!(plan.topology_fingerprint),
+    );
+}

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::copy_bidirectional_with_sizes;
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::watch;
 
 /// 512 KiB bidirectional copy buffers minimize syscall overhead on 2.5 Gbps Ethernet
@@ -271,7 +271,10 @@ pub async fn start_rpc_guard(cfg: RpcGuardConfig) -> io::Result<RpcGuardHandle> 
         ));
     }
 
-    let listener = TcpListener::bind(cfg.listen_addr).await?;
+    let listener = crate::cluster::slot_guard::bind_tuned_tcp_listener(
+        cfg.listen_addr,
+        Some(RPC_SOCKET_BUF_BYTES),
+    )?;
     let local_addr = listener.local_addr()?;
     let (policy_tx, mut policy_rx) = watch::channel(GuardPolicyState {
         coordinator_ips,
@@ -395,6 +398,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn rpc_guard_ip_allowlist_enforces_coordinator_pin_and_rejects_cgnat_public_expired() {

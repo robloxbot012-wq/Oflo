@@ -23,7 +23,6 @@ use crate::cluster::supervisor::ZeroZombieChildGuard;
 use crate::config::write_atomic;
 use crate::lan_policy::{self, ClusterLanInterface};
 use crate::models::TrainingStatus;
-use crate::slots;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use rand::RngCore;
@@ -515,7 +514,7 @@ fn probe_xpu_devices() -> Vec<DetectedHardwareDevice> {
 /// Cross-OS hardware vendor & accelerator probe returning normalized `HardwareProbeReport`.
 pub fn detect_local_hardware() -> HardwareProbeReport {
     let os_family = current_os_family().to_string();
-    let (ram_total_mb, ram_free_mb) = slots::probe_total_and_free_ram_mb();
+    let (ram_total_mb, ram_free_mb) = profiler::probe_total_and_free_ram_mb();
 
     // 1. NVIDIA CUDA via existing nvidia-smi / slots probe
     let nvidia_gpus = profiler::probe_gpus();
@@ -1349,6 +1348,21 @@ pub struct LiveInferenceDrainHooks {
     on_local_restore: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+fn shared_train_control_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 impl LiveInferenceDrainHooks {
     pub fn new(
         coordinator_node_id: impl Into<String>,
@@ -1357,6 +1371,9 @@ impl LiveInferenceDrainHooks {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(8))
+            .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -1371,26 +1388,27 @@ impl LiveInferenceDrainHooks {
 /// and waits briefly for GPU VRAM reclamation.
 pub async fn drain_local_inference_processes(node_id: &str) -> InferenceDrainResult {
     // 1. Best-effort graceful Ollama model unload (`keep_alive: 0`) before stopping daemons.
-    if let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(800))
+    let client = shared_train_control_client();
+    if let Ok(resp) = client
+        .get("http://127.0.0.1:11434/api/ps")
         .timeout(Duration::from_secs(2))
-        .build()
+        .send()
+        .await
     {
-        if let Ok(resp) = client.get("http://127.0.0.1:11434/api/ps").send().await {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let Some(models) = val.get("models").and_then(|m| m.as_array()) {
-                    for m in models {
-                        if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
-                            let _ = client
-                                .post("http://127.0.0.1:11434/api/generate")
-                                .json(&serde_json::json!({
-                                    "model": name,
-                                    "prompt": "",
-                                    "keep_alive": 0
-                                }))
-                                .send()
-                                .await;
-                        }
+        if let Ok(val) = resp.json::<serde_json::Value>().await {
+            if let Some(models) = val.get("models").and_then(|m| m.as_array()) {
+                for m in models {
+                    if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                        let _ = client
+                            .post("http://127.0.0.1:11434/api/generate")
+                            .timeout(Duration::from_secs(2))
+                            .json(&serde_json::json!({
+                                "model": name,
+                                "prompt": "",
+                                "keep_alive": 0
+                            }))
+                            .send()
+                            .await;
                     }
                 }
             }
@@ -3412,12 +3430,9 @@ pub fn write_training_status_from_telemetry(
 /// Calls authenticated `POST <telemetry_base_url>/api/v1/stop` with Bearer token.
 pub async fn post_remote_stop(telemetry_base_url: &str, token: &str) -> Result<serde_json::Value, String> {
     let url = format!("{}/api/v1/stop", telemetry_base_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = client.post(&url);
+    let mut req = shared_train_control_client()
+        .post(&url)
+        .timeout(Duration::from_secs(6));
     if !token.trim().is_empty() {
         req = req.header("Authorization", format!("Bearer {}", token.trim()));
     }
@@ -3438,13 +3453,9 @@ pub async fn fetch_remote_telemetry_status(
     telemetry_base_url: &str,
 ) -> Result<ContainerTelemetrySnapshot, String> {
     let url = format!("{}/api/v1/status", telemetry_base_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
+    let resp = shared_train_control_client()
         .get(&url)
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .map_err(|e| format!("GET {url} failed: {e}"))?;
@@ -3544,6 +3555,9 @@ pub fn spawn_sse_telemetry_subscriber_with_options(
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
+            .tcp_nodelay(true)
+            .no_proxy()
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let mut backoff_ms: u64 = 200;

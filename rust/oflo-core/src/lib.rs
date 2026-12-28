@@ -1,4 +1,3 @@
-pub mod army;
 pub mod auto_packs;
 pub mod cluster;
 pub mod config;
@@ -26,16 +25,12 @@ pub mod routing_profile;
 pub mod schedule;
 pub mod server_mode;
 pub mod sessions;
-pub mod slots;
+pub mod strata;
 pub mod telemetry;
-pub mod tiered_offload;
 pub mod training_advisor;
 pub mod usage;
 
-pub use army::{
-    compute_effective_army_capacity, ArmyConfig, BackpressureGate, BackpressureState, ModelTier,
-    NodeCapabilitySnapshot, NodePoolSnapshot,
-};
+pub use cluster::slot_guard::bind_tuned_tcp_listener;
 pub use cluster::{
     build_cluster_router, plan_cluster_training_shards, start_cluster_daemon,
     ClusterActionResponse, ClusterConfig, ClusterMachineRole, ClusterNetworkLinkMode,
@@ -114,15 +109,17 @@ pub use schedule::{
     ScheduleAction, ScheduleSupervisor,
 };
 pub use server_mode::ServerModeController;
+pub use strata::{
+    apply_plan_to_engine_config, emit_llama_server_args, emit_llama_server_env, emit_verifyd_args,
+    forecast_strata_plan, probe_binary_caps, rebalance_topology_after_node_drop,
+    resolve_strata_or_standard_exe, solve_topology_plan, ClusterTopology, MoeCacheSplitBehavior,
+    NvmeGen, StrataBinaryCaps, StrataCalibrationEntry, StrataCalibrationStore, StrataFitTier,
+    StrataForecast, StrataLazyMode, StrataLoadMode, StrataMode, StrataModelGeometry,
+    StrataOffloadDirective, StrataPlanSummary, StrataSolvePolicy, StrataTelemetrySample,
+    StrataTopologyPlan, TopologyNode,
+};
 pub use sessions::{SafeSqliteSnapshot, ScanSnapshot, SessionUsageScanner};
 pub use telemetry::{
     compute_net_cloud_tokens_saved, is_countable_for_savings, TelemetryStore,
-};
-pub use tiered_offload::{
-    build_moe_cpu_tensor_overrides, order_layers_by_priority, synthetic_gguf_from_profile,
-    ExpertLayerProfile, ExpertProfileStore, HotLayerPriority, KvQuantRung, MemoryBudget,
-    ModelOffloadStrategy, ResolvedMemoryTier, SafeLoadMode, SpeculativeSelection,
-    TieredOffloadConfig, TieredOffloadInput, TieredOffloadPlan, TieredOffloadPlanner,
-    TieredOffloadPolicy,
 };
 pub use usage::aggregate_dashboard;

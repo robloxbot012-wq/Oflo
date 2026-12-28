@@ -181,7 +181,7 @@ public class VramSlotCalculatorAndGgufTests
             HasMtpTensors: false,
             HasChatTemplate: true,
             ParamBillionsEst: 14.0);
-        var res = VramSlotCalculator.Calculate(
+        var res = StrataPlanClient.BuildPreviewSlotConfig(
             modelBytes,
             gguf,
             gpuVramMb,
@@ -195,29 +195,41 @@ public class VramSlotCalculatorAndGgufTests
     }
 
     [Fact]
-    public void ManualMode_FlagsCpuOffloadRiskWhenModelExceedsVram()
+    public void ManualMode_FlagsCpuOffloadRiskWhenStrataOff_AndStrataTieredWhenAuto()
     {
         var gguf = new GgufHeaderInfo(3, "llama", "Q4_K_M", 80, 80, 64, 8, 128, 128, 32768, 0, 0, false, true, 70.0);
-        var res = VramSlotCalculator.Calculate(
+        var resOff = StrataPlanClient.BuildPreviewSlotConfig(
             modelSizeBytes: 22_000_000_000L,
             gguf: gguf,
             gpuTotalVramMb: 12288,
             logicalCores: 16,
             freeSystemRamMb: 32768,
             mode: SlotAllocationMode.Manual,
-            manualCount: 6);
+            manualCount: 6,
+            strataMode: "off");
 
-        Assert.Equal(SlotAllocationMode.Manual, res.Mode);
-        Assert.Equal(6, res.ResolvedCount);
-        Assert.Equal(VramFitStatus.CpuOffloadRisk, res.FitStatus);
+        Assert.Equal(SlotAllocationMode.Manual, resOff.Mode);
+        Assert.Equal(6, resOff.ResolvedCount);
+        Assert.Equal(VramFitStatus.CpuOffloadRisk, resOff.FitStatus);
+
+        var resAuto = StrataPlanClient.BuildPreviewSlotConfig(
+            modelSizeBytes: 22_000_000_000L,
+            gguf: gguf,
+            gpuTotalVramMb: 12288,
+            logicalCores: 16,
+            freeSystemRamMb: 32768,
+            mode: SlotAllocationMode.Auto,
+            strataMode: "auto");
+        Assert.Equal(VramFitStatus.StrataTiered, resAuto.FitStatus);
+        Assert.NotNull(resAuto.StrataSummary);
     }
 
     [Fact]
     public void ManualMode_ClampsOutOfRangeSlotCountsToOneThroughEight()
     {
         var gguf = new GgufHeaderInfo(3, "qwen2", "Q4_K_M", 28, 28, 28, 4, 128, 128, 32768, 0, 0, false, true, 7.0);
-        var low = VramSlotCalculator.Calculate(4_000_000_000L, gguf, 24576, 16, 32768, SlotAllocationMode.Manual, manualCount: 0);
-        var high = VramSlotCalculator.Calculate(4_000_000_000L, gguf, 24576, 16, 32768, SlotAllocationMode.Manual, manualCount: 99);
+        var low = StrataPlanClient.BuildPreviewSlotConfig(4_000_000_000L, gguf, 24576, 16, 32768, SlotAllocationMode.Manual, manualCount: 0);
+        var high = StrataPlanClient.BuildPreviewSlotConfig(4_000_000_000L, gguf, 24576, 16, 32768, SlotAllocationMode.Manual, manualCount: 99);
 
         Assert.Equal(1, low.ResolvedCount);
         Assert.Equal(8, high.ResolvedCount);
@@ -228,7 +240,7 @@ public class VramSlotCalculatorAndGgufTests
     {
         // Dense 7B Q4_K_M (~4.5 GB) with plenty of VRAM (24 GB) resolves to f16 in Auto mode
         var ggufSmall = new GgufHeaderInfo(3, "qwen2", "Q4_K_M", 28, 28, 28, 4, 128, 128, 131072, 0, 0, false, true, 7.0);
-        var abundant = VramSlotCalculator.Calculate(
+        var abundant = StrataPlanClient.BuildPreviewSlotConfig(
             modelSizeBytes: 4_500_000_000L,
             gguf: ggufSmall,
             gpuTotalVramMb: 24576,
@@ -243,10 +255,10 @@ public class VramSlotCalculatorAndGgufTests
         Assert.Equal("f16", abundant.EffectiveKvCacheType);
         Assert.NotEqual("auto", abundant.EffectiveKvCacheType);
 
-        // Tight VRAM with large manual context (64K on 12 GB GPU with ~9 GB weights) steps down to q4_0
+        // Tight VRAM with large manual context (64K on 12 GB GPU with ~8.5 GB weights) steps down to q4_0
         var ggufTight = new GgufHeaderInfo(3, "llama", "Q4_K_M", 32, 32, 32, 8, 128, 128, 131072, 0, 0, false, true, 14.0);
-        var tight = VramSlotCalculator.Calculate(
-            modelSizeBytes: 9_200_000_000L,
+        var tight = StrataPlanClient.BuildPreviewSlotConfig(
+            modelSizeBytes: 8_500_000_000L,
             gguf: ggufTight,
             gpuTotalVramMb: 12288,
             logicalCores: 16,
@@ -265,7 +277,7 @@ public class VramSlotCalculatorAndGgufTests
     public void ManualContextWindow_ClampsToRangeAndNativeMax_AndSwitchEngineArgsIncludeCtxAndKv()
     {
         var gguf = new GgufHeaderInfo(3, "qwen2", "Q4_K_M", 28, 28, 28, 4, 128, 128, 32768, 0, 0, false, true, 7.0);
-        var clampedHigh = VramSlotCalculator.Calculate(
+        var clampedHigh = StrataPlanClient.BuildPreviewSlotConfig(
             modelSizeBytes: 4_500_000_000L,
             gguf: gguf,
             gpuTotalVramMb: 24576,
@@ -279,7 +291,7 @@ public class VramSlotCalculatorAndGgufTests
         Assert.Equal(32768, clampedHigh.KvPerSlotTokens);
         Assert.Equal(32768, clampedHigh.ManualContextTokens);
 
-        var clampedLow = VramSlotCalculator.Calculate(
+        var clampedLow = StrataPlanClient.BuildPreviewSlotConfig(
             modelSizeBytes: 4_500_000_000L,
             gguf: gguf,
             gpuTotalVramMb: 24576,
